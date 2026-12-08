@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="docs/assets/vartadb-logo.jpg" alt="VartaDB Logo" width="420" />
+</p>
+
 # VartaDB
 
 VartaDB is an original, secure-by-default, async-first, portable database engine written in Rust, combining transactional reliability (MVCC snapshot isolation, WAL, at-rest encryption) with document/KV developer simplicity and the **VQL** (`.vql`) query pipeline language.
 
-> **Status:** **P1 Developer Preview (M7)** — Complete Phase 0–1 vertical slice (MVCC, WAL + XChaCha20-Poly1305 encryption, VQL, TLS 1.3 HTTP `/v1`, Rust SDK, CLI, encrypted backup/restore). Not yet production-ready; see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+> **Status:** **Phase 2 Production Candidate (`M0–M13`)** — Includes `VDBS` v2 segments, bounded hybrid block cache, WAL group commit, `Decimal`/`Timestamp`, unique/composite indexes, VQL `join`/`group_by`/`agg`/`union` with encrypted spill-to-disk, durable `request_id` idempotency, PITR & CDC, enterprise security (`ADR-0007`), `/v1/metrics`, and Rust/Python/TypeScript SDKs. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
 
 ## Documentation
 
