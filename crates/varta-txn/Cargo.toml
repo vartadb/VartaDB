@@ -1,0 +1,22 @@
+[package]
+name = "varta-txn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+varta-catalog = { path = "../varta-catalog" }
+varta-storage = { path = "../varta-storage" }
+varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+proptest = { workspace = true }

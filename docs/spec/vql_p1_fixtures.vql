@@ -1,0 +1,27 @@
+// VQL P1 Normative Syntax Fixtures
+
+// 1. DDL
+create collection users
+create index users.age
+
+// 2. Insert & Get
+users.insert({ "_id": "u1", "name": "Ayu", "age": 28 })
+users.get($id)
+
+// 3. Query pipeline
+users.where(age >= $min_age and name != "Blocked")
+     .select(_id, name, age)
+     .sort(age desc)
+     .limit(20)
+
+// 4. Null / Missing predicates
+users.where(is_null(deleted_at) and not is_missing(email))
+
+// 5. Filtered mutations (unfiltered update/delete are forbidden in P1)
+users.where(_id == $id).update({ "age": 29 })
+users.where(_id == $id).delete()
+
+// 6. Explicit session transactions
+begin
+users.where(_id == $id).update({ "age": 30 })
+commit

@@ -1,0 +1,103 @@
+//! Stable error codes and transport-independent error types for VartaDB.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Canonical error codes exposed across embedded and network boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidQuery,
+    TypeError,
+    NotFound,
+    AlreadyExists,
+    Unauthenticated,
+    Forbidden,
+    Conflict,
+    ResourceLimit,
+    DeadlineExceeded,
+    StorageError,
+    Corruption,
+    UnknownCommit,
+    UnsupportedVersion,
+    Internal,
+}
+
+/// Transport-independent error type used across all VartaDB crates.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("{code:?}: {message}")]
+pub struct VartaError {
+    /// Stable machine-readable error code.
+    pub code: ErrorCode,
+    /// Human-readable error message (must never contain secrets).
+    pub message: String,
+}
+
+impl VartaError {
+    /// Creates a new [`VartaError`] with the given code and message.
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_query(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidQuery, msg)
+    }
+
+    pub fn type_error(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::TypeError, msg)
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, msg)
+    }
+
+    pub fn already_exists(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::AlreadyExists, msg)
+    }
+
+    pub fn unauthenticated(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unauthenticated, msg)
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Forbidden, msg)
+    }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, msg)
+    }
+
+    pub fn resource_limit(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::ResourceLimit, msg)
+    }
+
+    pub fn deadline_exceeded(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::DeadlineExceeded, msg)
+    }
+
+    pub fn storage_error(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::StorageError, msg)
+    }
+
+    pub fn corruption(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Corruption, msg)
+    }
+
+    pub fn unknown_commit(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UnknownCommit, msg)
+    }
+
+    pub fn unsupported(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UnsupportedVersion, msg)
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, msg)
+    }
+}
+
+/// Convenience result alias for VartaDB operations.
+pub type Result<T> = std::result::Result<T, VartaError>;

@@ -1,0 +1,23 @@
+[package]
+name = "varta-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+varta-catalog = { path = "../varta-catalog" }
+varta-query = { path = "../varta-query" }
+varta-security = { path = "../varta-security" }
+varta-storage = { path = "../varta-storage" }
+varta-txn = { path = "../varta-txn" }
+varta-types = { path = "../varta-types" }
+varta-vql = { path = "../varta-vql" }

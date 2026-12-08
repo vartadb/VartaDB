@@ -1,0 +1,269 @@
+//! MVCC snapshot isolation, conflict detection, and commit coordination.
+
+#![forbid(unsafe_code)]
+
+pub mod coordinator;
+pub mod mvcc;
+
+pub use coordinator::{
+    CommitPersistenceError, DurabilityHook, MemoryDurabilityHook, Transaction, TransactionManager,
+    TxnConfig, TxnId, WalMutation, WalRecord,
+};
+pub use mvcc::CommitSeq;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    use varta_types::{Document, ErrorCode, IndexKey, Limits, RecordId, Value, VartaError};
+
+    use super::*;
+
+    fn doc(id: &str, age: i64) -> Document {
+        let mut map = BTreeMap::new();
+        map.insert("_id".to_string(), Value::String(id.to_string()));
+        map.insert("age".to_string(), Value::Int(age));
+        Document::from_object(map, &Limits::default()).expect("valid doc")
+    }
+
+    fn rid(id: &str) -> RecordId {
+        RecordId::new(id, &Limits::default()).expect("valid id")
+    }
+
+    #[test]
+    fn snapshot_isolation_and_read_own_writes() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("users", None).expect("create users");
+        mgr.create_index("users", "age", false)
+            .expect("create index");
+
+        let mut tx0 = mgr.begin().expect("begin tx0");
+        tx0.insert("users", doc("u1", 20)).expect("insert u1");
+        tx0.commit().expect("commit tx0");
+
+        // Reader captures snapshot at seq 1.
+        let reader = mgr.begin().expect("begin reader");
+
+        // Writer updates u1 to age 30 and inserts u2, then commits at seq 2.
+        let mut writer = mgr.begin().expect("begin writer");
+        let mut patch = BTreeMap::new();
+        patch.insert("age".to_string(), Value::Int(30));
+        writer.update("users", &rid("u1"), patch).expect("update");
+        writer.insert("users", doc("u2", 30)).expect("insert u2");
+        assert_eq!(writer.commit().expect("commit writer"), 2);
+
+        // Reader still sees u1 at age 20 and does NOT see u2 (neither via get nor via index!).
+        let seen_u1 = reader.get("users", &rid("u1")).expect("get").expect("u1");
+        assert_eq!(seen_u1.fields.get("age"), Some(&Value::Int(20)));
+        assert!(reader.get("users", &rid("u2")).expect("get").is_none());
+
+        let k20 = IndexKey::Int(20);
+        let idx20 = reader
+            .index_range_scan("users", "age", Bound::Included(&k20), Bound::Included(&k20))
+            .expect("idx20");
+        assert_eq!(idx20.len(), 1);
+        assert_eq!(idx20[0].id, rid("u1"));
+
+        let k30 = IndexKey::Int(30);
+        let idx30 = reader
+            .index_range_scan("users", "age", Bound::Included(&k30), Bound::Included(&k30))
+            .expect("idx30");
+        assert!(idx30.is_empty());
+
+        // Read-own-writes inside a new transaction.
+        let mut tx_row = mgr.begin().expect("begin tx_row");
+        tx_row.insert("users", doc("u3", 30)).expect("insert u3");
+        let idx30_row = tx_row
+            .index_range_scan("users", "age", Bound::Included(&k30), Bound::Included(&k30))
+            .expect("idx30 row");
+        let ids: Vec<&str> = idx30_row.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "u2", "u3"]);
+        tx_row.rollback();
+        assert!(mgr
+            .begin()
+            .expect("b")
+            .get("users", &rid("u3"))
+            .expect("g")
+            .is_none());
+    }
+
+    #[test]
+    fn write_write_conflict_and_multi_collection_atomicity() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("a", None).expect("create a");
+        mgr.create_collection("b", None).expect("create b");
+
+        let mut init = mgr.begin().expect("init");
+        init.insert("a", doc("k1", 1)).expect("insert a");
+        init.insert("b", doc("k1", 1)).expect("insert b");
+        init.commit().expect("commit init");
+
+        let mut t1 = mgr.begin().expect("t1");
+        let mut t2 = mgr.begin().expect("t2");
+
+        let mut p1 = BTreeMap::new();
+        p1.insert("age".to_string(), Value::Int(10));
+        t1.update("a", &rid("k1"), p1.clone()).expect("t1 update a");
+        t1.update("b", &rid("k1"), p1).expect("t1 update b");
+
+        let mut p2 = BTreeMap::new();
+        p2.insert("age".to_string(), Value::Int(20));
+        t2.update("b", &rid("k1"), p2).expect("t2 update b");
+
+        t1.commit().expect("t1 commits first");
+        assert_eq!(t2.commit().unwrap_err().code, ErrorCode::Conflict);
+
+        let verify = mgr.begin().expect("verify");
+        assert_eq!(
+            verify
+                .get("a", &rid("k1"))
+                .expect("get")
+                .expect("doc")
+                .fields
+                .get("age"),
+            Some(&Value::Int(10))
+        );
+        assert_eq!(
+            verify
+                .get("b", &rid("k1"))
+                .expect("get")
+                .expect("doc")
+                .fields
+                .get("age"),
+            Some(&Value::Int(10))
+        );
+    }
+
+    #[test]
+    fn ddl_quiescence_snapshot_expiry_and_gc() {
+        let cfg = TxnConfig {
+            txn_timeout: Duration::from_millis(50),
+            ..TxnConfig::default()
+        };
+        let mgr = TransactionManager::new(cfg);
+        mgr.create_collection("c", None).expect("create c");
+
+        let reader = mgr.begin().expect("begin");
+        assert_eq!(
+            mgr.create_collection("c2", None).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+
+        let mut w = mgr.begin().expect("w");
+        w.insert("c", doc("d1", 1)).expect("ins");
+        w.commit().expect("c1");
+
+        let mut w2 = mgr.begin().expect("w2");
+        let mut p = BTreeMap::new();
+        p.insert("age".to_string(), Value::Int(2));
+        w2.update("c", &rid("d1"), p).expect("upd");
+        w2.commit().expect("c2");
+
+        // Active snapshot at seq 0 prevents GC of d1's seq 1? No, seq 1 > 0, so safe_seq = 0 -> 0 reclaimed.
+        assert_eq!(mgr.gc_versions().expect("gc"), 0);
+
+        thread::sleep(Duration::from_millis(65));
+        assert_eq!(
+            reader.get("c", &rid("d1")).unwrap_err().code,
+            ErrorCode::DeadlineExceeded
+        );
+        drop(reader);
+
+        // Now no active snapshots: seq 1 is superseded by seq 2 and can be reclaimed!
+        assert_eq!(mgr.gc_versions().expect("gc after drop"), 1);
+    }
+
+    #[derive(Debug)]
+    struct FailingUncertainHook;
+
+    impl DurabilityHook for FailingUncertainHook {
+        fn persist_commit(
+            &self,
+            _record: &WalRecord,
+        ) -> std::result::Result<(), CommitPersistenceError> {
+            Err(CommitPersistenceError::UncertainOutcome(
+                VartaError::storage_error("simulated fsync failure"),
+            ))
+        }
+    }
+
+    #[test]
+    fn uncertain_commit_disables_writes_and_returns_unknown_commit() {
+        let mgr = TransactionManager::with_durability(
+            TxnConfig::default(),
+            Arc::new(FailingUncertainHook),
+        );
+        mgr.create_collection("c", None).expect("create c");
+
+        let mut tx = mgr.begin().expect("begin");
+        tx.insert("c", doc("d1", 1)).expect("insert");
+        assert_eq!(tx.commit().unwrap_err().code, ErrorCode::UnknownCommit);
+        assert!(mgr.is_write_disabled().expect("flag"));
+
+        let mut tx2 = mgr.begin().expect("begin 2");
+        tx2.insert("c", doc("d2", 2)).expect("insert");
+        assert_eq!(tx2.commit().unwrap_err().code, ErrorCode::StorageError);
+    }
+
+    #[test]
+    fn concurrent_writers_never_produce_partial_or_dirty_reads() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("acct", None).expect("create acct");
+
+        let mut init = mgr.begin().expect("init");
+        init.insert("acct", doc("a", 100)).expect("a");
+        init.insert("acct", doc("b", 100)).expect("b");
+        init.commit().expect("commit init");
+
+        // Invariant: a.age + b.age == 200 across all concurrent transfers.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = mgr.clone();
+            handles.push(thread::spawn(move || {
+                for _ in 0..20 {
+                    let mut tx = m.begin().expect("begin");
+                    let a = tx.get("acct", &rid("a")).expect("get a").expect("a");
+                    let b = tx.get("acct", &rid("b")).expect("get b").expect("b");
+                    let a_val = match a.fields.get("age") {
+                        Some(Value::Int(v)) => *v,
+                        _ => unreachable!(),
+                    };
+                    let b_val = match b.fields.get("age") {
+                        Some(Value::Int(v)) => *v,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(a_val + b_val, 200);
+
+                    let mut pa = BTreeMap::new();
+                    pa.insert("age".to_string(), Value::Int(a_val - 1));
+                    let mut pb = BTreeMap::new();
+                    pb.insert("age".to_string(), Value::Int(b_val + 1));
+                    tx.update("acct", &rid("a"), pa).expect("upd a");
+                    tx.update("acct", &rid("b"), pb).expect("upd b");
+                    // Either commits or aborts with Conflict.
+                    if let Err(e) = tx.commit() {
+                        assert_eq!(e.code, ErrorCode::Conflict);
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread join");
+        }
+
+        let final_tx = mgr.begin().expect("final");
+        let a = final_tx.get("acct", &rid("a")).expect("a").expect("a");
+        let b = final_tx.get("acct", &rid("b")).expect("b").expect("b");
+        let sum = match (a.fields.get("age"), b.fields.get("age")) {
+            (Some(Value::Int(va)), Some(Value::Int(vb))) => va + vb,
+            _ => unreachable!(),
+        };
+        assert_eq!(sum, 200);
+    }
+}

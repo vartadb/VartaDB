@@ -1,0 +1,554 @@
+//! Collection metadata, optional schemas, and index definitions for VartaDB.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use varta_types::{Decimal, Document, FieldType, Limits, Result, Value, VartaError};
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Declarative field-level constraint (P2 `M9-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FieldConstraint {
+    /// Rejects empty or whitespace-only string values.
+    NonEmptyString,
+    /// Inclusive integer bounds.
+    IntRange { min: Option<i64>, max: Option<i64> },
+    /// Inclusive decimal bounds.
+    DecimalRange {
+        min: Option<Decimal>,
+        max: Option<Decimal>,
+    },
+    /// Referential integrity constraint referencing `target_collection.target_field`.
+    ForeignKey {
+        target_collection: String,
+        target_field: String,
+    },
+}
+
+/// Definition of a single field in an optional collection schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldDef {
+    pub field_type: FieldType,
+    pub required: bool,
+    pub nullable: bool,
+}
+
+/// Optional schema attached to a collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionSchema {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    pub fields: BTreeMap<String, FieldDef>,
+    /// When `true`, unknown fields not listed in `fields` are rejected.
+    pub strict: bool,
+    /// Optional per-field constraints (range, non-empty, foreign keys).
+    #[serde(default)]
+    pub constraints: BTreeMap<String, Vec<FieldConstraint>>,
+}
+
+impl Default for CollectionSchema {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            fields: BTreeMap::new(),
+            strict: false,
+            constraints: BTreeMap::new(),
+        }
+    }
+}
+
+impl CollectionSchema {
+    /// Validates a [`Document`] against this schema and its scalar constraints
+    /// without any silent type coercion.
+    pub fn validate_document(&self, doc: &Document) -> Result<()> {
+        for (name, def) in &self.fields {
+            match doc.fields.get(name) {
+                None => {
+                    if def.required {
+                        return Err(VartaError::invalid_query(format!(
+                            "missing required field '{name}'"
+                        )));
+                    }
+                }
+                Some(Value::Null) => {
+                    if !def.nullable {
+                        return Err(VartaError::type_error(format!(
+                            "field '{name}' is not nullable"
+                        )));
+                    }
+                }
+                Some(val) => {
+                    if val.field_type() != def.field_type {
+                        return Err(VartaError::type_error(format!(
+                            "field '{name}' expects {:?}, got {:?}",
+                            def.field_type,
+                            val.field_type()
+                        )));
+                    }
+                }
+            }
+        }
+
+        if self.strict {
+            for key in doc.fields.keys() {
+                if !self.fields.contains_key(key) {
+                    return Err(VartaError::invalid_query(format!(
+                        "unknown field '{key}' rejected in strict schema mode"
+                    )));
+                }
+            }
+        }
+
+        for (field, list) in &self.constraints {
+            let Some(val) = doc.fields.get(field) else {
+                continue;
+            };
+            if matches!(val, Value::Null) {
+                continue;
+            }
+            for constraint in list {
+                match constraint {
+                    FieldConstraint::NonEmptyString => {
+                        if let Value::String(s) = val {
+                            if s.trim().is_empty() {
+                                return Err(VartaError::invalid_query(format!(
+                                    "field '{field}' must not be empty"
+                                )));
+                            }
+                        }
+                    }
+                    FieldConstraint::IntRange { min, max } => {
+                        if let Value::Int(v) = val {
+                            if min.is_some_and(|m| *v < m) || max.is_some_and(|m| *v > m) {
+                                return Err(VartaError::invalid_query(format!(
+                                    "field '{field}' value {v} out of allowed range"
+                                )));
+                            }
+                        }
+                    }
+                    FieldConstraint::DecimalRange { min, max } => {
+                        if let Value::Decimal(v) = val {
+                            if min.is_some_and(|m| *v < m) || max.is_some_and(|m| *v > m) {
+                                return Err(VartaError::invalid_query(format!(
+                                    "field '{field}' decimal value {v} out of allowed range"
+                                )));
+                            }
+                        }
+                    }
+                    FieldConstraint::ForeignKey { .. } => {
+                        // Validated at transaction boundary against target collection state.
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns all foreign-key constraints declared on this schema as `(field, target_collection, target_field)`.
+    pub fn foreign_keys(&self) -> Vec<(&str, &str, &str)> {
+        let mut out = Vec::new();
+        for (field, list) in &self.constraints {
+            for c in list {
+                if let FieldConstraint::ForeignKey {
+                    target_collection,
+                    target_field,
+                } = c
+                {
+                    out.push((
+                        field.as_str(),
+                        target_collection.as_str(),
+                        target_field.as_str(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Online schema migration specification (`M9-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaMigration {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub add_fields: BTreeMap<String, (FieldDef, Option<Value>)>,
+    pub drop_fields: Vec<String>,
+}
+
+impl SchemaMigration {
+    /// Applies this migration to a single [`Document`] in-place and validates against `limits`.
+    pub fn apply_to_document(&self, doc: &mut Document, limits: &Limits) -> Result<()> {
+        for drop in &self.drop_fields {
+            doc.fields.remove(drop);
+        }
+        for (field, (def, default_val)) in &self.add_fields {
+            if !doc.fields.contains_key(field) {
+                if let Some(val) = default_val {
+                    if !matches!(val, Value::Null) && val.field_type() != def.field_type {
+                        return Err(VartaError::type_error(format!(
+                            "migration default for '{field}' does not match {:?}",
+                            def.field_type
+                        )));
+                    }
+                    doc.fields.insert(field.clone(), val.clone());
+                } else if def.required {
+                    return Err(VartaError::invalid_query(format!(
+                        "migration requires default value for new required field '{field}'"
+                    )));
+                }
+            }
+        }
+        doc.validate(limits)
+    }
+}
+
+/// Index definition: single-field or composite, unique or non-unique (`M9-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDef {
+    pub field: String,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    pub unique: bool,
+    #[serde(default = "default_true")]
+    pub online_ready: bool,
+}
+
+impl IndexDef {
+    /// Creates a single-field index definition.
+    pub fn single(field: impl Into<String>, unique: bool) -> Self {
+        let f = field.into();
+        Self {
+            field: f.clone(),
+            fields: vec![f],
+            unique,
+            online_ready: true,
+        }
+    }
+
+    /// Creates a composite multi-field index definition.
+    pub fn composite(fields: Vec<String>, unique: bool) -> Self {
+        let primary = fields.first().cloned().unwrap_or_default();
+        Self {
+            field: primary,
+            fields,
+            unique,
+            online_ready: true,
+        }
+    }
+
+    /// Returns the ordered slice of indexed field names.
+    pub fn index_fields(&self) -> Vec<&str> {
+        if self.fields.is_empty() {
+            vec![self.field.as_str()]
+        } else {
+            self.fields.iter().map(String::as_str).collect()
+        }
+    }
+}
+
+/// Metadata for a single collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionDef {
+    pub name: String,
+    pub schema: Option<CollectionSchema>,
+    /// Secondary indexes keyed by field name.
+    pub indexes: BTreeMap<String, IndexDef>,
+}
+
+impl CollectionDef {
+    /// Validates a document against the collection's optional schema.
+    pub fn validate_document(&self, doc: &Document) -> Result<()> {
+        if let Some(schema) = &self.schema {
+            schema.validate_document(doc)?;
+        }
+        Ok(())
+    }
+}
+
+/// In-memory catalog state for a single database (`"default"` in P1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    collections: BTreeMap<String, CollectionDef>,
+}
+
+impl Catalog {
+    /// Creates an empty catalog.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`) within `limits`.
+    pub fn validate_identifier(name: &str, limits: &Limits) -> Result<()> {
+        if name.is_empty() {
+            return Err(VartaError::invalid_query("identifier must not be empty"));
+        }
+        if name.len() > limits.max_identifier_bytes {
+            return Err(VartaError::resource_limit(format!(
+                "identifier length {} exceeds limit of {}",
+                name.len(),
+                limits.max_identifier_bytes
+            )));
+        }
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return Err(VartaError::invalid_query("identifier must not be empty"));
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return Err(VartaError::invalid_query(format!(
+                "identifier '{name}' must start with ASCII letter or '_'"
+            )));
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(VartaError::invalid_query(format!(
+                "identifier '{name}' must contain only ASCII alphanumeric or '_'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates a new collection. Fails with `AlreadyExists` if it already exists.
+    pub fn create_collection(
+        &mut self,
+        name: impl Into<String>,
+        schema: Option<CollectionSchema>,
+        limits: &Limits,
+    ) -> Result<&CollectionDef> {
+        let name = name.into();
+        Self::validate_identifier(&name, limits)?;
+        if name.starts_with('_') {
+            return Err(VartaError::invalid_query(
+                "collection name must not start with reserved '_'",
+            ));
+        }
+        if self.collections.contains_key(&name) {
+            return Err(VartaError::already_exists(format!(
+                "collection '{name}' already exists"
+            )));
+        }
+        self.collections.insert(
+            name.clone(),
+            CollectionDef {
+                name: name.clone(),
+                schema,
+                indexes: BTreeMap::new(),
+            },
+        );
+        self.collections
+            .get(&name)
+            .ok_or_else(|| VartaError::internal("inserted collection missing"))
+    }
+
+    /// Creates a single-field secondary index (unique or non-unique) on an existing collection.
+    pub fn create_index(
+        &mut self,
+        collection: &str,
+        field: impl Into<String>,
+        unique: bool,
+        limits: &Limits,
+    ) -> Result<()> {
+        let field = field.into();
+        self.create_composite_index(collection, field.clone(), vec![field], unique, true, limits)
+    }
+
+    /// Creates a composite (or single-field) secondary index, optionally starting in
+    /// `online_ready = false` state for online non-blocking backfill (`M9-02`, `M9-03`).
+    pub fn create_composite_index(
+        &mut self,
+        collection: &str,
+        name: impl Into<String>,
+        fields: Vec<String>,
+        unique: bool,
+        online_ready: bool,
+        limits: &Limits,
+    ) -> Result<()> {
+        let name = name.into();
+        Self::validate_identifier(&name, limits)?;
+        if fields.is_empty() {
+            return Err(VartaError::invalid_query(
+                "index must specify at least one field",
+            ));
+        }
+        for field in &fields {
+            Self::validate_identifier(field, limits)?;
+            if field == "_id" {
+                return Err(VartaError::invalid_query(
+                    "_id is already the primary key index",
+                ));
+            }
+            if field.starts_with('_') {
+                return Err(VartaError::invalid_query(
+                    "cannot index reserved '_' system fields",
+                ));
+            }
+        }
+        let coll = self
+            .collections
+            .get_mut(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))?;
+        if coll.indexes.contains_key(&name) {
+            return Err(VartaError::already_exists(format!(
+                "index '{collection}.{name}' already exists"
+            )));
+        }
+        let mut def = IndexDef::composite(fields, unique);
+        def.online_ready = online_ready;
+        coll.indexes.insert(name, def);
+        Ok(())
+    }
+
+    /// Marks an online-built index as ready for query planning (`M9-03`).
+    pub fn mark_index_online(&mut self, collection: &str, index_name: &str) -> Result<()> {
+        let coll = self
+            .collections
+            .get_mut(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))?;
+        let idx = coll.indexes.get_mut(index_name).ok_or_else(|| {
+            VartaError::not_found(format!("index '{collection}.{index_name}' not found"))
+        })?;
+        idx.online_ready = true;
+        Ok(())
+    }
+
+    /// Applies an online schema migration to a collection's metadata (`M9-03`).
+    pub fn migrate_schema(
+        &mut self,
+        collection: &str,
+        new_schema: CollectionSchema,
+        migration: &SchemaMigration,
+    ) -> Result<()> {
+        let coll = self
+            .collections
+            .get_mut(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))?;
+        let current_version = coll.schema.as_ref().map_or(1, |s| s.version);
+        if current_version != migration.from_version {
+            return Err(VartaError::conflict(format!(
+                "schema version mismatch: expected {}, got {current_version}",
+                migration.from_version
+            )));
+        }
+        if new_schema.version != migration.to_version {
+            return Err(VartaError::invalid_query(
+                "new_schema.version must match migration.to_version",
+            ));
+        }
+        coll.schema = Some(new_schema);
+        Ok(())
+    }
+
+    /// Returns metadata for `collection`, or `NotFound`.
+    pub fn get_collection(&self, collection: &str) -> Result<&CollectionDef> {
+        self.collections
+            .get(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))
+    }
+
+    /// Lists all collection names in deterministic order.
+    pub fn list_collections(&self) -> Vec<&str> {
+        self.collections.keys().map(String::as_str).collect()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use varta_types::ErrorCode;
+
+    use super::*;
+
+    #[test]
+    fn create_collection_and_index_lifecycle() {
+        let limits = Limits::default();
+        let mut catalog = Catalog::new();
+
+        catalog
+            .create_collection("users", None, &limits)
+            .expect("create users");
+        assert_eq!(
+            catalog
+                .create_collection("users", None, &limits)
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+
+        catalog
+            .create_index("users", "age", false, &limits)
+            .expect("create index");
+        assert_eq!(
+            catalog
+                .create_index("users", "age", false, &limits)
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+        catalog
+            .create_index("users", "email", true, &limits)
+            .expect("create unique index in P2");
+        catalog
+            .create_composite_index(
+                "users",
+                "org_email",
+                vec!["org_id".to_string(), "email".to_string()],
+                true,
+                false,
+                &limits,
+            )
+            .expect("create composite index in online build state");
+        assert!(!catalog.get_collection("users").unwrap().indexes["org_email"].online_ready);
+        catalog
+            .mark_index_online("users", "org_email")
+            .expect("mark index online");
+        assert!(catalog.get_collection("users").unwrap().indexes["org_email"].online_ready);
+    }
+
+    #[test]
+    fn strict_schema_validation_no_silent_coercion() {
+        let limits = Limits::default();
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "age".to_string(),
+            FieldDef {
+                field_type: FieldType::Int,
+                required: true,
+                nullable: false,
+            },
+        );
+        let schema = CollectionSchema {
+            fields,
+            strict: true,
+            ..CollectionSchema::default()
+        };
+
+        let mut raw = BTreeMap::new();
+        raw.insert("_id".to_string(), Value::String("u1".to_string()));
+        raw.insert("age".to_string(), Value::String("28".to_string()));
+        let wrong_type_doc = Document::from_object(raw, &limits).expect("valid doc");
+        assert_eq!(
+            schema.validate_document(&wrong_type_doc).unwrap_err().code,
+            ErrorCode::TypeError
+        );
+
+        let mut raw_extra = BTreeMap::new();
+        raw_extra.insert("_id".to_string(), Value::String("u2".to_string()));
+        raw_extra.insert("age".to_string(), Value::Int(28));
+        raw_extra.insert("extra".to_string(), Value::Bool(true));
+        let extra_doc = Document::from_object(raw_extra, &limits).expect("valid doc");
+        assert_eq!(
+            schema.validate_document(&extra_doc).unwrap_err().code,
+            ErrorCode::InvalidQuery
+        );
+    }
+}

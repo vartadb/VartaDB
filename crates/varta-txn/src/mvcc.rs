@@ -1,0 +1,384 @@
+//! MVCC versioned collection storage with snapshot-aware secondary index lookup.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+
+use varta_catalog::{Catalog, CollectionSchema, SchemaMigration};
+use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
+
+/// Monotonically increasing commit sequence number. `0` represents the empty initial state.
+pub type CommitSeq = u64;
+
+#[derive(Debug, Clone)]
+pub(crate) struct VersionEntry {
+    pub seq: CommitSeq,
+    /// `Some(doc)` for an active record, `None` for a tombstone (deleted).
+    pub doc: Option<Document>,
+}
+
+type CompositeIndexEntries = BTreeSet<(Vec<IndexKey>, RecordId)>;
+type CompositeIndexState = (Vec<String>, CompositeIndexEntries);
+
+#[derive(Debug, Default)]
+pub(crate) struct MvccCollection {
+    versions: BTreeMap<RecordId, Vec<VersionEntry>>,
+    /// Candidate single-field index entries `(key, id)` preserved across snapshots until GC.
+    indexes: BTreeMap<String, BTreeSet<(IndexKey, RecordId)>>,
+    /// Candidate composite/unique index entries `(fields, set<(tuple, id)>)` keyed by index name.
+    composite_indexes: BTreeMap<String, CompositeIndexState>,
+}
+
+impl MvccCollection {
+    pub fn visible_at(&self, id: &RecordId, snapshot_seq: CommitSeq) -> Option<&Document> {
+        let chain = self.versions.get(id)?;
+        // `chain` is sorted ascending by `seq`. Find the latest entry with `seq <= snapshot_seq`.
+        let idx = chain.partition_point(|e| e.seq <= snapshot_seq);
+        if idx == 0 {
+            return None;
+        }
+        chain[idx - 1].doc.as_ref()
+    }
+
+    pub fn latest_seq(&self, id: &RecordId) -> CommitSeq {
+        self.versions
+            .get(id)
+            .and_then(|chain| chain.last())
+            .map_or(0, |e| e.seq)
+    }
+
+    pub fn apply_mutation(&mut self, seq: CommitSeq, id: RecordId, doc: Option<Document>) {
+        if let Some(ref d) = doc {
+            for (field, set) in &mut self.indexes {
+                if let Ok(key) = index_key_for_doc(d, field) {
+                    set.insert((key, id.clone()));
+                }
+            }
+            for (fields, set) in self.composite_indexes.values_mut() {
+                let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                if let Ok(tuple) = index_key_tuple_for_doc(d, &field_refs) {
+                    set.insert((tuple, id.clone()));
+                }
+            }
+        }
+        let chain = self.versions.entry(id).or_default();
+        chain.push(VersionEntry { seq, doc });
+    }
+
+    pub fn create_index(&mut self, field: String) -> Result<()> {
+        let mut set = BTreeSet::new();
+        for (id, chain) in &self.versions {
+            for entry in chain {
+                if let Some(ref doc) = entry.doc {
+                    let key = index_key_for_doc(doc, &field)?;
+                    set.insert((key, id.clone()));
+                }
+            }
+        }
+        self.indexes.insert(field, set);
+        Ok(())
+    }
+
+    pub fn create_composite_index(&mut self, name: String, fields: Vec<String>) -> Result<()> {
+        let mut set = BTreeSet::new();
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        for (id, chain) in &self.versions {
+            for entry in chain {
+                if let Some(ref doc) = entry.doc {
+                    let tuple = index_key_tuple_for_doc(doc, &field_refs)?;
+                    set.insert((tuple, id.clone()));
+                }
+            }
+        }
+        self.composite_indexes.insert(name, (fields, set));
+        Ok(())
+    }
+
+    /// Returns `true` if any live document at `snapshot_seq` (not in `excluded_ids`)
+    /// has the exact index `tuple` for `index_name`.
+    pub fn has_other_with_tuple(
+        &self,
+        index_name: &str,
+        fields: &[&str],
+        tuple: &[IndexKey],
+        excluded_ids: &BTreeSet<RecordId>,
+        snapshot_seq: CommitSeq,
+    ) -> bool {
+        if let Some((_, set)) = self.composite_indexes.get(index_name) {
+            for (cand_tuple, id) in set {
+                if cand_tuple.as_slice() == tuple && !excluded_ids.contains(id) {
+                    if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                        if let Ok(actual) = index_key_tuple_for_doc(doc, fields) {
+                            if actual.as_slice() == tuple {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        // Fallback scan if single-field index was created via P1 `create_index`.
+        for id in self.versions.keys() {
+            if excluded_ids.contains(id) {
+                continue;
+            }
+            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                if let Ok(actual) = index_key_tuple_for_doc(doc, fields) {
+                    if actual.as_slice() == tuple {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any live document at `snapshot_seq` (not in `excluded_ids`)
+    /// has `field == value`.
+    pub fn has_field_value_at(
+        &self,
+        field: &str,
+        value: &Value,
+        excluded_ids: &BTreeSet<RecordId>,
+        snapshot_seq: CommitSeq,
+    ) -> bool {
+        for id in self.versions.keys() {
+            if excluded_ids.contains(id) {
+                continue;
+            }
+            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                if doc.get_field(field).as_ref() == Some(value) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn live_ids_at(&self, snapshot_seq: CommitSeq) -> Vec<RecordId> {
+        self.versions
+            .keys()
+            .filter(|id| self.visible_at(id, snapshot_seq).is_some())
+            .cloned()
+            .collect()
+    }
+
+    pub fn scan_at(&self, snapshot_seq: CommitSeq) -> Vec<Document> {
+        let mut out = Vec::new();
+        for id in self.versions.keys() {
+            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                out.push(doc.clone());
+            }
+        }
+        out
+    }
+
+    pub fn index_range_scan_at(
+        &self,
+        collection: &str,
+        field: &str,
+        lower: Bound<&IndexKey>,
+        upper: Bound<&IndexKey>,
+        snapshot_seq: CommitSeq,
+    ) -> Result<Vec<Document>> {
+        let set = self.indexes.get(field).ok_or_else(|| {
+            VartaError::not_found(format!("index '{collection}.{field}' not found"))
+        })?;
+
+        let mut out = Vec::new();
+        for (key, id) in set {
+            let in_lower = match lower {
+                Bound::Unbounded => true,
+                Bound::Included(k) => key >= k,
+                Bound::Excluded(k) => key > k,
+            };
+            if !in_lower {
+                continue;
+            }
+            let in_upper = match upper {
+                Bound::Unbounded => true,
+                Bound::Included(k) => key <= k,
+                Bound::Excluded(k) => key < k,
+            };
+            if !in_upper {
+                break;
+            }
+
+            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                if let Ok(actual_key) = index_key_for_doc(doc, field) {
+                    if &actual_key == key {
+                        out.push(doc.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reclaims versions strictly superseded before `safe_gc_seq`.
+    /// Returns the number of reclaimed version entries.
+    pub fn gc_before(&mut self, safe_gc_seq: CommitSeq) -> usize {
+        let mut reclaimed = 0usize;
+        let mut empty_ids = Vec::new();
+
+        for (id, chain) in &mut self.versions {
+            // Keep the latest version at or before `safe_gc_seq` plus all versions > `safe_gc_seq`.
+            let cut = chain.partition_point(|e| e.seq <= safe_gc_seq);
+            if cut > 1 {
+                let drop_count = cut - 1;
+                chain.drain(0..drop_count);
+                reclaimed += drop_count;
+            }
+            // If only a single tombstone remains and its seq <= safe_gc_seq, it can be dropped.
+            if chain.len() == 1 && chain[0].seq <= safe_gc_seq && chain[0].doc.is_none() {
+                empty_ids.push(id.clone());
+                reclaimed += 1;
+            }
+        }
+
+        for id in empty_ids {
+            self.versions.remove(&id);
+        }
+
+        if reclaimed > 0 {
+            self.rebuild_indexes();
+        }
+        reclaimed
+    }
+
+    fn rebuild_indexes(&mut self) {
+        let fields: Vec<String> = self.indexes.keys().cloned().collect();
+        for field in fields {
+            let mut set = BTreeSet::new();
+            for (id, chain) in &self.versions {
+                for entry in chain {
+                    if let Some(ref doc) = entry.doc {
+                        if let Ok(key) = index_key_for_doc(doc, &field) {
+                            set.insert((key, id.clone()));
+                        }
+                    }
+                }
+            }
+            self.indexes.insert(field, set);
+        }
+    }
+}
+
+pub(crate) fn index_key_for_doc(doc: &Document, field: &str) -> Result<IndexKey> {
+    match doc.fields.get(field) {
+        None => Ok(IndexKey::Missing),
+        Some(val) => val.to_index_key(),
+    }
+}
+
+pub(crate) fn index_key_tuple_for_doc(doc: &Document, fields: &[&str]) -> Result<Vec<IndexKey>> {
+    let mut tuple = Vec::with_capacity(fields.len());
+    for field in fields {
+        tuple.push(index_key_for_doc(doc, field)?);
+    }
+    Ok(tuple)
+}
+
+/// Multi-collection MVCC store.
+#[derive(Debug)]
+pub(crate) struct MvccStore {
+    pub limits: Limits,
+    pub catalog: Catalog,
+    pub collections: BTreeMap<String, MvccCollection>,
+}
+
+impl MvccStore {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            catalog: Catalog::new(),
+            collections: BTreeMap::new(),
+        }
+    }
+
+    pub fn create_collection(
+        &mut self,
+        name: String,
+        schema: Option<CollectionSchema>,
+    ) -> Result<()> {
+        self.catalog
+            .create_collection(name.clone(), schema, &self.limits)?;
+        self.collections.insert(name, MvccCollection::default());
+        Ok(())
+    }
+
+    pub fn build_composite_index_online(
+        &mut self,
+        collection: &str,
+        name: String,
+        fields: Vec<String>,
+        unique: bool,
+        latest_seq: CommitSeq,
+    ) -> Result<()> {
+        let coll = self
+            .collections
+            .get_mut(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))?;
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        if unique {
+            let mut seen = BTreeSet::new();
+            for id in coll.live_ids_at(latest_seq) {
+                if let Some(doc) = coll.visible_at(&id, latest_seq) {
+                    let tuple = index_key_tuple_for_doc(doc, &field_refs)?;
+                    if !tuple
+                        .iter()
+                        .all(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
+                        && !seen.insert(tuple)
+                    {
+                        return Err(VartaError::already_exists(format!(
+                            "duplicate key prevents unique index '{collection}.{name}'"
+                        )));
+                    }
+                }
+            }
+        }
+        self.catalog.create_composite_index(
+            collection,
+            name.clone(),
+            fields.clone(),
+            unique,
+            false,
+            &self.limits,
+        )?;
+        coll.create_composite_index(name.clone(), fields.clone())?;
+        if fields.len() == 1 && fields[0] == name {
+            coll.create_index(name.clone())?;
+        }
+        self.catalog.mark_index_online(collection, &name)?;
+        Ok(())
+    }
+
+    pub fn migrate_schema(
+        &mut self,
+        collection: &str,
+        new_schema: CollectionSchema,
+        migration: &SchemaMigration,
+        next_seq: CommitSeq,
+    ) -> Result<()> {
+        let coll = self
+            .collections
+            .get_mut(collection)
+            .ok_or_else(|| VartaError::not_found(format!("collection '{collection}' not found")))?;
+        let live_ids = coll.live_ids_at(next_seq.saturating_sub(1));
+        let mut migrated = Vec::with_capacity(live_ids.len());
+        for id in live_ids {
+            if let Some(doc) = coll.visible_at(&id, next_seq.saturating_sub(1)) {
+                let mut updated = doc.clone();
+                migration.apply_to_document(&mut updated, &self.limits)?;
+                new_schema.validate_document(&updated)?;
+                migrated.push((id, updated));
+            }
+        }
+        self.catalog
+            .migrate_schema(collection, new_schema, migration)?;
+        for (id, updated) in migrated {
+            coll.apply_mutation(next_seq, id, Some(updated));
+        }
+        Ok(())
+    }
+}

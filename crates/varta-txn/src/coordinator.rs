@@ -1,0 +1,805 @@
+//! Transaction coordinator, snapshot isolation, conflict detection, and bounds.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use varta_catalog::{CollectionSchema, SchemaMigration};
+use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
+
+use crate::mvcc::{index_key_for_doc, index_key_tuple_for_doc, CommitSeq, MvccStore};
+
+/// Unique identifier for a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TxnId(Uuid);
+
+impl TxnId {
+    /// Generates a new random [`TxnId`].
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for TxnId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Configuration and resource bounds for the transaction manager.
+#[derive(Debug, Clone)]
+pub struct TxnConfig {
+    pub max_active_snapshots: usize,
+    pub max_writes_per_txn: usize,
+    pub txn_timeout: Duration,
+    pub limits: Limits,
+}
+
+impl Default for TxnConfig {
+    fn default() -> Self {
+        Self {
+            max_active_snapshots: 256,
+            max_writes_per_txn: 10_000,
+            txn_timeout: Duration::from_secs(30),
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// Single mutation entry within a committed transaction frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalMutation {
+    pub collection: String,
+    pub id: RecordId,
+    /// `Some(doc)` for insert/update, `None` for delete.
+    pub doc: Option<Document>,
+}
+
+/// Complete transactional WAL record passed to the durability hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalRecord {
+    pub seq: CommitSeq,
+    pub txn_id: TxnId,
+    pub request_id: Option<String>,
+    pub mutations: Vec<WalMutation>,
+}
+
+/// Outcome classification when persisting a commit frame fails.
+#[derive(Debug)]
+pub enum CommitPersistenceError {
+    /// Failure occurred before the frame could have been written; safe to abort.
+    CertainFailure(VartaError),
+    /// Frame may have been written or sync status is uncertain; triggers write-disabled + `UNKNOWN_COMMIT`.
+    UncertainOutcome(VartaError),
+}
+
+/// Hook for persisting committed transaction frames (in-memory no-op in M2, WAL+fsync in M3).
+pub trait DurabilityHook: Send + Sync + std::fmt::Debug {
+    fn persist_commit(&self, record: &WalRecord)
+        -> std::result::Result<(), CommitPersistenceError>;
+}
+
+/// Default no-op durability hook for the `Memory` profile.
+#[derive(Debug, Default)]
+pub struct MemoryDurabilityHook;
+
+impl DurabilityHook for MemoryDurabilityHook {
+    fn persist_commit(
+        &self,
+        _record: &WalRecord,
+    ) -> std::result::Result<(), CommitPersistenceError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct CoordinatorInner {
+    latest_seq: CommitSeq,
+    write_disabled: bool,
+    active_snapshots: HashMap<TxnId, CommitSeq>,
+    store: MvccStore,
+}
+
+/// Coordinates MVCC snapshots, DDL serialization, conflict detection, and commits.
+#[derive(Debug, Clone)]
+pub struct TransactionManager {
+    config: TxnConfig,
+    durability: Arc<dyn DurabilityHook>,
+    inner: Arc<Mutex<CoordinatorInner>>,
+}
+
+impl TransactionManager {
+    /// Creates a new [`TransactionManager`] with the in-memory durability hook.
+    pub fn new(config: TxnConfig) -> Self {
+        Self::with_durability(config, Arc::new(MemoryDurabilityHook))
+    }
+
+    /// Creates a new [`TransactionManager`] with a custom [`DurabilityHook`].
+    pub fn with_durability(config: TxnConfig, durability: Arc<dyn DurabilityHook>) -> Self {
+        let store = MvccStore::new(config.limits.clone());
+        Self {
+            config,
+            durability,
+            inner: Arc::new(Mutex::new(CoordinatorInner {
+                latest_seq: 0,
+                write_disabled: false,
+                active_snapshots: HashMap::new(),
+                store,
+            })),
+        }
+    }
+
+    /// Returns the latest published commit sequence.
+    pub fn latest_seq(&self) -> Result<CommitSeq> {
+        let guard = self.lock_inner()?;
+        Ok(guard.latest_seq)
+    }
+
+    /// Returns the number of currently active snapshots.
+    pub fn active_snapshot_count(&self) -> Result<usize> {
+        let guard = self.lock_inner()?;
+        Ok(guard.active_snapshots.len())
+    }
+
+    /// Returns `true` if storage transitioned to write-disabled state after an uncertain sync.
+    pub fn is_write_disabled(&self) -> Result<bool> {
+        let guard = self.lock_inner()?;
+        Ok(guard.write_disabled)
+    }
+
+    /// Clears write-disabled state after verified recovery (used by M3 recovery).
+    pub fn clear_write_disabled(&self) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.write_disabled = false;
+        Ok(())
+    }
+
+    /// Begins a new snapshot-isolated transaction.
+    pub fn begin(&self) -> Result<Transaction> {
+        let mut guard = self.lock_inner()?;
+        if guard.active_snapshots.len() >= self.config.max_active_snapshots {
+            return Err(VartaError::resource_limit(format!(
+                "active snapshot limit ({}) exceeded",
+                self.config.max_active_snapshots
+            )));
+        }
+
+        let txn_id = TxnId::new();
+        let snapshot_seq = guard.latest_seq;
+        guard.active_snapshots.insert(txn_id, snapshot_seq);
+        let now = Instant::now();
+
+        Ok(Transaction {
+            id: txn_id,
+            snapshot_seq,
+            deadline: now + self.config.txn_timeout,
+            config: self.config.clone(),
+            durability: Arc::clone(&self.durability),
+            inner: Arc::clone(&self.inner),
+            write_set: BTreeMap::new(),
+            request_id: None,
+            finished: false,
+        })
+    }
+
+    /// Creates a collection. Requires quiescent active transactions in P1.
+    pub fn create_collection(
+        &self,
+        name: impl Into<String>,
+        schema: Option<CollectionSchema>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        if guard.write_disabled {
+            return Err(VartaError::storage_error(
+                "engine is write-disabled pending recovery",
+            ));
+        }
+        if !guard.active_snapshots.is_empty() {
+            return Err(VartaError::conflict(
+                "DDL requires quiescent active transactions in P1",
+            ));
+        }
+        guard.store.create_collection(name.into(), schema)
+    }
+
+    /// Creates a secondary index (single-field, unique or non-unique).
+    pub fn create_index(
+        &self,
+        collection: &str,
+        field: impl Into<String>,
+        unique: bool,
+    ) -> Result<()> {
+        let field = field.into();
+        self.build_index_online(collection, field.clone(), vec![field], unique)
+    }
+
+    /// Creates and backfills a composite or single-field index online without blocking
+    /// concurrent active reader snapshots (`M9-02`, `M9-03`).
+    pub fn build_index_online(
+        &self,
+        collection: &str,
+        name: impl Into<String>,
+        fields: Vec<String>,
+        unique: bool,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        if guard.write_disabled {
+            return Err(VartaError::storage_error(
+                "engine is write-disabled pending recovery",
+            ));
+        }
+        let latest_seq = guard.latest_seq;
+        guard.store.build_composite_index_online(
+            collection,
+            name.into(),
+            fields,
+            unique,
+            latest_seq,
+        )
+    }
+
+    /// Applies an online schema migration to a collection (`M9-03`).
+    pub fn migrate_schema(
+        &self,
+        collection: &str,
+        new_schema: CollectionSchema,
+        migration: &SchemaMigration,
+    ) -> Result<CommitSeq> {
+        let mut guard = self.lock_inner()?;
+        if guard.write_disabled {
+            return Err(VartaError::storage_error(
+                "engine is write-disabled pending recovery",
+            ));
+        }
+        let next_seq = guard.latest_seq.saturating_add(1);
+        guard
+            .store
+            .migrate_schema(collection, new_schema, migration, next_seq)?;
+        guard.latest_seq = next_seq;
+        Ok(next_seq)
+    }
+
+    /// Reclaims superseded MVCC versions that are no longer visible to any active snapshot.
+    pub fn gc_versions(&self) -> Result<usize> {
+        let mut guard = self.lock_inner()?;
+        let safe_seq = guard
+            .active_snapshots
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(guard.latest_seq);
+
+        let mut reclaimed = 0usize;
+        for coll in guard.store.collections.values_mut() {
+            reclaimed += coll.gc_before(safe_seq);
+        }
+        Ok(reclaimed)
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, CoordinatorInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))
+    }
+}
+
+/// Active snapshot-isolated transaction with local write buffering (read-own-writes).
+#[derive(Debug)]
+pub struct Transaction {
+    id: TxnId,
+    snapshot_seq: CommitSeq,
+    deadline: Instant,
+    config: TxnConfig,
+    durability: Arc<dyn DurabilityHook>,
+    inner: Arc<Mutex<CoordinatorInner>>,
+    write_set: BTreeMap<(String, RecordId), Option<Document>>,
+    request_id: Option<String>,
+    finished: bool,
+}
+
+impl Transaction {
+    /// Returns this transaction's ID.
+    pub fn id(&self) -> TxnId {
+        self.id
+    }
+
+    /// Associates a durable client `request_id` for idempotent commit reconciliation (`M11-01`).
+    pub fn set_request_id(&mut self, request_id: impl Into<String>) {
+        self.request_id = Some(request_id.into());
+    }
+
+    /// Returns the captured snapshot sequence.
+    pub fn snapshot_seq(&self) -> CommitSeq {
+        self.snapshot_seq
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        if self.finished {
+            return Err(VartaError::invalid_query("transaction is already finished"));
+        }
+        if Instant::now() > self.deadline {
+            return Err(VartaError::deadline_exceeded(
+                "transaction snapshot expired",
+            ));
+        }
+        Ok(())
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, CoordinatorInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))
+    }
+
+    fn release_snapshot(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.active_snapshots.remove(&self.id);
+            }
+        }
+    }
+
+    /// Reads a document by `_id`, honoring staged own writes before the MVCC snapshot.
+    pub fn get(&self, collection: &str, id: &RecordId) -> Result<Option<Document>> {
+        self.ensure_active()?;
+        let guard = self.lock_inner()?;
+        if !guard.store.collections.contains_key(collection) {
+            return Err(VartaError::not_found(format!(
+                "collection '{collection}' not found"
+            )));
+        }
+        if let Some(staged) = self.write_set.get(&(collection.to_string(), id.clone())) {
+            return Ok(staged.clone());
+        }
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        Ok(coll.visible_at(id, self.snapshot_seq).cloned())
+    }
+
+    /// Stages an insert into the transaction's write buffer.
+    pub fn insert(&mut self, collection: &str, doc: Document) -> Result<RecordId> {
+        self.ensure_active()?;
+        doc.validate(&self.config.limits)?;
+
+        if self.write_set.len() >= self.config.max_writes_per_txn {
+            return Err(VartaError::resource_limit(format!(
+                "transaction write limit ({}) exceeded",
+                self.config.max_writes_per_txn
+            )));
+        }
+
+        let key = (collection.to_string(), doc.id.clone());
+        {
+            let guard = self.lock_inner()?;
+            let coll_def = guard.store.catalog.get_collection(collection)?;
+            coll_def.validate_document(&doc)?;
+            for field in coll_def.indexes.keys() {
+                let _ = index_key_for_doc(&doc, field)?;
+            }
+
+            let exists = match self.write_set.get(&key) {
+                Some(Some(_)) => true,
+                Some(None) => false,
+                None => guard
+                    .store
+                    .collections
+                    .get(collection)
+                    .and_then(|c| c.visible_at(&doc.id, self.snapshot_seq))
+                    .is_some(),
+            };
+
+            if exists {
+                return Err(VartaError::already_exists(format!(
+                    "record '{}' already exists in '{collection}'",
+                    doc.id.as_str()
+                )));
+            }
+        }
+
+        let id = doc.id.clone();
+        self.write_set.insert(key, Some(doc));
+        Ok(id)
+    }
+
+    /// Stages a field patch on an existing document (no implicit upsert).
+    pub fn update(
+        &mut self,
+        collection: &str,
+        id: &RecordId,
+        patch: BTreeMap<String, Value>,
+    ) -> Result<Document> {
+        self.ensure_active()?;
+        if patch.contains_key("_id") {
+            return Err(VartaError::invalid_query("_id is immutable"));
+        }
+        for key in patch.keys() {
+            if key.starts_with('_') {
+                return Err(VartaError::invalid_query(format!(
+                    "field '{key}' uses reserved '_' prefix"
+                )));
+            }
+        }
+
+        if self.write_set.len() >= self.config.max_writes_per_txn
+            && !self
+                .write_set
+                .contains_key(&(collection.to_string(), id.clone()))
+        {
+            return Err(VartaError::resource_limit(format!(
+                "transaction write limit ({}) exceeded",
+                self.config.max_writes_per_txn
+            )));
+        }
+
+        let key = (collection.to_string(), id.clone());
+        let updated = {
+            let guard = self.lock_inner()?;
+            let coll_def = guard.store.catalog.get_collection(collection)?;
+
+            let current = match self.write_set.get(&key) {
+                Some(Some(doc)) => doc.clone(),
+                Some(None) => {
+                    return Err(VartaError::not_found(format!(
+                        "record '{}' not found in '{collection}'",
+                        id.as_str()
+                    )));
+                }
+                None => guard
+                    .store
+                    .collections
+                    .get(collection)
+                    .and_then(|c| c.visible_at(id, self.snapshot_seq))
+                    .cloned()
+                    .ok_or_else(|| {
+                        VartaError::not_found(format!(
+                            "record '{}' not found in '{collection}'",
+                            id.as_str()
+                        ))
+                    })?,
+            };
+
+            let mut updated = current;
+            for (k, v) in patch {
+                updated.fields.insert(k, v);
+            }
+            updated.validate(&self.config.limits)?;
+            coll_def.validate_document(&updated)?;
+            for field in coll_def.indexes.keys() {
+                let _ = index_key_for_doc(&updated, field)?;
+            }
+            updated
+        };
+
+        self.write_set.insert(key, Some(updated.clone()));
+        Ok(updated)
+    }
+
+    /// Stages a delete on an existing document.
+    pub fn delete(&mut self, collection: &str, id: &RecordId) -> Result<Document> {
+        self.ensure_active()?;
+        if self.write_set.len() >= self.config.max_writes_per_txn
+            && !self
+                .write_set
+                .contains_key(&(collection.to_string(), id.clone()))
+        {
+            return Err(VartaError::resource_limit(format!(
+                "transaction write limit ({}) exceeded",
+                self.config.max_writes_per_txn
+            )));
+        }
+
+        let key = (collection.to_string(), id.clone());
+        let current = {
+            let guard = self.lock_inner()?;
+            let _ = guard.store.catalog.get_collection(collection)?;
+
+            match self.write_set.get(&key) {
+                Some(Some(doc)) => doc.clone(),
+                Some(None) => {
+                    return Err(VartaError::not_found(format!(
+                        "record '{}' not found in '{collection}'",
+                        id.as_str()
+                    )));
+                }
+                None => guard
+                    .store
+                    .collections
+                    .get(collection)
+                    .and_then(|c| c.visible_at(id, self.snapshot_seq))
+                    .cloned()
+                    .ok_or_else(|| {
+                        VartaError::not_found(format!(
+                            "record '{}' not found in '{collection}'",
+                            id.as_str()
+                        ))
+                    })?,
+            }
+        };
+
+        self.write_set.insert(key, None);
+        Ok(current)
+    }
+
+    /// Scans all documents in `collection` visible in this transaction (snapshot + own writes).
+    pub fn scan(&self, collection: &str) -> Result<Vec<Document>> {
+        self.ensure_active()?;
+        let guard = self.lock_inner()?;
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+
+        let mut merged: BTreeMap<RecordId, Document> = coll
+            .scan_at(self.snapshot_seq)
+            .into_iter()
+            .map(|d| (d.id.clone(), d))
+            .collect();
+
+        for ((c, id), staged) in &self.write_set {
+            if c == collection {
+                match staged {
+                    Some(doc) => {
+                        merged.insert(id.clone(), doc.clone());
+                    }
+                    None => {
+                        merged.remove(id);
+                    }
+                }
+            }
+        }
+
+        Ok(merged.into_values().collect())
+    }
+
+    /// Performs an index range scan preserving snapshot visibility and staged own writes.
+    pub fn index_range_scan(
+        &self,
+        collection: &str,
+        field: &str,
+        lower: Bound<&IndexKey>,
+        upper: Bound<&IndexKey>,
+    ) -> Result<Vec<Document>> {
+        self.ensure_active()?;
+        let guard = self.lock_inner()?;
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+
+        let mut base =
+            coll.index_range_scan_at(collection, field, lower, upper, self.snapshot_seq)?;
+
+        // Remove records modified/deleted in `write_set`, then re-insert matching staged docs.
+        base.retain(|doc| {
+            !self
+                .write_set
+                .contains_key(&(collection.to_string(), doc.id.clone()))
+        });
+
+        let mut staged_matches: Vec<(IndexKey, Document)> = Vec::new();
+        for ((c, _id), staged) in &self.write_set {
+            if c == collection {
+                if let Some(doc) = staged {
+                    if let Ok(key) = index_key_for_doc(doc, field) {
+                        let in_lower = match lower {
+                            Bound::Unbounded => true,
+                            Bound::Included(k) => &key >= k,
+                            Bound::Excluded(k) => &key > k,
+                        };
+                        let in_upper = match upper {
+                            Bound::Unbounded => true,
+                            Bound::Included(k) => &key <= k,
+                            Bound::Excluded(k) => &key < k,
+                        };
+                        if in_lower && in_upper {
+                            staged_matches.push((key, doc.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if staged_matches.is_empty() {
+            return Ok(base);
+        }
+
+        let mut combined: Vec<(IndexKey, Document)> = base
+            .into_iter()
+            .filter_map(|d| index_key_for_doc(&d, field).ok().map(|k| (k, d)))
+            .collect();
+        combined.extend(staged_matches);
+        combined.sort_by(|(ka, da), (kb, db)| ka.cmp(kb).then_with(|| da.id.cmp(&db.id)));
+        Ok(combined.into_iter().map(|(_, d)| d).collect())
+    }
+
+    /// Commits the transaction atomically. Read-only transactions do not bump commit sequence.
+    pub fn commit(mut self) -> Result<CommitSeq> {
+        let check = self.ensure_active();
+        if let Err(err) = check {
+            self.release_snapshot();
+            return Err(err);
+        }
+
+        if self.write_set.is_empty() {
+            let seq = self.snapshot_seq;
+            self.release_snapshot();
+            return Ok(seq);
+        }
+
+        self.finished = true;
+        let inner = Arc::clone(&self.inner);
+        let mut guard = inner
+            .lock()
+            .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
+        guard.active_snapshots.remove(&self.id);
+
+        if guard.write_disabled {
+            return Err(VartaError::storage_error(
+                "engine is write-disabled pending recovery",
+            ));
+        }
+
+        // 1. Write-write conflict detection, schema, unique index & FK validation.
+        let mut staged_by_coll: BTreeMap<String, BTreeSet<RecordId>> = BTreeMap::new();
+        for (coll_name, id) in self.write_set.keys() {
+            staged_by_coll
+                .entry(coll_name.clone())
+                .or_default()
+                .insert(id.clone());
+        }
+        let mut seen_unique_tuples: BTreeMap<(String, String), BTreeSet<Vec<IndexKey>>> =
+            BTreeMap::new();
+
+        for ((coll_name, id), staged) in &self.write_set {
+            let coll_def = guard.store.catalog.get_collection(coll_name)?;
+            if let Some(doc) = staged {
+                coll_def.validate_document(doc)?;
+                for (idx_name, idx_def) in &coll_def.indexes {
+                    let fields = idx_def.index_fields();
+                    let tuple = index_key_tuple_for_doc(doc, &fields)?;
+                    if idx_def.unique
+                        && !tuple
+                            .iter()
+                            .all(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
+                    {
+                        let seen = seen_unique_tuples
+                            .entry((coll_name.clone(), idx_name.clone()))
+                            .or_default();
+                        if !seen.insert(tuple.clone()) {
+                            return Err(VartaError::already_exists(format!(
+                                "duplicate key in unique index '{coll_name}.{idx_name}'"
+                            )));
+                        }
+                        let coll = guard.store.collections.get(coll_name).ok_or_else(|| {
+                            VartaError::not_found(format!("collection '{coll_name}' not found"))
+                        })?;
+                        let excluded = staged_by_coll.get(coll_name).cloned().unwrap_or_default();
+                        if coll.has_other_with_tuple(
+                            idx_name,
+                            &fields,
+                            &tuple,
+                            &excluded,
+                            guard.latest_seq,
+                        ) {
+                            return Err(VartaError::already_exists(format!(
+                                "unique constraint violation on '{coll_name}.{idx_name}'"
+                            )));
+                        }
+                    }
+                }
+
+                // Foreign key referential integrity check (M9-04).
+                if let Some(schema) = &coll_def.schema {
+                    for (fk_field, target_coll_name, target_field) in schema.foreign_keys() {
+                        if let Some(val) = doc.get_field(fk_field) {
+                            if matches!(val, Value::Null) {
+                                continue;
+                            }
+                            let staged_match =
+                                self.write_set.iter().any(|((c, _), target_staged)| {
+                                    c == target_coll_name
+                                        && target_staged.as_ref().is_some_and(|td| {
+                                            td.get_field(target_field).as_ref() == Some(&val)
+                                        })
+                                });
+                            if !staged_match {
+                                let target_coll = guard
+                                    .store
+                                    .collections
+                                    .get(target_coll_name)
+                                    .ok_or_else(|| {
+                                        VartaError::not_found(format!(
+                                            "foreign key target collection '{target_coll_name}' not found"
+                                        ))
+                                    })?;
+                                let excluded = staged_by_coll
+                                    .get(target_coll_name)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if !target_coll.has_field_value_at(
+                                    target_field,
+                                    &val,
+                                    &excluded,
+                                    guard.latest_seq,
+                                ) {
+                                    return Err(VartaError::invalid_query(format!(
+                                        "foreign key violation on '{coll_name}.{fk_field}' -> '{target_coll_name}.{target_field}'"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let coll = guard.store.collections.get(coll_name).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{coll_name}' not found"))
+            })?;
+            if coll.latest_seq(id) > self.snapshot_seq {
+                return Err(VartaError::conflict(format!(
+                    "write-write conflict on '{coll_name}/{}'",
+                    id.as_str()
+                )));
+            }
+        }
+
+        // 2. Assign monotonic sequence & persist WAL frame before atomic publication.
+        let next_seq = guard.latest_seq.saturating_add(1);
+        let mutations = self
+            .write_set
+            .iter()
+            .map(|((c, id), doc)| WalMutation {
+                collection: c.clone(),
+                id: id.clone(),
+                doc: doc.clone(),
+            })
+            .collect();
+        let wal_record = WalRecord {
+            seq: next_seq,
+            txn_id: self.id,
+            request_id: self.request_id.clone(),
+            mutations,
+        };
+
+        match self.durability.persist_commit(&wal_record) {
+            Ok(()) => {}
+            Err(CommitPersistenceError::CertainFailure(err)) => {
+                return Err(err);
+            }
+            Err(CommitPersistenceError::UncertainOutcome(err)) => {
+                guard.write_disabled = true;
+                return Err(VartaError::unknown_commit(format!(
+                    "commit outcome uncertain after WAL failure: {}",
+                    err.message
+                )));
+            }
+        }
+
+        // 3. Publish all mutations atomically while holding the coordinator lock.
+        let write_set = std::mem::take(&mut self.write_set);
+        for ((coll_name, id), doc) in write_set {
+            if let Some(coll) = guard.store.collections.get_mut(&coll_name) {
+                coll.apply_mutation(next_seq, id, doc);
+            }
+        }
+        guard.latest_seq = next_seq;
+        Ok(next_seq)
+    }
+
+    /// Explicitly aborts the transaction, discarding all staged writes.
+    pub fn rollback(mut self) {
+        self.write_set.clear();
+        self.release_snapshot();
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        self.release_snapshot();
+    }
+}

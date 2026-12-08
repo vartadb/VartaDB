@@ -1,0 +1,287 @@
+//! Canonical JSON transport encoding and strict decoding for VartaDB [`Value`].
+//!
+//! Enforces:
+//! - Tagged `$varta_i64` for 64-bit integers outside JavaScript safe integer range.
+//! - Tagged `$varta_bytes_b64` for byte arrays.
+//! - Rejection of `NaN` / `Infinity`, duplicate object keys, and excessive nesting depth.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value as JsonValue};
+
+use crate::error::{Result, VartaError};
+use crate::limits::Limits;
+use crate::value::{Decimal, FiniteF64, Timestamp, Value};
+
+/// Maximum integer safely representable in IEEE-754 double precision (`2^53 - 1`).
+pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+/// Minimum integer safely representable in IEEE-754 double precision (`-(2^53 - 1)`).
+pub const JS_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+
+const TAG_I64: &str = "$varta_i64";
+const TAG_BYTES_B64: &str = "$varta_bytes_b64";
+const TAG_DECIMAL: &str = "$varta_decimal";
+const TAG_TS_NANOS: &str = "$varta_ts_nanos";
+
+/// Converts a [`Value`] into a canonical [`serde_json::Value`].
+pub fn to_canonical_json(value: &Value) -> JsonValue {
+    match value {
+        Value::Null => JsonValue::Null,
+        Value::Bool(b) => JsonValue::Bool(*b),
+        Value::Int(i) => {
+            if (JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(i) {
+                JsonValue::Number(Number::from(*i))
+            } else {
+                let mut obj = Map::new();
+                obj.insert(TAG_I64.to_string(), JsonValue::String(i.to_string()));
+                JsonValue::Object(obj)
+            }
+        }
+        Value::Float(f) => {
+            // FiniteF64 guarantees finiteness, so `Number::from_f64` always succeeds.
+            match Number::from_f64(f.get()) {
+                Some(n) => JsonValue::Number(n),
+                None => JsonValue::Null,
+            }
+        }
+        Value::Decimal(d) => {
+            let mut obj = Map::new();
+            obj.insert(TAG_DECIMAL.to_string(), JsonValue::String(d.to_string()));
+            JsonValue::Object(obj)
+        }
+        Value::Timestamp(t) => {
+            let mut obj = Map::new();
+            obj.insert(TAG_TS_NANOS.to_string(), JsonValue::String(t.to_string()));
+            JsonValue::Object(obj)
+        }
+        Value::String(s) => JsonValue::String(s.clone()),
+        Value::Bytes(bytes) => {
+            let mut obj = Map::new();
+            obj.insert(
+                TAG_BYTES_B64.to_string(),
+                JsonValue::String(BASE64.encode(bytes)),
+            );
+            JsonValue::Object(obj)
+        }
+        Value::Array(items) => JsonValue::Array(items.iter().map(to_canonical_json).collect()),
+        Value::Object(map) => {
+            let mut obj = Map::new();
+            for (k, v) in map {
+                obj.insert(k.clone(), to_canonical_json(v));
+            }
+            JsonValue::Object(obj)
+        }
+    }
+}
+
+/// Serializes a [`Value`] into a canonical JSON string.
+pub fn to_canonical_json_string(value: &Value) -> Result<String> {
+    serde_json::to_string(&to_canonical_json(value))
+        .map_err(|e| VartaError::internal(format!("failed to serialize canonical JSON: {e}")))
+}
+
+/// Parses a JSON string into a [`Value`], rejecting duplicate keys, `NaN`/`Infinity`,
+/// invalid tagged representations, and inputs exceeding [`Limits`].
+pub fn from_canonical_json_str(input: &str, limits: &Limits) -> Result<Value> {
+    if input.len() > limits.max_document_bytes.saturating_mul(2) {
+        return Err(VartaError::resource_limit(
+            "JSON input exceeds maximum allowed byte length",
+        ));
+    }
+
+    let mut de = serde_json::Deserializer::from_str(input);
+    let seed = ValueSeed { limits, depth: 1 };
+    let val = seed
+        .deserialize(&mut de)
+        .map_err(|e| map_serde_error(e.to_string()))?;
+
+    de.end()
+        .map_err(|e| VartaError::invalid_query(format!("trailing characters in JSON: {e}")))?;
+
+    val.validate(limits)?;
+    Ok(val)
+}
+
+fn map_serde_error(msg: String) -> VartaError {
+    if msg.contains("nesting depth") || msg.contains("exceeds limit") {
+        VartaError::resource_limit(msg)
+    } else if msg.contains("finite") || msg.contains("NaN") || msg.contains("Infinity") {
+        VartaError::type_error(msg)
+    } else {
+        VartaError::invalid_query(msg)
+    }
+}
+
+struct ValueSeed<'a> {
+    limits: &'a Limits,
+    depth: usize,
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        if self.depth > self.limits.max_nesting_depth {
+            return Err(de::Error::custom(format!(
+                "document nesting depth exceeds limit of {}",
+                self.limits.max_nesting_depth
+            )));
+        }
+        deserializer.deserialize_any(ValueVisitor {
+            limits: self.limits,
+            depth: self.depth,
+        })
+    }
+}
+
+struct ValueVisitor<'a> {
+    limits: &'a Limits,
+    depth: usize,
+}
+
+impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a valid VartaDB JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Int(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        match i64::try_from(v) {
+            Ok(i) => Ok(Value::Int(i)),
+            Err(_) => Err(de::Error::custom("integer out of signed 64-bit range")),
+        }
+    }
+
+    fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        FiniteF64::new(v)
+            .map(Value::Float)
+            .map_err(|e| de::Error::custom(e.message))
+    }
+
+    fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(elem) = seq.next_element_seed(ValueSeed {
+            limits: self.limits,
+            depth: self.depth + 1,
+        })? {
+            if items.len() >= self.limits.max_array_elements {
+                return Err(de::Error::custom(format!(
+                    "array length exceeds limit of {}",
+                    self.limits.max_array_elements
+                )));
+            }
+            items.push(elem);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut obj = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if obj.contains_key(&key) {
+                return Err(de::Error::custom(format!(
+                    "duplicate object key '{key}' is forbidden"
+                )));
+            }
+            if obj.len() >= self.limits.max_object_fields {
+                return Err(de::Error::custom(format!(
+                    "object field count exceeds limit of {}",
+                    self.limits.max_object_fields
+                )));
+            }
+            let val = map.next_value_seed(ValueSeed {
+                limits: self.limits,
+                depth: self.depth + 1,
+            })?;
+            obj.insert(key, val);
+        }
+
+        if obj.len() == 1 {
+            if let Some(Value::String(s)) = obj.get(TAG_I64) {
+                let parsed = s
+                    .parse::<i64>()
+                    .map_err(|_| de::Error::custom("invalid $varta_i64 decimal string"))?;
+                return Ok(Value::Int(parsed));
+            }
+            if obj.contains_key(TAG_I64) {
+                return Err(de::Error::custom("$varta_i64 value must be a string"));
+            }
+
+            if let Some(Value::String(b64)) = obj.get(TAG_BYTES_B64) {
+                let bytes = BASE64
+                    .decode(b64.as_bytes())
+                    .map_err(|_| de::Error::custom("invalid $varta_bytes_b64 base64 encoding"))?;
+                return Ok(Value::Bytes(bytes));
+            }
+            if obj.contains_key(TAG_BYTES_B64) {
+                return Err(de::Error::custom(
+                    "$varta_bytes_b64 value must be a base64 string",
+                ));
+            }
+
+            if let Some(Value::String(s)) = obj.get(TAG_DECIMAL) {
+                let d = Decimal::parse(s).map_err(|e| de::Error::custom(e.message))?;
+                return Ok(Value::Decimal(d));
+            }
+            if obj.contains_key(TAG_DECIMAL) {
+                return Err(de::Error::custom("$varta_decimal value must be a string"));
+            }
+
+            if let Some(Value::String(s)) = obj.get(TAG_TS_NANOS) {
+                let nanos = s
+                    .parse::<i64>()
+                    .map_err(|_| de::Error::custom("invalid $varta_ts_nanos i64 string"))?;
+                return Ok(Value::Timestamp(Timestamp::from_nanos(nanos)));
+            }
+            if obj.contains_key(TAG_TS_NANOS) {
+                return Err(de::Error::custom("$varta_ts_nanos value must be a string"));
+            }
+        }
+
+        Ok(Value::Object(obj))
+    }
+}

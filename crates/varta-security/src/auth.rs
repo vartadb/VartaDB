@@ -1,0 +1,512 @@
+//! Authentication (Argon2id), CSPRNG bearer tokens, deny-by-default RBAC, and redacted audit logs.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use argon2::password_hash::rand_core::OsRng as ArgonOsRng;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tracing::info;
+use varta_types::{Result, VartaError};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// Collection-level permissions in P1 RBAC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Read,
+    Write,
+    Ddl,
+    Backup,
+    Admin,
+}
+
+/// Authenticated principal identity and permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Principal {
+    pub username: String,
+    /// Per-collection permissions; `"*"` grants permission across all collections.
+    pub grants: BTreeMap<String, BTreeSet<Permission>>,
+}
+
+impl Principal {
+    /// Checks whether this principal holds `perm` on `collection` (deny by default).
+    pub fn has_permission(&self, perm: Permission, collection: &str) -> bool {
+        if let Some(global) = self.grants.get("*") {
+            if global.contains(&perm) || global.contains(&Permission::Admin) {
+                return true;
+            }
+        }
+        if let Some(coll_perms) = self.grants.get(collection) {
+            if coll_perms.contains(&perm) || coll_perms.contains(&Permission::Admin) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enforces `perm` on `collection`, returning `Forbidden` if denied.
+    pub fn require(&self, perm: Permission, collection: &str) -> Result<()> {
+        if self.has_permission(perm, collection) {
+            Ok(())
+        } else {
+            Err(VartaError::forbidden(format!(
+                "principal '{}' lacks {:?} permission on '{collection}'",
+                self.username, perm
+            )))
+        }
+    }
+}
+
+/// Secret password wrapper that zeroizes on drop and redacts `Debug`.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString([REDACTED])")
+    }
+}
+
+/// CSPRNG bearer token that redacts `Debug` and zeroizes on drop.
+#[derive(Clone, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop)]
+pub struct AuthToken(String);
+
+impl AuthToken {
+    /// Generates a 256-bit cryptographically random hex token.
+    pub fn generate() -> Self {
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let mut hex = String::with_capacity(64);
+        for b in bytes {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        Self(hex)
+    }
+
+    pub fn from_raw(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthToken([REDACTED])")
+    }
+}
+
+/// Credentials submitted during authentication.
+#[derive(Debug, Clone)]
+pub struct Credentials {
+    pub username: String,
+    pub password: SecretString,
+}
+
+/// Structured security audit record (never contains passwords, tokens, or row payloads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    pub timestamp_ms: u64,
+    pub principal: String,
+    pub operation: String,
+    pub collection: Option<String>,
+    pub decision: String,
+    pub request_id: String,
+    pub outcome: String,
+}
+
+/// Security configuration for authentication, throttling, and token TTL.
+#[derive(Debug, Clone)]
+pub struct SecurityConfig {
+    pub token_ttl: Duration,
+    pub max_failed_logins: u32,
+    pub lockout_duration: Duration,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            token_ttl: Duration::from_secs(3600),
+            max_failed_logins: 5,
+            lockout_duration: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoredUser {
+    principal: Principal,
+    password_hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct SessionEntry {
+    principal: Principal,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ThrottleState {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct AuthInner {
+    users: BTreeMap<String, StoredUser>,
+    tokens: HashMap<String, SessionEntry>,
+    throttles: HashMap<String, ThrottleState>,
+    audit_log: Vec<AuditEvent>,
+}
+
+/// Thread-safe authentication, RBAC, token, and audit manager.
+#[derive(Debug, Clone)]
+pub struct SecurityManager {
+    config: SecurityConfig,
+    inner: Arc<Mutex<AuthInner>>,
+}
+
+impl SecurityManager {
+    pub fn new(config: SecurityConfig) -> Self {
+        Self {
+            config,
+            inner: Arc::new(Mutex::new(AuthInner::default())),
+        }
+    }
+
+    /// One-time owner bootstrap. Fails if any user already exists (no default passwords).
+    pub fn bootstrap_owner(
+        &self,
+        username: impl Into<String>,
+        password: &SecretString,
+    ) -> Result<Principal> {
+        let username = username.into();
+        if username.trim().is_empty() || password.expose().len() < 8 {
+            return Err(VartaError::invalid_query(
+                "username must be non-empty and password at least 8 characters",
+            ));
+        }
+
+        let mut guard = self.lock_inner()?;
+        if !guard.users.is_empty() {
+            return Err(VartaError::already_exists(
+                "owner already bootstrapped; cannot re-bootstrap",
+            ));
+        }
+
+        let hash = hash_password(password)?;
+        let mut perms = BTreeSet::new();
+        perms.insert(Permission::Read);
+        perms.insert(Permission::Write);
+        perms.insert(Permission::Ddl);
+        perms.insert(Permission::Backup);
+        perms.insert(Permission::Admin);
+        let mut grants = BTreeMap::new();
+        grants.insert("*".to_string(), perms);
+
+        let principal = Principal {
+            username: username.clone(),
+            grants,
+        };
+        guard.users.insert(
+            username.clone(),
+            StoredUser {
+                principal: principal.clone(),
+                password_hash: hash,
+            },
+        );
+
+        record_audit_locked(
+            &mut guard,
+            &username,
+            "bootstrap_owner",
+            None,
+            "allow",
+            "bootstrap",
+            "ok",
+        );
+        Ok(principal)
+    }
+
+    /// Creates a new user with explicit collection-level RBAC grants (requires Admin).
+    pub fn create_user(
+        &self,
+        actor: &Principal,
+        username: impl Into<String>,
+        password: &SecretString,
+        grants: BTreeMap<String, BTreeSet<Permission>>,
+        request_id: &str,
+    ) -> Result<Principal> {
+        if let Err(e) = actor.require(Permission::Admin, "*") {
+            self.audit(
+                &actor.username,
+                "create_user",
+                None,
+                "deny",
+                request_id,
+                "forbidden",
+            );
+            return Err(e);
+        }
+        let username = username.into();
+        if username.trim().is_empty() || password.expose().len() < 8 {
+            return Err(VartaError::invalid_query(
+                "username must be non-empty and password at least 8 characters",
+            ));
+        }
+
+        let hash = hash_password(password)?;
+        let mut guard = self.lock_inner()?;
+        if guard.users.contains_key(&username) {
+            return Err(VartaError::already_exists(format!(
+                "user '{username}' already exists"
+            )));
+        }
+
+        let principal = Principal {
+            username: username.clone(),
+            grants,
+        };
+        guard.users.insert(
+            username.clone(),
+            StoredUser {
+                principal: principal.clone(),
+                password_hash: hash,
+            },
+        );
+        record_audit_locked(
+            &mut guard,
+            &actor.username,
+            "create_user",
+            None,
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(principal)
+    }
+
+    /// Authenticates credentials with Argon2id and login throttling, issuing a CSPRNG [`AuthToken`].
+    pub fn authenticate(
+        &self,
+        creds: &Credentials,
+        request_id: &str,
+    ) -> Result<(Principal, AuthToken)> {
+        let now = Instant::now();
+        let stored_hash_and_principal = {
+            let mut guard = self.lock_inner()?;
+            if let Some(st) = guard.throttles.get(&creds.username) {
+                if let Some(until) = st.locked_until {
+                    if now < until {
+                        record_audit_locked(
+                            &mut guard,
+                            &creds.username,
+                            "login",
+                            None,
+                            "deny",
+                            request_id,
+                            "throttled",
+                        );
+                        return Err(VartaError::resource_limit(
+                            "too many failed login attempts; account temporarily throttled",
+                        ));
+                    }
+                }
+            }
+            guard
+                .users
+                .get(&creds.username)
+                .map(|u| (u.password_hash.clone(), u.principal.clone()))
+        };
+
+        let Some((hash, principal)) = stored_hash_and_principal else {
+            self.record_login_failure(&creds.username, request_id, now);
+            return Err(VartaError::unauthenticated("invalid credentials"));
+        };
+
+        if !verify_password(&creds.password, &hash) {
+            self.record_login_failure(&creds.username, request_id, now);
+            return Err(VartaError::unauthenticated("invalid credentials"));
+        }
+
+        let token = AuthToken::generate();
+        let issued_at = Instant::now();
+        let mut guard = self.lock_inner()?;
+        guard.throttles.remove(&creds.username);
+        guard.tokens.insert(
+            token.expose().to_string(),
+            SessionEntry {
+                principal: principal.clone(),
+                expires_at: issued_at + self.config.token_ttl,
+            },
+        );
+        record_audit_locked(
+            &mut guard,
+            &principal.username,
+            "login",
+            None,
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok((principal, token))
+    }
+
+    /// Validates a bearer token, checking expiry and revocation.
+    pub fn validate_token(&self, token: &AuthToken) -> Result<Principal> {
+        let mut guard = self.lock_inner()?;
+        let now = Instant::now();
+        let Some(entry) = guard.tokens.get(token.expose()).cloned() else {
+            return Err(VartaError::unauthenticated("invalid or revoked token"));
+        };
+        if now >= entry.expires_at {
+            guard.tokens.remove(token.expose());
+            return Err(VartaError::unauthenticated("authentication token expired"));
+        }
+        Ok(entry.principal)
+    }
+
+    /// Revokes a bearer token (logout).
+    pub fn revoke_token(&self, token: &AuthToken, request_id: &str) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        if let Some(removed) = guard.tokens.remove(token.expose()) {
+            record_audit_locked(
+                &mut guard,
+                &removed.principal.username,
+                "logout",
+                None,
+                "allow",
+                request_id,
+                "ok",
+            );
+        }
+        Ok(())
+    }
+
+    /// Records a structured security audit event.
+    pub fn audit(
+        &self,
+        principal: &str,
+        operation: &str,
+        collection: Option<&str>,
+        decision: &str,
+        request_id: &str,
+        outcome: &str,
+    ) {
+        if let Ok(mut guard) = self.inner.lock() {
+            record_audit_locked(
+                &mut guard, principal, operation, collection, decision, request_id, outcome,
+            );
+        }
+    }
+
+    /// Returns a snapshot of recorded audit events (requires Admin).
+    pub fn audit_events(&self, actor: &Principal) -> Result<Vec<AuditEvent>> {
+        actor.require(Permission::Admin, "*")?;
+        let guard = self.lock_inner()?;
+        Ok(guard.audit_log.clone())
+    }
+
+    fn record_login_failure(&self, username: &str, request_id: &str, now: Instant) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let entry = guard
+                .throttles
+                .entry(username.to_string())
+                .or_insert(ThrottleState {
+                    failures: 0,
+                    locked_until: None,
+                });
+            entry.failures = entry.failures.saturating_add(1);
+            if entry.failures >= self.config.max_failed_logins {
+                entry.locked_until = Some(now + self.config.lockout_duration);
+            }
+            record_audit_locked(
+                &mut guard,
+                username,
+                "login",
+                None,
+                "deny",
+                request_id,
+                "invalid_credentials",
+            );
+        }
+    }
+
+    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, AuthInner>> {
+        self.inner
+            .lock()
+            .map_err(|_| VartaError::internal("security manager lock poisoned"))
+    }
+}
+
+fn hash_password(password: &SecretString) -> Result<String> {
+    let salt = SaltString::generate(&mut ArgonOsRng);
+    let argon2 = Argon2::default();
+    argon2
+        .hash_password(password.expose().as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|_| VartaError::internal("Argon2id password hashing failed"))
+}
+
+fn verify_password(password: &SecretString, hash_str: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash_str) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.expose().as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn record_audit_locked(
+    guard: &mut AuthInner,
+    principal: &str,
+    operation: &str,
+    collection: Option<&str>,
+    decision: &str,
+    request_id: &str,
+    outcome: &str,
+) {
+    let timestamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let event = AuditEvent {
+        timestamp_ms,
+        principal: principal.to_string(),
+        operation: operation.to_string(),
+        collection: collection.map(ToString::to_string),
+        decision: decision.to_string(),
+        request_id: request_id.to_string(),
+        outcome: outcome.to_string(),
+    };
+    info!(
+        target: "varta_audit",
+        principal = %event.principal,
+        operation = %event.operation,
+        collection = ?event.collection,
+        decision = %event.decision,
+        request_id = %event.request_id,
+        outcome = %event.outcome,
+        "security_audit"
+    );
+    if guard.audit_log.len() >= 10_000 {
+        guard.audit_log.remove(0);
+    }
+    guard.audit_log.push(event);
+}

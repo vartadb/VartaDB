@@ -1,0 +1,11 @@
+{
+  "name": "@vartadb/client",
+  "version": "0.2.0",
+  "description": "Official TypeScript/JavaScript SDK for VartaDB (/v1)",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc"
+  }
+}

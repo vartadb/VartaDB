@@ -1,0 +1,34 @@
+[package]
+name = "varta-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tower-service = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+varta-core = { path = "../varta-core" }
+varta-protocol = { path = "../varta-protocol" }
+varta-query = { path = "../varta-query" }
+varta-security = { path = "../varta-security" }
+varta-txn = { path = "../varta-txn" }
+varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+varta-client = { path = "../varta-client" }

@@ -1,0 +1,28 @@
+{
+  "$schema": "varta-spec-canonical-json-v1",
+  "description": "Canonical JSON transport encoding fixtures for VartaDB P1",
+  "valid_values": [
+    { "name": "null", "json": null },
+    { "name": "bool_true", "json": true },
+    { "name": "safe_i64", "json": 42 },
+    { "name": "tagged_i64_max", "json": { "$varta_i64": "9223372036854775807" } },
+    { "name": "tagged_i64_min", "json": { "$varta_i64": "-9223372036854775808" } },
+    { "name": "finite_f64", "json": 3.14159 },
+    { "name": "utf8_string", "json": "Ayu" },
+    { "name": "tagged_bytes", "json": { "$varta_bytes_b64": "AQIDBA==" } }
+  ],
+  "rejected_inputs": [
+    { "name": "nan_float", "reason": "NaN is forbidden" },
+    { "name": "infinity_float", "reason": "Infinity is forbidden" },
+    { "name": "duplicate_object_keys", "reason": "Duplicate keys in object must be rejected" },
+    { "name": "excessive_nesting", "reason": "Nesting beyond configured limit must return RESOURCE_LIMIT or INVALID_QUERY" }
+  ],
+  "null_and_missing_semantics": {
+    "missing_eq_null": false,
+    "missing_is_missing": true,
+    "missing_is_null": false,
+    "null_eq_null": false,
+    "null_is_null": true,
+    "null_is_missing": false
+  }
+}

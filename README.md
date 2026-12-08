@@ -1,0 +1,33 @@
+# VartaDB
+
+VartaDB is an original, secure-by-default, async-first, portable database engine written in Rust, combining transactional reliability (MVCC snapshot isolation, WAL, at-rest encryption) with document/KV developer simplicity and the **VQL** (`.vql`) query pipeline language.
+
+> **Status:** **P1 Developer Preview (M7)** — Complete Phase 0–1 vertical slice (MVCC, WAL + XChaCha20-Poly1305 encryption, VQL, TLS 1.3 HTTP `/v1`, Rust SDK, CLI, encrypted backup/restore). Not yet production-ready; see [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+
+## Documentation
+
+- Feature List, Capability & Specifications: [docs/FEATURES_AND_SPECIFICATIONS.md](docs/FEATURES_AND_SPECIFICATIONS.md)
+- Quickstart Tutorial (< 15 min): [docs/tutorial.md](docs/tutorial.md)
+- Operator Runbook: [docs/runbook.md](docs/runbook.md)
+- Known Limitations: [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md)
+- Product & Engineering Specification: [VartaDB_PRD.md](VartaDB_PRD.md)
+- Implementation Plan & Backlog: [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
+- Current Status & Verification Baseline: [docs/STATUS.md](docs/STATUS.md)
+- Architecture Decision Records: [docs/adr/](docs/adr/)
+- Specification Fixtures: [docs/spec/](docs/spec/)
+- Agent Governance: [AGENTS.md](AGENTS.md)
+
+## Workspace Layout
+
+- `crates/varta-types` — Domain values, IDs, limits, and stable error codes
+- `crates/varta-catalog` — Collection metadata, optional schemas, and index definitions
+- `crates/varta-storage` — Memory engine, WAL, segments, manifest, and recovery
+- `crates/varta-txn` — MVCC snapshots, conflict detection, and commit coordinator
+- `crates/varta-vql` — VQL lexer, parser, AST, and validation
+- `crates/varta-query` — Binder, planner, and bounded executor
+- `crates/varta-security` — Auth, RBAC, Argon2id, AEAD integration, and audit logging
+- `crates/varta-core` — Embedded `Engine` / `Session` / `Transaction` facade
+- `crates/varta-protocol` — Versioned transport DTOs and canonical JSON codecs
+- `crates/varta-server` — TLS 1.3 HTTP JSON server (`/v1`)
+- `crates/varta-client` — Asynchronous Rust client SDK
+- `crates/varta-cli` — `vartadb` CLI executable

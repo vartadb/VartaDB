@@ -1,0 +1,811 @@
+//! Enterprise security primitives (P2 `M12`):
+//! - Envelope encryption & online KEK rotation (`KeyHierarchy`, `WrappedDek`)
+//! - Multi-tenancy & per-tenant quotas (`TenantManager`, `TenantQuota`)
+//! - mTLS service identity mapping & OIDC JWT verification (`MtlsIdentityMap`, `OidcVerifier`)
+//! - Row/field-level authorization, dynamic masking, and SHA-256 hash-chained audit logs.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use varta_types::{Result, Value, VartaError};
+
+use crate::auth::Permission;
+use crate::crypto::{AeadCipher, EncryptionKey, KEY_LEN, NONCE_LEN};
+
+// ---------------------------------------------------------------------------
+// 1. Envelope Encryption & Online Key Rotation (M12-01)
+// ---------------------------------------------------------------------------
+
+/// A 256-bit Data Encryption Key (DEK) wrapped under a versioned KEK (`XChaCha20-Poly1305`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedDek {
+    pub kek_version: u32,
+    pub key_id: String,
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Two-tier KMS/envelope key hierarchy supporting online non-blocking KEK rotation.
+#[derive(Debug)]
+pub struct KeyHierarchy {
+    active_version: u32,
+    keks: BTreeMap<u32, EncryptionKey>,
+}
+
+impl KeyHierarchy {
+    /// Initializes a hierarchy with `initial_kek` at `kek_version = 1`.
+    pub fn new(initial_kek: EncryptionKey) -> Self {
+        let mut keks = BTreeMap::new();
+        keks.insert(1, initial_kek);
+        Self {
+            active_version: 1,
+            keks,
+        }
+    }
+
+    /// Returns the currently active KEK version.
+    pub fn active_version(&self) -> u32 {
+        self.active_version
+    }
+
+    /// Wraps `dek` under the active KEK, binding `(kek_version, key_id)` in AAD.
+    pub fn wrap_dek(&self, key_id: &str, dek: &EncryptionKey) -> Result<WrappedDek> {
+        let kek = self
+            .keks
+            .get(&self.active_version)
+            .ok_or_else(|| VartaError::internal("active KEK missing from key hierarchy"))?;
+        let aad = format!("varta-dek:v{}:{key_id}", self.active_version);
+        let cipher = AeadCipher::new(kek);
+        let (nonce, ciphertext) = cipher.seal(dek.as_bytes(), aad.as_bytes())?;
+        Ok(WrappedDek {
+            kek_version: self.active_version,
+            key_id: key_id.to_string(),
+            nonce,
+            ciphertext,
+        })
+    }
+
+    /// Unwraps a [`WrappedDek`] using the KEK version recorded in the envelope.
+    pub fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<EncryptionKey> {
+        let kek = self.keks.get(&wrapped.kek_version).ok_or_else(|| {
+            VartaError::unauthenticated(format!(
+                "KEK version {} is unavailable or retired",
+                wrapped.kek_version
+            ))
+        })?;
+        let aad = format!("varta-dek:v{}:{}", wrapped.kek_version, wrapped.key_id);
+        let cipher = AeadCipher::new(kek);
+        let raw = cipher.open(&wrapped.nonce, &wrapped.ciphertext, aad.as_bytes())?;
+        if raw.len() != KEY_LEN {
+            return Err(VartaError::corruption("unwrapped DEK has invalid length"));
+        }
+        let mut arr = [0u8; KEY_LEN];
+        arr.copy_from_slice(&raw);
+        Ok(EncryptionKey::from_bytes(arr))
+    }
+
+    /// Rotates the active KEK to `new_kek` (`active_version + 1`), re-wrapping all
+    /// provided [`WrappedDek`]s online without touching underlying data blocks, and
+    /// optionally retiring older KEK versions.
+    pub fn rotate_kek(
+        &mut self,
+        new_kek: EncryptionKey,
+        deks: &mut [WrappedDek],
+        retire_old: bool,
+    ) -> Result<u32> {
+        let next_version = self.active_version.saturating_add(1);
+        self.keks.insert(next_version, new_kek);
+
+        let mut rewrapped = Vec::with_capacity(deks.len());
+        for d in deks.iter() {
+            let plain_dek = self.unwrap_dek(d)?;
+            let new_kek_ref = self
+                .keks
+                .get(&next_version)
+                .ok_or_else(|| VartaError::internal("new KEK missing"))?;
+            let aad = format!("varta-dek:v{next_version}:{}", d.key_id);
+            let (nonce, ciphertext) =
+                AeadCipher::new(new_kek_ref).seal(plain_dek.as_bytes(), aad.as_bytes())?;
+            rewrapped.push(WrappedDek {
+                kek_version: next_version,
+                key_id: d.key_id.clone(),
+                nonce,
+                ciphertext,
+            });
+        }
+        for (dst, src) in deks.iter_mut().zip(rewrapped) {
+            *dst = src;
+        }
+
+        self.active_version = next_version;
+        if retire_old {
+            self.keks.retain(|v, _| *v == next_version);
+        }
+        Ok(next_version)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-Tenancy & Per-Tenant Resource Quotas (M12-02)
+// ---------------------------------------------------------------------------
+
+/// Per-tenant resource limits (`M12-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantQuota {
+    pub max_collections: usize,
+    pub max_storage_bytes: u64,
+    pub max_concurrent_queries: usize,
+}
+
+impl Default for TenantQuota {
+    fn default() -> Self {
+        Self {
+            max_collections: 128,
+            max_storage_bytes: 10 * 1024 * 1024 * 1024, // 10 GiB
+            max_concurrent_queries: 64,
+        }
+    }
+}
+
+/// Live resource usage counters for a tenant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TenantUsage {
+    pub collections: usize,
+    pub storage_bytes: u64,
+    pub active_queries: usize,
+}
+
+#[derive(Debug)]
+struct TenantEntry {
+    quota: TenantQuota,
+    usage: TenantUsage,
+}
+
+/// Manages tenant registration, isolation checks, and per-tenant resource quotas.
+#[derive(Debug, Default)]
+pub struct TenantManager {
+    tenants: Arc<Mutex<HashMap<String, TenantEntry>>>,
+}
+
+impl TenantManager {
+    /// Creates an empty [`TenantManager`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or updates a tenant with its [`TenantQuota`].
+    pub fn register_tenant(&self, tenant_id: impl Into<String>, quota: TenantQuota) -> Result<()> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        let id = tenant_id.into();
+        guard
+            .entry(id)
+            .and_modify(|e| e.quota = quota)
+            .or_insert_with(|| TenantEntry {
+                quota,
+                usage: TenantUsage::default(),
+            });
+        Ok(())
+    }
+
+    /// Enforces strict tenant isolation (cross-tenant access requires `is_global_admin`).
+    pub fn authorize_tenant_access(
+        actor_tenant: &str,
+        resource_tenant: &str,
+        is_global_admin: bool,
+    ) -> Result<()> {
+        if is_global_admin || actor_tenant == resource_tenant {
+            return Ok(());
+        }
+        Err(VartaError::forbidden(format!(
+            "cross-tenant access denied ('{actor_tenant}' -> '{resource_tenant}')"
+        )))
+    }
+
+    /// Reserves a collection slot against the tenant's `max_collections` quota.
+    pub fn reserve_collection(&self, tenant_id: &str) -> Result<()> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        let entry = guard
+            .get_mut(tenant_id)
+            .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))?;
+        if entry.usage.collections >= entry.quota.max_collections {
+            return Err(VartaError::resource_limit(format!(
+                "tenant '{tenant_id}' exceeded max_collections ({})",
+                entry.quota.max_collections
+            )));
+        }
+        entry.usage.collections += 1;
+        Ok(())
+    }
+
+    /// Reserves `bytes` against the tenant's `max_storage_bytes` quota.
+    pub fn reserve_storage(&self, tenant_id: &str, bytes: u64) -> Result<()> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        let entry = guard
+            .get_mut(tenant_id)
+            .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))?;
+        let next = entry.usage.storage_bytes.saturating_add(bytes);
+        if next > entry.quota.max_storage_bytes {
+            return Err(VartaError::resource_limit(format!(
+                "tenant '{tenant_id}' exceeded max_storage_bytes ({})",
+                entry.quota.max_storage_bytes
+            )));
+        }
+        entry.usage.storage_bytes = next;
+        Ok(())
+    }
+
+    /// Acquires a concurrent query slot for `tenant_id`, releasing it on drop.
+    pub fn acquire_query_slot(&self, tenant_id: &str) -> Result<TenantQueryGuard> {
+        let mut guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        let entry = guard
+            .get_mut(tenant_id)
+            .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))?;
+        if entry.usage.active_queries >= entry.quota.max_concurrent_queries {
+            return Err(VartaError::resource_limit(format!(
+                "tenant '{tenant_id}' exceeded max_concurrent_queries ({})",
+                entry.quota.max_concurrent_queries
+            )));
+        }
+        entry.usage.active_queries += 1;
+        Ok(TenantQueryGuard {
+            tenant_id: tenant_id.to_string(),
+            tenants: Arc::clone(&self.tenants),
+        })
+    }
+
+    /// Returns current [`TenantUsage`] for `tenant_id`.
+    pub fn usage(&self, tenant_id: &str) -> Result<TenantUsage> {
+        let guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        guard
+            .get(tenant_id)
+            .map(|e| e.usage)
+            .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))
+    }
+}
+
+/// RAII guard releasing a tenant's active query slot on drop.
+#[derive(Debug)]
+pub struct TenantQueryGuard {
+    tenant_id: String,
+    tenants: Arc<Mutex<HashMap<String, TenantEntry>>>,
+}
+
+impl Drop for TenantQueryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tenants.lock() {
+            if let Some(entry) = guard.get_mut(&self.tenant_id) {
+                entry.usage.active_queries = entry.usage.active_queries.saturating_sub(1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. mTLS Service Identities & OIDC Token Verification (M12-03)
+// ---------------------------------------------------------------------------
+
+/// Service identity bound to a verified mTLS client certificate subject/SAN (`M12-03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtlsServiceIdentity {
+    pub username: String,
+    pub tenant_id: String,
+    pub grants: BTreeMap<String, BTreeSet<Permission>>,
+}
+
+/// Registry mapping verified mTLS client certificate subjects to VartaDB identities.
+#[derive(Debug, Default)]
+pub struct MtlsIdentityMap {
+    subjects: HashMap<String, MtlsServiceIdentity>,
+}
+
+impl MtlsIdentityMap {
+    /// Creates an empty [`MtlsIdentityMap`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a client certificate subject/SAN -> service identity mapping.
+    pub fn register(&mut self, subject_cn: impl Into<String>, identity: MtlsServiceIdentity) {
+        self.subjects.insert(subject_cn.into(), identity);
+    }
+
+    /// Resolves a verified client certificate subject, failing closed if unknown.
+    pub fn resolve(&self, subject_cn: &str) -> Result<&MtlsServiceIdentity> {
+        self.subjects.get(subject_cn).ok_or_else(|| {
+            VartaError::unauthenticated(format!("unrecognized mTLS service subject '{subject_cn}'"))
+        })
+    }
+}
+
+/// OIDC token verifier configuration (`M12-03`).
+#[derive(Debug, Clone)]
+pub struct OidcConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub hmac_secret: EncryptionKey,
+}
+
+/// Verified OIDC JWT claims.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcClaims {
+    pub sub: String,
+    pub iss: String,
+    pub aud: String,
+    pub exp: u64,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Verifies HS256 OIDC JWT bearer tokens against configured issuer, audience, and expiry.
+#[derive(Debug, Clone)]
+pub struct OidcVerifier {
+    config: OidcConfig,
+}
+
+impl OidcVerifier {
+    /// Creates an [`OidcVerifier`].
+    pub fn new(config: OidcConfig) -> Self {
+        Self { config }
+    }
+
+    /// Signs and encodes a compact HS256 JWT for testing and service-to-service flows.
+    pub fn issue_hs256_token(&self, claims: &OidcClaims) -> Result<String> {
+        let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload_json = serde_json::to_vec(claims)
+            .map_err(|e| VartaError::internal(format!("OIDC claims encode error: {e}")))?;
+        let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let sig = hmac_sha256(self.config.hmac_secret.as_bytes(), signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
+        Ok(format!("{signing_input}.{sig_b64}"))
+    }
+
+    /// Verifies signature, `iss`, `aud`, and `exp > now_unix`.
+    pub fn verify_token(&self, jwt: &str, now_unix: u64) -> Result<OidcClaims> {
+        let mut parts = jwt.split('.');
+        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(VartaError::unauthenticated("malformed OIDC JWT"));
+        };
+
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let expected_sig =
+            hmac_sha256(self.config.hmac_secret.as_bytes(), signing_input.as_bytes());
+        let actual_sig = URL_SAFE_NO_PAD
+            .decode(sig_b64.as_bytes())
+            .map_err(|_| VartaError::unauthenticated("invalid OIDC JWT signature encoding"))?;
+        if actual_sig.len() != expected_sig.len() || !ct_eq(&actual_sig, &expected_sig) {
+            return Err(VartaError::unauthenticated("invalid OIDC JWT signature"));
+        }
+
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(payload_b64.as_bytes())
+            .map_err(|_| VartaError::unauthenticated("invalid OIDC JWT payload encoding"))?;
+        let claims: OidcClaims = serde_json::from_slice(&payload_bytes)
+            .map_err(|_| VartaError::unauthenticated("invalid OIDC JWT claims JSON"))?;
+
+        if claims.iss != self.config.issuer || claims.aud != self.config.audience {
+            return Err(VartaError::unauthenticated(
+                "OIDC token issuer or audience mismatch",
+            ));
+        }
+        if claims.exp <= now_unix {
+            return Err(VartaError::unauthenticated("OIDC token expired"));
+        }
+        Ok(claims)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Row/Field Authorization, Dynamic Masking & Chained Audit Log (M12-04)
+// ---------------------------------------------------------------------------
+
+/// Dynamic field masking strategy (`M12-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskRule {
+    /// Replaces field value with `"[REDACTED]"`.
+    Redact,
+    /// Masks local-part of an email (`"a***@domain.com"`).
+    PartialEmail,
+    /// Replaces field value with `Value::Null`.
+    Nullify,
+}
+
+impl MaskRule {
+    /// Applies the masking rule to `val`.
+    pub fn apply(self, val: &Value) -> Value {
+        match self {
+            MaskRule::Redact => Value::String("[REDACTED]".to_string()),
+            MaskRule::Nullify => Value::Null,
+            MaskRule::PartialEmail => match val {
+                Value::String(s) => match s.split_once('@') {
+                    Some((local, domain)) => {
+                        let first = local.chars().next().unwrap_or('*');
+                        Value::String(format!("{first}***@{domain}"))
+                    }
+                    None => Value::String("[REDACTED]".to_string()),
+                },
+                _ => Value::String("[REDACTED]".to_string()),
+            },
+        }
+    }
+}
+
+/// Row-level predicate and field-level masking policy (`M12-04`).
+#[derive(Debug, Clone, Default)]
+pub struct RowFieldPolicy {
+    /// Optional row-ownership field: when set, non-exempt actors only see rows where
+    /// `row[owner_field] == actor`.
+    pub owner_field: Option<String>,
+    /// Roles exempt from row filtering (e.g. `["admin", "auditor"]`).
+    pub row_exempt_roles: BTreeSet<String>,
+    /// Per-field masking rules keyed by field name: `(exempt_roles, MaskRule)`.
+    pub field_masks: BTreeMap<String, (BTreeSet<String>, MaskRule)>,
+}
+
+impl RowFieldPolicy {
+    /// Evaluates row visibility for `(actor, actor_roles)` and applies dynamic masking in-place.
+    /// Returns `false` if the row must be hidden from `actor`.
+    pub fn apply_to_row(
+        &self,
+        row: &mut BTreeMap<String, Value>,
+        actor: &str,
+        actor_roles: &BTreeSet<String>,
+    ) -> bool {
+        if let Some(ref owner_col) = self.owner_field {
+            let exempt = actor_roles
+                .iter()
+                .any(|r| self.row_exempt_roles.contains(r));
+            if !exempt {
+                let is_owner = row
+                    .get(owner_col)
+                    .is_some_and(|v| matches!(v, Value::String(s) if s == actor));
+                if !is_owner {
+                    return false;
+                }
+            }
+        }
+
+        for (field, (exempt_roles, rule)) in &self.field_masks {
+            let exempt = actor_roles.iter().any(|r| exempt_roles.contains(r));
+            if !exempt {
+                if let Some(val) = row.get_mut(field) {
+                    *val = rule.apply(val);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Tamper-evident hash-chained audit entry (`M12-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainedAuditEntry {
+    pub seq: u64,
+    pub actor: String,
+    pub tenant_id: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub decision: String,
+    pub request_id: String,
+    pub outcome: String,
+    pub prev_hash: [u8; 32],
+    pub event_hash: [u8; 32],
+}
+
+/// Append-only SHA-256 hash-chained audit log (`M12-04`).
+#[derive(Debug, Default)]
+pub struct ChainedAuditLog {
+    entries: Mutex<Vec<ChainedAuditEntry>>,
+}
+
+impl ChainedAuditLog {
+    /// Creates an empty [`ChainedAuditLog`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a new audit entry linked cryptographically to the previous entry's hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append(
+        &self,
+        actor: impl Into<String>,
+        tenant_id: impl Into<String>,
+        action: impl Into<String>,
+        target: Option<String>,
+        decision: impl Into<String>,
+        request_id: impl Into<String>,
+        outcome: impl Into<String>,
+    ) -> Result<ChainedAuditEntry> {
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        let seq = (guard.len() as u64).saturating_add(1);
+        let prev_hash = guard.last().map_or([0u8; 32], |e| e.event_hash);
+        let mut entry = ChainedAuditEntry {
+            seq,
+            actor: actor.into(),
+            tenant_id: tenant_id.into(),
+            action: action.into(),
+            target,
+            decision: decision.into(),
+            request_id: request_id.into(),
+            outcome: outcome.into(),
+            prev_hash,
+            event_hash: [0u8; 32],
+        };
+        entry.event_hash = compute_audit_hash(&entry);
+        guard.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Returns a snapshot of all entries.
+    pub fn entries(&self) -> Result<Vec<ChainedAuditEntry>> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        Ok(guard.clone())
+    }
+
+    /// Verifies the cryptographic hash chain across all entries (`ErrorCode::Corruption` on tamper).
+    pub fn verify_chain(&self) -> Result<()> {
+        let guard = self
+            .entries
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        let mut expected_prev = [0u8; 32];
+        for (idx, entry) in guard.iter().enumerate() {
+            if entry.seq != (idx as u64) + 1 || entry.prev_hash != expected_prev {
+                return Err(VartaError::corruption(format!(
+                    "audit chain linkage broken at seq {}",
+                    entry.seq
+                )));
+            }
+            let expected_hash = compute_audit_hash(entry);
+            if entry.event_hash != expected_hash {
+                return Err(VartaError::corruption(format!(
+                    "audit entry tampered at seq {}",
+                    entry.seq
+                )));
+            }
+            expected_prev = entry.event_hash;
+        }
+        Ok(())
+    }
+
+    /// Replaces an entry in tests to simulate host-level tampering.
+    #[doc(hidden)]
+    pub fn tamper_for_test(&self, idx: usize, new_outcome: impl Into<String>) {
+        if let Ok(mut guard) = self.entries.lock() {
+            if let Some(e) = guard.get_mut(idx) {
+                e.outcome = new_outcome.into();
+            }
+        }
+    }
+}
+
+fn compute_audit_hash(e: &ChainedAuditEntry) -> [u8; 32] {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&e.seq.to_le_bytes());
+    buf.extend_from_slice(e.actor.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(e.tenant_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(e.action.as_bytes());
+    buf.push(0);
+    if let Some(ref t) = e.target {
+        buf.extend_from_slice(t.as_bytes());
+    }
+    buf.push(0);
+    buf.extend_from_slice(e.decision.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(e.request_id.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(e.outcome.as_bytes());
+    buf.extend_from_slice(&e.prev_hash);
+    sha256(&buf)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// Minimal pure-Rust FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
+// ---------------------------------------------------------------------------
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        k_block[..32].copy_from_slice(&sha256(key));
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut o_pad = [0x5cu8; BLOCK];
+    let mut i_pad = [0x36u8; BLOCK];
+    for i in 0..BLOCK {
+        o_pad[i] ^= k_block[i];
+        i_pad[i] ^= k_block[i];
+    }
+
+    let mut inner = Vec::with_capacity(BLOCK + data.len());
+    inner.extend_from_slice(&i_pad);
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = Vec::with_capacity(BLOCK + 32);
+    outer.extend_from_slice(&o_pad);
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let b = &chunk[i * 4..i * 4 + 4];
+            *word = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
