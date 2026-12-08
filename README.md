@@ -36,6 +36,10 @@ VartaDB is an original, secure-by-default, async-first, portable database engine
 - `crates/varta-client` — Asynchronous Rust client SDK
 - `crates/varta-cli` — `vartadb` CLI executable
 
+## Maintainer
+
+- **[@danielhendrawan](https://github.com/danielhendrawan)**
+
 ## License
 
 - **Core Engine, CLI & Official SDKs:** Licensed under the [Apache License, Version 2.0](LICENSE) (see also [NOTICE](NOTICE)).
