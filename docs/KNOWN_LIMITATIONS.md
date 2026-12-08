@@ -24,5 +24,5 @@ The following features return `ErrorCode::UnsupportedVersion` or are not impleme
 - **Large-Scale Soak:** The `p1_bench` harness ran reproducibly on a 2,000-document sample; full 1M-document and 60-minute continuous soak tests require dedicated reference hardware / CI.
 
 ## 5. Pending Owner Decisions
-- **License Selection:** Repository `LICENSE` is pending owner decision.
+- **License Selection:** Resolved — **Apache-2.0** for Core/SDKs + separate **Commercial License** for Enterprise/Cloud features (see `LICENSE` and `NOTICE`).
 - **Public VQL Naming & Versioning Policy:** Final external branding/versioning policy for `.vql` is pending owner confirmation.

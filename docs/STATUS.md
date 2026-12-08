@@ -65,4 +65,4 @@
 
 ## Active Risks & Pending Owner Decisions
 - **Multi-OS CI & Full 1M-doc / 60-min Soak:** Linux (`x86_64`, `aarch64`) and Windows (`x86_64`) native runs plus full 1M-doc / 60-min soak tests require CI / dedicated reference hardware.
-- **Owner Decisions Pending:** Final repository `LICENSE`, public VQL naming/versioning policy, and authorization before any remote push or release publication.
+- **Owner Decisions Pending:** Public VQL naming/versioning policy, and authorization before any remote push or release publication. (**License resolved:** Apache-2.0 for Core/SDKs + Commercial for Enterprise.)

@@ -1,0 +1,12 @@
+VartaDB
+Copyright 2026 VartaDB Contributors
+
+This product includes software developed by the VartaDB Contributors.
+
+Licensing Model:
+- VartaDB Core Engine, CLI, and official SDKs in this repository are licensed
+  under the Apache License, Version 2.0 (see LICENSE).
+- Separate Enterprise / Managed Cloud extensions and commercial support
+  offerings are licensed under a separate Commercial License.
+- "VartaDB" and "VQL" product names/trademarks remain the property of their
+  respective owners per Section 6 of the Apache License, Version 2.0.
