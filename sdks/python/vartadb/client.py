@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import ssl
 import urllib.error
 import urllib.parse
@@ -88,6 +89,14 @@ class VartaClient:
                 ) from exc
             except json.JSONDecodeError:
                 raise VartaError("INTERNAL", raw_err, status=exc.code) from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise VartaError("DEADLINE_EXCEEDED", f"request timed out: {exc}") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise VartaError(
+                    "DEADLINE_EXCEEDED", f"request timed out: {exc.reason}"
+                ) from exc
+            raise VartaError("STORAGE_ERROR", f"transport error: {exc.reason}") from exc
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/v1/health", auth=False)
@@ -112,11 +121,18 @@ class VartaClient:
         self._request("POST", "/v1/auth/logout")
         self.token = None
 
-    def query(self, vql: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def query(
+        self,
+        vql: str,
+        params: Optional[Dict[str, Any]] = None,
+        language: str = "vartaql",
+    ) -> Dict[str, Any]:
+        if language not in ("vartaql", "sql"):
+            raise VartaError("INVALID_QUERY", f"unsupported language '{language}'")
         return self._request(
             "POST",
             "/v1/query",
-            body={"vql": vql, "params": params or {}},
+            body={"vql": vql, "params": params or {}, "language": language},
         )
 
     def begin_transaction(self) -> str:
@@ -124,12 +140,18 @@ class VartaClient:
         return resp["transaction_id"]
 
     def txn_query(
-        self, txn_id: str, vql: str, params: Optional[Dict[str, Any]] = None
+        self,
+        txn_id: str,
+        vql: str,
+        params: Optional[Dict[str, Any]] = None,
+        language: str = "vartaql",
     ) -> Dict[str, Any]:
+        if language not in ("vartaql", "sql"):
+            raise VartaError("INVALID_QUERY", f"unsupported language '{language}'")
         return self._request(
             "POST",
             f"/v1/transactions/{txn_id}/query",
-            body={"vql": vql, "params": params or {}},
+            body={"vql": vql, "params": params or {}, "language": language},
         )
 
     def commit_transaction(

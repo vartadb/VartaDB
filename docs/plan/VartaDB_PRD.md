@@ -1,0 +1,379 @@
+# VartaDB — Product Requirements & Engineering Specification
+
+**Version:** 1.3 | **Date:** 2026-12-09 | **Status:** Current product specification; Phase 2.5 remediation required  
+**Audience:** Codex, Antigravity, engineering agents, maintainers  
+**Canonical branding:** VartaDB; executable `vartadb`; query language VartaQL (Varta Query Language; proposed product name); file extensions `.vql` and `.sql`. VartaQL is native; SQL is a mandatory compatibility interface.
+
+**Revision 1.2:** VartaQL replaces the working name VQL. The companion [VartaQL_Language_Specification.md](VartaQL_Language_Specification.md) defines normative P1 grammar and semantics, P2 contracts and guarded mutations, and future extension requirements.
+
+**Revision 1.1:** Dual-language architecture is mandatory from P0; basic SQL is a P1 exit requirement, not an optional future feature. All other core requirements remain in force.
+
+**Revision 1.3 — synchronized baseline:** Repository https://github.com/vartadb/VartaDB at commit `39cd6264e955128cb667a9671904440ec603b98d` (2026-12-09 review). Repository reports M0–M13 completed under its own milestone mapping; this is not acceptance of the PRD gates. This revision preserves product requirements, adds a remediation gate and delegates execution order to Development Plan v2.1. Companion language specification v0.2-draft is normative for target language semantics. Existing implementation is evidence, not authority to redefine semantics.
+
+## 0. Current baseline and mandatory remediation
+
+- Existing Rust workspace, memory/disk engine, MVCC snapshot isolation, native VQL parser, security, advanced storage/query/CDC and SDK components: preserve and verify rather than rebuild.
+- SQL S1 and shared typed IR are mandatory outstanding requirements; no SQL frontend found in reviewed crate tree.
+- Query contracts, guarded mutations and complete cross-language security are not verified.
+- Existing native syntax includes `.limit()`, `.group_by()`, `.agg()` and fixed-slot AST; reconcile with the normative ordered pipeline, not a superficial rename.
+- CI runs #1–#3 failed. Run #3 annotations identify unresolved GitHub action `dtolnay/rust-toolchain@1.100.1` and macOS hosted runner capacity. Do not infer compiler failure or passing CI. See https://github.com/vartadb/VartaDB/actions/runs/48035425348.
+- 55 tests and local benchmarks were reported in repository STATUS, not independently executed in review. Durable writes missed P1 targets (246 ops/s, p99 125 ms versus 500 ops/s, 50 ms); group-commit microbenchmark is not server end-to-end evidence.
+- Phase 2.5 is a required reconciliation and validation gate for incomplete P1/P2 requirements, not a replacement for them. No P3 implementation until all mandatory S01–S12 acceptance gates in the development plan pass and owner authorizes advancement. No production-ready claim.
+- Preserve existing license files and repository governance; commercial strategy remains owner-controlled. No license changes, remote push, release publication, irreversible migration or weakening security without authorization.
+
+## 1. Mission and product positioning
+
+Build an original, secure-by-default, async-first, portable database engine in Rust that combines the transactional reliability and complex-query capabilities associated with enterprise relational databases with the developer simplicity of document databases. Offer embedded and server deployment, memory-only and durable disk modes, and eventually intelligent tiering and distributed operation from one codebase.
+
+“Oracle-class” is a long-term capability aspiration, not a claim of compatibility, feature parity, certification, or performance. Do not copy proprietary internals, interfaces or assets. Prove correctness before optimizing throughput. VartaDB is not a wrapper around another database server.
+
+### Target users
+- Application developers who need simple schema-flexible CRUD plus trustworthy transactions.
+- SaaS teams requiring isolated tenants, predictable resource use, and event streams.
+- Edge/embedded applications that need local persistence without a separate server.
+- Data and AI teams needing a governed, auditable interface to operational data.
+- Enterprise teams requiring complex joins, recovery, governance and later horizontal scaling.
+
+### Key differentiation hypotheses
+These are potential combinations to validate against competing products, not claims that no other database offers individual features:
+1. One logical data/query model, embedded and client/server, with explicit durability profiles.
+2. Python-inspired composable, typed VartaQL pipelines with enforceable query contracts and guarded mutation intents (P2), plus an explicitly scoped SQL dialect, both lowered into a shared typed query IR.
+3. Policy-aware queries shared by human users, services and AI agents; preview and approval of risky mutations.
+4. Native event streams tied to transaction commit, with resumable offsets.
+5. Temporal provenance and isolated database branches for safe what-if testing.
+6. Declarative resource, data-residency and latency policies with observable enforcement.
+
+### Success measurements
+- A new developer can build an authenticated CRUD app and a transaction within 15 minutes using a documented tutorial.
+- Acknowledged synchronous durable commits survive the supported crash model; no partial transactions.
+- Identical query semantics on supported OS and memory/disk modes, except explicitly documented durability limitations.
+- Reproducible benchmark reports with latency percentiles, throughput, RAM, CPU, errors and dataset size.
+- No knowingly unresolved critical/high security defects at a production release gate.
+
+## 2. Release plan and scope
+
+| Release | Must deliver | Explicitly excluded |
+|---|---|---|
+| P0 foundation | Rust workspace, ADRs, CI, spec fixtures, threat model, test harness | Database claims |
+| P1 MVP / developer preview | Single process, embedded + server, document + KV logical access, VartaQL subset and basic SQL CRUD/DDL/transactions, primary/secondary indexes, snapshot transactions, memory and disk, WAL/recovery, TLS/auth/RBAC, limits, backup/restore, benchmark | Production certification, cluster, PostgreSQL wire protocol, advanced SQL, graph/vector, arbitrary scripts |
+| P2 production candidate | Hardening, scalable storage and compaction, bounded hybrid cache, typed reusable query contracts, guarded mutation preview/approval, shared VartaQL/SQL joins/aggregation, subqueries/CTEs, relational constraints, tenant isolation, CDC, online index build, metrics, point-in-time recovery, SDKs | Global distribution, full Oracle compatibility |
+| P2.5 remediation gate | Restore CI, close mandatory P1/P2 gaps, validate security, performance and portability, prepare alpha artifacts | Distributed feature implementation or production-readiness claims |
+| P3 advanced | Replication via consensus, partitioning, failover, optional serializable isolation, temporal queries, branching, PostgreSQL wire interoperability and driver certification | Unverified multi-region guarantees |
+| P4 differentiated platform | Graph/vector, HTAP, policy-governed AI access, WASM sandbox, edge synchronization, residency policies | Universal consistency/latency promises |
+
+P1 is a real working single-node engine, **not production-ready**. Release order is dependency-driven; do not start later phases while earlier correctness gates fail. Timelines and Codex token consumption are not commitments; track work per milestone and revise after P0. For a small team using agents, P1 may take months; enterprise maturity takes substantially longer.
+
+## 3. Architecture
+
+```mermaid
+flowchart TD
+    A["Embedded API / Server API"] --> B["Session, auth and quotas"]
+    B --> C["VartaQL parser"]
+    B --> S["SQL parser"]
+    C --> U["Shared typed IR and semantic binder"]
+    S --> U
+    U --> D["Planner and executor"]
+    D --> E["Transaction manager / MVCC"]
+    E --> F["Storage abstraction"]
+    F --> G["Memory engine"]
+    F --> H["Durable engine: WAL and segments"]
+    E --> I["Indexes / catalog"]
+    H --> J["Checkpoint / recovery"]
+```
+
+### Engineering principles
+- Cargo workspace; Rust stable with a pinned toolchain selected during P0. Prefer safe Rust. Forbid unsafe code in first-party crates by default; exceptions require ADR, review and tests.
+- Tokio for asynchronous network/session APIs, deadlines and orchestration. CPU-heavy execution uses bounded dedicated workers; synchronous file I/O and fsync use bounded blocking workers. Never block reactor threads or hold a synchronous lock across await.
+- Bound request sizes, queues, concurrency, query memory and result streaming. Backpressure is mandatory. Cancellation propagates until the transaction enters its irrevocable commit stage.
+- No dependency on a Linux-only runtime. Define internal file/durability abstractions. Linux optimizations are optional, feature-gated and correctness-equivalent to portable implementations.
+- One database process owns a durable data directory through an exclusive platform-appropriate lock. Do not allow concurrent writers from separate processes. Library instances share an engine handle.
+- No custom cryptographic primitives, consensus implementation, or unsafe optimizations merely for speed.
+- Keep core APIs transport-independent. Do not leak transport DTOs into storage. Use explicit error types, ownership and testable clocks/failpoints.
+
+### Repository layout (create in P0)
+```text
+Cargo.toml
+Cargo.lock
+rust-toolchain.toml
+AGENTS.md
+README.md
+LICENSE                  # choose license with owner before release
+crates/
+  varta-types/           # Value, IDs, error codes, limits
+  varta-catalog/         # collection metadata, schema, index definitions
+  varta-storage/         # memory, WAL, segment, manifest, recovery
+  varta-txn/             # snapshots, conflict detection, commit
+  varta-vartaql/             # native tokenizer, parser and AST lowering
+  varta-sql/             # SQL dialect parser and AST lowering
+  varta-ir/              # shared logical operators, typed expressions, binding
+  varta-query/           # plans, execution, indexes integration
+  varta-security/        # identities, permissions, cryptographic integration
+  varta-core/            # engine/session facade
+  varta-protocol/        # versioned request/response types
+  varta-server/          # TLS HTTP service
+  varta-client/          # asynchronous Rust SDK
+  varta-cli/             # vartadb executable
+tests/                   # end-to-end, chaos, conformance fixtures
+benches/
+docs/adr/
+docs/spec/
+fuzz/
+.github/workflows/
+```
+Dependency direction must remain acyclic: types → lower-level modules → core → server/CLI. Proposed crates include tokio, serde, thiserror, tracing, rustls, argon2, a vetted AEAD library, and axum or equivalent. Select versions and license-compatible dependencies in P0; document why, pin lockfile and run dependency checks. Use a portable native filesystem API first. Reuse a vetted Rust SQL parser (e.g. sqlparser-rs, subject to review) rather than implementing a full SQL grammar from scratch. Reject syntax outside the supported subset; never silently ignore clauses. Avoid heavyweight external database engines for P1.
+
+## 4. Data model and catalog
+
+- Hierarchy: engine → databases → collections → records. P1 supports one database per engine, multiple collections, one security domain.
+- Document records map unique string field names to typed values: null, bool, signed 64-bit integer, finite float64, UTF-8 string, bytes, array, object. Preserve integer exactness; reject NaN/infinity, duplicate keys, excessive nesting and out-of-range values. JSON transport uses tagged representations for bytes and integers not safely representable in JavaScript; define canonical encoding fixtures.
+- Each record has immutable unique string `_id` (client-supplied or generated UUID), reserved system metadata not user-writable. KV is document access by primary key, not an independent consistency domain.
+- Optional collection schema: field type, required, nullable; unknown fields allowed unless strict mode enabled. Validate on commit as well as initial input. No silent coercion.
+- Missing and null are distinct. Missing field comparisons yield UNKNOWN except explicit `is_missing`; null equality is explicit via `is_null`. In P1 ordinary comparisons with null/missing yield UNKNOWN; WHERE retains only TRUE; predicate expressions use three-valued logic as specified in the companion document.
+- P1 indexes: primary key, non-unique single-field scalar secondary index. Define total ordering for keys, stable tie-break by ID. Strategy may use ordered in-memory structures rebuilt at recovery; secondary index on a collection updated atomically with record versions. Query plans must preserve snapshot visibility even when indexes are used (version-aware entries or fallback scan).
+- Catalog DDL is persisted and atomic; serialize DDL with writers and require quiescent active transactions in P1. No online schema migrations initially. Explicitly reject unsupported migrations and indexes.
+- P2: composite/unique indexes, decimal/timestamp, constraints, relationships, schema migration, referential integrity. P3+: graph edges/vector types under same authorization and transaction contract, subject to documented restrictions.
+
+## 5. Transaction requirements
+
+P1 provides ACID transactions with **snapshot isolation**, not serializable isolation. State this accurately in documentation; write skew is possible. No dirty reads, non-repeatable reads or partial multi-record commits. Readers see a consistent commit sequence snapshot.
+
+- Begin captures latest published commit sequence; reads see committed versions at or before that sequence plus own writes. Writes buffered until commit.
+- Detect write-write conflicts when a written record has a committed version newer than the snapshot; abort with retryable CONFLICT. Validate catalog/schema and authorized mutations. One serialized commit coordinator in P1 simplifies ordering.
+- On successful durable commit: validate → assign monotonically increasing sequence → append complete transactional WAL frame → synchronize file → publish all versions/index effects atomically → acknowledge. Readers must never observe partial publication.
+- Read-only transactions do not append WAL. Rollback always discards staged writes. Abort on expired session/transaction except once commit is irrevocable.
+- If transport fails after commit may have begun, return/represent UNKNOWN_COMMIT; never automatically repeat a possibly committed mutation. Associate client request IDs with commit outcomes; P1 documents status lookup/retention or returns unknown and requires application reconciliation. P2 adds durable idempotency.
+- On storage failure/uncertain sync, transition to write-disabled state, signal unknown outcome where applicable, and require verified recovery before accepting writes.
+- P1 limits: bounded active snapshots, transaction size/time, and total memory. Old versions reclaimed only when no snapshot needs them. Long-lived snapshots may be expired with a clear error; never silently change snapshot.
+- Transactions may span collections within one engine, not across engines/durability profiles. Distributed and serializable transactions are separate future ADRs.
+
+## 6. Storage modes, durability, and recovery
+
+| Profile | Semantics | Scope |
+|---|---|---|
+| Memory | In-memory state; acknowledged writes survive neither process nor machine restart | P1 |
+| Disk | WAL and checkpoint durable; synchronous commit by default; bounded dataset in P1 | P1 |
+| Hybrid | Durable disk authority with bounded adaptive RAM cache; eviction never loses acknowledged writes | P2 |
+
+P1 disk employs an in-memory ordered record/version index over a replayed durable record set; it may require the dataset to fit the configured RAM budget. It is explicitly **not** a terabyte-scale implementation. P2 replaces the resident-record assumption with immutable indexed disk segments, bounded block cache, streaming compaction and page/segment reads. Keep on-disk format versioned to allow an explicit migration path, not an implicit incompatible upgrade.
+
+### Disk format and invariants
+1. Data directory contains a versioned manifest, exclusive lock, WAL segments and checkpoint files. Stable magic/version, explicit byte order, checksummed frame header and payload (and authentication when encrypted). No reliance on Rust struct layout or architecture endian order.
+2. Each WAL transaction frame contains bounded length, sequence, transaction ID, ordered mutation list and integrity check. A frame is replayable only if complete and validated. Encrypted mode authenticates metadata and payload.
+3. WAL frame length is checked before allocation. Reject excessive, unsupported or malformed records. Replay ordered frames strictly after checkpoint high-water mark. Duplicate/out-of-order sequence and interior corruption fail closed.
+4. An incomplete trailing frame can be discarded only under explicitly tested torn-write rules. Checksum/authentication failure in a complete frame is corruption; do not automatically discard it. Preserve evidence and surface recovery error.
+5. Checkpoint captures a consistent sequence, writes a temporary immutable checkpoint, syncs file, publishes updated manifest with platform-tested atomic replacement/durability protocol, then retires old WAL only after the new checkpoint is authoritative. Failpoint tests cover every transition.
+6. Confirm filesystem assumptions (local filesystem, power-loss/fsync semantics and atomic metadata replacement) per OS. No unsupported network filesystems. Never promise durability against defective disks, lying hardware or catastrophic loss.
+7. P1 synchronous durability only; any future batched/group commits must preserve acknowledgment semantics. Optional async durability later must be an explicit unsafe-for-crash profile, never silently enabled.
+8. Provide consistent backup via checkpoint or equivalent snapshot, verified restore to new directory, documented recovery procedure. Do not overwrite existing live databases. RPO zero only for acknowledged synchronous commits within supported crash model; not disk destruction.
+9. Persist configuration identity and encryption format; reject opening the same files using incompatible format/key/options. Support read-only inspection tooling without bypassing security.
+
+## 7. VartaQL — native query language
+
+The companion VartaQL_Language_Specification.md is mandatory reading before implementation. Use its P1 EBNF, type rules, sequential pipeline semantics, effect classification and conformance fixtures. Do not implement obsolete VQL syntax.
+
+```vql
+users.where(age >= $min_age).sort(age desc).take(20).select(_id, name, age)
+users.where(address.city == "Surabaya").select(name, city = address.city)
+users.where(_id == $id).update({"age": 29})
+```
+
+P1 requires composable read stages, nested document paths, aliases, multi-key deterministic sorting, typed parameter binding, explicit null/missing tests, structured diagnostics and shared SQL IR. Projection removes fields from subsequent scope. P1 has only bounded CRUD, no arbitrary execution.
+
+P2 mandatory differentiators: immutable versioned typed query contracts (input/output schema, effect, deadlines and resource caps), guarded mutation intents (preview, approval, stale detection, replay protection), joins/aggregation and nested relationships. Server policies dominate all caller declarations; SQL cannot bypass them. P3 adds temporal/snapshot/branch context and protected cross-record assertions. P4 adds policy-governed AI delegation, graph/vector composition and other advanced effects. No production claim until tests and independent review pass.
+
+## 7A. SQL compatibility and unified query architecture (normative)
+
+### Product policy
+VartaQL remains the default for new projects, documentation and advanced native capabilities. SQL is an alternative, not a replacement. Users can choose either per request and mix them in the same session/transaction. PostgreSQL-inspired syntax is the external baseline; P1 is not PostgreSQL-compatible at the wire or application level. Never advertise full SQL standard or PostgreSQL compatibility without an explicit tested matrix.
+
+### Architecture and contract
+- P0: ADR specifying frontend-independent typed IR, identifier resolution, scalar types, null/missing behavior, parameter typing, shared policy validation, and frontend error spans. Both frontends lower to the same operators: Scan, Lookup, Filter, Project, Sort, Limit, Insert, Update, Delete, CatalogOp and TxnControl. Join/Aggregate are P2 additions.
+- Distinct ASTs are allowed; SQL must not be translated into VartaQL text or vice versa. Bind and type-check using shared catalog and policy services; retain frontend-specific semantic operators where needed. The optimizer may only apply semantics-preserving rewrites.
+- No separate SQL storage, cache, transaction manager, optimizer, or authorization path. A document written in VartaQL is visible via SQL and vice versa. EXPLAIN returns the common physical plan and language-specific diagnostics.
+
+### SQL release matrix
+| Level | Release | Supported scope |
+|---|---|---|
+| S0 | P0 | IR contract, SQL fixtures and parser ADR |
+| S1 | P1 | SELECT, WHERE, ORDER BY, LIMIT, INSERT, UPDATE, DELETE, restricted CREATE TABLE/INDEX, BEGIN/COMMIT/ROLLBACK, typed positional parameters |
+| S2 | P2 | INNER/LEFT JOIN, GROUP BY, HAVING, aggregates, subqueries, nonrecursive CTEs, typed constraints, decimal/timestamp |
+| S3 | P3 | Window functions, additional SQL expressions, PostgreSQL wire protocol subset, tested driver/ORM/BI profiles |
+| S4 | P4+ | Migration tooling and selected Oracle/MySQL/PostgreSQL dialect extensions, guided by real workloads |
+
+### S1 examples
+```sql
+CREATE TABLE users (_id TEXT PRIMARY KEY, name TEXT, age BIGINT);
+CREATE INDEX users_age ON users (age);
+INSERT INTO users (_id, name, age) VALUES ('u1', 'Ayu', 28);
+SELECT _id, name, age FROM users WHERE age >= $1 ORDER BY age DESC LIMIT 20;
+UPDATE users SET age = $1 WHERE _id = $2;
+DELETE FROM users WHERE _id = $1;
+BEGIN;
+UPDATE users SET age = 30 WHERE _id = 'u1';
+COMMIT;
+```
+
+Equivalent VartaQL read: `users.where(age >= $min_age).sort(age desc).take(20).select(_id, name, age)`.
+
+### S1 semantic and syntax boundaries
+- One SQL statement per API request; optional terminal semicolon. Use $1, $2 positional bindings supplied separately. No string interpolation or automatic language detection. Reject stacked statements, unsupported clauses, excessive depth and ambiguous bindings.
+- SELECT supports explicit column list or *, one collection/table, predicates using comparison, AND/OR/NOT/IS NULL/IS NOT NULL, optional single-key ORDER BY ASC/DESC and LIMIT; no joins, aggregates, OFFSET, DISTINCT, expressions beyond supported predicates or SELECT aliases in S1.
+- CREATE TABLE supports _id TEXT PRIMARY KEY (required for explicit SQL DDL), TEXT, BIGINT, BOOLEAN, DOUBLE PRECISION, BYTEA and JSON-like values through a documented JSON type mapping; optional NOT NULL for fields. Reject other constraints/defaults and incompatible names/types. CREATE INDEX is a single non-unique scalar index; reject unsupported index modifiers. SQL DDL uses the same catalog locking and schema validation as VartaQL.
+- SQL table maps to collection, column to top-level field, row to document. SQL-created tables have strict schema; VartaQL collections may remain flexible. SQL SELECT on flexible collections projects declared fields or a bounded deterministic snapshot-derived column set for *; unknown explicit fields return a binding error for strict schemas, NULL for missing fields in flexible schemas. Structured values require explicit typed JSON representation and deterministic result metadata. Specify projection and metadata fixtures during P0.
+- SQL NULL and missing-as-NULL use three-valued logic; WHERE retains TRUE only. VartaQL uses three-valued predicate logic with distinct null/missing tests. NOT, nullable comparisons and sort defaults can differ. SQL IS NULL includes missing; VartaQL is_null and is_missing distinguish them. Normalize to distinct shared IR operations or explicit semantic modes, never assume equivalence. SQL sorting uses documented PostgreSQL-inspired NULLS LAST for ASC and NULLS FIRST for DESC; stable ID tie-break.
+- P1 SQL INSERT supports one row with explicit columns and literal/parameter values; UPDATE SET supports literal/parameter patches only; DELETE/UPDATE require WHERE and affected-row cap, as VartaQL. No UPSERT, expressions in SET, or RETURNING in S1. SQL transaction control maps to session transaction; snapshot isolation is the only P1 isolation level.
+- Unsupported syntax returns structured UNSUPPORTED_FEATURE; malformed syntax returns INVALID_QUERY. Never accept a clause while ignoring it. Keep public compatibility table and positive/negative fixtures for every accepted construct.
+
+### Interoperability roadmap
+PostgreSQL wire protocol starts P3 (or a separately approved P2 preview). Design startup, TLS, authentication, simple/extended query, prepared statements, bind/describe/execute/sync, type OIDs, row metadata, error states, transaction status and cancellation before claiming support. Validate with actual PostgreSQL drivers, JDBC/ODBC, ORM and BI tools; every supported tool/version needs a tested profile. Do not assume syntax compatibility implies protocol compatibility. Never impersonate PostgreSQL or advertise unsupported capabilities.
+
+### Dual-language acceptance requirements
+- SQL-01: all S1 grammar fixtures pass; unsupported dialect features rejected.
+- SQL-02: SQL insert → VartaQL read/update → SQL read → VartaQL delete → SQL read verifies shared state.
+- SQL-03: mixed SQL/VartaQL transaction uses identical snapshot, rollback and conflict semantics; test crash recovery of mixed-language committed writes.
+- SQL-04: equivalent queries on non-null typed data return equal results; validate explicit differences for null, missing, type and ordering. Compare normalized logical/physical plans for semantically equivalent queries.
+- SQL-05: identical RBAC, quotas, deadlines, audit and affected-row protections; SQL injection, malformed inputs and parser fuzz tests included.
+- SQL-06: report VartaQL vs SQL parse/bind overhead separately from execution throughput; no unsupported performance claims.
+- SQL-07: SDK and CLI select language explicitly (default VartaQL); documentation includes side-by-side tutorial and support matrix.
+
+## 8. Interfaces and deployment
+
+### Embedded Rust API (shape; finalize in P0 ADR)
+```rust
+let db = Engine::open(config).await?;
+let session = db.authenticate(credentials).await?;
+let result = session.query("users.where(age >= $min).take(20)", params).await?;
+let tx = session.begin().await?;
+// tx.query(...).await?; tx.commit().await?;
+```
+Use explicit Session and Transaction types, bounded streaming results, no public unauthenticated superuser path. Embedded mode defines host application as trusted OS principal; protect against untrusted inputs, not hostile code inside the same process.
+
+### Network API
+- HTTP JSON over TLS, versioned /v1, loopback default. Transport-independent request ID, explicit language (vartaql default or sql) and language version, parameters, session/transaction handle, pagination/streaming, error code. No secrets in URL. No plaintext remote bind; development-only loopback plaintext requires explicit opt-in and warning.
+- Endpoints: POST /v1/auth/login, /v1/query, /v1/transactions, /v1/transactions/{id}/query, /commit, /rollback; GET /v1/health and /v1/ready (minimal public metadata); privileged /v1/admin routes separately authorized. Document request/response and OpenAPI or equivalent schema in P1.
+- Transaction IDs are unguessable, bound to principal/session, expired and quotas enforced. Authentication token expiry/revocation checked per request.
+- Stable error codes: INVALID_QUERY, TYPE_ERROR, UNKNOWN_FIELD, NOT_FOUND, ALREADY_EXISTS, UNAUTHENTICATED, FORBIDDEN, CONFLICT, RESOURCE_LIMIT, DEADLINE_EXCEEDED, STORAGE_ERROR, CORRUPTION, UNKNOWN_COMMIT, UNSUPPORTED_VERSION, UNSUPPORTED_FEATURE, INTERNAL. Redact stack traces and internals from clients.
+- CLI commands: `vartadb init`, `serve`, `query`, `backup`, `restore`, `inspect`; credentials via protected interactive input or secure file, never command arguments. CLI query supports --language vartaql|sql; SDK exposes equivalent typed language selection. Rust SDK P1, Python/JS SDK P2, other languages later. Admin GUI not P1 requirement.
+
+## 9. Security requirements — mandatory, not optional polish
+
+Threat model: untrusted network users, credential theft, malicious queries, denial of service, unauthorized cross-principal access, hostile file modification and stolen disk/backup. A compromised OS, process memory or privileged host administrator is outside P1 protection; clarify key exposure and metadata leakage.
+
+| ID | Requirement | Minimum test |
+|---|---|---|
+| SEC-01 | TLS using vetted implementation, TLS 1.3 default, certificate validation, no insecure client bypass by default | Invalid/expired certificate rejected; plaintext remote startup rejected |
+| SEC-02 | No default passwords; one-time owner bootstrap; password hashing Argon2id using reviewed cost parameters and unique salts | No plaintext passwords in files/logs; login throttling |
+| SEC-03 | Least-privilege RBAC, deny by default, collection-level permissions for read/write/DDL/backup/admin | Negative access matrix; session/transaction ownership |
+| SEC-04 | Auth credentials/tokens cryptographically random; expiry, logout/revocation; avoid logging any bearer token | Expired/revoked token denied; redaction test |
+| SEC-05 | At-rest encryption for disk profile enabled by default with vetted AEAD; unique nonce per key, authenticated format/version/record context, integrity verification | Wrong key/tamper fails closed; WAL/checkpoints/backups do not contain plaintext test sentinel |
+| SEC-06 | Encryption keys from protected user-provided key file or OS secret integration; never store raw key beside encrypted data by default; backup keys are separate | Missing key fails startup; restrictive file permissions or OS ACL verified |
+| SEC-07 | Query authorization before execution and at commit for writes; parameterized VartaQL and SQL parsers, bounded token/depth/size | Injection/fuzz tests; revoked writer cannot commit |
+| SEC-08 | Resource quotas, rate limits, timeout/cancellation, response caps, bounded queues | Oversized/slow/malicious request cannot exhaust configured resources |
+| SEC-09 | Structured security audit: principal, operation, collection, decision, request ID, time and outcome; redact data, passwords, tokens; restrict access | Failed and successful privileged action audited |
+| SEC-10 | Dependency audits, secret scanning, fuzzing, secure release pipeline; signed artifacts for production candidate | CI evidence and documented vulnerability handling |
+| SEC-11 | Secure file creation, directory ownership, no path traversal; avoid unsafe symlink handling; platform ACL tests | Unauthorized/path-escape access denied |
+| SEC-12 | Backup/restore and inspection honor authorization and encryption | Unauthorized restore/backup denied; restored encrypted backup verified |
+
+Encryption algorithm and nonce strategy require a dedicated reviewed ADR before durable encrypted storage lands. Use OS CSPRNG and a vetted AEAD implementation; account for nonce uniqueness across crashes, backup/restore and key changes. Do not claim cryptographic security from checksums. Minimize plaintext exposure in logs and temporary files. Audit is not tamper-proof against host admins; P2 adds tamper-evident chained audit with externally anchored checkpoints.
+
+P2: mTLS/service identities, OIDC integration, key rotation/KMS envelope encryption, tenant-specific quotas and isolation, row/field-level authorization and masking, attribute policy, secure online backup, encrypted temporary spill. P3/P4: residency-aware placements, policy-aware graph/vector queries, delegated AI identities, approval workflows, selective erasure/retention and audit export. Do not claim compliance certifications without audits.
+
+## 10. Differentiating capabilities beyond MVP
+
+| Capability | Requirements and eventual acceptance |
+|---|---|
+| Native CDC | Ordered per-partition committed change events, resume token, at-least-once delivery, bounded retention, explicit expired-offset error, authorization on event payload; no claim of exactly-once |
+| Temporal/provenance | System-time versions and later valid-time ranges; as-of query; actor/source lineage; retention limits and privacy-aware erasure |
+| Mutation simulation | Explain affected rows and constraints without committing; return plan/version digest, revalidate on actual execution to prevent stale approval; no unauthorized data disclosure |
+| AI agent governance | Scoped service identities, read-only default, query budget, approval for destructive operations, audit actor/delegation chain, revoke capability; no autonomous privilege escalation |
+| Data branches | Copy-on-write snapshots, isolated writes, reviewed merge/conflict handling, quotas, TTL and identical policy enforcement |
+| Intelligent tiering | Durable authoritative data plus RAM/SSD/object tiers where appropriate; policy-driven placement; no acknowledged loss from eviction; report cache hits and rehydration |
+| Distributed | Consensus per shard, fencing, durable replication, explicit read consistency and failure semantics; no cross-shard ACID until separately designed and tested |
+| Multi-model/HTAP | Relational-style joins, document, KV, graph and vector over unified logical IDs; workload isolation, consistency boundaries, exact vs approximate vector semantics documented |
+| Edge sync | Offline operation with explicit conflict policy, encrypted transport, resumable synchronization; no implicit last-write-wins for financial records |
+| WASM extensions | Capability-based sandbox, deterministic limits, no ambient network/filesystem, metered CPU/memory; trusted deployment and signature verification |
+| Adaptive operations | Index recommendations and query plan feedback; never automatically drop indexes or change durability/security without approved policy |
+
+## 11. Performance, reliability and portability
+
+### Proposed targets, not measured results
+Reference P1 host: 8 logical CPU cores, 16 GiB RAM, local NVMe, release build; test on declared actual hardware. 1 million documents, approximately 1 KiB each, uniform and skewed access. Warm up 60s, measure 180s, repeat three times. Report all trials and errors. Embedded and loopback TLS server separately; clients 1, 8, 32, 64; distinguish read/write mixes, cold/warm caches and synchronous vs memory mode. Never publish incomparable memory/durable figures as equivalent.
+
+| Workload | P1 provisional target |
+|---|---|
+| Memory primary-key read, 32 clients | ≥ 50k ops/s, p99 ≤ 5 ms |
+| Disk-profile warm primary-key read, 32 clients | ≥ 20k ops/s, p99 ≤ 10 ms |
+| Disk synchronous single-record write, 8 clients | ≥ 500 ops/s, p99 ≤ 50 ms |
+| Indexed range, 100 results | p99 ≤ 30 ms |
+| Replay 100k post-checkpoint ~1 KiB records | ≤ 30 s on reference host |
+| 60-minute mixed workload | No crash, unexpected errors or unbounded growth |
+
+Targets are engineering budgets; report misses honestly, investigate and record tradeoffs. Never relax durability or authorization to meet numbers. P2 benchmark target: dataset at least 4× configured cache size, without loading full dataset into RAM; P3 scale target 1 TB+ only after measured validation. Compare against appropriately configured PostgreSQL/document/KV systems for compatible workloads and publish methodology.
+
+### Portability matrix
+P1: Linux x86_64 and aarch64, macOS aarch64, Windows x86_64. macOS x86_64 and Windows ARM64 as CI capacity allows, without claiming tested support. Linux/macOS/Windows native CI checks for filesystem locking, path handling, atomic replacement, synchronization and graceful shutdown. P2 consider FreeBSD and mobile/embedded targets separately. Cross-compilation alone is not evidence of runtime support. Single Rust codebase with small platform adapters; documented hardware/OS minimums chosen during Phase 0.
+
+## 12. Observability and operations
+
+- Structured tracing, request IDs, query duration and status, active snapshots, queue depth, WAL bytes/sync latency, recovery progress, cache usage, memory/connection quotas.
+- Health vs readiness separate; disk corruption or unavailable key prevents readiness; graceful shutdown stops admissions, drains bounded operations, completes/aborts work correctly.
+- Document config precedence (explicit CLI/config/environment; no secrets in routine logs), secure defaults, data directory layout, upgrade and rollback limitations.
+- P1 manual backup/restore and inspect. P2 metrics endpoint, online backups/PITR, compaction controls and alerts. Operator runbook for disk full, key loss, corruption, timeout and unknown commit.
+- P1 no telemetry sent externally by default.
+
+## 13. Acceptance tests and milestones (agent backlog)
+
+| ID | Deliverable | Gate |
+|---|---|---|
+| M0 | Workspace, CI, ADRs, threat model, protocol/VartaQL/SQL fixtures, shared IR ADR, README | fmt, clippy, tests pass; design review; no fake features |
+| M1 | Values, catalog and memory storage | CRUD/property tests; duplicate/missing/type errors; bounded sizes |
+| M2 | MVCC and transaction coordinator | Read-own-writes, snapshot visibility, conflict/rollback, atomic concurrent visibility, model-based tests |
+| M3 | WAL/manifest/checkpoint/recovery and encryption | Kill/restart tests before/after sync/publication; frame truncation/corruption; disk-full injection; encrypted sentinel test; no lost acknowledged commit |
+| M4a | VartaQL, shared IR and executor | Language specification L01–L17, grammar fixtures, parser fuzz, plan equivalence scan vs index, typed parameters, resource limits and cancellation |
+| M4b | SQL S1 frontend over shared IR | SQL-01–SQL-04 and SQL-06; no duplicate execution path |
+| M5 | Secure sessions, server, SDK, CLI | TLS/auth/RBAC tests and e2e examples, unauthorized transaction access denied; remote secure defaults |
+| M6 | Backup/restore, limits, audit, benchmarks, portability | Restore checksums/logical equivalence, overload tests, actual OS matrix, benchmark reports |
+| M7 | P1 release candidate | All required gates pass; docs, known limitations, security review, artifact reproducibility; label developer preview |
+
+M1–M4b may be subdivided; integrate incrementally. Internal test-only bypasses must not be reachable in production builds. At each milestone test first or alongside implementation. Explicitly test negative and adversarial cases. M3 requires a reviewed encryption ADR; M5 requires all P1 security requirements before network release; M6/M7 require SQL-01 through SQL-07 including cross-language security and SDK/CLI tests.
+
+### Standard verification
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo test --workspace --no-default-features
+cargo build --workspace --release
+```
+Add dependency audit/deny, fuzz, property and concurrency model tests (e.g. proptest, Loom where appropriate), CI integration and crash harness. Record exact commands and outcomes, not just “tested”. If feature combinations are mutually exclusive, document and independently test supported configurations. Do not fake benchmark outputs or call a test passing without running it.
+
+## 14. Instructions for coding agents
+
+Treat this document as product and architecture direction. Create an AGENTS.md in the project containing the following persistent rules and link to this PRD. Preserve the original PRD; record changes as ADRs and propose material scope changes.
+
+1. Inspect repository first. If empty, initialize M0; if existing, inventory and preserve user changes. Never overwrite unrelated files or delete data. Never publish or push without owner authorization.
+2. Create docs/IMPLEMENTATION_PLAN.md with task IDs, dependencies and completion status; docs/adr/ with decision records; docs/STATUS.md with current baseline, tests, risks, next step. Keep these updated in each iteration.
+3. Resolve routine reversible design details independently and write them down. Escalate irreversible format/security changes, license choice and significant scope changes. Do not implement a later phase just to fill a checklist.
+4. For an empty repository begin M0 → M1 → M2 → M3 → M4a → M4b → M5. For the current repository begin S01/S02 from Development Plan v2.1; reuse passing work and close missing requirements in dependency order. Each milestone must compile and contain runnable tests; do not replace unfinished functions with misleading success or production TODO stubs. Explicit UNSUPPORTED errors are allowed for future-phase features.
+5. Work in small coherent changes. Use isolated temporary test databases. Add regression tests for failures. Never log secrets, weaken auth, disable fsync, suppress tests or invent results to pass.
+6. For every task report: changed files, requirements covered, commands/results, known gaps, security/correctness implications and next task. Prefer concise diffs, stable APIs and deterministic fixtures.
+7. Track token/time usage when the environment exposes it; stop at a safe checkpoint if budget is exhausted. Preserve actionable handoff notes. Agent output does not substitute for independent security and correctness review.
+8. Acceptance precedence: security and data integrity > compatibility > correctness of supported semantics > performance > feature count. Any contradiction in PRD gets an explicit ADR and conservative behavior.
+
+### Current kickoff for Codex / Antigravity
+Use the copy-ready prompt in section 10 of VartaDB_Development_Plan.md v2.1. Do not restart M0 or treat repo milestone completion as PRD acceptance. The plan controls remediation execution; this PRD controls product requirements, and the language specification controls language semantics. Material conflicts require an ADR and owner review.
+
+### Definition of Done
+A feature is done only when its supported behavior is implemented, documented, covered by positive and negative automated tests, validated by actual CI/local results, and has no known violation of durability/security guarantees. A release requires independent review and a documented supported-platform/feature matrix. Prototype, developer preview, production candidate and enterprise readiness must never be conflated.
+
+## 15. Open owner decisions
+- License and commercial/open-source strategy (no final license assumed).
+- VartaQL trademark/domain availability and formal prior-art review not yet evaluated; no first-in-world claim.
+- Initial target customer and real workload to validate benchmark targets.
+- Available engineering budget, hardware and review resources.
+- Production security certification, availability requirements and geographic deployment needs.
+- Which PostgreSQL drivers, ORM and BI tools should be prioritized for P3 interoperability; which migration dialects are required thereafter. Basic SQL S1 is already decided and mandatory.
+
+These do not prevent starting Phase 2.5 with provisional internal defaults. Do not claim external validation of the product name, market, performance or security.
+
+**End of PRD**

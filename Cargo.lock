@@ -2011,6 +2011,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "varta-admin"
+version = "0.1.0-dev"
+dependencies = [
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "varta-catalog",
+ "varta-core",
+ "varta-protocol",
+ "varta-query",
+ "varta-security",
+ "varta-storage",
+ "varta-types",
+]
+
+[[package]]
 name = "varta-catalog"
 version = "0.1.0-dev"
 dependencies = [
@@ -2051,6 +2072,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "varta-cms"
+version = "0.1.0-dev"
+dependencies = [
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "varta-catalog",
+ "varta-core",
+ "varta-protocol",
+ "varta-query",
+ "varta-security",
+ "varta-storage",
+ "varta-types",
+]
+
+[[package]]
 name = "varta-core"
 version = "0.1.0-dev"
 dependencies = [
@@ -2060,10 +2102,21 @@ dependencies = [
  "tracing",
  "uuid",
  "varta-catalog",
+ "varta-ir",
  "varta-query",
  "varta-security",
+ "varta-sql",
  "varta-storage",
  "varta-txn",
+ "varta-types",
+ "varta-vql",
+]
+
+[[package]]
+name = "varta-ir"
+version = "0.1.0-dev"
+dependencies = [
+ "varta-catalog",
  "varta-types",
  "varta-vql",
 ]
@@ -2088,6 +2141,7 @@ dependencies = [
  "tokio",
  "tracing",
  "varta-catalog",
+ "varta-ir",
  "varta-security",
  "varta-storage",
  "varta-txn",
@@ -2137,6 +2191,17 @@ dependencies = [
  "varta-security",
  "varta-txn",
  "varta-types",
+]
+
+[[package]]
+name = "varta-sql"
+version = "0.1.0-dev"
+dependencies = [
+ "proptest",
+ "varta-catalog",
+ "varta-ir",
+ "varta-types",
+ "varta-vql",
 ]
 
 [[package]]

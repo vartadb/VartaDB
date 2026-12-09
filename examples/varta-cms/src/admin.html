@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VartaPress — CMS Admin</title>
+  <style>
+    :root {
+      --wp-dark: #1D2327;
+      --wp-sidebar: #2C3338;
+      --navy: #0F2744;
+      --teal: #00C4A7;
+      --teal-dark: #00A38B;
+      --bg: #F0F0F1;
+      --card: #FFFFFF;
+      --border: #DCDCDE;
+      --text: #1D2327;
+      --muted: #646970;
+      --danger: #D63638;
+      --ok: #008A20;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh; }
+    header {
+      background: var(--wp-dark);
+      color: #fff;
+      padding: 0 16px;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 2px solid var(--teal);
+      flex-shrink: 0;
+    }
+    .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 10px; }
+    .brand .accent { color: var(--teal); }
+    .badge { font-size: 11px; background: rgba(0,196,167,0.18); color: var(--teal); padding: 2px 8px; border-radius: 999px; }
+    .layout { display: flex; flex: 1; min-height: 0; }
+    aside {
+      width: 210px;
+      background: var(--wp-dark);
+      color: #F0F0F1;
+      display: flex;
+      flex-direction: column;
+      padding-top: 10px;
+      flex-shrink: 0;
+    }
+    .nav-btn {
+      background: transparent;
+      border: none;
+      color: #C3C4C7;
+      text-align: left;
+      padding: 11px 16px;
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      border-left: 3px solid transparent;
+      transition: 0.12s;
+    }
+    .nav-btn:hover { background: var(--wp-sidebar); color: #fff; }
+    .nav-btn.active { background: var(--navy); color: #fff; border-left-color: var(--teal); font-weight: 600; }
+    main { flex: 1; padding: 20px 24px; overflow-y: auto; }
+    h1 { margin: 0 0 16px 0; font-size: 22px; color: var(--navy); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 1px 1px rgba(0,0,0,0.03);
+    }
+    .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .stat-box { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--teal); border-radius: 6px; padding: 14px; }
+    .stat-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; }
+    .stat-val { font-size: 24px; font-weight: 700; color: var(--navy); margin-top: 4px; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+    .btn {
+      padding: 7px 13px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: #F6F7F7;
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-block;
+    }
+    .btn:hover { background: #E9EAEB; }
+    .btn-primary { background: var(--teal); border-color: var(--teal-dark); color: #0A1B30; }
+    .btn-primary:hover { background: var(--teal-dark); color: #fff; }
+    .btn-navy { background: var(--navy); border-color: var(--navy); color: #fff; }
+    .btn-danger { color: var(--danger); border-color: #F2B6B6; background: #FFF5F5; }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+    th { background: #F6F7F7; font-weight: 600; color: var(--navy); }
+    .status-pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+    .status-published { background: #E6F4EA; color: var(--ok); }
+    .status-draft { background: #F1F5F9; color: var(--muted); }
+    .form-grid { display: grid; gap: 12px; }
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }
+    input[type="text"], input[type="number"], input[type="color"], select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--sans);
+      font-size: 13.5px;
+    }
+    textarea { font-family: var(--mono); font-size: 13px; resize: vertical; }
+    .alert { padding: 10px 14px; border-radius: 4px; margin-bottom: 14px; display: none; font-size: 13px; }
+    .alert.show { display: block; }
+    .alert-ok { background: #E6F4EA; border: 1px solid #A7F3D0; color: var(--ok); }
+    .alert-err { background: #FFF5F5; border: 1px solid #FECACA; color: var(--danger); }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.5); display: none; align-items: center; justify-content: center; z-index: 50; }
+    .modal-bg.open { display: flex; }
+    .modal { background: #fff; border-radius: 6px; width: min(680px, 94vw); max-height: 90vh; overflow-y: auto; padding: 20px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Varta<span class="accent">Press</span> CMS</span>
+      <span class="badge" id="modeBadge">Loading</span>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <a href="/" target="_blank" class="btn btn-sm btn-primary">View Live Site &#8599;</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <button class="nav-btn active" data-section="dashboard" onclick="switchSection('dashboard')">Dashboard</button>
+      <button class="nav-btn" data-section="pages" onclick="switchSection('pages')">Pages (Struktur)</button>
+      <button class="nav-btn" data-section="posts" onclick="switchSection('posts')">Posts (Blog)</button>
+      <button class="nav-btn" data-section="nav" onclick="switchSection('nav')">Menus / Navbar</button>
+      <button class="nav-btn" data-section="settings" onclick="switchSection('settings')">Site Settings</button>
+    </aside>
+
+    <main>
+      <div id="alertBox" class="alert"></div>
+
+      <!-- DASHBOARD -->
+      <section id="sec-dashboard">
+        <h1>Dashboard</h1>
+        <div class="stats-grid" id="dashStats"></div>
+        <div class="card">
+          <h3 style="margin-top:0;">Quick Actions</h3>
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="btn btn-primary" onclick="switchSection('pages'); openPageModal()">+ New Page</button>
+            <button class="btn btn-navy" onclick="switchSection('posts'); openPostModal()">+ New Blog Post</button>
+            <button class="btn" onclick="switchSection('nav')">Edit Navigation Menu</button>
+            <button class="btn" onclick="switchSection('settings')">Customize Site Theme</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- PAGES -->
+      <section id="sec-pages" style="display:none;">
+        <div class="toolbar">
+          <h1 style="margin:0;">Pages</h1>
+          <button class="btn btn-primary" onclick="openPageModal()">+ Add New Page</button>
+        </div>
+        <div class="card" id="pagesTableWrap"></div>
+      </section>
+
+      <!-- POSTS -->
+      <section id="sec-posts" style="display:none;">
+        <div class="toolbar">
+          <h1 style="margin:0;">Posts</h1>
+          <button class="btn btn-primary" onclick="openPostModal()">+ Add New Post</button>
+        </div>
+        <div class="card" id="postsTableWrap"></div>
+      </section>
+
+      <!-- NAVIGATION -->
+      <section id="sec-nav" style="display:none;">
+        <div class="toolbar">
+          <h1 style="margin:0;">Navigation Menu Structure</h1>
+          <button class="btn btn-primary" onclick="openNavModal()">+ Add Menu Item</button>
+        </div>
+        <div class="card" id="navTableWrap"></div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section id="sec-settings" style="display:none;">
+        <h1>Site Settings</h1>
+        <div class="card">
+          <div class="form-grid" style="max-width:560px;">
+            <div>
+              <label>Site Title</label>
+              <input type="text" id="setTitle" />
+            </div>
+            <div>
+              <label>Tagline</label>
+              <input type="text" id="setTagline" />
+            </div>
+            <div>
+              <label>Primary Accent Color</label>
+              <input type="color" id="setAccent" style="height:40px; padding:2px;" />
+            </div>
+            <div>
+              <label>Footer Text</label>
+              <input type="text" id="setFooter" />
+            </div>
+            <div>
+              <button class="btn btn-primary" onclick="saveSettings()">Save Settings</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- PAGE MODAL -->
+  <div class="modal-bg" id="pageModal">
+    <div class="modal">
+      <h2 id="pageModalTitle" style="margin-top:0;">Page</h2>
+      <div class="form-grid">
+        <div><label>Title</label><input type="text" id="pTitle" /></div>
+        <div><label>Slug (URL: /p/slug, use "home" for homepage)</label><input type="text" id="pSlug" /></div>
+        <div><label>Hero Subtitle</label><input type="text" id="pSubtitle" /></div>
+        <div>
+          <label>Status</label>
+          <select id="pStatus"><option value="published">published</option><option value="draft">draft</option></select>
+        </div>
+        <div>
+          <label>Content (Supports # Heading, ## Subheading, - Bullet list, and paragraphs)</label>
+          <textarea id="pContent" rows="10"></textarea>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button class="btn" onclick="closeModal('pageModal')">Cancel</button>
+          <button class="btn btn-primary" onclick="savePage()">Save Page</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- POST MODAL -->
+  <div class="modal-bg" id="postModal">
+    <div class="modal">
+      <h2 id="postModalTitle" style="margin-top:0;">Blog Post</h2>
+      <div class="form-grid">
+        <div><label>Title</label><input type="text" id="postTitle" /></div>
+        <div><label>Slug (URL: /blog/slug)</label><input type="text" id="postSlug" /></div>
+        <div><label>Category</label><input type="text" id="postCategory" /></div>
+        <div><label>Author</label><input type="text" id="postAuthor" /></div>
+        <div><label>Excerpt</label><input type="text" id="postExcerpt" /></div>
+        <div>
+          <label>Status</label>
+          <select id="postStatus"><option value="published">published</option><option value="draft">draft</option></select>
+        </div>
+        <div>
+          <label>Content</label>
+          <textarea id="postContent" rows="8"></textarea>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button class="btn" onclick="closeModal('postModal')">Cancel</button>
+          <button class="btn btn-primary" onclick="savePost()">Save Post</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- NAV MODAL -->
+  <div class="modal-bg" id="navModal">
+    <div class="modal">
+      <h2 style="margin-top:0;">Menu Item</h2>
+      <div class="form-grid">
+        <div><label>Label</label><input type="text" id="navLabel" placeholder="e.g. About Us" /></div>
+        <div><label>URL / Path</label><input type="text" id="navHref" placeholder="e.g. /p/about" /></div>
+        <div><label>Order (lower appears first)</label><input type="number" id="navOrder" value="10" /></div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button class="btn" onclick="closeModal('navModal')">Cancel</button>
+          <button class="btn btn-primary" onclick="saveNav()">Save Menu Item</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      data: null,
+      editPageId: null,
+      editPostId: null,
+      editNavId: null,
+    };
+
+    function showAlert(msg, isErr = false) {
+      const box = document.getElementById('alertBox');
+      box.textContent = msg;
+      box.className = 'alert show ' + (isErr ? 'alert-err' : 'alert-ok');
+      setTimeout(() => box.className = 'alert', 4500);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opts });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Request failed');
+      return data;
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function switchSection(sec) {
+      ['dashboard', 'pages', 'posts', 'nav', 'settings'].forEach(s => {
+        document.getElementById('sec-' + s).style.display = s === sec ? 'block' : 'none';
+      });
+      document.querySelectorAll('aside .nav-btn').forEach(b => {
+        b.classList.toggle('active', b.dataset.section === sec);
+      });
+    }
+
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+    async function loadAll() {
+      try {
+        const data = await api('/api/admin/state');
+        state.data = data;
+        document.getElementById('modeBadge').textContent = data.mode;
+        renderDashboard();
+        renderPages();
+        renderPosts();
+        renderNav();
+        renderSettings();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function renderDashboard() {
+      const d = state.data;
+      const pubPages = d.pages.filter(p => p.status === 'published').length;
+      const pubPosts = d.posts.filter(p => p.status === 'published').length;
+      document.getElementById('dashStats').innerHTML = `
+        <div class="stat-box"><div class="stat-label">Pages</div><div class="stat-val">${d.pages.length} <span style="font-size:13px;color:var(--muted);">(${pubPages} live)</span></div></div>
+        <div class="stat-box"><div class="stat-label">Blog Posts</div><div class="stat-val">${d.posts.length} <span style="font-size:13px;color:var(--muted);">(${pubPosts} live)</span></div></div>
+        <div class="stat-box"><div class="stat-label">Menu Links</div><div class="stat-val">${d.nav_items.length}</div></div>
+      `;
+    }
+
+    function renderPages() {
+      const rows = state.data.pages;
+      let html = '<table><thead><tr><th>Title</th><th>Slug</th><th>Status</th><th>Actions</th></tr></thead><tbody>';
+      rows.forEach(p => {
+        const url = p.slug === 'home' ? '/' : `/p/${esc(p.slug)}`;
+        html += `<tr>
+          <td><strong>${esc(p.title)}</strong></td>
+          <td style="font-family:var(--mono);"><a href="${url}" target="_blank">${url}</a></td>
+          <td><span class="status-pill status-${esc(p.status)}">${esc(p.status)}</span></td>
+          <td>
+            <button class="btn btn-sm" onclick="openPageModal(${p.id})">Edit</button>
+            <button class="btn btn-sm btn-danger" onclick="deletePage(${p.id})">Delete</button>
+          </td>
+        </tr>`;
+      });
+      html += '</tbody></table>';
+      document.getElementById('pagesTableWrap').innerHTML = html;
+    }
+
+    function renderPosts() {
+      const rows = state.data.posts;
+      let html = '<table><thead><tr><th>Title</th><th>Category</th><th>Author</th><th>Status</th><th>Actions</th></tr></thead><tbody>';
+      rows.forEach(p => {
+        html += `<tr>
+          <td><strong>${esc(p.title)}</strong> <small style="font-family:var(--mono);color:var(--muted);">/blog/${esc(p.slug)}</small></td>
+          <td>${esc(p.category)}</td>
+          <td>${esc(p.author)}</td>
+          <td><span class="status-pill status-${esc(p.status)}">${esc(p.status)}</span></td>
+          <td>
+            <a class="btn btn-sm" href="/blog/${esc(p.slug)}" target="_blank">View</a>
+            <button class="btn btn-sm" onclick="openPostModal(${p.id})">Edit</button>
+            <button class="btn btn-sm btn-danger" onclick="deletePost(${p.id})">Delete</button>
+          </td>
+        </tr>`;
+      });
+      html += '</tbody></table>';
+      document.getElementById('postsTableWrap').innerHTML = html;
+    }
+
+    function renderNav() {
+      const rows = state.data.nav_items;
+      let html = '<table><thead><tr><th>Order</th><th>Label</th><th>Target URL</th><th>Actions</th></tr></thead><tbody>';
+      rows.forEach(n => {
+        html += `<tr>
+          <td style="font-family:var(--mono);">${n.sort_order}</td>
+          <td><strong>${esc(n.label)}</strong></td>
+          <td style="font-family:var(--mono);">${esc(n.href)}</td>
+          <td>
+            <button class="btn btn-sm" onclick="openNavModal(${n.id})">Edit</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteNav(${n.id})">Delete</button>
+          </td>
+        </tr>`;
+      });
+      html += '</tbody></table>';
+      document.getElementById('navTableWrap').innerHTML = html;
+    }
+
+    function renderSettings() {
+      const s = state.data.settings || {};
+      document.getElementById('setTitle').value = s.site_title || '';
+      document.getElementById('setTagline').value = s.tagline || '';
+      document.getElementById('setAccent').value = s.accent_color || '#00C4A7';
+      document.getElementById('setFooter').value = s.footer_text || '';
+    }
+
+    function openPageModal(id = null) {
+      state.editPageId = id;
+      const p = id ? state.data.pages.find(x => x.id === id) : null;
+      document.getElementById('pageModalTitle').textContent = p ? 'Edit Page' : 'New Page';
+      document.getElementById('pTitle').value = p?.title || '';
+      document.getElementById('pSlug').value = p?.slug || '';
+      document.getElementById('pSubtitle').value = p?.hero_subtitle || '';
+      document.getElementById('pStatus').value = p?.status || 'published';
+      document.getElementById('pContent').value = p?.content || '# Section Title\nWrite your page content here.';
+      document.getElementById('pageModal').classList.add('open');
+    }
+
+    async function savePage() {
+      const payload = {
+        id: state.editPageId,
+        title: document.getElementById('pTitle').value.trim(),
+        slug: document.getElementById('pSlug').value.trim(),
+        hero_subtitle: document.getElementById('pSubtitle').value.trim(),
+        status: document.getElementById('pStatus').value,
+        content: document.getElementById('pContent').value,
+      };
+      try {
+        await api('/api/admin/pages', { method: 'POST', body: JSON.stringify(payload) });
+        closeModal('pageModal');
+        showAlert('Page saved!');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    async function deletePage(id) {
+      if (!confirm('Delete this page?')) return;
+      try {
+        await api('/api/admin/pages/delete', { method: 'POST', body: JSON.stringify({ id }) });
+        showAlert('Page deleted');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    function openPostModal(id = null) {
+      state.editPostId = id;
+      const p = id ? state.data.posts.find(x => x.id === id) : null;
+      document.getElementById('postModalTitle').textContent = p ? 'Edit Post' : 'New Post';
+      document.getElementById('postTitle').value = p?.title || '';
+      document.getElementById('postSlug').value = p?.slug || '';
+      document.getElementById('postCategory').value = p?.category || 'General';
+      document.getElementById('postAuthor').value = p?.author || 'Admin';
+      document.getElementById('postExcerpt').value = p?.excerpt || '';
+      document.getElementById('postStatus').value = p?.status || 'published';
+      document.getElementById('postContent').value = p?.content || '# Article Heading\nWrite your article here.';
+      document.getElementById('postModal').classList.add('open');
+    }
+
+    async function savePost() {
+      const payload = {
+        id: state.editPostId,
+        title: document.getElementById('postTitle').value.trim(),
+        slug: document.getElementById('postSlug').value.trim(),
+        category: document.getElementById('postCategory').value.trim(),
+        author: document.getElementById('postAuthor').value.trim(),
+        excerpt: document.getElementById('postExcerpt').value.trim(),
+        status: document.getElementById('postStatus').value,
+        content: document.getElementById('postContent').value,
+      };
+      try {
+        await api('/api/admin/posts', { method: 'POST', body: JSON.stringify(payload) });
+        closeModal('postModal');
+        showAlert('Post saved!');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    async function deletePost(id) {
+      if (!confirm('Delete this post?')) return;
+      try {
+        await api('/api/admin/posts/delete', { method: 'POST', body: JSON.stringify({ id }) });
+        showAlert('Post deleted');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    function openNavModal(id = null) {
+      state.editNavId = id;
+      const n = id ? state.data.nav_items.find(x => x.id === id) : null;
+      document.getElementById('navLabel').value = n?.label || '';
+      document.getElementById('navHref').value = n?.href || '/p/';
+      document.getElementById('navOrder').value = n?.sort_order ?? 10;
+      document.getElementById('navModal').classList.add('open');
+    }
+
+    async function saveNav() {
+      const payload = {
+        id: state.editNavId,
+        label: document.getElementById('navLabel').value.trim(),
+        href: document.getElementById('navHref').value.trim(),
+        sort_order: Number(document.getElementById('navOrder').value || 10),
+      };
+      try {
+        await api('/api/admin/nav', { method: 'POST', body: JSON.stringify(payload) });
+        closeModal('navModal');
+        showAlert('Menu item saved!');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    async function deleteNav(id) {
+      if (!confirm('Delete this menu item?')) return;
+      try {
+        await api('/api/admin/nav/delete', { method: 'POST', body: JSON.stringify({ id }) });
+        showAlert('Menu item deleted');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    async function saveSettings() {
+      const payload = {
+        site_title: document.getElementById('setTitle').value.trim(),
+        tagline: document.getElementById('setTagline').value.trim(),
+        accent_color: document.getElementById('setAccent').value,
+        footer_text: document.getElementById('setFooter').value.trim(),
+      };
+      try {
+        await api('/api/admin/settings', { method: 'POST', body: JSON.stringify(payload) });
+        showAlert('Site settings updated!');
+        await loadAll();
+      } catch (e) { showAlert(e.message, true); }
+    }
+
+    loadAll();
+  </script>
+</body>
+</html>

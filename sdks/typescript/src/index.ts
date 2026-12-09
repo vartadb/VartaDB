@@ -1,3 +1,5 @@
+export type QueryLanguage = "vartaql" | "sql";
+
 export interface StatusResponse {
   status: string;
   version: string;
@@ -49,7 +51,8 @@ export class VartaClient {
     method: string,
     path: string,
     body?: unknown,
-    auth: boolean = true
+    auth: boolean = true,
+    signal?: AbortSignal
   ): Promise<T> {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (body !== undefined) {
@@ -62,11 +65,20 @@ export class VartaClient {
       headers["Authorization"] = `Bearer ${this.token}`;
     }
 
-    const resp = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    let resp: Response;
+    try {
+      resp = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new VartaError("DEADLINE_EXCEEDED", "request cancelled or timed out");
+      }
+      throw err;
+    }
 
     if (!resp.ok) {
       const text = await resp.text();
@@ -128,9 +140,17 @@ export class VartaClient {
 
   query(
     vql: string,
-    params: Record<string, unknown> = {}
+    params: Record<string, unknown> = {},
+    language: QueryLanguage = "vartaql",
+    signal?: AbortSignal
   ): Promise<QueryResponse> {
-    return this.request<QueryResponse>("POST", "/v1/query", { vql, params });
+    return this.request<QueryResponse>(
+      "POST",
+      "/v1/query",
+      { vql, params, language },
+      true,
+      signal
+    );
   }
 
   async beginTransaction(): Promise<string> {
@@ -144,12 +164,16 @@ export class VartaClient {
   txnQuery(
     txnId: string,
     vql: string,
-    params: Record<string, unknown> = {}
+    params: Record<string, unknown> = {},
+    language: QueryLanguage = "vartaql",
+    signal?: AbortSignal
   ): Promise<QueryResponse> {
     return this.request<QueryResponse>(
       "POST",
       `/v1/transactions/${txnId}/query`,
-      { vql, params }
+      { vql, params, language },
+      true,
+      signal
     );
   }
 

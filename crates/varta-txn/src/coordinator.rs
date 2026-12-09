@@ -100,6 +100,7 @@ struct CoordinatorInner {
     latest_seq: CommitSeq,
     write_disabled: bool,
     active_snapshots: HashMap<TxnId, CommitSeq>,
+    collection_epochs: HashMap<String, u64>,
     store: MvccStore,
 }
 
@@ -127,6 +128,7 @@ impl TransactionManager {
                 latest_seq: 0,
                 write_disabled: false,
                 active_snapshots: HashMap::new(),
+                collection_epochs: HashMap::new(),
                 store,
             })),
         }
@@ -136,6 +138,16 @@ impl TransactionManager {
     pub fn latest_seq(&self) -> Result<CommitSeq> {
         let guard = self.lock_inner()?;
         Ok(guard.latest_seq)
+    }
+
+    /// Returns the per-collection mutation epoch (`S07`).
+    pub fn collection_epoch(&self, collection: &str) -> Result<u64> {
+        let guard = self.lock_inner()?;
+        Ok(guard
+            .collection_epochs
+            .get(collection)
+            .copied()
+            .unwrap_or(0))
     }
 
     /// Returns the number of currently active snapshots.
@@ -181,6 +193,7 @@ impl TransactionManager {
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
             request_id: None,
+            expected_collection_epoch: None,
             finished: false,
         })
     }
@@ -297,6 +310,7 @@ pub struct Transaction {
     inner: Arc<Mutex<CoordinatorInner>>,
     write_set: BTreeMap<(String, RecordId), Option<Document>>,
     request_id: Option<String>,
+    expected_collection_epoch: Option<(String, u64)>,
     finished: bool,
 }
 
@@ -304,6 +318,11 @@ impl Transaction {
     /// Returns this transaction's ID.
     pub fn id(&self) -> TxnId {
         self.id
+    }
+
+    /// Arms a serialized collection-epoch precondition checked under the commit lock (`S07`).
+    pub fn require_collection_epoch(&mut self, collection: impl Into<String>, expected_epoch: u64) {
+        self.expected_collection_epoch = Some((collection.into(), expected_epoch));
     }
 
     /// Associates a durable client `request_id` for idempotent commit reconciliation (`M11-01`).
@@ -645,6 +664,19 @@ impl Transaction {
             ));
         }
 
+        if let Some((ref expected_coll, expected_epoch)) = self.expected_collection_epoch {
+            let actual_epoch = guard
+                .collection_epochs
+                .get(expected_coll)
+                .copied()
+                .unwrap_or(0);
+            if actual_epoch != expected_epoch {
+                return Err(VartaError::conflict(format!(
+                    "stale preview: collection '{expected_coll}' mutation epoch changed ({expected_epoch} -> {actual_epoch})"
+                )));
+            }
+        }
+
         // 1. Write-write conflict detection, schema, unique index & FK validation.
         let mut staged_by_coll: BTreeMap<String, BTreeSet<RecordId>> = BTreeMap::new();
         for (coll_name, id) in self.write_set.keys() {
@@ -782,10 +814,16 @@ impl Transaction {
 
         // 3. Publish all mutations atomically while holding the coordinator lock.
         let write_set = std::mem::take(&mut self.write_set);
+        let mut mutated_colls = BTreeSet::new();
         for ((coll_name, id), doc) in write_set {
+            mutated_colls.insert(coll_name.clone());
             if let Some(coll) = guard.store.collections.get_mut(&coll_name) {
                 coll.apply_mutation(next_seq, id, doc);
             }
+        }
+        for coll_name in mutated_colls {
+            let entry = guard.collection_epochs.entry(coll_name).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         guard.latest_seq = next_seq;
         Ok(next_seq)

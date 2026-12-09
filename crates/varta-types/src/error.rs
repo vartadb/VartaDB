@@ -9,6 +9,7 @@ use thiserror::Error;
 pub enum ErrorCode {
     InvalidQuery,
     TypeError,
+    UnknownField,
     NotFound,
     AlreadyExists,
     Unauthenticated,
@@ -20,6 +21,7 @@ pub enum ErrorCode {
     Corruption,
     UnknownCommit,
     UnsupportedVersion,
+    UnsupportedFeature,
     Internal,
 }
 
@@ -48,6 +50,10 @@ impl VartaError {
 
     pub fn type_error(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::TypeError, msg)
+    }
+
+    pub fn unknown_field(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UnknownField, msg)
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -92,6 +98,10 @@ impl VartaError {
 
     pub fn unsupported(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::UnsupportedVersion, msg)
+    }
+
+    pub fn unsupported_feature(msg: impl Into<String>) -> Self {
+        Self::new(ErrorCode::UnsupportedFeature, msg)
     }
 
     pub fn internal(msg: impl Into<String>) -> Self {

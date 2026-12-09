@@ -379,7 +379,7 @@ impl OidcVerifier {
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
-    /// Verifies signature, `iss`, `aud`, and `exp > now_unix`.
+    /// Verifies JWT header (`alg == "HS256"`), HMAC-SHA256 signature, `iss`, `aud`, non-empty `sub`, and `exp > now_unix`.
     pub fn verify_token(&self, jwt: &str, now_unix: u64) -> Result<OidcClaims> {
         let mut parts = jwt.split('.');
         let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
@@ -387,6 +387,22 @@ impl OidcVerifier {
         else {
             return Err(VartaError::unauthenticated("malformed OIDC JWT"));
         };
+
+        #[derive(Deserialize)]
+        struct JwtHeader {
+            alg: String,
+        }
+        let header_bytes = URL_SAFE_NO_PAD
+            .decode(header_b64.as_bytes())
+            .map_err(|_| VartaError::unauthenticated("invalid OIDC JWT header encoding"))?;
+        let header: JwtHeader = serde_json::from_slice(&header_bytes)
+            .map_err(|_| VartaError::unauthenticated("invalid OIDC JWT header JSON"))?;
+        if header.alg != "HS256" {
+            return Err(VartaError::unauthenticated(format!(
+                "unsupported OIDC JWT algorithm '{}'",
+                header.alg
+            )));
+        }
 
         let signing_input = format!("{header_b64}.{payload_b64}");
         let expected_sig =
@@ -408,6 +424,9 @@ impl OidcVerifier {
             return Err(VartaError::unauthenticated(
                 "OIDC token issuer or audience mismatch",
             ));
+        }
+        if claims.sub.trim().is_empty() {
+            return Err(VartaError::unauthenticated("OIDC token missing subject"));
         }
         if claims.exp <= now_unix {
             return Err(VartaError::unauthenticated("OIDC token expired"));
@@ -464,6 +483,28 @@ pub struct RowFieldPolicy {
 }
 
 impl RowFieldPolicy {
+    /// Rejects predicate/sort/group references to masked fields for non-exempt roles (`S05`).
+    pub fn authorize_predicate_field(
+        &self,
+        field: &str,
+        actor_roles: &BTreeSet<String>,
+    ) -> Result<()> {
+        let root = field.split('.').next().unwrap_or(field);
+        if let Some((exempt_roles, _rule)) = self
+            .field_masks
+            .get(field)
+            .or_else(|| self.field_masks.get(root))
+        {
+            let exempt = actor_roles.iter().any(|r| exempt_roles.contains(r));
+            if !exempt {
+                return Err(VartaError::forbidden(format!(
+                    "predicate or sort on masked field '{field}' is forbidden"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates row visibility for `(actor, actor_roles)` and applies dynamic masking in-place.
     /// Returns `false` if the row must be hidden from `actor`.
     pub fn apply_to_row(
@@ -668,6 +709,17 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.extend_from_slice(&o_pad);
     outer.extend_from_slice(&inner_hash);
     sha256(&outer)
+}
+
+/// Computes lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn sha256(data: &[u8]) -> [u8; 32] {

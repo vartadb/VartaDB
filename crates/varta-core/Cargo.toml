@@ -15,8 +15,10 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 varta-catalog = { path = "../varta-catalog" }
+varta-ir = { path = "../varta-ir" }
 varta-query = { path = "../varta-query" }
 varta-security = { path = "../varta-security" }
+varta-sql = { path = "../varta-sql" }
 varta-storage = { path = "../varta-storage" }
 varta-txn = { path = "../varta-txn" }
 varta-types = { path = "../varta-types" }

@@ -17,6 +17,7 @@ use crate::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
     MAGIC_WAL,
 };
+use crate::group_commit::GroupCommitConfig;
 use crate::platform::{atomic_write_and_replace, sync_dir, sync_file, DirectoryLock};
 
 const MANIFEST_FILE: &str = "manifest.vdb";
@@ -57,6 +58,8 @@ pub struct DiskConfig {
     pub max_frame_bytes: usize,
     /// Document limits used when deserializing recovered records.
     pub limits: Limits,
+    /// Optional batched WAL group commit configuration (`M8-05`, `S09`).
+    pub group_commit: Option<GroupCommitConfig>,
 }
 
 impl Default for DiskConfig {
@@ -66,6 +69,7 @@ impl Default for DiskConfig {
             allow_unencrypted: false,
             max_frame_bytes: 16 * 1024 * 1024, // 16 MiB
             limits: Limits::default(),
+            group_commit: None,
         }
     }
 }

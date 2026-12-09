@@ -7,3 +7,5 @@
 .env
 __pycache__/
 *.pyc
+varta_data/
+varta_cms_data/

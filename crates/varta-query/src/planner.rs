@@ -3,9 +3,13 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use varta_catalog::Catalog;
+use varta_catalog::{Catalog, CollectionSchema};
+use varta_ir::{
+    lower_vql, validate_ir_scope, IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement,
+    SemanticMode,
+};
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{AggSpec, Comparator, Expr, QueryStmt, SortSpec, Statement, ValueExpr};
+use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
 
 use crate::eval::BoundExpr;
 
@@ -53,6 +57,10 @@ impl QueryAuthorizer for AllowAllAuthorizer {
 pub enum PhysicalPlan {
     CreateCollection {
         collection: String,
+    },
+    CreateTable {
+        collection: String,
+        schema: CollectionSchema,
     },
     CreateIndex {
         collection: String,
@@ -104,6 +112,10 @@ pub enum PhysicalPlan {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,
     },
+    Pipeline {
+        input: Box<PhysicalPlan>,
+        stages: Vec<PhysicalStage>,
+    },
     Update {
         collection: String,
         scan_plan: Box<PhysicalPlan>,
@@ -119,12 +131,24 @@ pub enum PhysicalPlan {
     Explain(Box<PhysicalPlan>),
 }
 
+/// Ordered post-scan physical pipeline stage (`S04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicalStage {
+    Filter(BoundExpr),
+    Project(Vec<IrProjection>),
+    Sort(Vec<IrOrderKey>),
+    Limit(usize),
+}
+
 impl PhysicalPlan {
     /// Returns a human-readable EXPLAIN summary of the physical plan.
     pub fn explain_string(&self) -> String {
         match self {
             PhysicalPlan::CreateCollection { collection } => {
                 format!("CreateCollection(collection={collection})")
+            }
+            PhysicalPlan::CreateTable { collection, .. } => {
+                format!("CreateTable(collection={collection})")
             }
             PhysicalPlan::CreateIndex { collection, field } => {
                 format!("CreateIndex(collection={collection}, field={field})")
@@ -193,6 +217,13 @@ impl PhysicalPlan {
                     "Union(left={}, right={})",
                     left.explain_string(),
                     right.explain_string()
+                )
+            }
+            PhysicalPlan::Pipeline { input, stages } => {
+                format!(
+                    "Pipeline(input={}, stages={})",
+                    input.explain_string(),
+                    stages.len()
                 )
             }
             PhysicalPlan::Update {
@@ -284,6 +315,7 @@ impl PhysicalPlan {
                     estimated_cost: lc.estimated_cost.saturating_add(rc.estimated_cost),
                 }
             }
+            PhysicalPlan::Pipeline { input, .. } => input.estimate_cost(stats),
             _ => PlanCost {
                 estimated_rows: 1,
                 estimated_cost: 1,
@@ -292,7 +324,7 @@ impl PhysicalPlan {
     }
 }
 
-/// Binds a parsed [`Statement`] against `catalog`, `params`, `limits`, and `auth`.
+/// Binds a parsed VartaQL [`Statement`] by lowering to [`IrStatement`] and planning.
 pub fn plan_statement(
     stmt: &Statement,
     catalog: &Catalog,
@@ -300,22 +332,46 @@ pub fn plan_statement(
     limits: &Limits,
     auth: &dyn QueryAuthorizer,
 ) -> Result<PhysicalPlan> {
-    match stmt {
-        Statement::Begin => Ok(PhysicalPlan::Begin),
-        Statement::Commit => Ok(PhysicalPlan::Commit),
-        Statement::Rollback => Ok(PhysicalPlan::Rollback),
-        Statement::Explain(inner) => {
-            let inner_plan = plan_statement(inner, catalog, params, limits, auth)?;
+    let ir = lower_vql(stmt);
+    plan_ir_statement(&ir, catalog, params, limits, auth)
+}
+
+/// Binds a language-neutral [`IrStatement`] against `catalog`, `params`, `limits`, and `auth`.
+pub fn plan_ir_statement(
+    ir: &IrStatement,
+    catalog: &Catalog,
+    params: &Params,
+    limits: &Limits,
+    auth: &dyn QueryAuthorizer,
+) -> Result<PhysicalPlan> {
+    validate_ir_scope(ir)?;
+    match ir {
+        IrStatement::Begin => Ok(PhysicalPlan::Begin),
+        IrStatement::Commit => Ok(PhysicalPlan::Commit),
+        IrStatement::Rollback => Ok(PhysicalPlan::Rollback),
+        IrStatement::Explain(inner) => {
+            let inner_plan = plan_ir_statement(inner, catalog, params, limits, auth)?;
             Ok(PhysicalPlan::Explain(Box::new(inner_plan)))
         }
-        Statement::CreateCollection { collection } => {
+        IrStatement::CreateCollection { collection } => {
             Catalog::validate_identifier(collection, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
             Ok(PhysicalPlan::CreateCollection {
                 collection: collection.clone(),
             })
         }
-        Statement::CreateIndex { collection, field } => {
+        IrStatement::CreateTable { collection, schema } => {
+            Catalog::validate_identifier(collection, limits)?;
+            auth.authorize(QueryAction::Ddl, collection)?;
+            for col in schema.fields.keys() {
+                Catalog::validate_identifier(col, limits)?;
+            }
+            Ok(PhysicalPlan::CreateTable {
+                collection: collection.clone(),
+                schema: schema.clone(),
+            })
+        }
+        IrStatement::CreateIndex { collection, field } => {
             Catalog::validate_identifier(collection, limits)?;
             Catalog::validate_identifier(field, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
@@ -325,7 +381,7 @@ pub fn plan_statement(
                 field: field.clone(),
             })
         }
-        Statement::Insert { collection, object } => {
+        IrStatement::Insert { collection, object } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
             let bound_map = bind_object(object, params)?;
@@ -336,7 +392,7 @@ pub fn plan_statement(
                 doc,
             })
         }
-        Statement::Get { collection, id } => {
+        IrStatement::Get { collection, id } => {
             auth.authorize(QueryAction::Read, collection)?;
             let _ = catalog.get_collection(collection)?;
             let val = bind_value_expr(id, params)?;
@@ -354,11 +410,11 @@ pub fn plan_statement(
                 id: record_id,
             })
         }
-        Statement::Query(q) => {
+        IrStatement::Query(q) => {
             auth.authorize(QueryAction::Read, &q.collection)?;
-            plan_query(q, catalog, params, limits, auth)
+            plan_ir_query(q, catalog, params, limits, auth)
         }
-        Statement::Update {
+        IrStatement::Update {
             collection,
             filter,
             patch,
@@ -376,39 +432,27 @@ pub fn plan_statement(
                     )));
                 }
             }
-            let scan_q = QueryStmt {
+            let scan_q = IrQuery {
                 collection: collection.clone(),
-                filter: Some(filter.clone()),
-                join: None,
-                group_by: None,
-                agg: None,
-                select: None,
-                sort: None,
-                limit: None,
-                union_with: None,
+                mode: SemanticMode::VartaQl,
+                stages: vec![IrStage::Filter(filter.clone())],
             };
-            let scan_plan = plan_query(&scan_q, catalog, params, limits, auth)?;
+            let scan_plan = plan_ir_query(&scan_q, catalog, params, limits, auth)?;
             Ok(PhysicalPlan::Update {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
                 patch: bound_patch,
             })
         }
-        Statement::Delete { collection, filter } => {
+        IrStatement::Delete { collection, filter } => {
             auth.authorize(QueryAction::Write, collection)?;
             let _ = catalog.get_collection(collection)?;
-            let scan_q = QueryStmt {
+            let scan_q = IrQuery {
                 collection: collection.clone(),
-                filter: Some(filter.clone()),
-                join: None,
-                group_by: None,
-                agg: None,
-                select: None,
-                sort: None,
-                limit: None,
-                union_with: None,
+                mode: SemanticMode::VartaQl,
+                stages: vec![IrStage::Filter(filter.clone())],
             };
-            let scan_plan = plan_query(&scan_q, catalog, params, limits, auth)?;
+            let scan_plan = plan_ir_query(&scan_q, catalog, params, limits, auth)?;
             Ok(PhysicalPlan::Delete {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
@@ -417,125 +461,226 @@ pub fn plan_statement(
     }
 }
 
-fn plan_query(
-    q: &QueryStmt,
+fn validate_strict_sql_field(
+    field: &str,
+    coll_def: &varta_catalog::CollectionDef,
+    mode: SemanticMode,
+) -> Result<()> {
+    if mode != SemanticMode::Sql {
+        return Ok(());
+    }
+    let Some(ref schema) = coll_def.schema else {
+        return Ok(());
+    };
+    if !schema.strict {
+        return Ok(());
+    }
+    let root = field.split('.').next().unwrap_or(field);
+    if root == "_id" || schema.fields.contains_key(root) {
+        Ok(())
+    } else {
+        Err(VartaError::unknown_field(format!(
+            "unknown column '{field}' on strict table '{}'",
+            coll_def.name
+        )))
+    }
+}
+
+fn plan_ir_query(
+    q: &IrQuery,
     catalog: &Catalog,
     params: &Params,
     limits: &Limits,
     auth: &dyn QueryAuthorizer,
 ) -> Result<PhysicalPlan> {
     let coll_def = catalog.get_collection(&q.collection)?;
-    if let Some(ref sel) = q.select {
-        for field in sel {
-            Catalog::validate_identifier(field, limits)?;
-        }
-    }
-    if let Some(ref sort) = q.sort {
-        Catalog::validate_identifier(&sort.field, limits)?;
-    }
+    let mut stage_idx = 0usize;
 
-    let bound_filter = match &q.filter {
-        Some(expr) => Some(bind_expr(expr, params, limits)?),
-        None => None,
+    let initial_filter = match q.stages.first() {
+        Some(IrStage::Filter(expr)) => {
+            stage_idx = 1;
+            Some(bind_expr(expr, params, limits)?)
+        }
+        _ => None,
     };
 
-    let has_post_scan = q.join.is_some() || q.group_by.is_some() || q.agg.is_some();
-
-    let mut plan = if let Some(ref filter) = bound_filter {
+    let mut plan = if let Some(ref filter) = initial_filter {
         if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
             PhysicalPlan::IndexRangeScan {
                 collection: q.collection.clone(),
                 field,
                 lower,
                 upper,
-                residual_filter: bound_filter,
-                select: if has_post_scan {
-                    None
-                } else {
-                    q.select.clone()
-                },
-                sort: if has_post_scan { None } else { q.sort.clone() },
-                limit: if has_post_scan { None } else { q.limit },
+                residual_filter: initial_filter,
+                select: None,
+                sort: None,
+                limit: None,
             }
         } else {
             PhysicalPlan::CollectionScan {
                 collection: q.collection.clone(),
-                filter: bound_filter,
-                select: if has_post_scan {
-                    None
-                } else {
-                    q.select.clone()
-                },
-                sort: if has_post_scan { None } else { q.sort.clone() },
-                limit: if has_post_scan { None } else { q.limit },
+                filter: initial_filter,
+                select: None,
+                sort: None,
+                limit: None,
             }
         }
     } else {
         PhysicalPlan::CollectionScan {
             collection: q.collection.clone(),
-            filter: bound_filter,
-            select: if has_post_scan {
-                None
-            } else {
-                q.select.clone()
-            },
-            sort: if has_post_scan { None } else { q.sort.clone() },
-            limit: if has_post_scan { None } else { q.limit },
-        }
-    };
-
-    if let Some(ref join_spec) = q.join {
-        auth.authorize(QueryAction::Read, &join_spec.right_collection)?;
-        let _ = catalog.get_collection(&join_spec.right_collection)?;
-        Catalog::validate_identifier(&join_spec.left_field, limits)?;
-        Catalog::validate_identifier(&join_spec.right_field, limits)?;
-        let right_plan = PhysicalPlan::CollectionScan {
-            collection: join_spec.right_collection.clone(),
             filter: None,
             select: None,
             sort: None,
             limit: None,
-        };
-        let apply_here = q.group_by.is_none() && q.agg.is_none();
-        plan = PhysicalPlan::HashJoin {
-            left: Box::new(plan),
-            right: Box::new(right_plan),
-            left_field: join_spec.left_field.clone(),
-            right_field: join_spec.right_field.clone(),
-            select: if apply_here { q.select.clone() } else { None },
-            sort: if apply_here { q.sort.clone() } else { None },
-            limit: if apply_here { q.limit } else { None },
-        };
-    }
-
-    if q.group_by.is_some() || q.agg.is_some() {
-        let group_by = q.group_by.clone().unwrap_or_default();
-        for f in &group_by {
-            Catalog::validate_identifier(f, limits)?;
         }
-        let agg = q.agg.clone().unwrap_or_default();
-        for a in &agg {
-            Catalog::validate_identifier(&a.alias, limits)?;
-            if let Some(ref target) = a.field {
-                Catalog::validate_identifier(target, limits)?;
+    };
+
+    let mut pending_stages: Vec<PhysicalStage> = Vec::new();
+    let mut has_joined = false;
+    while stage_idx < q.stages.len() {
+        match &q.stages[stage_idx] {
+            IrStage::Filter(expr) => {
+                pending_stages.push(PhysicalStage::Filter(bind_expr(expr, params, limits)?));
+            }
+            IrStage::Project(items) => {
+                let mut proj = Vec::with_capacity(items.len());
+                for item in items {
+                    Catalog::validate_identifier(&item.output_name, limits)?;
+                    for seg in item.path.split('.') {
+                        Catalog::validate_identifier(seg, limits)?;
+                    }
+                    if !has_joined {
+                        validate_strict_sql_field(&item.path, coll_def, q.mode)?;
+                    }
+                    proj.push(item.clone());
+                }
+                pending_stages.push(PhysicalStage::Project(proj));
+            }
+            IrStage::Sort(keys) => {
+                for k in keys {
+                    for seg in k.field.split('.') {
+                        Catalog::validate_identifier(seg, limits)?;
+                    }
+                }
+                pending_stages.push(PhysicalStage::Sort(keys.clone()));
+            }
+            IrStage::Limit(n) => {
+                pending_stages.push(PhysicalStage::Limit(*n));
+            }
+            IrStage::Join(join_spec) => {
+                if !pending_stages.is_empty() {
+                    plan = PhysicalPlan::Pipeline {
+                        input: Box::new(plan),
+                        stages: std::mem::take(&mut pending_stages),
+                    };
+                }
+                has_joined = true;
+                auth.authorize(QueryAction::Read, &join_spec.right_collection)?;
+                let _ = catalog.get_collection(&join_spec.right_collection)?;
+                for seg in join_spec.left_field.split('.') {
+                    Catalog::validate_identifier(seg, limits)?;
+                }
+                for seg in join_spec.right_field.split('.') {
+                    Catalog::validate_identifier(seg, limits)?;
+                }
+                let right_plan = PhysicalPlan::CollectionScan {
+                    collection: join_spec.right_collection.clone(),
+                    filter: None,
+                    select: None,
+                    sort: None,
+                    limit: None,
+                };
+                plan = PhysicalPlan::HashJoin {
+                    left: Box::new(plan),
+                    right: Box::new(right_plan),
+                    left_field: join_spec.left_field.clone(),
+                    right_field: join_spec.right_field.clone(),
+                    select: None,
+                    sort: None,
+                    limit: None,
+                };
+            }
+            IrStage::GroupBy(group_by) => {
+                if !pending_stages.is_empty() {
+                    plan = PhysicalPlan::Pipeline {
+                        input: Box::new(plan),
+                        stages: std::mem::take(&mut pending_stages),
+                    };
+                }
+                for f in group_by {
+                    for seg in f.split('.') {
+                        Catalog::validate_identifier(seg, limits)?;
+                    }
+                }
+                let agg = if let Some(IrStage::Aggregate(specs)) = q.stages.get(stage_idx + 1) {
+                    stage_idx += 1;
+                    for a in specs {
+                        Catalog::validate_identifier(&a.alias, limits)?;
+                        if let Some(ref target) = a.field {
+                            for seg in target.split('.') {
+                                Catalog::validate_identifier(seg, limits)?;
+                            }
+                        }
+                    }
+                    specs.clone()
+                } else {
+                    Vec::new()
+                };
+                plan = PhysicalPlan::GroupAggregate {
+                    input: Box::new(plan),
+                    group_by: group_by.clone(),
+                    agg,
+                    select: None,
+                    sort: None,
+                    limit: None,
+                };
+            }
+            IrStage::Aggregate(specs) => {
+                if !pending_stages.is_empty() {
+                    plan = PhysicalPlan::Pipeline {
+                        input: Box::new(plan),
+                        stages: std::mem::take(&mut pending_stages),
+                    };
+                }
+                for a in specs {
+                    Catalog::validate_identifier(&a.alias, limits)?;
+                    if let Some(ref target) = a.field {
+                        for seg in target.split('.') {
+                            Catalog::validate_identifier(seg, limits)?;
+                        }
+                    }
+                }
+                plan = PhysicalPlan::GroupAggregate {
+                    input: Box::new(plan),
+                    group_by: Vec::new(),
+                    agg: specs.clone(),
+                    select: None,
+                    sort: None,
+                    limit: None,
+                };
+            }
+            IrStage::Union(union_q) => {
+                if !pending_stages.is_empty() {
+                    plan = PhysicalPlan::Pipeline {
+                        input: Box::new(plan),
+                        stages: std::mem::take(&mut pending_stages),
+                    };
+                }
+                auth.authorize(QueryAction::Read, &union_q.collection)?;
+                let right_plan = plan_ir_query(union_q, catalog, params, limits, auth)?;
+                plan = PhysicalPlan::Union {
+                    left: Box::new(plan),
+                    right: Box::new(right_plan),
+                };
             }
         }
-        plan = PhysicalPlan::GroupAggregate {
-            input: Box::new(plan),
-            group_by,
-            agg,
-            select: q.select.clone(),
-            sort: q.sort.clone(),
-            limit: q.limit,
-        };
+        stage_idx += 1;
     }
 
-    if let Some(ref union_q) = q.union_with {
-        auth.authorize(QueryAction::Read, &union_q.collection)?;
-        let right_plan = plan_query(union_q, catalog, params, limits, auth)?;
-        plan = PhysicalPlan::Union {
-            left: Box::new(plan),
-            right: Box::new(right_plan),
+    if !pending_stages.is_empty() {
+        plan = PhysicalPlan::Pipeline {
+            input: Box::new(plan),
+            stages: pending_stages,
         };
     }
 

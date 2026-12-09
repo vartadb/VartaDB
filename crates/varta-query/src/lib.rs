@@ -8,10 +8,13 @@ pub mod planner;
 pub mod spill;
 
 pub use eval::{eval_expr, BoundExpr};
-pub use executor::{execute_in_txn, CancelToken, ExecutionLimits, QueryOutput};
+pub use executor::{
+    execute_in_txn, execute_in_txn_with_stats, CancelToken, ExecutionLimits, ExecutionStats,
+    QueryOutput,
+};
 pub use planner::{
-    plan_statement, AllowAllAuthorizer, CollectionStats, Params, PhysicalPlan, PlanCost,
-    QueryAction, QueryAuthorizer,
+    plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, Params, PhysicalPlan,
+    PlanCost, QueryAction, QueryAuthorizer,
 };
 pub use spill::EncryptedSpillSorter;
 
@@ -62,7 +65,7 @@ mod tests {
         params.insert("min_age".to_string(), Value::Int(28));
 
         let stmt = parse_statement(
-            "users.where(age >= $min_age).select(_id, name).sort(age desc).limit(2)",
+            "users.where(age >= $min_age).sort(age desc).limit(2).select(_id, name)",
             &VqlLimits::default(),
         )
         .expect("parse");
@@ -75,7 +78,10 @@ mod tests {
             &AllowAllAuthorizer,
         )
         .expect("plan");
-        assert!(matches!(plan, PhysicalPlan::IndexRangeScan { .. }));
+        assert!(
+            matches!(&plan, PhysicalPlan::IndexRangeScan { .. })
+                || matches!(&plan, PhysicalPlan::Pipeline { input, .. } if matches!(**input, PhysicalPlan::IndexRangeScan { .. }))
+        );
         assert!(plan.explain_string().contains("IndexRangeScan"));
 
         let mut tx = mgr.begin().expect("begin");

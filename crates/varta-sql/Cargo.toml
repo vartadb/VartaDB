@@ -1,0 +1,18 @@
+[package]
+name = "varta-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+varta-catalog = { path = "../varta-catalog" }
+varta-ir = { path = "../varta-ir" }
+varta-types = { path = "../varta-types" }
+varta-vql = { path = "../varta-vql" }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -1,0 +1,14 @@
+[package]
+name = "varta-ir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+varta-catalog = { path = "../varta-catalog" }
+varta-types = { path = "../varta-types" }
+varta-vql = { path = "../varta-vql" }

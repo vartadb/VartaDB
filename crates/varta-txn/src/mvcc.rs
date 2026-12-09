@@ -185,8 +185,30 @@ impl MvccCollection {
             VartaError::not_found(format!("index '{collection}.{field}' not found"))
         })?;
 
+        let target_key: Option<&IndexKey> = match (lower, upper) {
+            (Bound::Included(k) | Bound::Excluded(k), _) => Some(k),
+            (_, Bound::Included(k) | Bound::Excluded(k)) => Some(k),
+            _ => None,
+        };
+
         let mut out = Vec::new();
         for (key, id) in set {
+            if let Some(tk) = target_key {
+                if !matches!(tk, IndexKey::Null | IndexKey::Missing)
+                    && !matches!(key, IndexKey::Null | IndexKey::Missing)
+                    && std::mem::discriminant(key) != std::mem::discriminant(tk)
+                {
+                    if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                        if let Ok(actual_key) = index_key_for_doc(doc, field) {
+                            if &actual_key == key {
+                                return Err(VartaError::type_error(format!(
+                                    "cannot compare indexed field '{field}' against incompatible key type"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
             let in_lower = match lower {
                 Bound::Unbounded => true,
                 Bound::Included(k) => key >= k,

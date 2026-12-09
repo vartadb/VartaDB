@@ -2,9 +2,9 @@ name: VartaDB CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, phase-2.5-validation]
   pull_request:
-    branches: [main]
+    branches: [main, phase-2.5-validation]
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,13 +15,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: python3 scripts/validate_governance.py --ci
       - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: TypeScript SDK type check
+        working-directory: sdks/typescript
+        run: npm install --no-save typescript @types/node && npx tsc --noEmit
 
   test-matrix:
     name: Test (${{ matrix.os }})
@@ -32,8 +43,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace --no-default-features
       - run: cargo build --workspace --release
+      - name: Python SDK unit tests
+        if: matrix.os != 'windows-latest'
+        run: PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v

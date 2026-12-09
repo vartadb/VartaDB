@@ -7,7 +7,8 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    AggFunc, AggSpec, Comparator, Expr, JoinSpec, QueryStmt, SortSpec, Statement, ValueExpr,
+    AggFunc, AggSpec, Comparator, Expr, JoinSpec, PipelineStage, ProjectionItem, QueryStmt,
+    SortSpec, Statement, ValueExpr,
 };
 pub use lexer::{tokenize, Span, Token, TokenKind, VqlLimits};
 pub use parser::{parse_script, parse_statement};

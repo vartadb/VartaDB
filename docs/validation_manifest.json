@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "protocol": "VartaDB_Testing_Validation_Protocol.md",
+  "phase": "Phase 2.5 — Stabilization and PRD Alignment",
+  "baseline_commit": "39cd6264e955128cb667a9671904440ec603b98d",
+  "last_verified_date": "2026-12-09",
+  "host_environment": "aarch64-apple-darwin, rustc 1.100.1",
+  "phase_release_decision": "NO-GO",
+  "gates": [
+    {
+      "id": "L1-FMT",
+      "level": "L1",
+      "requirement": "Workspace Rust formatting",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "Executed locally 2026-12-09 (exit 0)"
+    },
+    {
+      "id": "L1-CLIPPY",
+      "level": "L1",
+      "requirement": "Workspace strict clippy (-D warnings, forbid unsafe_code)",
+      "command": "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "Executed locally 2026-12-09 (exit 0, 0 errors)"
+    },
+    {
+      "id": "L2-TESTS-ALL-FEATURES",
+      "level": "L2",
+      "requirement": "All workspace unit and integration tests (--all-features)",
+      "command": "cargo test --workspace --all-features",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "Executed locally 2026-12-09 (77 passed, 0 failed)"
+    },
+    {
+      "id": "L2-TESTS-NO-DEFAULT",
+      "level": "L2",
+      "requirement": "All workspace tests (--no-default-features)",
+      "command": "cargo test --workspace --no-default-features",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "Executed locally 2026-12-09 (66 passed, 0 failed)"
+    },
+    {
+      "id": "S01-CI-MATRIX",
+      "level": "L3",
+      "requirement": "Multi-OS GitHub Actions CI (ubuntu-latest, macos-latest, windows-latest) & cargo-deny",
+      "command": "gh workflow run ci.yml",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": ".github/workflows/ci.yml fixed locally; remote CI awaiting owner push authorization"
+    },
+    {
+      "id": "S02-INVENTORY-AUDIT",
+      "level": "L2",
+      "requirement": "Requirement-to-implementation gap matrix, threat model & milestone reconciliation",
+      "command": "python3 scripts/validate_governance.py --ci",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "docs/TEST_MATRIX.md, docs/THREAT_MODEL.md, docs/STATUS.md, docs/IMPLEMENTATION_PLAN.md"
+    },
+    {
+      "id": "S04-SHARED-IR-VARTAQL",
+      "level": "L2",
+      "requirement": "Shared typed IR (varta-ir), ordered VartaQL stages, 3VL, L01-L17 conformance",
+      "command": "cargo test -p varta-ir -p varta-vql -p varta-query",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "crates/varta-ir (2 pass), varta-vql (4 pass), varta-query (9 pass including s04_vartaql_conformance)"
+    },
+    {
+      "id": "S03-SQL-S1-S2",
+      "level": "L2",
+      "requirement": "SQL S1/S2 frontend (varta-sql) over varta-ir and SQL-01..07 conformance",
+      "command": "cargo test -p varta-sql -p varta-core --test s03_sql_conformance",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "crates/varta-sql (3 pass) + crates/varta-core/tests/s03_sql_conformance.rs (2 pass)"
+    },
+    {
+      "id": "S05-SECURITY-WIRING",
+      "level": "L2",
+      "requirement": "End-to-end M12 security wiring (tenant, OIDC, masking+predicates, audit, CDC) & TLS server e2e",
+      "command": "cargo test -p varta-security -p varta-server",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "varta-security (7 pass) + varta-server (5 pass including s05_enterprise_security_e2e); cargo-deny/audit pending S01 CI"
+    },
+    {
+      "id": "S09-STORAGE-FAULT-INJECTION",
+      "level": "L2",
+      "requirement": "Wire M8 VDBS v2/HybridBlockCache/GroupCommitter into Engine & fault-injection suite",
+      "command": "cargo test -p varta-storage -p varta-core --test s09_durability_fault_injection",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "varta-storage (12 pass) + varta-core s09_durability_fault_injection (2 pass)"
+    },
+    {
+      "id": "S06-QUERY-CONTRACTS",
+      "level": "L3",
+      "requirement": "Typed reusable query contracts (L18, L21)",
+      "command": "cargo test -p varta-query",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "Not yet implemented"
+    },
+    {
+      "id": "S07-GUARDED-MUTATIONS",
+      "level": "L3",
+      "requirement": "Guarded mutations preview/approval/epoch/replay protection (L19, L20)",
+      "command": "cargo test -p varta-core -p varta-server",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "Not yet implemented"
+    },
+    {
+      "id": "S08-SCALE-SOAK-BENCH",
+      "level": "L3",
+      "requirement": "1M-doc benchmark (>=4x cache RAM), 60-min soak, P1 durable write target (500 ops/s)",
+      "command": "cargo run --release -p varta-core --example p2_scale_bench",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "1M-doc & 60-min soak not executed; P1 sync write at 246 ops/s prior to GroupCommitter wiring"
+    },
+    {
+      "id": "S10-SDK-INTEROP",
+      "level": "L3",
+      "requirement": "Rust/Python/TS SDK & CLI language selection interoperability",
+      "command": "PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "Python unit test (1 pass) ran; cross-language SQL/VartaQL SDK & TS test suite pending S03"
+    },
+    {
+      "id": "S11-DOC-RECONCILIATION",
+      "level": "L3",
+      "requirement": "Reconcile all docs and feature matrix to verified evidence",
+      "command": "python3 scripts/validate_governance.py --ci",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "Pending completion of S03-S10"
+    },
+    {
+      "id": "S12-ALPHA-RELEASE-GATE",
+      "level": "L4",
+      "requirement": "Reproducible v0.1.0-alpha artifacts, SBOM, checksums, independent review & owner GO",
+      "command": "python3 scripts/validate_governance.py --phase-gate",
+      "status": "NOT_RUN",
+      "mandatory": true,
+      "evidence": "Blocked until S01-S11 are PASS"
+    }
+  ]
+}

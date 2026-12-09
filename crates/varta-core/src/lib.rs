@@ -2,6 +2,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod contracts;
+pub mod guarded_mutations;
+
+pub use contracts::{
+    parse_vql_contract_def, ContractAccess, ContractExecutionResult, ContractExecutionStats,
+    ContractFieldSpec, PolicyLimits, QueryContractDef, RegisteredContractInfo,
+};
+pub use guarded_mutations::{
+    parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
+    PreviewDiffItem, PreviewResult,
+};
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::BufReader;
@@ -10,28 +22,48 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 use varta_catalog::{Catalog, CollectionSchema};
+use varta_ir::{lower_vql, IrQuery, IrStage, IrStatement};
 use varta_query::{
-    execute_in_txn, plan_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
+    execute_in_txn, plan_ir_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
     QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
-    AeadCipher, AuthToken, Credentials, EncryptionKey, Permission, Principal, SecretString,
-    SecurityConfig, SecurityManager,
+    AeadCipher, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
+    OidcVerifier, Permission, Principal, RowFieldPolicy, SecretString, SecurityConfig,
+    SecurityManager, TenantManager, TenantQueryGuard, TenantQuota,
 };
+use varta_sql::parse_sql_to_ir;
 use varta_storage::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
     MAGIC_WAL,
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Manifest, StorageOp, WalEntry,
+    CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint, GroupCommitStats,
+    GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats, Manifest, SegmentReader,
+    SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp, WalEntry,
 };
 use varta_txn::{
     CommitPersistenceError, CommitSeq, DurabilityHook, Transaction, TransactionManager, TxnConfig,
     TxnId, WalRecord,
 };
 use varta_types::{Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{parse_statement, Statement, VqlLimits};
+use varta_vql::{parse_statement, Expr, VqlLimits};
+
+/// Query language selector for [`Session`] and [`SessionTransaction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueryLanguage {
+    #[default]
+    VartaQl,
+    Sql,
+}
+
+fn parse_to_ir(input: &str, language: QueryLanguage, limits: &VqlLimits) -> Result<IrStatement> {
+    match language {
+        QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement(input, limits)?)),
+        QueryLanguage::Sql => parse_sql_to_ir(input, limits),
+    }
+}
 
 /// Storage durability mode for [`Engine`].
 #[derive(Debug, Clone)]
@@ -90,6 +122,7 @@ pub struct CdcEvent {
 struct CoreDurabilityHook {
     replaying: Arc<std::sync::atomic::AtomicBool>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
+    group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
     cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
 }
@@ -101,29 +134,47 @@ impl DurabilityHook for CoreDurabilityHook {
     ) -> std::result::Result<(), CommitPersistenceError> {
         let replaying = self.replaying.load(std::sync::atomic::Ordering::SeqCst);
         if !replaying {
-            if let Some(ref journal_arc) = self.journal {
-                let mut ops = Vec::with_capacity(record.mutations.len() + 1);
-                if let Some(ref req_id) = record.request_id {
-                    ops.push(StorageOp::IdempotencyMarker {
-                        request_id: req_id.clone(),
-                        commit_seq: record.seq,
-                    });
-                }
-                for m in &record.mutations {
-                    match &m.doc {
-                        Some(doc) => {
-                            let op = StorageOp::put_document(&m.collection, doc)
-                                .map_err(CommitPersistenceError::CertainFailure)?;
-                            ops.push(op);
-                        }
-                        None => {
-                            ops.push(StorageOp::DeleteRecord {
-                                collection: m.collection.clone(),
-                                id: m.id.as_str().to_string(),
-                            });
-                        }
+            let mut ops = Vec::with_capacity(record.mutations.len() + 1);
+            if let Some(ref req_id) = record.request_id {
+                ops.push(StorageOp::IdempotencyMarker {
+                    request_id: req_id.clone(),
+                    commit_seq: record.seq,
+                });
+            }
+            for m in &record.mutations {
+                match &m.doc {
+                    Some(doc) => {
+                        let op = StorageOp::put_document(&m.collection, doc)
+                            .map_err(CommitPersistenceError::CertainFailure)?;
+                        ops.push(op);
+                    }
+                    None => {
+                        ops.push(StorageOp::DeleteRecord {
+                            collection: m.collection.clone(),
+                            id: m.id.as_str().to_string(),
+                        });
                     }
                 }
+            }
+
+            if let Some(ref gc_slot) = self.group_committer {
+                let gc = {
+                    let guard = gc_slot.lock().map_err(|_| {
+                        CommitPersistenceError::UncertainOutcome(VartaError::internal(
+                            "group_committer lock poisoned",
+                        ))
+                    })?;
+                    Arc::clone(&*guard)
+                };
+                gc.append_and_sync(*Uuid::new_v4().as_bytes(), ops)
+                    .map_err(|err| {
+                        if err.code == varta_types::ErrorCode::UnknownCommit {
+                            CommitPersistenceError::UncertainOutcome(err)
+                        } else {
+                            CommitPersistenceError::CertainFailure(err)
+                        }
+                    })?;
+            } else if let Some(ref journal_arc) = self.journal {
                 let mut guard = journal_arc.lock().map_err(|_| {
                     CommitPersistenceError::UncertainOutcome(VartaError::internal(
                         "journal lock poisoned",
@@ -193,10 +244,22 @@ struct EngineInner {
     txn_mgr: TransactionManager,
     catalog: Mutex<Catalog>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
+    group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
+    hybrid_cache: Arc<HybridBlockCache>,
     data_dir: Option<PathBuf>,
     managed_txns: Mutex<HashMap<TxnId, ManagedTxn>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
     cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
+    tenant_mgr: TenantManager,
+    tenant_by_user: Mutex<HashMap<String, String>>,
+    roles_by_user: Mutex<HashMap<String, BTreeSet<String>>>,
+    collection_tenants: Mutex<HashMap<String, String>>,
+    row_policies: Mutex<HashMap<String, RowFieldPolicy>>,
+    chained_audit: ChainedAuditLog,
+    oidc_verifier: Mutex<Option<OidcVerifier>>,
+    oidc_role_grants: Mutex<HashMap<String, BTreeMap<String, BTreeSet<Permission>>>>,
+    contract_registry: Mutex<contracts::ContractRegistry>,
+    guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
     shutting_down: std::sync::atomic::AtomicBool,
 }
 
@@ -228,6 +291,7 @@ impl Engine {
                 let hook = Arc::new(CoreDurabilityHook {
                     replaying,
                     journal: None,
+                    group_committer: None,
                     idempotency: Arc::clone(&idempotency),
                     cdc_log: Arc::clone(&cdc_log),
                 });
@@ -239,10 +303,24 @@ impl Engine {
                         txn_mgr,
                         catalog: Mutex::new(catalog),
                         journal: None,
+                        group_committer: None,
+                        hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
                         data_dir: None,
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
                         cdc_log,
+                        tenant_mgr: TenantManager::new(),
+                        tenant_by_user: Mutex::new(HashMap::new()),
+                        roles_by_user: Mutex::new(HashMap::new()),
+                        collection_tenants: Mutex::new(HashMap::new()),
+                        row_policies: Mutex::new(HashMap::new()),
+                        chained_audit: ChainedAuditLog::new(),
+                        oidc_verifier: Mutex::new(None),
+                        oidc_role_grants: Mutex::new(HashMap::new()),
+                        contract_registry: Mutex::new(contracts::ContractRegistry::default()),
+                        guarded_registry: Mutex::new(
+                            guarded_mutations::GuardedMutationRegistry::default(),
+                        ),
                         shutting_down: std::sync::atomic::AtomicBool::new(false),
                     }),
                 })
@@ -254,11 +332,29 @@ impl Engine {
                 let (journal, recovered) = DiskJournal::open(data_dir, disk_config)?;
                 let journal_arc = Arc::new(Mutex::new(journal));
                 let data_dir_buf = data_dir.clone();
+                let group_committer = if let Some(ref gc_cfg) = disk_config.group_commit {
+                    let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
+                    let gc = GroupCommitter::open(
+                        data_dir.join("wal.log"),
+                        journal_arc
+                            .lock()
+                            .map_err(|_| VartaError::internal("journal lock poisoned"))?
+                            .last_seq()
+                            .saturating_add(1),
+                        disk_config.max_frame_bytes,
+                        cipher,
+                        *gc_cfg,
+                    )?;
+                    Some(Arc::new(Mutex::new(Arc::new(gc))))
+                } else {
+                    None
+                };
 
                 replaying.store(true, std::sync::atomic::Ordering::SeqCst);
                 let hook = Arc::new(CoreDurabilityHook {
                     replaying: Arc::clone(&replaying),
                     journal: Some(Arc::clone(&journal_arc)),
+                    group_committer: group_committer.clone(),
                     idempotency: Arc::clone(&idempotency),
                     cdc_log: Arc::clone(&cdc_log),
                 });
@@ -393,10 +489,24 @@ impl Engine {
                         txn_mgr,
                         catalog: Mutex::new(catalog),
                         journal: Some(journal_arc),
+                        group_committer,
+                        hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
                         data_dir: Some(data_dir_buf),
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
                         cdc_log,
+                        tenant_mgr: TenantManager::new(),
+                        tenant_by_user: Mutex::new(HashMap::new()),
+                        roles_by_user: Mutex::new(HashMap::new()),
+                        collection_tenants: Mutex::new(HashMap::new()),
+                        row_policies: Mutex::new(HashMap::new()),
+                        chained_audit: ChainedAuditLog::new(),
+                        oidc_verifier: Mutex::new(None),
+                        oidc_role_grants: Mutex::new(HashMap::new()),
+                        contract_registry: Mutex::new(contracts::ContractRegistry::default()),
+                        guarded_registry: Mutex::new(
+                            guarded_mutations::GuardedMutationRegistry::default(),
+                        ),
                         shutting_down: std::sync::atomic::AtomicBool::new(false),
                     }),
                 })
@@ -448,6 +558,395 @@ impl Engine {
         })
     }
 
+    /// Registers a tenant and its resource quota (`M12-02`, `S05`).
+    pub fn register_tenant(&self, tenant_id: &str, quota: TenantQuota) -> Result<()> {
+        self.inner.tenant_mgr.register_tenant(tenant_id, quota)
+    }
+
+    /// Assigns a user's tenant ID and policy roles (`S05`).
+    pub fn assign_user_tenant_and_roles(
+        &self,
+        username: &str,
+        tenant_id: &str,
+        roles: BTreeSet<String>,
+    ) -> Result<()> {
+        self.inner
+            .tenant_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("tenant_by_user lock poisoned"))?
+            .insert(username.to_string(), tenant_id.to_string());
+        self.inner
+            .roles_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("roles_by_user lock poisoned"))?
+            .insert(username.to_string(), roles);
+        Ok(())
+    }
+
+    /// Assigns a collection to a tenant (`default` if unassigned) (`S05`).
+    pub fn set_collection_tenant(&self, collection: &str, tenant_id: &str) -> Result<()> {
+        self.inner
+            .collection_tenants
+            .lock()
+            .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
+            .insert(collection.to_string(), tenant_id.to_string());
+        Ok(())
+    }
+
+    /// Attaches a [`RowFieldPolicy`] to a collection (`M12-04`, `S05`).
+    pub fn set_row_field_policy(&self, collection: &str, policy: RowFieldPolicy) -> Result<()> {
+        self.inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .insert(collection.to_string(), policy);
+        Ok(())
+    }
+
+    /// Configures OIDC HS256 verification and role-to-RBAC-grant mapping (`M12-03`, `S05`).
+    pub fn configure_oidc(
+        &self,
+        verifier: OidcVerifier,
+        role_grants: HashMap<String, BTreeMap<String, BTreeSet<Permission>>>,
+    ) -> Result<()> {
+        *self
+            .inner
+            .oidc_verifier
+            .lock()
+            .map_err(|_| VartaError::internal("oidc_verifier lock poisoned"))? = Some(verifier);
+        *self
+            .inner
+            .oidc_role_grants
+            .lock()
+            .map_err(|_| VartaError::internal("oidc_role_grants lock poisoned"))? = role_grants;
+        Ok(())
+    }
+
+    /// Authenticates an OIDC HS256 JWT and returns an authenticated [`Session`] (`M12-03`, `S05`).
+    pub async fn authenticate_oidc(&self, jwt: &str, now_unix: u64) -> Result<Session> {
+        if self
+            .inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(VartaError::storage_error("engine is shutting down"));
+        }
+        let req_id = Uuid::new_v4().to_string();
+        let verifier = self
+            .inner
+            .oidc_verifier
+            .lock()
+            .map_err(|_| VartaError::internal("oidc_verifier lock poisoned"))?
+            .clone()
+            .ok_or_else(|| VartaError::unauthenticated("OIDC authentication is not configured"))?;
+        let claims = match verifier.verify_token(jwt, now_unix) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.inner.chained_audit.append(
+                    "anonymous",
+                    "default",
+                    "oidc_login",
+                    None,
+                    "deny",
+                    &req_id,
+                    "unauthenticated",
+                );
+                return Err(e);
+            }
+        };
+
+        let mut grants: BTreeMap<String, BTreeSet<Permission>> = BTreeMap::new();
+        {
+            let role_map = self
+                .inner
+                .oidc_role_grants
+                .lock()
+                .map_err(|_| VartaError::internal("oidc_role_grants lock poisoned"))?;
+            for role in &claims.roles {
+                if let Some(col_grants) = role_map.get(role) {
+                    for (coll, perms) in col_grants {
+                        grants
+                            .entry(coll.clone())
+                            .or_default()
+                            .extend(perms.iter().copied());
+                    }
+                }
+            }
+        }
+        let roles: BTreeSet<String> = claims.roles.iter().cloned().collect();
+        self.assign_user_tenant_and_roles(&claims.sub, &claims.tenant_id, roles)?;
+        let principal = Principal {
+            username: claims.sub.clone(),
+            grants,
+        };
+        let token = self
+            .inner
+            .security
+            .issue_federated_session(principal.clone(), &req_id)?;
+        let _ = self.inner.chained_audit.append(
+            &claims.sub,
+            &claims.tenant_id,
+            "oidc_login",
+            None,
+            "allow",
+            &req_id,
+            "ok",
+        );
+        Ok(Session {
+            engine: self.clone(),
+            principal,
+            token,
+        })
+    }
+
+    /// Returns a snapshot of the tamper-evident chained audit log (`M12-04`, `S05`).
+    pub fn audit_chain_entries(&self) -> Result<Vec<ChainedAuditEntry>> {
+        self.inner.chained_audit.entries()
+    }
+
+    /// Verifies the cryptographic SHA-256 hash chain across all audit entries (`M12-04`, `S05`).
+    pub fn verify_audit_chain(&self) -> Result<()> {
+        self.inner.chained_audit.verify_chain()
+    }
+
+    /// Injects a deterministic storage [`Failpoint`] on the active `DiskJournal` / `GroupCommitter` (`S09`).
+    pub fn set_storage_failpoint(&self, fp: Failpoint) -> Result<()> {
+        if let Some(ref gc_slot) = self.inner.group_committer {
+            let guard = gc_slot
+                .lock()
+                .map_err(|_| VartaError::internal("group_committer lock poisoned"))?;
+            guard.set_failpoint(fp);
+        }
+        if let Some(ref j_arc) = self.inner.journal {
+            let guard = j_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            guard.set_failpoint(fp);
+        }
+        Ok(())
+    }
+
+    /// Returns [`GroupCommitStats`] when batched group commit is enabled (`S09`).
+    pub fn group_commit_stats(&self) -> Option<GroupCommitStats> {
+        let gc_slot = self.inner.group_committer.as_ref()?;
+        let guard = gc_slot.lock().ok()?;
+        Some(guard.stats())
+    }
+
+    /// Returns [`HybridCacheStats`] for the bounded block cache (`S09`).
+    pub fn hybrid_cache_stats(&self) -> HybridCacheStats {
+        self.inner.hybrid_cache.stats()
+    }
+
+    /// Exports a collection's committed snapshot to an encrypted `VDBS` v2 segment file (`M8`, `S09`).
+    pub fn write_v2_segment(&self, collection: &str, segment_path: &Path) -> Result<usize> {
+        let tx = self.inner.txn_mgr.begin()?;
+        let mut docs = tx.scan(collection)?;
+        let seq = tx.snapshot_seq();
+        tx.rollback();
+        docs.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+
+        let cipher = match &self.inner.config.durability {
+            DurabilityMode::Disk { disk_config, .. } => {
+                disk_config.encryption_key.as_ref().map(AeadCipher::new)
+            }
+            DurabilityMode::Memory => None,
+        };
+        let mut writer = SegmentWriter::create(
+            segment_path,
+            SegmentWriteOptions::new(1, 0),
+            docs.len().max(1),
+            cipher,
+        )?;
+        for d in &docs {
+            let canonical = varta_types::to_canonical_json_string(&Value::Object(d.to_object()))?;
+            writer.push(SegmentRecord {
+                collection: collection.to_string(),
+                id: d.id.as_str().to_string(),
+                commit_seq: seq,
+                doc_canonical_json: Some(canonical),
+            })?;
+        }
+        writer.finish()?;
+        Ok(docs.len())
+    }
+
+    /// Reads a record from a `VDBS` v2 segment through the engine's bounded [`HybridBlockCache`] (`M8`, `S09`).
+    pub fn read_v2_segment_record(
+        &self,
+        segment_path: &Path,
+        collection: &str,
+        id: &str,
+    ) -> Result<Option<String>> {
+        let (max_frame_bytes, cipher) = match &self.inner.config.durability {
+            DurabilityMode::Disk { disk_config, .. } => (
+                disk_config.max_frame_bytes,
+                disk_config.encryption_key.as_ref().map(AeadCipher::new),
+            ),
+            DurabilityMode::Memory => (16 * 1024 * 1024, None),
+        };
+        let reader = SegmentReader::open(segment_path, max_frame_bytes, cipher)?;
+        let rec = reader.get_visible(collection, id, u64::MAX, Some(&self.inner.hybrid_cache))?;
+        Ok(rec.flatten())
+    }
+
+    fn user_tenant_and_roles(&self, principal: &Principal) -> Result<(String, BTreeSet<String>)> {
+        let tenant = self
+            .inner
+            .tenant_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("tenant_by_user lock poisoned"))?
+            .get(&principal.username)
+            .cloned()
+            .unwrap_or_else(|| "default".to_string());
+        let mut roles = self
+            .inner
+            .roles_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("roles_by_user lock poisoned"))?
+            .get(&principal.username)
+            .cloned()
+            .unwrap_or_default();
+        if principal.has_permission(Permission::Admin, "*") {
+            roles.insert("owner".to_string());
+        }
+        Ok((tenant, roles))
+    }
+
+    fn collection_tenant(&self, collection: &str) -> Result<String> {
+        Ok(self
+            .inner
+            .collection_tenants
+            .lock()
+            .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
+            .get(collection)
+            .cloned()
+            .unwrap_or_else(|| "default".to_string()))
+    }
+
+    pub(crate) fn ensure_direct_mutation_allowed(&self, ir: &IrStatement) -> Result<()> {
+        match ir {
+            IrStatement::Update { collection, .. } | IrStatement::Delete { collection, .. }
+                if self.is_guarded_mutation_required(collection)? =>
+            {
+                return Err(VartaError::forbidden(format!(
+                    "direct mutation on '{collection}' denied: guarded mutation preview and approval required"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn authorize_ir_and_acquire_tenant(
+        &self,
+        principal: &Principal,
+        ir: &IrStatement,
+        req_id: &str,
+    ) -> Result<(Option<TenantQueryGuard>, Option<String>)> {
+        let (actor_tenant, actor_roles) = self.user_tenant_and_roles(principal)?;
+        let collections = collect_ir_collections(ir);
+        let primary_collection = collections.first().cloned();
+        let is_global_admin = principal.has_permission(Permission::Admin, "*");
+
+        for coll in &collections {
+            let coll_tenant = self.collection_tenant(coll)?;
+            if let Err(e) =
+                TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
+            {
+                let _ = self.inner.chained_audit.append(
+                    &principal.username,
+                    &actor_tenant,
+                    "tenant_access",
+                    Some(coll.clone()),
+                    "deny",
+                    req_id,
+                    "forbidden",
+                );
+                return Err(e);
+            }
+        }
+
+        // Enforce RowFieldPolicy predicate/sort protection on all referenced collections.
+        {
+            let policies = self
+                .inner
+                .row_policies
+                .lock()
+                .map_err(|_| VartaError::internal("row_policies lock poisoned"))?;
+            for coll in &collections {
+                if let Some(policy) = policies.get(coll) {
+                    for field in collect_ir_predicate_fields(ir) {
+                        if let Err(e) = policy.authorize_predicate_field(&field, &actor_roles) {
+                            let _ = self.inner.chained_audit.append(
+                                &principal.username,
+                                &actor_tenant,
+                                "predicate_policy",
+                                Some(coll.clone()),
+                                "deny",
+                                req_id,
+                                "forbidden",
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let guard = match self.inner.tenant_mgr.acquire_query_slot(&actor_tenant) {
+            Ok(g) => Some(g),
+            Err(e) if e.code == varta_types::ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok((guard, primary_collection))
+    }
+
+    fn apply_row_field_policy_to_output(
+        &self,
+        principal: &Principal,
+        collection: Option<&str>,
+        out: QueryOutput,
+    ) -> Result<QueryOutput> {
+        let Some(coll) = collection else {
+            return Ok(out);
+        };
+        let policy_opt = self
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .get(coll)
+            .cloned();
+        let Some(policy) = policy_opt else {
+            return Ok(out);
+        };
+        let (_, actor_roles) = self.user_tenant_and_roles(principal)?;
+        match out {
+            QueryOutput::Rows { chunks, .. } => {
+                let mut filtered_chunks = Vec::with_capacity(chunks.len());
+                let mut total = 0usize;
+                for chunk in chunks {
+                    let mut out_chunk = Vec::with_capacity(chunk.len());
+                    for mut row in chunk {
+                        if policy.apply_to_row(&mut row, &principal.username, &actor_roles) {
+                            total += 1;
+                            out_chunk.push(row);
+                        }
+                    }
+                    if !out_chunk.is_empty() {
+                        filtered_chunks.push(out_chunk);
+                    }
+                }
+                Ok(QueryOutput::Rows {
+                    chunks: filtered_chunks,
+                    total_rows: total,
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
     /// Returns `true` if the engine is ready to accept reads and writes.
     pub fn is_ready(&self) -> bool {
         !self
@@ -485,6 +984,16 @@ impl Engine {
                 .shutting_down
                 .load(std::sync::atomic::Ordering::SeqCst),
         }
+    }
+
+    /// Returns a snapshot of the current catalog (collections, schemas, and indexes).
+    pub fn catalog_snapshot(&self) -> Result<Catalog> {
+        let guard = self
+            .inner
+            .catalog
+            .lock()
+            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+        Ok(guard.clone())
     }
 
     /// Looks up whether a client `request_id` was durably committed (`M11-01`).
@@ -545,13 +1054,24 @@ impl Session {
             .create_user(&actor, username, password, grants, &req_id)
     }
 
-    /// Executes a single VQL statement in an implicit transaction (or DDL).
+    /// Executes a single VartaQL statement in an implicit transaction (or DDL).
     pub async fn query(&self, vql: &str, params: Params) -> Result<QueryOutput> {
+        self.query_with_language(vql, params, QueryLanguage::VartaQl)
+            .await
+    }
+
+    /// Executes a single statement in the specified [`QueryLanguage`] (`VartaQl` or `Sql`).
+    pub async fn query_with_language(
+        &self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
-        let vql = vql.to_string();
+        let input = input.to_string();
         tokio::task::spawn_blocking(move || {
-            Self::execute_single_blocking(&engine, &principal, &vql, &params)
+            Self::execute_single_blocking(&engine, &principal, &input, &params, language)
         })
         .await
         .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
@@ -560,11 +1080,15 @@ impl Session {
     fn execute_single_blocking(
         engine: &Engine,
         principal: &Principal,
-        vql: &str,
+        input: &str,
         params: &Params,
+        language: QueryLanguage,
     ) -> Result<QueryOutput> {
         let req_id = Uuid::new_v4().to_string();
-        let stmt = parse_statement(vql, &engine.inner.config.vql_limits)?;
+        let ir = parse_to_ir(input, language, &engine.inner.config.vql_limits)?;
+        engine.ensure_direct_mutation_allowed(&ir)?;
+        let (_tenant_guard, primary_coll) =
+            engine.authorize_ir_and_acquire_tenant(principal, &ir, &req_id)?;
         let auth = RbacAuthorizer { principal };
 
         let plan = {
@@ -573,16 +1097,10 @@ impl Session {
                 .catalog
                 .lock()
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-            plan_statement(
-                &stmt,
-                &cat_guard,
-                params,
-                &engine.inner.config.limits,
-                &auth,
-            )?
+            plan_ir_statement(&ir, &cat_guard, params, &engine.inner.config.limits, &auth)?
         };
 
-        match plan {
+        let out = match plan {
             PhysicalPlan::Begin | PhysicalPlan::Commit | PhysicalPlan::Rollback => {
                 Err(VartaError::invalid_query(
                     "use session.begin() / commit() / rollback() for explicit transactions",
@@ -593,6 +1111,18 @@ impl Session {
                 engine.inner.security.audit(
                     &principal.username,
                     "create_collection",
+                    Some(&collection),
+                    "allow",
+                    &req_id,
+                    "ok",
+                );
+                Ok(QueryOutput::Mutated { affected: 0 })
+            }
+            PhysicalPlan::CreateTable { collection, schema } => {
+                Self::apply_create_collection(engine, &collection, Some(schema))?;
+                engine.inner.security.audit(
+                    &principal.username,
+                    "create_table",
                     Some(&collection),
                     "allow",
                     &req_id,
@@ -627,7 +1157,18 @@ impl Session {
                 }
                 Ok(out)
             }
-        }
+        }?;
+        let (actor_tenant, _) = engine.user_tenant_and_roles(principal)?;
+        let _ = engine.inner.chained_audit.append(
+            &principal.username,
+            &actor_tenant,
+            "query",
+            primary_coll.clone(),
+            "allow",
+            &req_id,
+            "ok",
+        );
+        engine.apply_row_field_policy_to_output(principal, primary_coll.as_deref(), out)
     }
 
     fn apply_create_collection(
@@ -728,18 +1269,34 @@ impl Session {
         Ok(id)
     }
 
-    /// Executes a VQL statement inside a server-managed transaction, enforcing ownership.
+    /// Executes a VartaQL statement inside a server-managed transaction, enforcing ownership.
     pub async fn query_managed(
         &self,
         txn_id: TxnId,
         vql: &str,
         params: Params,
     ) -> Result<QueryOutput> {
+        self.query_managed_with_language(txn_id, vql, params, QueryLanguage::VartaQl)
+            .await
+    }
+
+    /// Executes a statement in the specified [`QueryLanguage`] inside a server-managed transaction.
+    pub async fn query_managed_with_language(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
-        let vql = vql.to_string();
+        let input = input.to_string();
         tokio::task::spawn_blocking(move || {
-            let stmt = parse_statement(&vql, &engine.inner.config.vql_limits)?;
+            let req_id = Uuid::new_v4().to_string();
+            let ir = parse_to_ir(&input, language, &engine.inner.config.vql_limits)?;
+            engine.ensure_direct_mutation_allowed(&ir)?;
+            let (_tenant_guard, primary_coll) =
+                engine.authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
             let auth = RbacAuthorizer {
                 principal: &principal,
             };
@@ -749,28 +1306,31 @@ impl Session {
                     .catalog
                     .lock()
                     .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-                plan_statement(&stmt, &cat, &params, &engine.inner.config.limits, &auth)?
+                plan_ir_statement(&ir, &cat, &params, &engine.inner.config.limits, &auth)?
             };
 
-            let mut guard = engine
-                .inner
-                .managed_txns
-                .lock()
-                .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
-            let managed = guard
-                .get_mut(&txn_id)
-                .ok_or_else(|| VartaError::not_found("transaction not found"))?;
-            if managed.owner != principal.username {
-                return Err(VartaError::forbidden(
-                    "transaction belongs to a different principal",
-                ));
-            }
-            execute_in_txn(
-                &mut managed.txn,
-                &plan,
-                &engine.inner.config.exec_limits,
-                &CancelToken::new(),
-            )
+            let out = {
+                let mut guard = engine
+                    .inner
+                    .managed_txns
+                    .lock()
+                    .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
+                let managed = guard
+                    .get_mut(&txn_id)
+                    .ok_or_else(|| VartaError::not_found("transaction not found"))?;
+                if managed.owner != principal.username {
+                    return Err(VartaError::forbidden(
+                        "transaction belongs to a different principal",
+                    ));
+                }
+                execute_in_txn(
+                    &mut managed.txn,
+                    &plan,
+                    &engine.inner.config.exec_limits,
+                    &CancelToken::new(),
+                )?
+            };
+            engine.apply_row_field_policy_to_output(&principal, primary_coll.as_deref(), out)
         })
         .await
         .map_err(|e| VartaError::internal(format!("managed query panicked: {e}")))?
@@ -850,22 +1410,47 @@ impl Session {
     }
 
     /// Streams Change Data Capture (CDC) events strictly after `after_seq`,
-    /// filtered by the session principal's `Permission::Read` RBAC grants (`M11-03`).
+    /// filtered by RBAC, tenant isolation, and [`RowFieldPolicy`] (`M11-03`, `S05`).
     pub fn cdc_since(&self, after_seq: CommitSeq, limit: usize) -> Result<Vec<CdcEvent>> {
         let principal = self.ensure_valid()?;
+        let (actor_tenant, actor_roles) = self.engine.user_tenant_and_roles(&principal)?;
         let guard = self
             .engine
             .inner
             .cdc_log
             .lock()
             .map_err(|_| VartaError::internal("cdc_log lock poisoned"))?;
+        let policies = self
+            .engine
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?;
         let mut out = Vec::new();
         for ev in guard.iter() {
             if ev.seq <= after_seq {
                 continue;
             }
+            let coll_tenant = self.engine.collection_tenant(&ev.collection)?;
+            if TenantManager::authorize_tenant_access(
+                &actor_tenant,
+                &coll_tenant,
+                principal.has_permission(Permission::Admin, "*"),
+            )
+            .is_err()
+            {
+                continue;
+            }
             if principal.require(Permission::Read, &ev.collection).is_ok() {
-                out.push(ev.clone());
+                let mut cloned = ev.clone();
+                if let Some(policy) = policies.get(&ev.collection) {
+                    if let Some(ref mut doc) = cloned.doc {
+                        if !policy.apply_to_row(doc, &principal.username, &actor_roles) {
+                            continue;
+                        }
+                    }
+                }
+                out.push(cloned);
                 if out.len() >= limit {
                     break;
                 }
@@ -945,6 +1530,33 @@ impl Session {
                 .lock()
                 .map_err(|_| VartaError::internal("journal lock poisoned"))?;
             j.checkpoint(&CheckpointState { seq, collections })?;
+            let next_wal_seq = j.last_seq().saturating_add(1);
+            drop(j);
+
+            if let (
+                Some(ref gc_slot),
+                Some(ref data_dir),
+                DurabilityMode::Disk { disk_config, .. },
+            ) = (
+                &engine.inner.group_committer,
+                &engine.inner.data_dir,
+                &engine.inner.config.durability,
+            ) {
+                if let Some(ref gc_cfg) = disk_config.group_commit {
+                    let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
+                    let fresh_gc = GroupCommitter::open(
+                        data_dir.join("wal.log"),
+                        next_wal_seq,
+                        disk_config.max_frame_bytes,
+                        cipher,
+                        *gc_cfg,
+                    )?;
+                    let mut guard = gc_slot
+                        .lock()
+                        .map_err(|_| VartaError::internal("group_committer lock poisoned"))?;
+                    *guard = Arc::new(fresh_gc);
+                }
+            }
             Ok(seq)
         })
         .await
@@ -1120,23 +1732,39 @@ pub struct SessionTransaction {
 }
 
 impl SessionTransaction {
-    /// Executes a VQL statement within this transaction.
+    /// Executes a VartaQL statement within this transaction.
     pub async fn query(&mut self, vql: &str, params: Params) -> Result<QueryOutput> {
+        self.query_with_language(vql, params, QueryLanguage::VartaQl)
+            .await
+    }
+
+    /// Executes a statement in the specified [`QueryLanguage`] (`VartaQl` or `Sql`) within this transaction.
+    pub async fn query_with_language(
+        &mut self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+    ) -> Result<QueryOutput> {
         let _ = self.engine.inner.security.validate_token(&self.token)?;
-        let stmt = parse_statement(vql, &self.engine.inner.config.vql_limits)?;
+        let ir = parse_to_ir(input, language, &self.engine.inner.config.vql_limits)?;
         if matches!(
-            stmt,
-            Statement::CreateCollection { .. }
-                | Statement::CreateIndex { .. }
-                | Statement::Begin
-                | Statement::Commit
-                | Statement::Rollback
+            ir,
+            IrStatement::CreateCollection { .. }
+                | IrStatement::CreateTable { .. }
+                | IrStatement::CreateIndex { .. }
+                | IrStatement::Begin
+                | IrStatement::Commit
+                | IrStatement::Rollback
         ) {
             return Err(VartaError::invalid_query(
                 "DDL and transaction control cannot run inside an active SessionTransaction",
             ));
         }
 
+        let req_id = Uuid::new_v4().to_string();
+        let (_tenant_guard, primary_coll) =
+            self.engine
+                .authorize_ir_and_acquire_tenant(&self.principal, &ir, &req_id)?;
         let auth = RbacAuthorizer {
             principal: &self.principal,
         };
@@ -1147,24 +1775,20 @@ impl SessionTransaction {
                 .catalog
                 .lock()
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-            plan_statement(
-                &stmt,
-                &cat,
-                &params,
-                &self.engine.inner.config.limits,
-                &auth,
-            )?
+            plan_ir_statement(&ir, &cat, &params, &self.engine.inner.config.limits, &auth)?
         };
         let tx = self
             .txn
             .as_mut()
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
-        execute_in_txn(
+        let out = execute_in_txn(
             tx,
             &plan,
             &self.engine.inner.config.exec_limits,
             &CancelToken::new(),
-        )
+        )?;
+        self.engine
+            .apply_row_field_policy_to_output(&self.principal, primary_coll.as_deref(), out)
     }
 
     /// Commits the transaction.
@@ -1386,4 +2010,86 @@ pub fn restore_pitr(
     )?;
 
     Ok(state.seq)
+}
+
+fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
+    let mut out = Vec::new();
+    match ir {
+        IrStatement::CreateCollection { collection }
+        | IrStatement::CreateTable { collection, .. }
+        | IrStatement::CreateIndex { collection, .. }
+        | IrStatement::Insert { collection, .. }
+        | IrStatement::Get { collection, .. }
+        | IrStatement::Update { collection, .. }
+        | IrStatement::Delete { collection, .. } => out.push(collection.clone()),
+        IrStatement::Query(q) => collect_query_collections(q, &mut out),
+        IrStatement::Explain(inner) => return collect_ir_collections(inner),
+        IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => {}
+    }
+    out
+}
+
+fn collect_query_collections(q: &IrQuery, out: &mut Vec<String>) {
+    out.push(q.collection.clone());
+    for stage in &q.stages {
+        match stage {
+            IrStage::Join(spec) => out.push(spec.right_collection.clone()),
+            IrStage::Union(other) => collect_query_collections(other, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
+    let mut out = Vec::new();
+    match ir {
+        IrStatement::Query(q) => collect_query_predicate_fields(q, &mut out),
+        IrStatement::Update { filter, .. } | IrStatement::Delete { filter, .. } => {
+            collect_expr_fields(filter, &mut out);
+        }
+        IrStatement::Explain(inner) => return collect_ir_predicate_fields(inner),
+        _ => {}
+    }
+    out
+}
+
+fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
+    for stage in &q.stages {
+        match stage {
+            IrStage::Filter(expr) => collect_expr_fields(expr, out),
+            IrStage::Join(spec) => {
+                out.push(spec.left_field.clone());
+                out.push(spec.right_field.clone());
+            }
+            IrStage::GroupBy(fields) => out.extend(fields.iter().cloned()),
+            IrStage::Aggregate(specs) => {
+                for s in specs {
+                    if let Some(ref f) = s.field {
+                        out.push(f.clone());
+                    }
+                }
+            }
+            IrStage::Sort(keys) => {
+                for k in keys {
+                    out.push(k.field.clone());
+                }
+            }
+            IrStage::Union(other) => collect_query_predicate_fields(other, out),
+            IrStage::Project(_) | IrStage::Limit(_) => {}
+        }
+    }
+}
+
+fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Or(parts) | Expr::And(parts) => {
+            for p in parts {
+                collect_expr_fields(p, out);
+            }
+        }
+        Expr::Not(inner) => collect_expr_fields(inner, out),
+        Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
+            out.push(field.clone());
+        }
+    }
 }

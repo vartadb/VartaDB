@@ -67,11 +67,14 @@ enum Commands {
         password_file: Option<PathBuf>,
         #[arg(long)]
         vql: Option<String>,
-        /// Path to a `.vql` script file executed line-by-line.
+        /// Path to a `.vql` or `.sql` script file executed line-by-line.
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Query language: `vartaql` (default) or `sql`.
+        #[arg(long, default_value = "vartaql")]
+        language: String,
     },
-    /// Start an interactive VQL REPL shell against a running VartaDB server.
+    /// Start an interactive VQL/SQL REPL shell against a running VartaDB server.
     Shell {
         #[arg(long)]
         url: String,
@@ -79,8 +82,12 @@ enum Commands {
         ca_cert: Option<PathBuf>,
         #[arg(long)]
         username: String,
+        /// Path to a protected file containing the password (or reads from stdin if omitted).
         #[arg(long)]
         password_file: Option<PathBuf>,
+        /// Query language: `vartaql` (default) or `sql`.
+        #[arg(long, default_value = "vartaql")]
+        language: String,
     },
     /// Create a consistent encrypted backup from a data directory.
     Backup {
@@ -230,6 +237,7 @@ async fn main() {
             password_file,
             vql,
             file,
+            language,
         } => {
             async {
                 let statements: Vec<String> = match (vql, file) {
@@ -262,9 +270,18 @@ async fn main() {
                     .login(&username, pw.expose())
                     .await
                     .map_err(|e| e.to_string())?;
+                let lang = match language.to_ascii_lowercase().as_str() {
+                    "vartaql" | "vql" => varta_protocol::QueryLanguage::VartaQl,
+                    "sql" => varta_protocol::QueryLanguage::Sql,
+                    other => {
+                        return Err(format!(
+                            "unsupported --language '{other}' (expected vartaql or sql)"
+                        ));
+                    }
+                };
                 for stmt in statements {
                     let resp = client
-                        .query(&stmt, BTreeMap::new())
+                        .query_with_language(&stmt, BTreeMap::new(), lang)
                         .await
                         .map_err(|e| e.to_string())?;
                     let out = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
@@ -279,8 +296,10 @@ async fn main() {
             ca_cert,
             username,
             password_file,
+            language,
         } => {
             async {
+                let mut current_lang = parse_cli_language(&language)?;
                 let ca_pem = ca_cert
                     .as_ref()
                     .map(|p| fs::read(p).map_err(|e| format!("read ca_cert: {e}")))
@@ -292,16 +311,20 @@ async fn main() {
                     .login(&username, pw.expose())
                     .await
                     .map_err(|e| e.to_string())?;
-                println!("Connected to VartaDB. Type VQL statements, 'begin'/'commit'/'rollback', or '.exit'.");
+                println!("Connected to VartaDB. Type statements, '.language vartaql|sql', 'begin'/'commit'/'rollback', or '.exit'.");
 
                 let stdin = io::stdin();
                 let mut active_txn: Option<String> = None;
                 let mut line = String::new();
                 loop {
+                    let lang_tag = match current_lang {
+                        varta_protocol::QueryLanguage::VartaQl => "vql",
+                        varta_protocol::QueryLanguage::Sql => "sql",
+                    };
                     let prompt = if active_txn.is_some() {
-                        "vql(txn)> "
+                        format!("{lang_tag}(txn)> ")
                     } else {
-                        "vql> "
+                        format!("{lang_tag}> ")
                     };
                     print!("{prompt}");
                     io::stdout()
@@ -321,6 +344,16 @@ async fn main() {
                     }
                     if stmt == ".exit" || stmt == ".quit" {
                         break;
+                    }
+                    if let Some(new_lang) = stmt.strip_prefix(".language ") {
+                        match parse_cli_language(new_lang) {
+                            Ok(l) => {
+                                current_lang = l;
+                                println!("Switched shell language to {:?}", current_lang);
+                            }
+                            Err(e) => eprintln!("error: {e}"),
+                        }
+                        continue;
                     }
                     match stmt {
                         "begin" => {
@@ -358,8 +391,21 @@ async fn main() {
                         }
                         _ => {
                             let res = match &active_txn {
-                                Some(id) => client.txn_query(id, stmt, BTreeMap::new()).await,
-                                None => client.query(stmt, BTreeMap::new()).await,
+                                Some(id) => {
+                                    client
+                                        .txn_query_with_language(
+                                            id,
+                                            stmt,
+                                            BTreeMap::new(),
+                                            current_lang,
+                                        )
+                                        .await
+                                }
+                                None => {
+                                    client
+                                        .query_with_language(stmt, BTreeMap::new(), current_lang)
+                                        .await
+                                }
                             };
                             match res {
                                 Ok(resp) => {
@@ -462,5 +508,45 @@ async fn main() {
     if let Err(err) = res {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn parse_cli_language(raw: &str) -> Result<varta_protocol::QueryLanguage, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vartaql" | "vql" => Ok(varta_protocol::QueryLanguage::VartaQl),
+        "sql" => Ok(varta_protocol::QueryLanguage::Sql),
+        other => Err(format!(
+            "unsupported --language '{other}' (expected 'vartaql' or 'sql')"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_language_for_query_and_shell() {
+        assert_eq!(
+            parse_cli_language("vartaql").ok(),
+            Some(varta_protocol::QueryLanguage::VartaQl)
+        );
+        assert_eq!(
+            parse_cli_language("SQL").ok(),
+            Some(varta_protocol::QueryLanguage::Sql)
+        );
+        assert!(parse_cli_language("python").is_err());
+
+        let parsed = Cli::try_parse_from([
+            "vartadb",
+            "shell",
+            "--url",
+            "https://127.0.0.1:7443",
+            "--username",
+            "admin",
+            "--language",
+            "sql",
+        ]);
+        assert!(parsed.is_ok());
     }
 }

@@ -215,6 +215,10 @@ pub fn tokenize(input: &str, limits: &VqlLimits) -> Result<Vec<Token>> {
                 let s = read_string(input, &mut pos, start)?;
                 TokenKind::String(s)
             }
+            b'`' => {
+                let name = read_quoted_ident(input, &mut pos, start)?;
+                TokenKind::Ident(name)
+            }
             b'-' | b'0'..=b'9' => read_number(input, &mut pos, start)?,
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let ident = read_ident(input, &mut pos, start)?;
@@ -227,11 +231,11 @@ pub fn tokenize(input: &str, limits: &VqlLimits) -> Result<Vec<Token>> {
                     "where" => TokenKind::Where,
                     "select" => TokenKind::Select,
                     "sort" => TokenKind::Sort,
-                    "limit" => TokenKind::Limit,
+                    "take" | "limit" => TokenKind::Limit,
                     "join" => TokenKind::Join,
                     "union" => TokenKind::Union,
-                    "group_by" => TokenKind::GroupBy,
-                    "agg" => TokenKind::Agg,
+                    "group" | "group_by" => TokenKind::GroupBy,
+                    "aggregate" | "agg" => TokenKind::Agg,
                     "update" => TokenKind::Update,
                     "delete" => TokenKind::Delete,
                     "begin" => TokenKind::Begin,
@@ -282,6 +286,37 @@ fn read_ident(input: &str, pos: &mut usize, start: usize) -> Result<String> {
         *pos += 1;
     }
     Ok(input[ident_start..*pos].to_string())
+}
+
+fn read_quoted_ident(input: &str, pos: &mut usize, start: usize) -> Result<String> {
+    *pos += 1; // skip opening '`'
+    let mut out = String::new();
+    while *pos < input.len() {
+        let rest = &input[*pos..];
+        let mut chars = rest.chars();
+        let Some(ch) = chars.next() else {
+            break;
+        };
+        *pos += ch.len_utf8();
+        if ch == '`' {
+            if input.as_bytes().get(*pos) == Some(&b'`') {
+                *pos += 1;
+                out.push('`');
+            } else {
+                if out.is_empty() {
+                    return Err(VartaError::invalid_query(format!(
+                        "empty quoted identifier at byte {start}"
+                    )));
+                }
+                return Ok(out);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(VartaError::invalid_query(format!(
+        "unterminated quoted identifier starting at byte {start}"
+    )))
 }
 
 fn read_string(input: &str, pos: &mut usize, start: usize) -> Result<String> {

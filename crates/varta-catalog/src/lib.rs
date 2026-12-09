@@ -279,12 +279,19 @@ impl CollectionDef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     collections: BTreeMap<String, CollectionDef>,
+    #[serde(default)]
+    version: u64,
 }
 
 impl Catalog {
     /// Creates an empty catalog.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonically increasing catalog version incremented on every collection, schema, or index change.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Validates an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`) within `limits`.
@@ -343,6 +350,7 @@ impl Catalog {
                 indexes: BTreeMap::new(),
             },
         );
+        self.version = self.version.saturating_add(1);
         self.collections
             .get(&name)
             .ok_or_else(|| VartaError::internal("inserted collection missing"))
@@ -403,6 +411,7 @@ impl Catalog {
         let mut def = IndexDef::composite(fields, unique);
         def.online_ready = online_ready;
         coll.indexes.insert(name, def);
+        self.version = self.version.saturating_add(1);
         Ok(())
     }
 
@@ -416,6 +425,7 @@ impl Catalog {
             VartaError::not_found(format!("index '{collection}.{index_name}' not found"))
         })?;
         idx.online_ready = true;
+        self.version = self.version.saturating_add(1);
         Ok(())
     }
 
@@ -443,6 +453,7 @@ impl Catalog {
             ));
         }
         coll.schema = Some(new_schema);
+        self.version = self.version.saturating_add(1);
         Ok(())
     }
 

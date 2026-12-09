@@ -6,6 +6,8 @@ members = [
     "crates/varta-storage",
     "crates/varta-txn",
     "crates/varta-vql",
+    "crates/varta-sql",
+    "crates/varta-ir",
     "crates/varta-query",
     "crates/varta-security",
     "crates/varta-core",
@@ -13,6 +15,8 @@ members = [
     "crates/varta-server",
     "crates/varta-client",
     "crates/varta-cli",
+    "examples/varta-admin",
+    "examples/varta-cms",
 ]
 
 [workspace.package]

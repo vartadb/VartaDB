@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use reqwest::Certificate;
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use varta_protocol::{
-    BeginTxnResponse, CommitResponse, ErrorResponse, LoginRequest, LoginResponse, QueryRequest,
-    QueryResponse, StatusResponse,
+    BeginTxnResponse, CdcResponse, CommitResponse, ErrorResponse, LoginRequest, LoginResponse,
+    OidcLoginRequest, QueryLanguage, QueryRequest, QueryResponse, StatusResponse,
 };
 use varta_types::{Result, VartaError};
 
@@ -25,7 +26,19 @@ impl VartaClient {
     /// Connects to a VartaDB server using strict TLS certificate validation.
     /// Provide `ca_cert_pem` to trust a custom/self-signed CA certificate.
     pub fn connect(base_url: impl Into<String>, ca_cert_pem: Option<&[u8]>) -> Result<Self> {
+        Self::connect_with_timeout(base_url, ca_cert_pem, None)
+    }
+
+    /// Connects to a VartaDB server with an optional request timeout (`S10`).
+    pub fn connect_with_timeout(
+        base_url: impl Into<String>,
+        ca_cert_pem: Option<&[u8]>,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
         let mut builder = reqwest::Client::builder().use_rustls_tls();
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
         if let Some(pem) = ca_cert_pem {
             let cert = Certificate::from_pem(pem).map_err(|e| {
                 VartaError::invalid_query(format!("invalid CA certificate PEM: {e}"))
@@ -86,6 +99,38 @@ impl VartaClient {
         Ok(out)
     }
 
+    /// Authenticates via `POST /v1/auth/oidc` and stores the returned bearer token.
+    pub async fn login_oidc(&mut self, oidc_jwt: &str) -> Result<LoginResponse> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/oidc", self.base_url))
+            .json(&OidcLoginRequest {
+                token: oidc_jwt.to_string(),
+            })
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        let out: LoginResponse = decode_response(resp).await?;
+        self.token = Some(out.token.clone());
+        Ok(out)
+    }
+
+    /// Fetches Change Data Capture events via `GET /v1/cdc`.
+    pub async fn cdc(&self, after_seq: u64, limit: usize) -> Result<CdcResponse> {
+        let token = self.require_token()?;
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/cdc?after_seq={after_seq}&limit={limit}",
+                self.base_url
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        decode_response(resp).await
+    }
+
     /// Logs out via `POST /v1/auth/logout` and clears the local token.
     pub async fn logout(&mut self) -> Result<()> {
         let token = self.require_token()?;
@@ -103,11 +148,22 @@ impl VartaClient {
         Ok(())
     }
 
-    /// Executes a single VQL statement via `POST /v1/query`.
+    /// Executes a single VartaQL statement via `POST /v1/query`.
     pub async fn query(
         &self,
         vql: &str,
         params: BTreeMap<String, JsonValue>,
+    ) -> Result<QueryResponse> {
+        self.query_with_language(vql, params, QueryLanguage::VartaQl)
+            .await
+    }
+
+    /// Executes a single statement in the specified [`QueryLanguage`] via `POST /v1/query`.
+    pub async fn query_with_language(
+        &self,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
     ) -> Result<QueryResponse> {
         let token = self.require_token()?;
         let resp = self
@@ -115,8 +171,9 @@ impl VartaClient {
             .post(format!("{}/v1/query", self.base_url))
             .bearer_auth(token)
             .json(&QueryRequest {
-                vql: vql.to_string(),
+                vql: query.to_string(),
                 params,
+                language,
             })
             .send()
             .await
@@ -138,12 +195,24 @@ impl VartaClient {
         Ok(out.transaction_id)
     }
 
-    /// Executes a VQL statement inside an open transaction.
+    /// Executes a VartaQL statement inside an open transaction.
     pub async fn txn_query(
         &self,
         txn_id: &str,
         vql: &str,
         params: BTreeMap<String, JsonValue>,
+    ) -> Result<QueryResponse> {
+        self.txn_query_with_language(txn_id, vql, params, QueryLanguage::VartaQl)
+            .await
+    }
+
+    /// Executes a statement in the specified [`QueryLanguage`] inside an open transaction.
+    pub async fn txn_query_with_language(
+        &self,
+        txn_id: &str,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
     ) -> Result<QueryResponse> {
         let token = self.require_token()?;
         let resp = self
@@ -151,8 +220,9 @@ impl VartaClient {
             .post(format!("{}/v1/transactions/{txn_id}/query", self.base_url))
             .bearer_auth(token)
             .json(&QueryRequest {
-                vql: vql.to_string(),
+                vql: query.to_string(),
                 params,
+                language,
             })
             .send()
             .await
@@ -201,6 +271,9 @@ impl VartaClient {
 }
 
 fn map_reqwest_err(e: reqwest::Error) -> VartaError {
+    if e.is_timeout() {
+        return VartaError::deadline_exceeded(format!("request timed out: {e}"));
+    }
     VartaError::storage_error(format!("HTTP/TLS transport error: {e}"))
 }
 

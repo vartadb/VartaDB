@@ -12,7 +12,7 @@ pub use auth::{
 };
 pub use crypto::{AeadCipher, EncryptionKey, KEY_LEN, NONCE_LEN};
 pub use enterprise::{
-    ChainedAuditEntry, ChainedAuditLog, KeyHierarchy, MaskRule, MtlsIdentityMap,
+    sha256_hex, ChainedAuditEntry, ChainedAuditLog, KeyHierarchy, MaskRule, MtlsIdentityMap,
     MtlsServiceIdentity, OidcClaims, OidcConfig, OidcVerifier, RowFieldPolicy, TenantManager,
     TenantQueryGuard, TenantQuota, TenantUsage, WrappedDek,
 };

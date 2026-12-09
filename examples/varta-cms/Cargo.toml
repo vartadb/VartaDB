@@ -1,0 +1,30 @@
+[package]
+name = "varta-cms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+varta-catalog = { path = "../../crates/varta-catalog" }
+varta-core = { path = "../../crates/varta-core" }
+varta-protocol = { path = "../../crates/varta-protocol" }
+varta-query = { path = "../../crates/varta-query" }
+varta-security = { path = "../../crates/varta-security" }
+varta-storage = { path = "../../crates/varta-storage" }
+varta-types = { path = "../../crates/varta-types" }
+
+[dev-dependencies]
+reqwest = { workspace = true }

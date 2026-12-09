@@ -17,11 +17,27 @@ pub struct LoginRequest {
     pub password: String,
 }
 
+/// `POST /v1/auth/oidc` request payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcLoginRequest {
+    pub token: String,
+}
+
 /// `POST /v1/auth/login` response payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
     pub token: String,
     pub username: String,
+}
+
+/// Query language selector for `/v1/query` and `/v1/transactions/{id}/query`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryLanguage {
+    #[default]
+    #[serde(rename = "vartaql", alias = "vql")]
+    VartaQl,
+    Sql,
 }
 
 /// `POST /v1/query` and `POST /v1/transactions/{id}/query` request payload.
@@ -30,6 +46,8 @@ pub struct QueryRequest {
     pub vql: String,
     #[serde(default)]
     pub params: BTreeMap<String, JsonValue>,
+    #[serde(default)]
+    pub language: QueryLanguage,
 }
 
 /// Decodes canonical JSON parameters into typed [`Value`]s.

@@ -369,6 +369,34 @@ impl SecurityManager {
         Ok((principal, token))
     }
 
+    /// Issues a session token for an externally authenticated principal (OIDC / mTLS).
+    pub fn issue_federated_session(
+        &self,
+        principal: Principal,
+        request_id: &str,
+    ) -> Result<AuthToken> {
+        let token = AuthToken::generate();
+        let issued_at = Instant::now();
+        let mut guard = self.lock_inner()?;
+        guard.tokens.insert(
+            token.expose().to_string(),
+            SessionEntry {
+                principal: principal.clone(),
+                expires_at: issued_at + self.config.token_ttl,
+            },
+        );
+        record_audit_locked(
+            &mut guard,
+            &principal.username,
+            "federated_login",
+            None,
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(token)
+    }
+
     /// Validates a bearer token, checking expiry and revocation.
     pub fn validate_token(&self, token: &AuthToken) -> Result<Principal> {
         let mut guard = self.lock_inner()?;

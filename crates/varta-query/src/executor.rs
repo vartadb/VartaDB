@@ -11,8 +11,8 @@ use varta_txn::Transaction;
 use varta_types::{Decimal, Document, FiniteF64, IndexKey, Limits, Result, Value, VartaError};
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
-use crate::eval::{eval_expr, BoundExpr};
-use crate::planner::PhysicalPlan;
+use crate::eval::{eval_expr, eval_row, row_get_path, BoundExpr};
+use crate::planner::{PhysicalPlan, PhysicalStage};
 use crate::spill::EncryptedSpillSorter;
 
 /// Execution bounds enforced during query evaluation.
@@ -24,6 +24,18 @@ pub struct ExecutionLimits {
     pub max_result_rows: usize,
     /// Optional directory for encrypted spill-to-disk during large sorts (`M10-03`).
     pub spill_dir: Option<PathBuf>,
+    /// Optional cap on total scanned rows across operators (`S06`).
+    pub max_scanned_rows: Option<usize>,
+    /// Optional cap on estimated working-set memory in bytes (`S06`).
+    pub max_memory_bytes: Option<usize>,
+}
+
+/// Execution resource counters collected during query evaluation (`S06`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionStats {
+    pub scanned_rows: usize,
+    pub returned_rows: usize,
+    pub estimated_memory_bytes: usize,
 }
 
 impl Default for ExecutionLimits {
@@ -34,6 +46,8 @@ impl Default for ExecutionLimits {
             stream_chunk_size: 256,
             max_result_rows: 100_000,
             spill_dir: None,
+            max_scanned_rows: None,
+            max_memory_bytes: None,
         }
     }
 }
@@ -83,6 +97,70 @@ pub fn execute_in_txn(
     limits: &ExecutionLimits,
     cancel: &CancelToken,
 ) -> Result<QueryOutput> {
+    let (out, _) = execute_in_txn_with_stats(tx, plan, limits, cancel)?;
+    Ok(out)
+}
+
+/// Executes a [`PhysicalPlan`] inside an active [`Transaction`] and returns [`ExecutionStats`] (`S06`).
+pub fn execute_in_txn_with_stats(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+) -> Result<(QueryOutput, ExecutionStats)> {
+    let mut stats = ExecutionStats::default();
+    let out = execute_in_txn_inner(tx, plan, limits, cancel, &mut stats)?;
+    if let QueryOutput::Rows { total_rows, .. } = &out {
+        stats.returned_rows = *total_rows;
+        if let Some(max_mem) = limits.max_memory_bytes {
+            if stats.estimated_memory_bytes > max_mem {
+                return Err(VartaError::resource_limit(format!(
+                    "query memory {} exceeds max_memory_bytes ({max_mem})",
+                    stats.estimated_memory_bytes
+                )));
+            }
+        }
+    }
+    Ok((out, stats))
+}
+
+fn record_scanned_row(stats: &mut ExecutionStats, limits: &ExecutionLimits) -> Result<()> {
+    stats.scanned_rows = stats.scanned_rows.saturating_add(1);
+    if let Some(max_scanned) = limits.max_scanned_rows {
+        if stats.scanned_rows > max_scanned {
+            return Err(VartaError::resource_limit(format!(
+                "scanned row count {} exceeds max_scanned_rows ({max_scanned})",
+                stats.scanned_rows
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn record_memory_bytes(
+    stats: &mut ExecutionStats,
+    bytes: usize,
+    limits: &ExecutionLimits,
+) -> Result<()> {
+    stats.estimated_memory_bytes = stats.estimated_memory_bytes.saturating_add(bytes);
+    if let Some(max_mem) = limits.max_memory_bytes {
+        if stats.estimated_memory_bytes > max_mem {
+            return Err(VartaError::resource_limit(format!(
+                "query memory {} exceeds max_memory_bytes ({max_mem})",
+                stats.estimated_memory_bytes
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn execute_in_txn_inner(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+) -> Result<QueryOutput> {
     cancel.check()?;
     match plan {
         PhysicalPlan::Explain(inner) => Ok(QueryOutput::Explain {
@@ -94,7 +172,11 @@ pub fn execute_in_txn(
         }
         PhysicalPlan::PrimaryKeyLookup { collection, id } => {
             let chunks = match tx.get(collection, id)? {
-                Some(doc) => vec![vec![doc.to_object()]],
+                Some(doc) => {
+                    record_scanned_row(stats, limits)?;
+                    record_memory_bytes(stats, estimate_doc_bytes(&doc), limits)?;
+                    vec![vec![doc.to_object()]]
+                }
                 None => Vec::new(),
             };
             let total_rows = chunks.iter().map(Vec::len).sum();
@@ -116,6 +198,7 @@ pub fn execute_in_txn(
                 *limit,
                 limits,
                 cancel,
+                stats,
             )
         }
         PhysicalPlan::IndexRangeScan {
@@ -139,6 +222,7 @@ pub fn execute_in_txn(
                 *limit,
                 limits,
                 cancel,
+                stats,
             )
         }
         PhysicalPlan::Update {
@@ -146,7 +230,7 @@ pub fn execute_in_txn(
             scan_plan,
             patch,
         } => {
-            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel)?;
+            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel, stats)?;
             if matched.len() > limits.max_affected_rows {
                 return Err(VartaError::resource_limit(format!(
                     "update affected row count {} exceeds max_affected_rows ({})",
@@ -166,7 +250,7 @@ pub fn execute_in_txn(
             collection,
             scan_plan,
         } => {
-            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel)?;
+            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel, stats)?;
             if matched.len() > limits.max_affected_rows {
                 return Err(VartaError::resource_limit(format!(
                     "delete affected row count {} exceeds max_affected_rows ({})",
@@ -184,11 +268,19 @@ pub fn execute_in_txn(
         }
         PhysicalPlan::HashJoin { .. }
         | PhysicalPlan::GroupAggregate { .. }
-        | PhysicalPlan::Union { .. } => {
-            let rows = execute_plan_rows(tx, plan, limits, cancel)?;
+        | PhysicalPlan::Union { .. }
+        | PhysicalPlan::Pipeline { .. } => {
+            let rows = execute_plan_rows(tx, plan, limits, cancel, stats)?;
+            if rows.len() > limits.max_result_rows {
+                return Err(VartaError::resource_limit(format!(
+                    "result row count exceeds max_result_rows ({})",
+                    limits.max_result_rows
+                )));
+            }
             chunk_rows(rows, limits)
         }
         PhysicalPlan::CreateCollection { .. }
+        | PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::Begin
         | PhysicalPlan::Commit
@@ -203,6 +295,7 @@ fn collect_docs_for_mutation(
     scan_plan: &PhysicalPlan,
     limits: &ExecutionLimits,
     cancel: &CancelToken,
+    stats: &mut ExecutionStats,
 ) -> Result<Vec<Document>> {
     cancel.check()?;
     let (docs, filter) = match scan_plan {
@@ -228,6 +321,7 @@ fn collect_docs_for_mutation(
     let mut matched = Vec::new();
     for doc in docs {
         cancel.check()?;
+        record_scanned_row(stats, limits)?;
         let keep = match filter {
             Some(f) => eval_expr(&doc, f)?,
             None => true,
@@ -245,6 +339,7 @@ fn collect_docs_for_mutation(
     Ok(matched)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_read_pipeline(
     docs: Vec<Document>,
     filter: Option<&BoundExpr>,
@@ -253,12 +348,14 @@ fn finish_read_pipeline(
     limit: Option<usize>,
     limits: &ExecutionLimits,
     cancel: &CancelToken,
+    stats: &mut ExecutionStats,
 ) -> Result<QueryOutput> {
     let mut filtered = Vec::new();
     let mut sort_bytes = 0usize;
 
     for doc in docs {
         cancel.check()?;
+        record_scanned_row(stats, limits)?;
         let keep = match filter {
             Some(expr) => eval_expr(&doc, expr)?,
             None => true,
@@ -266,8 +363,10 @@ fn finish_read_pipeline(
         if !keep {
             continue;
         }
+        let doc_bytes = estimate_doc_bytes(&doc);
+        record_memory_bytes(stats, doc_bytes, limits)?;
         if sort.is_some() {
-            sort_bytes = sort_bytes.saturating_add(estimate_doc_bytes(&doc));
+            sort_bytes = sort_bytes.saturating_add(doc_bytes);
             if sort_bytes > limits.max_sort_memory_bytes && limits.spill_dir.is_none() {
                 return Err(VartaError::resource_limit(format!(
                     "sort materialization exceeds max_sort_memory_bytes ({})",
@@ -350,6 +449,7 @@ fn execute_plan_rows(
     plan: &PhysicalPlan,
     limits: &ExecutionLimits,
     cancel: &CancelToken,
+    stats: &mut ExecutionStats,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
     cancel.check()?;
     match plan {
@@ -362,8 +462,8 @@ fn execute_plan_rows(
             sort,
             limit,
         } => {
-            let left_rows = execute_plan_rows(tx, left, limits, cancel)?;
-            let right_rows = execute_plan_rows(tx, right, limits, cancel)?;
+            let left_rows = execute_plan_rows(tx, left, limits, cancel, stats)?;
+            let right_rows = execute_plan_rows(tx, right, limits, cancel, stats)?;
 
             let mut right_map: HashMap<IndexKey, Vec<BTreeMap<String, Value>>> = HashMap::new();
             for r in right_rows {
@@ -413,7 +513,7 @@ fn execute_plan_rows(
             sort,
             limit,
         } => {
-            let rows = execute_plan_rows(tx, input, limits, cancel)?;
+            let rows = execute_plan_rows(tx, input, limits, cancel, stats)?;
             let mut groups: BTreeMap<Vec<IndexKey>, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
             for row in rows {
                 cancel.check()?;
@@ -449,8 +549,8 @@ fn execute_plan_rows(
             finish_row_pipeline(out_rows, select.as_deref(), sort.as_ref(), *limit, limits)
         }
         PhysicalPlan::Union { left, right } => {
-            let mut rows = execute_plan_rows(tx, left, limits, cancel)?;
-            let right_rows = execute_plan_rows(tx, right, limits, cancel)?;
+            let mut rows = execute_plan_rows(tx, left, limits, cancel, stats)?;
+            let right_rows = execute_plan_rows(tx, right, limits, cancel, stats)?;
             rows.extend(right_rows);
             if rows.len() > limits.max_result_rows {
                 return Err(VartaError::resource_limit(format!(
@@ -460,7 +560,131 @@ fn execute_plan_rows(
             }
             Ok(rows)
         }
-        other => match execute_in_txn(tx, other, limits, cancel) {
+        PhysicalPlan::Pipeline { input, stages } => {
+            let base_rows = execute_plan_rows(tx, input, limits, cancel, stats)?;
+            let mut items: Vec<(String, BTreeMap<String, Value>)> = base_rows
+                .into_iter()
+                .map(|r| {
+                    let tie = match r.get("_id") {
+                        Some(Value::String(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    (tie, r)
+                })
+                .collect();
+
+            for stage in stages {
+                cancel.check()?;
+                match stage {
+                    PhysicalStage::Filter(expr) => {
+                        let mut kept = Vec::with_capacity(items.len());
+                        for (tie, row) in items {
+                            if eval_row(&row, expr)? {
+                                kept.push((tie, row));
+                            }
+                        }
+                        items = kept;
+                    }
+                    PhysicalStage::Project(proj_items) => {
+                        items = items
+                            .into_iter()
+                            .map(|(tie, row)| {
+                                let mut out = BTreeMap::new();
+                                for p in proj_items {
+                                    if let Some(v) = row_get_path(&row, &p.path) {
+                                        out.insert(p.output_name.clone(), v.clone());
+                                    }
+                                }
+                                (tie, out)
+                            })
+                            .collect();
+                    }
+                    PhysicalStage::Sort(keys) => {
+                        let est_bytes: usize =
+                            items.iter().map(|(_, r)| estimate_row_bytes(r)).sum();
+                        if est_bytes > limits.max_sort_memory_bytes {
+                            if let (Some(ref spill_dir), [single]) =
+                                (&limits.spill_dir, keys.as_slice())
+                            {
+                                let mut sorter = EncryptedSpillSorter::new(
+                                    spill_dir,
+                                    EncryptionKey::generate(),
+                                    single.descending,
+                                    limits.max_sort_memory_bytes.max(1),
+                                    Limits::default(),
+                                )?;
+                                for (tie, row) in items {
+                                    let key = match row_get_path(&row, &single.field) {
+                                        None => IndexKey::Missing,
+                                        Some(v) => v.to_index_key()?,
+                                    };
+                                    let row_bytes = estimate_row_bytes(&row);
+                                    sorter.push(key, tie, row, row_bytes)?;
+                                }
+                                let sorted = sorter.finish(&single.field, None)?;
+                                items = sorted
+                                    .into_iter()
+                                    .map(|r| {
+                                        let tie = match r.get("_id") {
+                                            Some(Value::String(id)) => id.clone(),
+                                            _ => String::new(),
+                                        };
+                                        (tie, r)
+                                    })
+                                    .collect();
+                                continue;
+                            }
+                            return Err(VartaError::resource_limit(format!(
+                                "sort memory {est_bytes} exceeds max_sort_memory_bytes ({})",
+                                limits.max_sort_memory_bytes
+                            )));
+                        }
+
+                        // Validate sort key types are compatible across present non-null values.
+                        for k in keys {
+                            let mut expected_ty = None;
+                            for (_, row) in &items {
+                                if let Some(val) = row_get_path(row, &k.field) {
+                                    if !matches!(val, Value::Null) {
+                                        let ty = val.field_type();
+                                        if let Some(prev) = expected_ty {
+                                            if prev != ty {
+                                                return Err(VartaError::type_error(format!(
+                                                    "incompatible types in sort key '{}': {:?} vs {:?}",
+                                                    k.field, prev, ty
+                                                )));
+                                            }
+                                        } else {
+                                            expected_ty = Some(ty);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        items.sort_by(|(tie_a, row_a), (tie_b, row_b)| {
+                            for k in keys {
+                                let ord = cmp_sort_values(
+                                    row_get_path(row_a, &k.field),
+                                    row_get_path(row_b, &k.field),
+                                    k.descending,
+                                );
+                                if ord != std::cmp::Ordering::Equal {
+                                    return ord;
+                                }
+                            }
+                            tie_a.cmp(tie_b)
+                        });
+                    }
+                    PhysicalStage::Limit(n) => {
+                        items.truncate(*n);
+                    }
+                }
+            }
+
+            Ok(items.into_iter().map(|(_, r)| r).collect())
+        }
+        other => match execute_in_txn_inner(tx, other, limits, cancel, stats) {
             Ok(QueryOutput::Rows { chunks, .. }) => Ok(chunks.into_iter().flatten().collect()),
             Ok(_) => Err(VartaError::invalid_query("expected row-producing subplan")),
             Err(e) => Err(e),
@@ -721,6 +945,12 @@ fn estimate_doc_bytes(doc: &Document) -> usize {
             .sum::<usize>()
 }
 
+fn estimate_row_bytes(row: &BTreeMap<String, Value>) -> usize {
+    row.iter()
+        .map(|(k, v)| k.len() + estimate_val_bytes(v))
+        .sum()
+}
+
 fn estimate_val_bytes(val: &Value) -> usize {
     match val {
         Value::Null | Value::Bool(_) => 1,
@@ -741,5 +971,29 @@ fn bound_as_ref(b: &Bound<IndexKey>) -> Bound<&IndexKey> {
         Bound::Unbounded => Bound::Unbounded,
         Bound::Included(k) => Bound::Included(k),
         Bound::Excluded(k) => Bound::Excluded(k),
+    }
+}
+
+/// Compares two optional values for `sort`, placing `Null` then `Missing` last in both directions.
+fn cmp_sort_values(a: Option<&Value>, b: Option<&Value>, descending: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(Value::Null)) => Ordering::Greater,
+        (Some(Value::Null), None) => Ordering::Less,
+        (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
+        (None | Some(Value::Null), Some(_)) => Ordering::Greater,
+        (Some(_), None | Some(Value::Null)) => Ordering::Less,
+        (Some(va), Some(vb)) => {
+            let ord = match (va.to_index_key(), vb.to_index_key()) {
+                (Ok(ka), Ok(kb)) => ka.cmp(&kb),
+                _ => Ordering::Equal,
+            };
+            if descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 # VartaDB — Feature List, Capability List & Technical Specifications
 
-**Versi Saat Ini:** Phase 2 (`M0–M13` Complete)  
-**Bahasa Implementasi:** Rust (`rustc 1.100.1`, `#![forbid(unsafe_code)]` di seluruh 12 crate workspace)
+**Versi Saat Ini:** Phase 2.5 (`S01–S07, S09–S11` Verified Locally; `S08` & `S12` Pending)  
+**Bahasa Implementasi:** Rust (`rustc 1.100.1`, `#![forbid(unsafe_code)]` di seluruh 14 package workspace)
 
 ---
 
@@ -35,11 +35,12 @@
   - Backup online terenkripsi dengan kunci terpisah + arsip WAL (`wal_archive.log`) dan Point-in-Time Recovery (`restore_pitr` / `vartadb restore --to-seq`).
   - Change Data Capture stream (`GET /v1/cdc`, `Session::cdc_since`) terurut per `commit_seq` dan difilter RBAC.
 
-### C. Query Language (`VQL`, `.vql`) & Executor (`M4`, `M10`)
-- **DDL & Transaction Control:** `create collection <name>`, `create index <col>.<field>`, `begin`, `commit`, `rollback`, `explain <stmt>`.
-- **CRUD & Pipeline Query:** `.insert(...)`, `.get(...)`, `.where(...)`, `.select(...)`, `.sort(field asc|desc)`, `.limit(n)`, `.update(...)`, `.delete()`.
-- **Pipeline P2:** `.join(right, left == right)` (HashJoin), `.group_by(...)`, `.agg(alias = count|sum|min|max|avg(...))`, `.union(...)`.
-- **Keamanan & Batas Eksekusi:** Penegakan single-statement per query, `$param` binding, penolakan `update`/`delete` tanpa `.where(...)`, `CancelToken`, serta `EncryptedSpillSorter` (external merge-sort terenkripsi `XChaCha20-Poly1305` saat melewati `max_sort_memory_bytes`).
+### C. Query Languages (`VartaQL`, `.vql` & `SQL S1/S2`, `.sql`) over Shared Typed IR (`S03`, `S04`, `S06`, `S07`)
+- **Shared Typed IR (`varta-ir`):** Representasi logis bersama dengan logika predicate tiga-nilai Kleene (`True`/`False`/`Unknown`), `UNKNOWN_FIELD`, dan `UNSUPPORTED_FEATURE`.
+- **VartaQL v0.2-draft:** Pipeline terurut (`Vec<PipelineStage>`), `.take()`, `.group()`, `.aggregate()`, alias mundur `.limit`/`.group_by`/`.agg`, backtick identifier, multi-key `sort`, `.join`, `.union`, dan `EncryptedSpillSorter`.
+- **SQL S1/S2 (`varta-sql`):** `CREATE TABLE` (`_id TEXT PRIMARY KEY`), `CREATE INDEX`, `INSERT`, `UPDATE`, `DELETE`, `SELECT`, `INNER JOIN`, `GROUP BY`/`COUNT`/`SUM`, `$1` positional binding, dan `--language sql`.
+- **Typed Query Contracts (`S06`):** Kontrak kueri versi imutabel (`(name, version)`), validasi input/output (membedakan optional vs nullable), inferensi efek `IrEffect`, interseksi kebijakan (`server ∩ tenant ∩ principal ∩ contract`, `L18`), invalidasi rencana saat perubahan katalog, dan sidik jari audit SHA-256 (`L21`).
+- **Guarded Mutations (`S07`):** Intent `change`, `preview` read-only teredaksi dengan batas `max_affected`, approval terpisah (*separation of duties*), eksekusi one-use atomik dengan pengecekan epoch mutasi koleksi (`L19`), dan penolakan bypass VartaQL/SQL langsung (`L20`).
 
 ### D. Keamanan Enterprise (`M5`, `M12`)
 - **Transport:** `rustls` TLS 1.3 default (dengan fallback TLS 1.2 AEAD-only untuk klien LibreSSL seperti Python bawaan macOS), penolakan bind plaintext non-loopback (`SEC-01`), dan dukungan mTLS (`WebPkiClientVerifier`).
@@ -62,7 +63,7 @@
 | Area | Didukung Penuh (P1–P2) | Belum Didukung / Ditunda (P3–P4) |
 |---|---|---|
 | **Deployment** | Single-node, single-process (embedded atau server `/v1`) | Distributed clustering, replikasi multi-node, sharding |
-| **Query Language** | VQL single-collection & multi-collection (`join`, `union`, `group_by`, `agg`) | Parser SQL, `LEFT/OUTER JOIN`, subquery SQL, full-text search, vector/graph search |
+| **Query Language** | VartaQL v0.2-draft & SQL S1/S2 over shared `varta-ir` (`join`, `union`, `group`, `aggregate`, contracts, guarded mutations) | `LEFT/OUTER JOIN`, `HAVING`, subquery/CTE SQL, full-text, vector/graph search |
 | **Relasional** | Skema ketat, unique/composite index, FK check saat insert/update, inner join | `ON DELETE CASCADE` / `RESTRICT` otomatis, deklarasi FK via sintaks DDL VQL |
 | **Isolasi Transaksi** | MVCC Snapshot Isolation (*first-committer-wins*) | Serializable (SSI) anti *write skew* |
 | **Platform** | Rust 1.100.1 (`aarch64-apple-darwin` teruji lokal; Linux/Windows via CI matrix) | FreeBSD, mobile/embedded non-desktop targets |

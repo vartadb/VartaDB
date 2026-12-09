@@ -1,0 +1,35 @@
+name: VartaDB Extended Validation (L3/L4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      enforce_phase_gate:
+        description: "Fail closed if any mandatory gate in docs/validation_manifest.json is not PASS"
+        required: false
+        default: "false"
+        type: string
+  schedule:
+    - cron: "0 2 * * 0"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  extended-benchmarks-and-gate:
+    name: Extended Benchmarks & Phase Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 scripts/validate_governance.py --ci
+      - name: Run P1 & P2 scale benchmarks (release)
+        run: |
+          cargo run --release -p varta-core --example p1_bench
+          cargo run --release -p varta-core --example p2_scale_bench
+      - name: Fail-closed phase acceptance gate
+        if: inputs.enforce_phase_gate == 'true'
+        run: python3 scripts/validate_governance.py --phase-gate

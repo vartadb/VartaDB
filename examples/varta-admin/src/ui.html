@@ -1,0 +1,855 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VartaAdmin — VartaDB Web Console</title>
+  <style>
+    :root {
+      --navy: #0F2744;
+      --navy-dark: #0A1B30;
+      --teal: #00C4A7;
+      --teal-dark: #00A38B;
+      --bg: #F4F7FA;
+      --surface: #FFFFFF;
+      --border: #DCE3EC;
+      --text: #1E293B;
+      --muted: #64748B;
+      --danger: #DC2626;
+      --danger-bg: #FEF2F2;
+      --warn: #D97706;
+      --ok: #059669;
+      --ok-bg: #ECFDF5;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      color: var(--text);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: var(--navy);
+      color: #fff;
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 3px solid var(--teal);
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 18px;
+      letter-spacing: -0.3px;
+    }
+    .brand .accent { color: var(--teal); }
+    .brand .badge {
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(0, 196, 167, 0.16);
+      color: var(--teal);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid rgba(0, 196, 167, 0.4);
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .header-stat {
+      color: #CBD5E1;
+      margin-right: 8px;
+      font-family: var(--mono);
+    }
+    .layout {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+    aside {
+      width: 260px;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .sidebar-section {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sidebar-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+      margin-bottom: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      overflow-y: auto;
+      flex: 1;
+    }
+    .nav-item {
+      padding: 8px 14px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      border-left: 3px solid transparent;
+      transition: background 0.12s;
+    }
+    .nav-item:hover { background: #F1F5F9; }
+    .nav-item.active {
+      background: #EEF8F6;
+      border-left-color: var(--teal);
+      font-weight: 600;
+      color: var(--navy);
+    }
+    .pill {
+      font-size: 11px;
+      font-family: var(--mono);
+      background: #E2E8F0;
+      color: #334155;
+      padding: 1px 6px;
+      border-radius: 10px;
+    }
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow-y: auto;
+      padding: 16px 20px;
+      gap: 14px;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .tab {
+      padding: 7px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+    }
+    .tab:hover { background: #E2E8F0; color: var(--text); }
+    .tab.active {
+      background: var(--navy);
+      color: #fff;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      box-shadow: 0 1px 2px rgba(15, 39, 68, 0.04);
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      font-family: var(--sans);
+      font-size: 13px;
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea {
+      font-family: var(--mono);
+      width: 100%;
+      resize: vertical;
+    }
+    .btn {
+      padding: 7px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: #F1F5F9; }
+    .btn-primary {
+      background: var(--teal);
+      border-color: var(--teal-dark);
+      color: var(--navy-dark);
+    }
+    .btn-primary:hover { background: var(--teal-dark); color: #fff; }
+    .btn-navy {
+      background: var(--navy);
+      border-color: var(--navy-dark);
+      color: #fff;
+    }
+    .btn-navy:hover { background: var(--navy-dark); }
+    .btn-danger {
+      background: var(--danger-bg);
+      border-color: #FECACA;
+      color: var(--danger);
+    }
+    .btn-danger:hover { background: #FEE2E2; }
+    .btn-sm { padding: 4px 8px; font-size: 11px; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      max-width: 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    th {
+      background: #F8FAFC;
+      font-weight: 700;
+      color: var(--navy);
+      font-family: var(--mono);
+      font-size: 12px;
+      position: sticky;
+      top: 0;
+    }
+    tr:hover td { background: #F8FAFC; }
+    .mono { font-family: var(--mono); }
+    .null-val { color: var(--muted); font-style: italic; }
+    .bool-true { color: var(--ok); font-weight: 600; }
+    .bool-false { color: var(--warn); font-weight: 600; }
+    .alert {
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      display: none;
+    }
+    .alert.show { display: block; }
+    .alert-err { background: var(--danger-bg); border: 1px solid #FECACA; color: var(--danger); }
+    .alert-ok { background: var(--ok-bg); border: 1px solid #A7F3D0; color: var(--ok); }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .metric-box {
+      background: #F8FAFC;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+    }
+    .metric-label { font-size: 11px; color: var(--muted); text-transform: uppercase; font-weight: 700; }
+    .metric-val { font-size: 20px; font-weight: 700; font-family: var(--mono); color: var(--navy); margin-top: 4px; }
+    .snippet-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+    pre {
+      background: #0F172A;
+      color: #E2E8F0;
+      padding: 12px;
+      border-radius: 6px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin: 0;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(10, 27, 48, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: #fff;
+      border-radius: 8px;
+      width: min(560px, 92vw);
+      padding: 18px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.25);
+    }
+    .modal h3 { margin: 0 0 10px 0; color: var(--navy); }
+    .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Varta<span class="accent">DB</span> Admin</span>
+      <span class="badge" id="modeBadge">Loading...</span>
+    </div>
+    <div class="header-actions">
+      <span class="header-stat" id="seqStat">seq: -</span>
+      <button class="btn btn-sm" onclick="openNewCollectionModal()">+ Collection</button>
+      <button class="btn btn-sm" onclick="seedDemo()">Seed Demo</button>
+      <button class="btn btn-sm btn-primary" onclick="refreshInfo()">Refresh</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="sidebar-section">
+        <div class="sidebar-title">
+          <span>Workspace</span>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          <button class="btn" style="text-align:left;" onclick="switchView('vql')">VQL Console</button>
+          <button class="btn" style="text-align:left;" onclick="switchView('status')">Status &amp; CDC</button>
+        </div>
+      </div>
+      <div class="sidebar-section" style="border-bottom:none; padding-bottom:6px;">
+        <div class="sidebar-title">
+          <span>Collections</span>
+          <span class="pill" id="collTotalPill">0</span>
+        </div>
+      </div>
+      <ul class="nav-list" id="collectionList"></ul>
+    </aside>
+
+    <main>
+      <div id="alertBox" class="alert"></div>
+
+      <div class="tabs" id="collectionTabs">
+        <button class="tab active" data-tab="browse" onclick="switchView('browse')">Browse</button>
+        <button class="tab" data-tab="structure" onclick="switchView('structure')">Structure &amp; Indexes</button>
+        <button class="tab" data-tab="insert" onclick="switchView('insert')">Insert</button>
+        <button class="tab" data-tab="vql" onclick="switchView('vql')">VQL Console</button>
+        <button class="tab" data-tab="status" onclick="switchView('status')">Status &amp; CDC</button>
+      </div>
+
+      <!-- BROWSE VIEW -->
+      <section id="view-browse" class="card">
+        <div class="toolbar">
+          <strong id="browseTitle" style="font-size:15px; color:var(--navy);">Select a collection</strong>
+          <input type="text" id="whereInput" placeholder='Filter VQL where, e.g. role == "admin"' style="flex:1; min-width:200px;" />
+          <select id="limitSelect" onchange="state.offset=0; loadBrowse()">
+            <option value="25">25 rows</option>
+            <option value="50" selected>50 rows</option>
+            <option value="100">100 rows</option>
+          </select>
+          <button class="btn btn-navy" onclick="state.offset=0; loadBrowse()">Filter</button>
+          <button class="btn" onclick="document.getElementById('whereInput').value=''; state.offset=0; loadBrowse()">Clear</button>
+        </div>
+        <div class="table-wrap" id="browseTableWrap">
+          <div style="padding:18px; color:var(--muted);">No collection selected.</div>
+        </div>
+        <div class="toolbar" style="margin-top:10px; margin-bottom:0; justify-content:space-between;">
+          <span id="browseMeta" style="font-size:12px; color:var(--muted);"></span>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm" id="prevBtn" onclick="prevPage()">Prev</button>
+            <button class="btn btn-sm" id="nextBtn" onclick="nextPage()">Next</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- STRUCTURE VIEW -->
+      <section id="view-structure" class="card" style="display:none;">
+        <div class="toolbar">
+          <strong style="font-size:15px; color:var(--navy);">Indexes for <span id="structCollName"></span></strong>
+          <input type="text" id="newIndexField" placeholder="Field name (e.g. email)" />
+          <button class="btn btn-primary" onclick="createIndex()">+ Create Index</button>
+        </div>
+        <div class="table-wrap" id="indexTableWrap"></div>
+      </section>
+
+      <!-- INSERT VIEW -->
+      <section id="view-insert" class="card" style="display:none;">
+        <div class="toolbar">
+          <strong style="font-size:15px; color:var(--navy);">Insert Document into <span id="insertCollName"></span></strong>
+        </div>
+        <textarea id="insertJson" rows="10">{
+  "id": 100,
+  "name": "New Item"
+}</textarea>
+        <div class="toolbar" style="margin-top:10px; margin-bottom:0;">
+          <button class="btn btn-primary" onclick="insertDocument()">Insert Document</button>
+        </div>
+      </section>
+
+      <!-- VQL CONSOLE VIEW -->
+      <section id="view-vql" class="card" style="display:none;">
+        <div class="toolbar" style="margin-bottom:6px;">
+          <strong style="font-size:15px; color:var(--navy);">VQL Query Console</strong>
+          <span style="font-size:12px; color:var(--muted);">Pipeline: <code>collection.where(...).join(...).group_by(...).agg(...).select(...).sort(...).limit(...)</code></span>
+        </div>
+        <div class="snippet-bar">
+          <button class="btn btn-sm" onclick="setSnippet('users.sort(id asc).limit(20)')">List Users</button>
+          <button class="btn btn-sm" onclick="setSnippet('orders.join(users, user_id == id).select(id, status, amount, users.name).limit(20)')">Join Orders + Users</button>
+          <button class="btn btn-sm" onclick="setSnippet('orders.group_by(status).agg(total_orders = count(), revenue = sum(amount))')">Aggregate Revenue</button>
+          <button class="btn btn-sm" onclick="setSnippet('explain users.where(role == &quot;admin&quot;)')">Explain Plan</button>
+        </div>
+        <textarea id="vqlInput" rows="5">users.sort(id asc).limit(20)</textarea>
+        <div style="margin-top:8px;">
+          <label style="font-size:12px; font-weight:600; color:var(--muted);">Parameters (optional JSON object):</label>
+          <textarea id="vqlParams" rows="2">{}</textarea>
+        </div>
+        <div class="toolbar" style="margin-top:10px;">
+          <button class="btn btn-primary" onclick="runVql()">Run VQL (Ctrl/Cmd+Enter)</button>
+          <button class="btn" onclick="toggleVqlFormat()">Toggle Table / JSON</button>
+          <span id="vqlMeta" style="font-size:12px; color:var(--muted); font-family:var(--mono);"></span>
+        </div>
+        <div id="vqlResultWrap"></div>
+      </section>
+
+      <!-- STATUS & CDC VIEW -->
+      <section id="view-status" class="card" style="display:none;">
+        <div class="toolbar" style="justify-content:space-between;">
+          <strong style="font-size:15px; color:var(--navy);">Engine Status &amp; CDC Stream</strong>
+          <div style="display:flex; gap:8px;">
+            <button class="btn" onclick="loadStatus()">Refresh Status</button>
+            <button class="btn btn-navy" onclick="runCheckpoint()">Run Checkpoint</button>
+          </div>
+        </div>
+        <div class="metrics-grid" id="metricsGrid"></div>
+        <h4 style="margin:12px 0 8px 0; color:var(--navy);">Recent CDC Events</h4>
+        <div class="table-wrap" id="cdcTableWrap"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- NEW COLLECTION MODAL -->
+  <div class="modal-backdrop" id="newCollModal">
+    <div class="modal">
+      <h3>Create Collection</h3>
+      <input type="text" id="newCollNameInput" placeholder="e.g. customers" style="width:100%;" />
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('newCollModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="createCollection()">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- EDIT ROW MODAL -->
+  <div class="modal-backdrop" id="editRowModal">
+    <div class="modal">
+      <h3>Edit Document (<span id="editRowIdLabel" class="mono"></span>)</h3>
+      <p style="font-size:12px; color:var(--muted); margin-top:0;">Edit patch JSON fields below (<code>id</code> is preserved automatically).</p>
+      <textarea id="editRowJson" rows="10"></textarea>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('editRowModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="saveRowEdit()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      info: null,
+      collection: null,
+      view: 'browse',
+      offset: 0,
+      lastRows: [],
+      vqlResult: null,
+      vqlAsJson: false,
+      editTargetId: null,
+    };
+
+    function showAlert(msg, isErr = false) {
+      const box = document.getElementById('alertBox');
+      box.textContent = msg;
+      box.className = 'alert show ' + (isErr ? 'alert-err' : 'alert-ok');
+      setTimeout(() => { box.className = 'alert'; }, 5000);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { 'Content-Type': 'application/json' },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function formatCell(val) {
+      if (val === null || val === undefined) return '<span class="null-val">null</span>';
+      if (typeof val === 'boolean') return `<span class="${val ? 'bool-true' : 'bool-false'}">${val}</span>`;
+      if (typeof val === 'object') return `<span class="mono">${escapeHtml(JSON.stringify(val))}</span>`;
+      return escapeHtml(val);
+    }
+
+    function renderRowsTable(rows, withActions = false) {
+      if (!rows || rows.length === 0) {
+        return '<div style="padding:16px; color:var(--muted);">0 rows returned.</div>';
+      }
+      const colSet = new Set();
+      rows.forEach(r => Object.keys(r).forEach(k => colSet.add(k)));
+      const cols = Array.from(colSet).sort((a, b) => (a === 'id' ? -1 : b === 'id' ? 1 : a.localeCompare(b)));
+
+      let html = '<table><thead><tr>';
+      if (withActions) html += '<th>Actions</th>';
+      cols.forEach(c => { html += `<th>${escapeHtml(c)}</th>`; });
+      html += '</tr></thead><tbody>';
+
+      rows.forEach((row, idx) => {
+        html += '<tr>';
+        if (withActions) {
+          html += `<td style="white-space:nowrap;">
+            <button class="btn btn-sm" onclick="openEditModal(${idx})">Edit</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteRow(${idx})">Del</button>
+          </td>`;
+        }
+        cols.forEach(c => {
+          html += `<td title="${escapeHtml(typeof row[c] === 'object' ? JSON.stringify(row[c]) : row[c])}">${formatCell(row[c])}</td>`;
+        });
+        html += '</tr>';
+      });
+      html += '</tbody></table>';
+      return html;
+    }
+
+    async function refreshInfo() {
+      try {
+        const info = await api('/api/info');
+        state.info = info;
+        document.getElementById('modeBadge').textContent = info.mode;
+        document.getElementById('seqStat').textContent = `seq: ${info.metrics.latest_commit_seq}`;
+        document.getElementById('collTotalPill').textContent = info.collections.length;
+
+        const list = document.getElementById('collectionList');
+        list.innerHTML = '';
+        info.collections.forEach(c => {
+          const li = document.createElement('li');
+          li.className = 'nav-item' + (state.collection === c.name ? ' active' : '');
+          li.onclick = () => selectCollection(c.name);
+          li.innerHTML = `<span>${escapeHtml(c.name)}</span><span class="pill">${c.row_count}</span>`;
+          list.appendChild(li);
+        });
+
+        if (!state.collection && info.collections.length > 0) {
+          selectCollection(info.collections[0].name);
+        } else if (state.view === 'browse') {
+          await loadBrowse();
+        } else if (state.view === 'structure') {
+          renderStructure();
+        } else if (state.view === 'status') {
+          await loadStatus();
+        }
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function selectCollection(name) {
+      state.collection = name;
+      state.offset = 0;
+      document.getElementById('whereInput').value = '';
+      document.querySelectorAll('#collectionList .nav-item').forEach(el => {
+        el.classList.toggle('active', el.firstChild.textContent === name);
+      });
+      if (state.view === 'vql' || state.view === 'status') {
+        switchView('browse');
+      } else {
+        switchView(state.view);
+      }
+    }
+
+    function switchView(view) {
+      state.view = view;
+      ['browse', 'structure', 'insert', 'vql', 'status'].forEach(v => {
+        document.getElementById('view-' + v).style.display = (v === view) ? 'block' : 'none';
+      });
+      document.querySelectorAll('.tabs .tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === view);
+      });
+      if (view === 'browse') loadBrowse();
+      if (view === 'structure') renderStructure();
+      if (view === 'insert') {
+        document.getElementById('insertCollName').textContent = state.collection || '(none)';
+      }
+      if (view === 'status') loadStatus();
+    }
+
+    async function loadBrowse() {
+      if (!state.collection) return;
+      document.getElementById('browseTitle').textContent = `Collection: ${state.collection}`;
+      const limit = Number(document.getElementById('limitSelect').value || 50);
+      const where = document.getElementById('whereInput').value.trim();
+      const params = new URLSearchParams({ limit, offset: state.offset });
+      if (where) params.set('where', where);
+      try {
+        const data = await api(`/api/collections/${encodeURIComponent(state.collection)}/rows?` + params.toString());
+        state.lastRows = data.rows;
+        document.getElementById('browseTableWrap').innerHTML = renderRowsTable(data.rows, true);
+        const start = data.total === 0 ? 0 : state.offset + 1;
+        const end = Math.min(state.offset + data.rows.length, data.total);
+        document.getElementById('browseMeta').textContent = `Showing ${start}–${end} of ${data.total} rows (${data.elapsed_ms} ms)`;
+        document.getElementById('prevBtn').disabled = state.offset === 0;
+        document.getElementById('nextBtn').disabled = state.offset + limit >= data.total;
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function prevPage() {
+      const limit = Number(document.getElementById('limitSelect').value || 50);
+      state.offset = Math.max(0, state.offset - limit);
+      loadBrowse();
+    }
+
+    function nextPage() {
+      const limit = Number(document.getElementById('limitSelect').value || 50);
+      state.offset += limit;
+      loadBrowse();
+    }
+
+    function renderStructure() {
+      const coll = (state.info?.collections || []).find(c => c.name === state.collection);
+      document.getElementById('structCollName').textContent = state.collection || '(none)';
+      if (!coll) {
+        document.getElementById('indexTableWrap').innerHTML = '<div style="padding:16px;color:var(--muted);">Select a collection.</div>';
+        return;
+      }
+      if (coll.indexes.length === 0) {
+        document.getElementById('indexTableWrap').innerHTML = '<div style="padding:16px;color:var(--muted);">No secondary indexes defined. Primary key <code>id</code> is always indexed.</div>';
+        return;
+      }
+      let html = '<table><thead><tr><th>Index Name</th><th>Fields</th><th>Unique</th><th>Online</th></tr></thead><tbody>';
+      coll.indexes.forEach(ix => {
+        html += `<tr>
+          <td class="mono">${escapeHtml(ix.name)}</td>
+          <td class="mono">${escapeHtml(ix.fields.join(', '))}</td>
+          <td>${ix.unique ? 'Yes' : 'No'}</td>
+          <td>${ix.online ? '<span class="bool-true">Online</span>' : 'Building'}</td>
+        </tr>`;
+      });
+      html += '</tbody></table>';
+      document.getElementById('indexTableWrap').innerHTML = html;
+    }
+
+    async function createIndex() {
+      if (!state.collection) return showAlert('Select a collection first', true);
+      const field = document.getElementById('newIndexField').value.trim();
+      if (!field) return showAlert('Enter a field name', true);
+      try {
+        await api(`/api/collections/${encodeURIComponent(state.collection)}/indexes`, {
+          method: 'POST',
+          body: JSON.stringify({ field }),
+        });
+        document.getElementById('newIndexField').value = '';
+        showAlert(`Index created on ${state.collection}.${field}`);
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    async function insertDocument() {
+      if (!state.collection) return showAlert('Select a collection first', true);
+      try {
+        const doc = JSON.parse(document.getElementById('insertJson').value);
+        await api(`/api/collections/${encodeURIComponent(state.collection)}/rows`, {
+          method: 'POST',
+          body: JSON.stringify({ doc }),
+        });
+        showAlert(`Inserted document into ${state.collection}`);
+        await refreshInfo();
+        switchView('browse');
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function openEditModal(idx) {
+      const row = state.lastRows[idx];
+      if (!row) return;
+      state.editTargetId = row.id;
+      document.getElementById('editRowIdLabel').textContent = JSON.stringify(row.id);
+      const copy = { ...row };
+      delete copy.id;
+      document.getElementById('editRowJson').value = JSON.stringify(copy, null, 2);
+      document.getElementById('editRowModal').classList.add('open');
+    }
+
+    async function saveRowEdit() {
+      try {
+        const patch = JSON.parse(document.getElementById('editRowJson').value);
+        await api(`/api/collections/${encodeURIComponent(state.collection)}/rows/update`, {
+          method: 'POST',
+          body: JSON.stringify({ id: state.editTargetId, patch }),
+        });
+        closeModal('editRowModal');
+        showAlert('Document updated');
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    async function deleteRow(idx) {
+      const row = state.lastRows[idx];
+      if (!row) return;
+      if (!confirm(`Delete document id=${JSON.stringify(row.id)} from ${state.collection}?`)) return;
+      try {
+        await api(`/api/collections/${encodeURIComponent(state.collection)}/rows/delete`, {
+          method: 'POST',
+          body: JSON.stringify({ id: row.id }),
+        });
+        showAlert('Document deleted');
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function openNewCollectionModal() {
+      document.getElementById('newCollNameInput').value = '';
+      document.getElementById('newCollModal').classList.add('open');
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove('open');
+    }
+
+    async function createCollection() {
+      const name = document.getElementById('newCollNameInput').value.trim();
+      if (!name) return showAlert('Collection name is required', true);
+      try {
+        await api('/api/collections', { method: 'POST', body: JSON.stringify({ name }) });
+        closeModal('newCollModal');
+        showAlert(`Collection '${name}' created`);
+        state.collection = name;
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function setSnippet(vql) {
+      document.getElementById('vqlInput').value = vql;
+    }
+
+    async function runVql() {
+      const vql = document.getElementById('vqlInput').value.trim();
+      if (!vql) return;
+      try {
+        const params = JSON.parse(document.getElementById('vqlParams').value || '{}');
+        const res = await api('/api/query', { method: 'POST', body: JSON.stringify({ vql, params }) });
+        state.vqlResult = res;
+        renderVqlResult();
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    function toggleVqlFormat() {
+      state.vqlAsJson = !state.vqlAsJson;
+      renderVqlResult();
+    }
+
+    function renderVqlResult() {
+      const res = state.vqlResult;
+      if (!res) return;
+      const meta = document.getElementById('vqlMeta');
+      const wrap = document.getElementById('vqlResultWrap');
+      if (res.kind === 'rows') {
+        meta.textContent = `${res.total_rows} row(s) in ${res.elapsed_ms} ms`;
+        wrap.innerHTML = state.vqlAsJson
+          ? `<pre>${escapeHtml(JSON.stringify(res.rows, null, 2))}</pre>`
+          : `<div class="table-wrap">${renderRowsTable(res.rows, false)}</div>`;
+      } else if (res.kind === 'mutated') {
+        meta.textContent = `affected: ${res.affected} (${res.elapsed_ms} ms)`;
+        wrap.innerHTML = `<pre>${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
+      } else {
+        meta.textContent = `explain (${res.elapsed_ms} ms)`;
+        wrap.innerHTML = `<pre>${escapeHtml(res.plan || '')}</pre>`;
+      }
+    }
+
+    async function loadStatus() {
+      try {
+        const [info, cdc] = await Promise.all([api('/api/info'), api('/api/cdc?after_seq=0&limit=30')]);
+        const m = info.metrics;
+        document.getElementById('metricsGrid').innerHTML = `
+          <div class="metric-box"><div class="metric-label">Latest Commit Seq</div><div class="metric-val">${m.latest_commit_seq}</div></div>
+          <div class="metric-box"><div class="metric-label">Active Snapshots</div><div class="metric-val">${m.active_snapshots}</div></div>
+          <div class="metric-box"><div class="metric-label">Write Disabled</div><div class="metric-val">${m.write_disabled}</div></div>
+          <div class="metric-box"><div class="metric-label">Collections</div><div class="metric-val">${info.collections.length}</div></div>
+        `;
+        if (!cdc.events || cdc.events.length === 0) {
+          document.getElementById('cdcTableWrap').innerHTML = '<div style="padding:16px;color:var(--muted);">No CDC events yet.</div>';
+        } else {
+          document.getElementById('cdcTableWrap').innerHTML = renderRowsTable(cdc.events.slice().reverse(), false);
+        }
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    async function runCheckpoint() {
+      try {
+        const res = await api('/api/checkpoint', { method: 'POST' });
+        showAlert(`Checkpoint completed at seq ${res.checkpoint_seq}`);
+        await loadStatus();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    async function seedDemo() {
+      try {
+        const res = await api('/api/seed', { method: 'POST' });
+        showAlert(res.seeded ? 'Demo collections seeded!' : 'Demo collections already exist.');
+        await refreshInfo();
+      } catch (e) {
+        showAlert(e.message, true);
+      }
+    }
+
+    document.getElementById('vqlInput').addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') runVql();
+    });
+
+    refreshInfo();
+  </script>
+</body>
+</html>

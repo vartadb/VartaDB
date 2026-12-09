@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use varta_types::{Result, Value, VartaError};
 
 use crate::ast::{
-    AggFunc, AggSpec, Comparator, Expr, JoinSpec, QueryStmt, SortSpec, Statement, ValueExpr,
+    AggFunc, AggSpec, Comparator, Expr, JoinSpec, PipelineStage, ProjectionItem, QueryStmt,
+    SortSpec, Statement, ValueExpr,
 };
 use crate::lexer::{tokenize, Span, Token, TokenKind, VqlLimits};
 
@@ -169,196 +170,232 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_query_pipeline(&mut self, collection: String, depth: usize) -> Result<QueryStmt> {
-        let mut filter: Option<Expr> = None;
-        if self.peek_dot_method(&[TokenKind::Where]) {
-            self.next(); // '.'
-            self.next(); // 'where'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            filter = Some(self.parse_or_expr(depth + 1)?);
-            self.expect_kind(TokenKind::RParen, "')'")?;
-        }
+        let mut stages: Vec<PipelineStage> = Vec::new();
+        let stage_methods = [
+            TokenKind::Where,
+            TokenKind::Join,
+            TokenKind::GroupBy,
+            TokenKind::Agg,
+            TokenKind::Select,
+            TokenKind::Sort,
+            TokenKind::Limit,
+            TokenKind::Union,
+        ];
 
-        let mut join: Option<JoinSpec> = None;
-        if self.peek_dot_method(&[TokenKind::Join]) {
+        while self.peek_dot_method(&stage_methods) {
             self.next(); // '.'
-            self.next(); // 'join'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let right_collection = self.expect_ident("joined collection name")?;
-            self.expect_kind(TokenKind::Comma, "','")?;
-            let left_field = self.expect_ident("left join field")?;
-            self.expect_kind(TokenKind::EqEq, "'=='")?;
-            let right_field = self.expect_ident("right join field")?;
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            join = Some(JoinSpec {
-                right_collection,
-                left_field,
-                right_field,
-            });
-        }
-
-        let mut group_by: Option<Vec<String>> = None;
-        if self.peek_dot_method(&[TokenKind::GroupBy]) {
-            self.next(); // '.'
-            self.next(); // 'group_by'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let mut fields = Vec::new();
-            fields.push(self.expect_ident("group_by field")?);
-            while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
-                self.next();
-                fields.push(self.expect_ident("group_by field")?);
-            }
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            group_by = Some(fields);
-        }
-
-        let mut agg: Option<Vec<AggSpec>> = None;
-        if self.peek_dot_method(&[TokenKind::Agg]) {
-            self.next(); // '.'
-            self.next(); // 'agg'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let mut specs = Vec::new();
-            loop {
-                let alias = self.expect_ident("aggregate alias")?;
-                self.expect_kind(TokenKind::Eq, "'='")?;
-                let func_name = self.expect_ident("aggregate function")?;
-                let func = match func_name.as_str() {
-                    "count" => AggFunc::Count,
-                    "sum" => AggFunc::Sum,
-                    "min" => AggFunc::Min,
-                    "max" => AggFunc::Max,
-                    "avg" => AggFunc::Avg,
-                    other => {
-                        return Err(VartaError::invalid_query(format!(
-                            "unknown aggregate function '{other}' (expected count, sum, min, max, avg)"
-                        )));
-                    }
-                };
-                self.expect_kind(TokenKind::LParen, "'('")?;
-                let field = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
-                    if func != AggFunc::Count {
-                        return Err(VartaError::invalid_query(format!(
-                            "aggregate function '{func_name}' requires a field argument"
-                        )));
-                    }
-                    None
-                } else {
-                    Some(self.expect_ident("aggregate target field")?)
-                };
-                self.expect_kind(TokenKind::RParen, "')'")?;
-                specs.push(AggSpec { alias, func, field });
-                if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
-                    self.next();
-                } else {
-                    break;
-                }
-            }
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            agg = Some(specs);
-        }
-
-        let mut select: Option<Vec<String>> = None;
-        if self.peek_dot_method(&[TokenKind::Select]) {
-            self.next(); // '.'
-            self.next(); // 'select'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let mut fields = Vec::new();
-            fields.push(self.expect_ident("projected field")?);
-            while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
-                self.next();
-                fields.push(self.expect_ident("projected field")?);
-            }
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            select = Some(fields);
-        }
-
-        let mut sort: Option<SortSpec> = None;
-        if self.peek_dot_method(&[TokenKind::Sort]) {
-            self.next(); // '.'
-            self.next(); // 'sort'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let field = self.expect_ident("sort field")?;
-            let desc = match self.peek().map(|t| &t.kind) {
-                Some(TokenKind::Asc) => {
-                    self.next();
-                    false
-                }
-                Some(TokenKind::Desc) => {
-                    self.next();
-                    true
-                }
-                _ => false,
+            let Some(method_tok) = self.next().cloned() else {
+                break;
             };
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            sort = Some(SortSpec { field, desc });
-        }
-
-        let mut limit: Option<usize> = None;
-        if self.peek_dot_method(&[TokenKind::Limit]) {
-            self.next(); // '.'
-            self.next(); // 'limit'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let count = match self.next() {
-                Some(Token {
-                    kind: TokenKind::Int(n),
-                    span,
-                }) => {
-                    if *n < 0 {
-                        return Err(VartaError::invalid_query(format!(
-                            "limit must be non-negative at byte {}",
-                            span.start
-                        )));
+            match method_tok.kind {
+                TokenKind::Where => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let expr = self.parse_or_expr(depth + 1)?;
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Where(expr));
+                }
+                TokenKind::Join => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let right_collection = self.expect_ident("joined collection name")?;
+                    self.expect_kind(TokenKind::Comma, "','")?;
+                    let left_field = self.parse_path("left join field")?;
+                    self.expect_kind(TokenKind::EqEq, "'=='")?;
+                    let right_field = self.parse_path("right join field")?;
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Join(JoinSpec {
+                        right_collection,
+                        left_field,
+                        right_field,
+                    }));
+                }
+                TokenKind::GroupBy => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let mut fields = Vec::new();
+                    fields.push(self.parse_path("group field")?);
+                    while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                        self.next();
+                        fields.push(self.parse_path("group field")?);
                     }
-                    usize::try_from(*n).map_err(|_| {
-                        VartaError::resource_limit("limit integer exceeds platform usize")
-                    })?
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::GroupBy(fields));
                 }
-                Some(tok) => {
-                    return Err(VartaError::invalid_query(format!(
-                        "expected integer limit, found {:?} at byte {}",
-                        tok.kind, tok.span.start
-                    )));
+                TokenKind::Agg => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let mut specs = Vec::new();
+                    loop {
+                        let alias = self.expect_ident("aggregate alias")?;
+                        self.expect_kind(TokenKind::Eq, "'='")?;
+                        let func_name = self.expect_ident("aggregate function")?;
+                        let func = match func_name.as_str() {
+                            "count" => AggFunc::Count,
+                            "sum" => AggFunc::Sum,
+                            "min" => AggFunc::Min,
+                            "max" => AggFunc::Max,
+                            "avg" => AggFunc::Avg,
+                            other => {
+                                return Err(VartaError::invalid_query(format!(
+                                    "unknown aggregate function '{other}' (expected count, sum, min, max, avg)"
+                                )));
+                            }
+                        };
+                        self.expect_kind(TokenKind::LParen, "'('")?;
+                        let field =
+                            if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
+                                if func != AggFunc::Count {
+                                    return Err(VartaError::invalid_query(format!(
+                                        "aggregate function '{func_name}' requires a field argument"
+                                    )));
+                                }
+                                None
+                            } else {
+                                Some(self.parse_path("aggregate target field")?)
+                            };
+                        self.expect_kind(TokenKind::RParen, "')'")?;
+                        specs.push(AggSpec { alias, func, field });
+                        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Agg(specs));
                 }
-                None => return Err(VartaError::invalid_query("expected integer limit")),
-            };
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            limit = Some(count);
-        }
-
-        let mut union_with: Option<Box<QueryStmt>> = None;
-        if self.peek_dot_method(&[TokenKind::Union]) {
-            if depth >= self.limits.max_expr_depth {
-                return Err(VartaError::resource_limit(
-                    "union nesting exceeds max_expr_depth",
-                ));
+                TokenKind::Select => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let mut items = Vec::new();
+                    let mut seen_names = std::collections::BTreeSet::new();
+                    loop {
+                        let first = self.expect_ident("projected field or alias")?;
+                        let item = if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Eq)) {
+                            self.next(); // '='
+                            let path = self.parse_path("projected path")?;
+                            ProjectionItem {
+                                output_name: first,
+                                path,
+                            }
+                        } else {
+                            let mut path = first;
+                            while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                                self.next();
+                                let seg = self.expect_ident("nested field")?;
+                                path.push('.');
+                                path.push_str(&seg);
+                            }
+                            let output_name =
+                                path.rsplit('.').next().unwrap_or(path.as_str()).to_string();
+                            ProjectionItem { output_name, path }
+                        };
+                        if !seen_names.insert(item.output_name.clone()) {
+                            return Err(VartaError::invalid_query(format!(
+                                "duplicate projection output name '{}'",
+                                item.output_name
+                            )));
+                        }
+                        items.push(item);
+                        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Select(items));
+                }
+                TokenKind::Sort => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let mut specs = Vec::new();
+                    loop {
+                        let field = self.parse_path("sort field")?;
+                        let desc = match self.peek().map(|t| &t.kind) {
+                            Some(TokenKind::Asc) => {
+                                self.next();
+                                false
+                            }
+                            Some(TokenKind::Desc) => {
+                                self.next();
+                                true
+                            }
+                            _ => false,
+                        };
+                        specs.push(SortSpec { field, desc });
+                        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Sort(specs));
+                }
+                TokenKind::Limit => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let count = match self.next() {
+                        Some(Token {
+                            kind: TokenKind::Int(n),
+                            span,
+                        }) => {
+                            if *n < 0 {
+                                return Err(VartaError::invalid_query(format!(
+                                    "take/limit must be non-negative at byte {}",
+                                    span.start
+                                )));
+                            }
+                            usize::try_from(*n).map_err(|_| {
+                                VartaError::resource_limit(
+                                    "take/limit integer exceeds platform usize",
+                                )
+                            })?
+                        }
+                        Some(tok) => {
+                            return Err(VartaError::invalid_query(format!(
+                                "expected integer take/limit, found {:?} at byte {}",
+                                tok.kind, tok.span.start
+                            )));
+                        }
+                        None => {
+                            return Err(VartaError::invalid_query("expected integer take/limit"))
+                        }
+                    };
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Limit(count));
+                }
+                TokenKind::Union => {
+                    if depth >= self.limits.max_expr_depth {
+                        return Err(VartaError::resource_limit(
+                            "union nesting exceeds max_expr_depth",
+                        ));
+                    }
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let right_coll = self.expect_ident("union right collection")?;
+                    let right_q = self.parse_query_pipeline(right_coll, depth + 1)?;
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::Union(Box::new(right_q)));
+                }
+                _ => unreachable!(),
             }
-            self.next(); // '.'
-            self.next(); // 'union'
-            self.expect_kind(TokenKind::LParen, "'('")?;
-            let right_coll = self.expect_ident("union right collection")?;
-            let right_q = self.parse_query_pipeline(right_coll, depth + 1)?;
-            self.expect_kind(TokenKind::RParen, "')'")?;
-            union_with = Some(Box::new(right_q));
         }
 
         // Reject unsupported methods (e.g. P3+ vector_search/graph_traverse) with explicit error if `.` follows
         if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
             let next_ident = self.tokens.get(self.pos + 1).map(|t| &t.kind);
             return Err(VartaError::unsupported(format!(
-                "unsupported pipeline method {next_ident:?} in VQL P2"
+                "unsupported pipeline method {next_ident:?} in VartaQL"
             )));
         }
 
-        Ok(QueryStmt {
-            collection,
-            filter,
-            join,
-            group_by,
-            agg,
-            select,
-            sort,
-            limit,
-            union_with,
-        })
+        Ok(QueryStmt { collection, stages })
+    }
+
+    fn parse_path(&mut self, context: &str) -> Result<String> {
+        let mut path = self.expect_ident(context)?;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Dot)) {
+            self.next();
+            let seg = self.expect_ident("nested field")?;
+            path.push('.');
+            path.push_str(&seg);
+        }
+        Ok(path)
     }
 
     fn parse_collection_pipeline(&mut self, collection: String, depth: usize) -> Result<Statement> {

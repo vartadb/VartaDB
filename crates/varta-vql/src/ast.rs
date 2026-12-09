@@ -38,18 +38,31 @@ pub enum Statement {
     Explain(Box<Statement>),
 }
 
-/// Read pipeline query (`collection[.where(...)][.join(...)][.group_by(...)][.agg(...)][.select(...)][.sort(...)][.limit(...)][.union(...)]`).
+/// Projection item in `.select(...)`: either `path` or `alias = path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectionItem {
+    pub output_name: String,
+    pub path: String,
+}
+
+/// Ordered pipeline stage for VartaQL queries (`S04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineStage {
+    Where(Expr),
+    Join(JoinSpec),
+    GroupBy(Vec<String>),
+    Agg(Vec<AggSpec>),
+    Select(Vec<ProjectionItem>),
+    Sort(Vec<SortSpec>),
+    Limit(usize),
+    Union(Box<QueryStmt>),
+}
+
+/// Read pipeline query (`collection[.where(...) | .select(...) | .sort(...) | .take(...) | ...]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryStmt {
     pub collection: String,
-    pub filter: Option<Expr>,
-    pub join: Option<JoinSpec>,
-    pub group_by: Option<Vec<String>>,
-    pub agg: Option<Vec<AggSpec>>,
-    pub select: Option<Vec<String>>,
-    pub sort: Option<SortSpec>,
-    pub limit: Option<usize>,
-    pub union_with: Option<Box<QueryStmt>>,
+    pub stages: Vec<PipelineStage>,
 }
 
 /// Inner equality join specification (`join(right_collection, left_field == right_field)`).

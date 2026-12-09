@@ -26,7 +26,7 @@ use varta_core::{CdcOp, Engine};
 use varta_protocol::{
     decode_params, encode_row, BeginTxnResponse, CdcEventDto, CdcResponse, CommitRequest,
     CommitResponse, CreateUserRequest, ErrorResponse, IdempotencyLookupResponse, LoginRequest,
-    LoginResponse, QueryRequest, QueryResponse, StatusResponse,
+    LoginResponse, OidcLoginRequest, QueryRequest, QueryResponse, StatusResponse,
 };
 use varta_query::QueryOutput;
 use varta_security::{AuthToken, Credentials, Permission, SecretString};
@@ -75,6 +75,7 @@ pub fn build_router(engine: Engine, limits: Limits, max_body_bytes: usize) -> Ro
         .route("/v1/ready", get(ready))
         .route("/v1/metrics", get(prometheus_metrics))
         .route("/v1/auth/login", post(login))
+        .route("/v1/auth/oidc", post(oidc_login))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/query", post(query))
         .route("/v1/transactions", post(begin_txn))
@@ -273,14 +274,18 @@ struct ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match self.err.code {
-            ErrorCode::InvalidQuery | ErrorCode::TypeError => StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidQuery | ErrorCode::TypeError | ErrorCode::UnknownField => {
+                StatusCode::BAD_REQUEST
+            }
             ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
             ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
             ErrorCode::AlreadyExists | ErrorCode::Conflict => StatusCode::CONFLICT,
             ErrorCode::DeadlineExceeded => StatusCode::REQUEST_TIMEOUT,
             ErrorCode::ResourceLimit => StatusCode::TOO_MANY_REQUESTS,
-            ErrorCode::UnsupportedVersion => StatusCode::NOT_IMPLEMENTED,
+            ErrorCode::UnsupportedVersion | ErrorCode::UnsupportedFeature => {
+                StatusCode::NOT_IMPLEMENTED
+            }
             ErrorCode::StorageError
             | ErrorCode::Corruption
             | ErrorCode::UnknownCommit
@@ -413,6 +418,24 @@ async fn login(
     }))
 }
 
+async fn oidc_login(
+    State(state): State<AppState>,
+    Json(req): Json<OidcLoginRequest>,
+) -> std::result::Result<Json<LoginResponse>, ApiError> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let session = state
+        .engine
+        .authenticate_oidc(&req.token, now_unix)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(LoginResponse {
+        token: session.token().expose().to_string(),
+        username: session.principal().username.clone(),
+    }))
+}
+
 async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -423,6 +446,13 @@ async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn map_proto_lang(lang: varta_protocol::QueryLanguage) -> varta_core::QueryLanguage {
+    match lang {
+        varta_protocol::QueryLanguage::VartaQl => varta_core::QueryLanguage::VartaQl,
+        varta_protocol::QueryLanguage::Sql => varta_core::QueryLanguage::Sql,
+    }
+}
+
 async fn query(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -431,7 +461,10 @@ async fn query(
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let out = session.query(&req.vql, params).await.map_err(api_err)?;
+    let out = session
+        .query_with_language(&req.vql, params, map_proto_lang(req.language))
+        .await
+        .map_err(api_err)?;
     Ok(Json(encode_query_output(out)))
 }
 
@@ -463,7 +496,7 @@ async fn txn_query(
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
     let out = session
-        .query_managed(txn_id, &req.vql, params)
+        .query_managed_with_language(txn_id, &req.vql, params, map_proto_lang(req.language))
         .await
         .map_err(api_err)?;
     Ok(Json(encode_query_output(out)))
