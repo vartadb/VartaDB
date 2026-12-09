@@ -240,7 +240,7 @@ struct ManagedTxn {
 #[derive(Debug)]
 struct EngineInner {
     config: EngineConfig,
-    security: SecurityManager,
+    security: Arc<SecurityManager>,
     txn_mgr: TransactionManager,
     catalog: Mutex<Catalog>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
@@ -255,7 +255,7 @@ struct EngineInner {
     roles_by_user: Mutex<HashMap<String, BTreeSet<String>>>,
     collection_tenants: Mutex<HashMap<String, String>>,
     row_policies: Mutex<HashMap<String, RowFieldPolicy>>,
-    chained_audit: ChainedAuditLog,
+    chained_audit: Arc<ChainedAuditLog>,
     oidc_verifier: Mutex<Option<OidcVerifier>>,
     oidc_role_grants: Mutex<HashMap<String, BTreeMap<String, BTreeSet<Permission>>>>,
     contract_registry: Mutex<contracts::ContractRegistry>,
@@ -279,7 +279,72 @@ impl Engine {
     }
 
     fn open_blocking(config: EngineConfig) -> Result<Self> {
-        let security = SecurityManager::new(config.security_config.clone());
+        Self::open_blocking_shared(config, None, None)
+    }
+
+    /// Returns the data directory for Disk-mode engines (`GAP-09`).
+    pub fn data_dir(&self) -> Option<&PathBuf> {
+        self.inner.data_dir.as_ref()
+    }
+
+    /// Validates a secondary database name (`1..=64` ASCII `[A-Za-z0-9_-]`, not `default`).
+    pub fn validate_database_name(name: &str) -> Result<()> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(VartaError::invalid_query(format!(
+                "invalid database name '{name}': must be 1..=64 [A-Za-z0-9_-] chars"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Opens (or creates) an isolated secondary database sharing this engine's security
+    /// manager and chained audit log (`GAP-09`, ADR-0011).
+    pub fn open_secondary(&self, db_name: &str) -> Result<Engine> {
+        Self::validate_database_name(db_name)?;
+        if db_name == "default" {
+            return Err(VartaError::forbidden(
+                "'default' is the primary database and cannot be opened as secondary",
+            ));
+        }
+        let mut child_cfg = self.inner.config.clone();
+        if let DurabilityMode::Disk {
+            data_dir,
+            disk_config,
+        } = &self.inner.config.durability
+        {
+            child_cfg.durability = DurabilityMode::Disk {
+                data_dir: data_dir.join("databases").join(db_name),
+                disk_config: disk_config.clone(),
+            };
+        }
+        Self::open_blocking_shared(
+            child_cfg,
+            Some(Arc::clone(&self.inner.security)),
+            Some(Arc::clone(&self.inner.chained_audit)),
+        )
+    }
+
+    /// Async wrapper for [`Engine::open_secondary`].
+    pub async fn open_secondary_async(&self, db_name: String) -> Result<Engine> {
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.open_secondary(&db_name))
+            .await
+            .map_err(|e| VartaError::internal(format!("open_secondary panicked: {e}")))?
+    }
+
+    fn open_blocking_shared(
+        config: EngineConfig,
+        shared_security: Option<Arc<SecurityManager>>,
+        shared_audit: Option<Arc<ChainedAuditLog>>,
+    ) -> Result<Self> {
+        let security = shared_security
+            .unwrap_or_else(|| Arc::new(SecurityManager::new(config.security_config.clone())));
+        let chained_audit = shared_audit.unwrap_or_else(|| Arc::new(ChainedAuditLog::new()));
         let mut catalog = Catalog::new();
 
         let idempotency = Arc::new(Mutex::new(BTreeMap::new()));
@@ -314,7 +379,7 @@ impl Engine {
                         roles_by_user: Mutex::new(HashMap::new()),
                         collection_tenants: Mutex::new(HashMap::new()),
                         row_policies: Mutex::new(HashMap::new()),
-                        chained_audit: ChainedAuditLog::new(),
+                        chained_audit: Arc::clone(&chained_audit),
                         oidc_verifier: Mutex::new(None),
                         oidc_role_grants: Mutex::new(HashMap::new()),
                         contract_registry: Mutex::new(contracts::ContractRegistry::default()),
@@ -507,7 +572,7 @@ impl Engine {
                         roles_by_user: Mutex::new(HashMap::new()),
                         collection_tenants: Mutex::new(HashMap::new()),
                         row_policies: Mutex::new(HashMap::new()),
-                        chained_audit: ChainedAuditLog::new(),
+                        chained_audit: Arc::clone(&chained_audit),
                         oidc_verifier: Mutex::new(None),
                         oidc_role_grants: Mutex::new(HashMap::new()),
                         contract_registry: Mutex::new(contracts::ContractRegistry::default()),
@@ -714,6 +779,27 @@ impl Engine {
     /// Verifies the cryptographic SHA-256 hash chain across all audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
+    }
+
+    /// Appends a chained audit entry for server-level administrative operations (`GAP-09`).
+    pub fn record_admin_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        decision: &str,
+        req_id: &str,
+        outcome: &str,
+    ) {
+        let _ = self.inner.chained_audit.append(
+            actor,
+            "default",
+            action,
+            target.map(ToString::to_string),
+            decision,
+            req_id,
+            outcome,
+        );
     }
 
     /// Injects a deterministic storage [`Failpoint`] on the active `DiskJournal` / `GroupCommitter` (`S09`).

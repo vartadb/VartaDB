@@ -5,12 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use hyper::body::Incoming;
 use hyper::Request;
@@ -32,12 +32,12 @@ use varta_protocol::{
     BackupRequest, BackupResponse, BeginTxnResponse, CapabilitiesResponse, CatalogCollectionDto,
     CatalogFieldDto, CatalogIndexDto, CatalogResponse, CdcEventDto, CdcResponse, CommitRequest,
     CommitResponse, ContractExecuteResponse, ContractInfoDto, ContractsListResponse,
-    CreateUserRequest, ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest,
-    ExecuteGuardedResponse, IdempotencyLookupResponse, LoginRequest, LoginResponse,
-    OidcLoginRequest, PreviewDiffItemDto, PreviewGuardedMutationRequest, PreviewGuardedResponse,
-    QueryLanguage, QueryRequest, QueryResponse, RegisterContractRequest,
-    RegisterGuardedMutationRequest, RestoreRequest, RestoreResponse, SetCollectionGuardRequest,
-    StatusResponse,
+    CreateDatabaseRequest, CreateUserRequest, DatabaseInfoDto, DatabasesListResponse,
+    ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest, ExecuteGuardedResponse,
+    IdempotencyLookupResponse, LoginRequest, LoginResponse, OidcLoginRequest, PreviewDiffItemDto,
+    PreviewGuardedMutationRequest, PreviewGuardedResponse, QueryLanguage, QueryRequest,
+    QueryResponse, RegisterContractRequest, RegisterGuardedMutationRequest, RestoreRequest,
+    RestoreResponse, SetCollectionGuardRequest, StatusResponse,
 };
 use varta_query::QueryOutput;
 use varta_security::{AuthToken, Credentials, EncryptionKey, Permission, SecretString};
@@ -78,8 +78,70 @@ impl Default for ServerConfig {
 #[derive(Clone)]
 struct AppState {
     engine: Engine,
+    databases: Arc<RwLock<BTreeMap<String, Engine>>>,
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
+}
+
+impl AppState {
+    fn resolve_database(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<(String, Engine), ApiError> {
+        let Some(raw) = headers.get("x-varta-database") else {
+            return Ok(("default".to_string(), self.engine.clone()));
+        };
+        let db_name = raw
+            .to_str()
+            .map_err(|_| api_err(VartaError::invalid_query("invalid X-Varta-Database header")))?
+            .trim();
+        if db_name.is_empty() || db_name == "default" {
+            return Ok(("default".to_string(), self.engine.clone()));
+        }
+        Engine::validate_database_name(db_name).map_err(api_err)?;
+        let guard = self
+            .databases
+            .read()
+            .map_err(|_| api_err(VartaError::internal("databases registry lock poisoned")))?;
+        let db = guard.get(db_name).cloned().ok_or_else(|| {
+            api_err(VartaError::not_found(format!(
+                "database '{db_name}' not found"
+            )))
+        })?;
+        Ok((db_name.to_string(), db))
+    }
+}
+
+fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBuf>) -> AppState {
+    let mut map = BTreeMap::new();
+    map.insert("default".to_string(), engine.clone());
+    if let Some(root) = engine.data_dir() {
+        let dbs_dir = root.join("databases");
+        if let Ok(entries) = std::fs::read_dir(&dbs_dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name != "default" && Engine::validate_database_name(name).is_ok() {
+                            match engine.open_secondary(name) {
+                                Ok(sec) => {
+                                    map.insert(name.to_string(), sec);
+                                }
+                                Err(err) => {
+                                    warn!(database = %name, error = %err, "failed reopening secondary database directory");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    AppState {
+        engine,
+        databases: Arc::new(RwLock::new(map)),
+        limits,
+        backup_root_dir,
+    }
 }
 
 /// Builds the [`axum::Router`] for `/v1` endpoints.
@@ -94,15 +156,17 @@ pub fn build_router_with_backup_root(
     max_body_bytes: usize,
     backup_root_dir: Option<PathBuf>,
 ) -> Router {
-    let state = AppState {
-        engine,
-        limits,
-        backup_root_dir,
-    };
+    let state = init_app_state(engine, limits, backup_root_dir);
+    build_router_from_state(state, max_body_bytes)
+}
+
+fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/ready", get(ready))
         .route("/v1/capabilities", get(capabilities_endpoint))
+        .route("/v1/databases", get(databases_list).post(databases_create))
+        .route("/v1/databases/{name}", delete(databases_delete))
         .route("/v1/catalog", get(catalog_endpoint))
         .route("/v1/metrics", get(prometheus_metrics))
         .route("/v1/auth/login", post(login))
@@ -207,18 +271,24 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         .local_addr()
         .map_err(|e| VartaError::storage_error(format!("failed to read local_addr: {e}")))?;
 
-    let app = build_router_with_backup_root(
+    let state = init_app_state(
         engine.clone(),
         config.limits,
-        config.max_body_bytes,
         config.backup_root_dir.clone(),
     );
+    let shutdown_registry = Arc::clone(&state.databases);
+    let app = build_router_from_state(state, config.max_body_bytes);
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    if let Ok(guard) = shutdown_registry.read() {
+                        for db in guard.values() {
+                            db.shutdown();
+                        }
+                    }
                     engine.shutdown();
                     break;
                 }
@@ -424,17 +494,189 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         query_contracts: true,
         guarded_mutations: true,
         drop_collection: true,
+        multi_database: true,
     })
+}
+
+fn build_database_info(name: &str, db: &Engine) -> DatabaseInfoDto {
+    let collection_count = db
+        .catalog_snapshot()
+        .map(|c| c.list_collections().len())
+        .unwrap_or(0);
+    let m = db.metrics();
+    DatabaseInfoDto {
+        name: name.to_string(),
+        is_default: name == "default",
+        collection_count,
+        commit_seq: m.latest_commit_seq,
+        ready: db.is_ready(),
+    }
+}
+
+async fn databases_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<DatabasesListResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let _session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let snapshot: Vec<(String, Engine)> = {
+        let guard = state
+            .databases
+            .read()
+            .map_err(|_| api_err(VartaError::internal("databases registry lock poisoned")))?;
+        guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    };
+    let databases = snapshot
+        .into_iter()
+        .map(|(name, db)| build_database_info(&name, &db))
+        .collect();
+    Ok(Json(DatabasesListResponse { databases }))
+}
+
+async fn databases_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDatabaseRequest>,
+) -> std::result::Result<(StatusCode, Json<DatabaseInfoDto>), ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    principal.require(Permission::Admin, "*").map_err(api_err)?;
+
+    let db_name = req.name.trim().to_string();
+    Engine::validate_database_name(&db_name).map_err(api_err)?;
+    if db_name == "default" {
+        return Err(api_err(VartaError::already_exists(
+            "database 'default' already exists",
+        )));
+    }
+    {
+        let guard = state
+            .databases
+            .read()
+            .map_err(|_| api_err(VartaError::internal("databases registry lock poisoned")))?;
+        if guard.contains_key(&db_name) {
+            return Err(api_err(VartaError::already_exists(format!(
+                "database '{db_name}' already exists"
+            ))));
+        }
+    }
+
+    let sec = state
+        .engine
+        .open_secondary_async(db_name.clone())
+        .await
+        .map_err(api_err)?;
+    {
+        let mut guard = state
+            .databases
+            .write()
+            .map_err(|_| api_err(VartaError::internal("databases registry lock poisoned")))?;
+        if guard.contains_key(&db_name) {
+            drop(guard);
+            sec.shutdown();
+            return Err(api_err(VartaError::already_exists(format!(
+                "database '{db_name}' already exists"
+            ))));
+        }
+        guard.insert(db_name.clone(), sec.clone());
+    }
+    state.engine.record_admin_audit(
+        &principal.username,
+        "create_database",
+        Some(&db_name),
+        "allow",
+        &Uuid::new_v4().to_string(),
+        "ok",
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(build_database_info(&db_name, &sec)),
+    ))
+}
+
+async fn databases_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    principal.require(Permission::Admin, "*").map_err(api_err)?;
+
+    let db_name = name.trim().to_string();
+    Engine::validate_database_name(&db_name).map_err(api_err)?;
+    if db_name == "default" {
+        return Err(api_err(VartaError::forbidden(
+            "cannot delete primary 'default' database",
+        )));
+    }
+
+    let removed = {
+        let mut guard = state
+            .databases
+            .write()
+            .map_err(|_| api_err(VartaError::internal("databases registry lock poisoned")))?;
+        let Some(existing) = guard.get(&db_name) else {
+            return Err(api_err(VartaError::not_found(format!(
+                "database '{db_name}' not found"
+            ))));
+        };
+        if existing.metrics().active_snapshots > 0 {
+            return Err(api_err(VartaError::conflict(format!(
+                "database '{db_name}' has active snapshots; retry when idle"
+            ))));
+        }
+        guard.remove(&db_name)
+    };
+
+    if let Some(db) = removed {
+        db.shutdown();
+    }
+    if let Some(root) = state.engine.data_dir().cloned() {
+        let db_dir = root.join("databases").join(&db_name);
+        tokio::task::spawn_blocking(move || {
+            if db_dir.exists() {
+                std::fs::remove_dir_all(&db_dir).map_err(|e| {
+                    VartaError::storage_error(format!(
+                        "failed deleting database directory '{}': {e}",
+                        db_dir.display()
+                    ))
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| {
+            api_err(VartaError::internal(format!(
+                "delete_db task panicked: {e}"
+            )))
+        })?
+        .map_err(api_err)?;
+    }
+
+    state.engine.record_admin_audit(
+        &principal.username,
+        "drop_database",
+        Some(&db_name),
+        "allow",
+        &Uuid::new_v4().to_string(),
+        "ok",
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn catalog_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<CatalogResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal();
-    let cat = state.engine.catalog_snapshot().map_err(api_err)?;
+    let cat = db_engine.catalog_snapshot().map_err(api_err)?;
 
     let mut collections = Vec::new();
     for coll_name in cat.list_collections() {
@@ -605,8 +847,9 @@ async fn query(
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<Json<QueryResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
     let out = session
         .query_with_language(&req.vql, params, map_proto_lang(req.language))
@@ -619,8 +862,9 @@ async fn begin_txn(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<BeginTxnResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let id = session.begin_managed().map_err(api_err)?;
     let id_json = serde_json::to_value(id)
         .ok()
@@ -637,8 +881,9 @@ async fn txn_query(
     Path(id): Path<String>,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<Json<QueryResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
@@ -655,8 +900,9 @@ async fn txn_commit(
     Path(id): Path<String>,
     body: Option<Json<CommitRequest>>,
 ) -> std::result::Result<Json<CommitResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     let seq = match body.and_then(|Json(b)| b.request_id) {
@@ -686,8 +932,9 @@ async fn idempotency_lookup(
     headers: HeaderMap,
     Path(request_id): Path<String>,
 ) -> std::result::Result<Json<IdempotencyLookupResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let commit_seq = session.lookup_request_id(&request_id).map_err(api_err)?;
     Ok(Json(IdempotencyLookupResponse {
         request_id,
@@ -700,8 +947,9 @@ async fn cdc_stream(
     headers: HeaderMap,
     Query(params): Query<CdcParams>,
 ) -> std::result::Result<Json<CdcResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let events = session
         .cdc_since(params.after_seq, params.limit.min(1000))
         .map_err(api_err)?;
@@ -718,7 +966,7 @@ async fn cdc_stream(
             doc: ev.doc.map(|m| encode_row(&m)),
         })
         .collect();
-    let latest_seq = state.engine.metrics().latest_commit_seq;
+    let latest_seq = db_engine.metrics().latest_commit_seq;
     Ok(Json(CdcResponse {
         events: dtos,
         latest_seq,
@@ -730,8 +978,9 @@ async fn txn_rollback(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     session.rollback_managed(txn_id).map_err(api_err)?;
@@ -775,8 +1024,9 @@ async fn admin_checkpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<CommitResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let seq = session.checkpoint().await.map_err(api_err)?;
     Ok(Json(CommitResponse { commit_seq: seq }))
 }
@@ -889,8 +1139,9 @@ async fn admin_backup(
     headers: HeaderMap,
     Json(req): Json<BackupRequest>,
 ) -> std::result::Result<Json<BackupResponse>, ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     session
         .principal()
         .require(Permission::Admin, "*")
@@ -902,13 +1153,18 @@ async fn admin_backup(
         )));
     };
     let backup_key = decode_optional_key_hex(req.backup_key_hex.as_deref())?;
-    let dest = root.join("backups").join(&req.backup_name);
+    let scoped_label = if db_name == "default" {
+        req.backup_name.clone()
+    } else {
+        format!("{db_name}__{}", req.backup_name)
+    };
+    let dest = root.join("backups").join(&scoped_label);
     let commit_seq = session
         .backup(dest, backup_key, req.allow_unencrypted)
         .await
         .map_err(api_err)?;
     Ok(Json(BackupResponse {
-        backup_name: req.backup_name,
+        backup_name: scoped_label,
         commit_seq,
     }))
 }
@@ -986,9 +1242,10 @@ async fn contracts_list(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<ContractsListResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let _session = state.engine.authenticate_token(token).map_err(api_err)?;
-    let infos = state.engine.list_query_contracts().map_err(api_err)?;
+    let _session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let infos = db_engine.list_query_contracts().map_err(api_err)?;
     Ok(Json(ContractsListResponse {
         contracts: infos.into_iter().map(map_contract_info).collect(),
     }))
@@ -999,10 +1256,11 @@ async fn contracts_register(
     headers: HeaderMap,
     Json(req): Json<RegisterContractRequest>,
 ) -> std::result::Result<(StatusCode, Json<ContractInfoDto>), ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
-    let engine = state.engine.clone();
+    let engine = db_engine;
     let info = tokio::task::spawn_blocking(move || {
         let def = parse_vql_contract_def(&req.source, req.version)?;
         engine.register_query_contract(&principal, def)
@@ -1019,11 +1277,12 @@ async fn contracts_execute(
     Path((name, version)): Path<(String, u32)>,
     Json(req): Json<ExecuteContractRequest>,
 ) -> std::result::Result<Json<ContractExecuteResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let engine = state.engine.clone();
+    let engine = db_engine;
     let res = tokio::task::spawn_blocking(move || {
         engine.execute_query_contract(&principal, &name, version, &params)
     })
@@ -1046,10 +1305,11 @@ async fn mutations_register(
     headers: HeaderMap,
     Json(req): Json<RegisterGuardedMutationRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
-    let engine = state.engine.clone();
+    let engine = db_engine;
     tokio::task::spawn_blocking(move || {
         let def = parse_vql_guarded_mutation(&req.source, req.version)?;
         engine.register_guarded_mutation(&principal, def)
@@ -1066,11 +1326,11 @@ async fn mutations_set_policy(
     Path(collection): Path<String>,
     Json(req): Json<SetCollectionGuardRequest>,
 ) -> std::result::Result<StatusCode, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
-    state
-        .engine
+    db_engine
         .set_guarded_mutation_required(&principal, &collection, req.required)
         .map_err(api_err)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1082,11 +1342,12 @@ async fn mutations_preview(
     Path((name, version)): Path<(String, u32)>,
     Json(req): Json<PreviewGuardedMutationRequest>,
 ) -> std::result::Result<Json<PreviewGuardedResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let engine = state.engine.clone();
+    let engine = db_engine;
     let res = tokio::task::spawn_blocking(move || {
         engine.preview_guarded_mutation(&principal, &name, version, &params, now_unix_ms())
     })
@@ -1119,10 +1380,11 @@ async fn mutations_approve(
     headers: HeaderMap,
     Path(preview_id): Path<String>,
 ) -> std::result::Result<StatusCode, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
-    let engine = state.engine.clone();
+    let engine = db_engine;
     tokio::task::spawn_blocking(move || {
         engine.approve_guarded_mutation(&principal, &preview_id, now_unix_ms())
     })
@@ -1138,11 +1400,12 @@ async fn mutations_execute(
     Path(preview_id): Path<String>,
     Json(req): Json<ExecuteGuardedMutationRequest>,
 ) -> std::result::Result<Json<ExecuteGuardedResponse>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
-    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let engine = state.engine.clone();
+    let engine = db_engine;
     let outcome = tokio::task::spawn_blocking(move || {
         engine.execute_guarded_mutation(
             &principal,

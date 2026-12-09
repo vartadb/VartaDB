@@ -175,6 +175,8 @@ pub struct CapabilitiesResponse {
     pub guarded_mutations: bool,
     #[serde(default)]
     pub drop_collection: bool,
+    #[serde(default)]
+    pub multi_database: bool,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).
@@ -387,4 +389,26 @@ pub struct CatalogCollectionDto {
 pub struct CatalogResponse {
     pub catalog_version: u64,
     pub collections: Vec<CatalogCollectionDto>,
+}
+
+/// Summary of an isolated database managed by `varta-server` (`GAP-09`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseInfoDto {
+    pub name: String,
+    pub is_default: bool,
+    pub collection_count: usize,
+    pub commit_seq: u64,
+    pub ready: bool,
+}
+
+/// `GET /v1/databases` response payload (`GAP-09`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabasesListResponse {
+    pub databases: Vec<DatabaseInfoDto>,
+}
+
+/// `POST /v1/databases` request payload (`GAP-09`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateDatabaseRequest {
+    pub name: String,
 }

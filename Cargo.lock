@@ -2189,6 +2189,7 @@ dependencies = [
  "varta-protocol",
  "varta-query",
  "varta-security",
+ "varta-storage",
  "varta-txn",
  "varta-types",
 ]

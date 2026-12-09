@@ -33,3 +33,4 @@ varta-types = { path = "../varta-types" }
 [dev-dependencies]
 rcgen = { workspace = true }
 varta-client = { path = "../varta-client" }
+varta-storage = { path = "../varta-storage" }
