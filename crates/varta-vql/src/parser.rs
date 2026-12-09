@@ -159,6 +159,36 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(collection) => {
+                if collection == "drop"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Collection)
+                    )
+                {
+                    self.next(); // 'drop'
+                    self.next(); // 'collection'
+                    let if_exists = if matches!(
+                        self.peek().map(|t| &t.kind),
+                        Some(TokenKind::Ident(s)) if s == "if"
+                    ) {
+                        self.next();
+                        match self.next().map(|t| &t.kind) {
+                            Some(TokenKind::Ident(s)) if s == "exists" => true,
+                            other => {
+                                return Err(VartaError::invalid_query(format!(
+                                    "expected 'exists' after 'if', found {other:?}"
+                                )));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let target = self.expect_ident("collection name")?;
+                    return Ok(Statement::DropCollection {
+                        collection: target,
+                        if_exists,
+                    });
+                }
                 self.next();
                 self.parse_collection_pipeline(collection, depth)
             }

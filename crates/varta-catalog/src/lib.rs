@@ -356,6 +356,27 @@ impl Catalog {
             .ok_or_else(|| VartaError::internal("inserted collection missing"))
     }
 
+    /// Drops a collection (and all its index definitions). Returns `Ok(true)` if removed,
+    /// `Ok(false)` when `if_exists` is true and missing, or `NotFound` otherwise (`GAP-08`).
+    pub fn drop_collection(
+        &mut self,
+        name: &str,
+        if_exists: bool,
+        limits: &Limits,
+    ) -> Result<bool> {
+        Self::validate_identifier(name, limits)?;
+        if self.collections.remove(name).is_some() {
+            self.version = self.version.saturating_add(1);
+            Ok(true)
+        } else if if_exists {
+            Ok(false)
+        } else {
+            Err(VartaError::not_found(format!(
+                "collection '{name}' not found"
+            )))
+        }
+    }
+
     /// Creates a single-field secondary index (unique or non-unique) on an existing collection.
     pub fn create_index(
         &mut self,

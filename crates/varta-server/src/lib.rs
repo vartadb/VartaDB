@@ -423,6 +423,7 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         admin_backup_restore: state.backup_root_dir.is_some(),
         query_contracts: true,
         guarded_mutations: true,
+        drop_collection: true,
     })
 }
 

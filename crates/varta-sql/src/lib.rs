@@ -357,6 +357,9 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("CREATE") {
             return self.parse_create();
         }
+        if self.consume_kw("DROP") {
+            return self.parse_drop();
+        }
         if self.consume_kw("INSERT") {
             return self.parse_insert();
         }
@@ -479,6 +482,25 @@ impl<'a> SqlParser<'a> {
         }
         Err(VartaError::unsupported_feature(
             "only CREATE TABLE and CREATE INDEX are supported in SQL S1",
+        ))
+    }
+
+    fn parse_drop(&mut self) -> Result<IrStatement> {
+        if self.consume_kw("TABLE") {
+            let if_exists = if self.consume_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let table = self.expect_ident("table name")?;
+            return Ok(IrStatement::DropCollection {
+                collection: table,
+                if_exists,
+            });
+        }
+        Err(VartaError::unsupported_feature(
+            "only DROP TABLE [IF EXISTS] is supported in SQL",
         ))
     }
 

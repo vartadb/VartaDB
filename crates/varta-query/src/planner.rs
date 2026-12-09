@@ -58,6 +58,10 @@ pub enum PhysicalPlan {
     CreateCollection {
         collection: String,
     },
+    DropCollection {
+        collection: String,
+        if_exists: bool,
+    },
     CreateTable {
         collection: String,
         schema: CollectionSchema,
@@ -146,6 +150,12 @@ impl PhysicalPlan {
         match self {
             PhysicalPlan::CreateCollection { collection } => {
                 format!("CreateCollection(collection={collection})")
+            }
+            PhysicalPlan::DropCollection {
+                collection,
+                if_exists,
+            } => {
+                format!("DropCollection(collection={collection}, if_exists={if_exists})")
             }
             PhysicalPlan::CreateTable { collection, .. } => {
                 format!("CreateTable(collection={collection})")
@@ -358,6 +368,17 @@ pub fn plan_ir_statement(
             auth.authorize(QueryAction::Ddl, collection)?;
             Ok(PhysicalPlan::CreateCollection {
                 collection: collection.clone(),
+            })
+        }
+        IrStatement::DropCollection {
+            collection,
+            if_exists,
+        } => {
+            Catalog::validate_identifier(collection, limits)?;
+            auth.authorize(QueryAction::Ddl, collection)?;
+            Ok(PhysicalPlan::DropCollection {
+                collection: collection.clone(),
+                if_exists: *if_exists,
             })
         }
         IrStatement::CreateTable { collection, schema } => {

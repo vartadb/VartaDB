@@ -394,6 +394,13 @@ impl Engine {
                                 txn_mgr.create_collection(&name, schema.clone())?;
                                 catalog.create_collection(&name, schema, &config.limits)?;
                             }
+                            StorageOp::DropCollection { name } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                txn_mgr.drop_collection(&name, true)?;
+                                catalog.drop_collection(&name, true, &config.limits)?;
+                            }
                             StorageOp::CreateIndex {
                                 collection,
                                 field,
@@ -1138,6 +1145,23 @@ impl Session {
                 );
                 Ok(QueryOutput::Mutated { affected: 0 })
             }
+            PhysicalPlan::DropCollection {
+                collection,
+                if_exists,
+            } => {
+                let dropped = Self::apply_drop_collection(engine, &collection, if_exists)?;
+                engine.inner.security.audit(
+                    &principal.username,
+                    "drop_collection",
+                    Some(&collection),
+                    "allow",
+                    &req_id,
+                    "ok",
+                );
+                Ok(QueryOutput::Mutated {
+                    affected: usize::from(dropped),
+                })
+            }
             PhysicalPlan::CreateTable { collection, schema } => {
                 Self::apply_create_collection(engine, &collection, Some(schema))?;
                 engine.inner.security.audit(
@@ -1221,6 +1245,44 @@ impl Session {
             .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
         cat.create_collection(collection, schema, &engine.inner.config.limits)?;
         Ok(())
+    }
+
+    fn apply_drop_collection(engine: &Engine, collection: &str, if_exists: bool) -> Result<bool> {
+        if engine.is_guarded_mutation_required(collection)? {
+            return Err(VartaError::forbidden(format!(
+                "drop denied for '{collection}': guarded mutation policy is enabled; disable policy first"
+            )));
+        }
+        let dropped = engine
+            .inner
+            .txn_mgr
+            .drop_collection(collection, if_exists)?;
+        if !dropped {
+            return Ok(false);
+        }
+        if let Some(ref journal_arc) = engine.inner.journal {
+            let mut guard = journal_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            let wal_seq = guard.last_seq().saturating_add(1);
+            guard.append_commit(&WalEntry {
+                seq: wal_seq,
+                txn_id: *Uuid::new_v4().as_bytes(),
+                ops: vec![StorageOp::DropCollection {
+                    name: collection.to_string(),
+                }],
+            })?;
+        }
+        let mut cat = engine
+            .inner
+            .catalog
+            .lock()
+            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+        cat.drop_collection(collection, true, &engine.inner.config.limits)?;
+        if let Ok(mut tenants) = engine.inner.collection_tenants.lock() {
+            tenants.remove(collection);
+        }
+        Ok(true)
     }
 
     fn apply_create_index(engine: &Engine, collection: &str, field: &str) -> Result<()> {
@@ -1549,8 +1611,12 @@ impl Session {
             let mut j = journal_arc
                 .lock()
                 .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            j.checkpoint(&CheckpointState { seq, collections })?;
-            let next_wal_seq = j.last_seq().saturating_add(1);
+            let ckpt_seq = j.last_seq().max(seq);
+            j.checkpoint(&CheckpointState {
+                seq: ckpt_seq,
+                collections,
+            })?;
+            let next_wal_seq = ckpt_seq.saturating_add(1);
             drop(j);
 
             if let (
@@ -1577,7 +1643,7 @@ impl Session {
                     *guard = Arc::new(fresh_gc);
                 }
             }
-            Ok(seq)
+            Ok(ckpt_seq)
         })
         .await
         .map_err(|e| VartaError::internal(format!("checkpoint panicked: {e}")))?
@@ -1770,6 +1836,7 @@ impl SessionTransaction {
         if matches!(
             ir,
             IrStatement::CreateCollection { .. }
+                | IrStatement::DropCollection { .. }
                 | IrStatement::CreateTable { .. }
                 | IrStatement::CreateIndex { .. }
                 | IrStatement::Begin
@@ -2036,6 +2103,7 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
     let mut out = Vec::new();
     match ir {
         IrStatement::CreateCollection { collection }
+        | IrStatement::DropCollection { collection, .. }
         | IrStatement::CreateTable { collection, .. }
         | IrStatement::CreateIndex { collection, .. }
         | IrStatement::Insert { collection, .. }

@@ -218,6 +218,28 @@ impl TransactionManager {
         guard.store.create_collection(name.into(), schema)
     }
 
+    /// Drops a collection and all stored MVCC documents/indexes. Requires quiescent active
+    /// transactions (`GAP-08`).
+    pub fn drop_collection(&self, name: &str, if_exists: bool) -> Result<bool> {
+        let mut guard = self.lock_inner()?;
+        if guard.write_disabled {
+            return Err(VartaError::storage_error(
+                "engine is write-disabled pending recovery",
+            ));
+        }
+        if !guard.active_snapshots.is_empty() {
+            return Err(VartaError::conflict(
+                "DDL requires quiescent active transactions in P1",
+            ));
+        }
+        let removed = guard.store.drop_collection(name, if_exists)?;
+        if removed {
+            let entry = guard.collection_epochs.entry(name.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        Ok(removed)
+    }
+
     /// Creates a secondary index (single-field, unique or non-unique).
     pub fn create_index(
         &self,

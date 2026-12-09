@@ -329,6 +329,16 @@ impl MvccStore {
         Ok(())
     }
 
+    pub fn drop_collection(&mut self, name: &str, if_exists: bool) -> Result<bool> {
+        let removed = self
+            .catalog
+            .drop_collection(name, if_exists, &self.limits)?;
+        if removed {
+            self.collections.remove(name);
+        }
+        Ok(removed)
+    }
+
     pub fn build_composite_index_online(
         &mut self,
         collection: &str,

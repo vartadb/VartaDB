@@ -173,6 +173,8 @@ pub struct CapabilitiesResponse {
     pub query_contracts: bool,
     #[serde(default)]
     pub guarded_mutations: bool,
+    #[serde(default)]
+    pub drop_collection: bool,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).

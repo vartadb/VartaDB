@@ -113,6 +113,10 @@ pub enum IrStatement {
     CreateCollection {
         collection: String,
     },
+    DropCollection {
+        collection: String,
+        if_exists: bool,
+    },
     CreateTable {
         collection: String,
         schema: CollectionSchema,
@@ -151,6 +155,13 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
     match stmt {
         Statement::CreateCollection { collection } => IrStatement::CreateCollection {
             collection: collection.clone(),
+        },
+        Statement::DropCollection {
+            collection,
+            if_exists,
+        } => IrStatement::DropCollection {
+            collection: collection.clone(),
+            if_exists: *if_exists,
         },
         Statement::CreateIndex { collection, field } => IrStatement::CreateIndex {
             collection: collection.clone(),
@@ -228,6 +239,7 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
 pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
     match stmt {
         IrStatement::CreateCollection { .. }
+        | IrStatement::DropCollection { .. }
         | IrStatement::CreateTable { .. }
         | IrStatement::CreateIndex { .. } => IrEffect::Catalog,
         IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {

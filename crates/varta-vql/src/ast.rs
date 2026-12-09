@@ -10,6 +10,10 @@ pub enum Statement {
     CreateCollection {
         collection: String,
     },
+    DropCollection {
+        collection: String,
+        if_exists: bool,
+    },
     CreateIndex {
         collection: String,
         field: String,

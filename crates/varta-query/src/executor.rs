@@ -280,6 +280,7 @@ fn execute_in_txn_inner(
             chunk_rows(rows, limits)
         }
         PhysicalPlan::CreateCollection { .. }
+        | PhysicalPlan::DropCollection { .. }
         | PhysicalPlan::CreateTable { .. }
         | PhysicalPlan::CreateIndex { .. }
         | PhysicalPlan::Begin

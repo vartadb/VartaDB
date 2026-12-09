@@ -107,6 +107,7 @@ async fn v1_studio_routes_positive_and_negative_matrix() {
     assert!(caps.admin_backup_restore);
     assert!(caps.query_contracts);
     assert!(caps.guarded_mutations);
+    assert!(caps.drop_collection);
 
     // 2. Negative: unauthenticated /v1/catalog & /v1/admin/users -> 401
     let (status, _, _) =
@@ -249,6 +250,70 @@ async fn v1_studio_routes_positive_and_negative_matrix() {
         body_text.contains("INVALID_QUERY") || body_text.contains("invalid backup_name"),
         "unexpected error body: {body_text}"
     );
+
+    // 11. Negative: non-DDL reader cannot DROP TABLE -> 403 Forbidden
+    let (status, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&reader_token),
+        Some(serde_json::json!({
+            "vql": "DROP TABLE orders;",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 12. Negative: DROP TABLE blocked while guarded mutation policy is active -> 403 Forbidden
+    let (status, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "DROP TABLE orders;",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 13. Positive: Disable guarded policy then DROP TABLE removes collection from /v1/catalog
+    let (status, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/mutations/policy/orders",
+        Some(&owner_token),
+        Some(serde_json::json!({ "required": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "DROP TABLE orders;",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, catalog_after, _) = call_json::<CatalogResponse>(
+        &router,
+        Method::GET,
+        "/v1/catalog",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog_after = catalog_after.expect("catalog after drop");
+    assert!(!catalog_after.collections.iter().any(|c| c.name == "orders"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

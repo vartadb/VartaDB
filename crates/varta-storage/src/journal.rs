@@ -81,6 +81,9 @@ pub enum StorageOp {
         name: String,
         schema: Option<CollectionSchema>,
     },
+    DropCollection {
+        name: String,
+    },
     CreateIndex {
         collection: String,
         field: String,
@@ -480,6 +483,7 @@ impl DiskJournal {
             self.cipher.as_ref(),
         )?;
         self.manifest = new_manifest;
+        self.last_seq = self.last_seq.max(state.seq);
 
         // Retire old WAL only AFTER new checkpoint + manifest are authoritative.
         self.wal_file.set_len(0).map_err(|e| {
