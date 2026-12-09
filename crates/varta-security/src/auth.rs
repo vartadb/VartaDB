@@ -303,6 +303,13 @@ impl SecurityManager {
         Ok(principal)
     }
 
+    /// Lists all registered users without exposing password hashes (requires `Admin` on `*`).
+    pub fn list_users(&self, actor: &Principal) -> Result<Vec<Principal>> {
+        actor.require(Permission::Admin, "*")?;
+        let guard = self.lock_inner()?;
+        Ok(guard.users.values().map(|u| u.principal.clone()).collect())
+    }
+
     /// Authenticates credentials with Argon2id and login throttling, issuing a CSPRNG [`AuthToken`].
     pub fn authenticate(
         &self,

@@ -1,6 +1,6 @@
-# VartaDB Operator Runbook (P1 Developer Preview)
+# VartaDB Operator Runbook (Phase 2.5)
 
-This runbook covers operational diagnostics, recovery procedures, and fail-closed safety guarantees for VartaDB P1.
+This runbook covers operational diagnostics, recovery procedures, and fail-closed safety guarantees for VartaDB (including `GroupCommitter` WAL batching, `VDBS` v2 segments, `HybridBlockCache`, enterprise audit chains, and guarded mutations).
 
 ---
 
@@ -82,3 +82,26 @@ This runbook covers operational diagnostics, recovery procedures, and fail-close
 1. Check whether the query is performing a full `CollectionScan` instead of `PrimaryKeyLookup` or `IndexRangeScan` using `explain <query>`.
 2. Create an appropriate single-field scalar index (`create index <collection>.<field>`) for frequent range/equality filters.
 3. Reduce transaction write-set size or keep interactive transactions short to avoid hitting transaction bounds or snapshot GC limits.
+4. For typed query contracts (`S06`), inspect `ContractExecutionStats` (`scanned_rows`, `returned_rows`, `estimated_memory_bytes`) and adjust tenant/contract `PolicyLimits` if legitimate traffic is hitting `max_rows` or `max_scanned_rows`.
+
+---
+
+### F. Stale Guarded Mutation Previews & Policy Bypass Denials (`Conflict` / `Forbidden`, `S07`)
+**Symptoms:**
+- `execute_guarded_mutation` fails with `Conflict: stale preview` (`L19`).
+- Direct VartaQL `update`/`delete` or SQL `UPDATE`/`DELETE` fails with `Forbidden: direct mutation on '...' denied` (`L20`).
+
+**Action:**
+1. **Stale preview (`L19`):** A concurrent insert/update/delete or catalog/policy change occurred after `preview_guarded_mutation`. No writes were committed. Have the operator generate a fresh preview and obtain a new approval.
+2. **Direct mutation denied (`L20`):** The collection is protected by `set_guarded_mutation_required(collection, true)`. Route changes through the `preview` → `approve` → `execute_guarded_mutation` workflow instead of raw SQL/VartaQL.
+
+---
+
+### G. Enterprise Audit Chain & Tenant Quota Incidents (`S05`)
+**Symptoms:**
+- `ResourceLimit` on tenant concurrency (`TenantQuota::max_concurrent_queries`) or audit verification alert.
+
+**Action:**
+1. Run `Engine::verify_audit_chain()` to verify SHA-256 hash-chain continuity across `ChainedAuditLog` entries.
+2. Inspect active queries per tenant and adjust `TenantQuota` or `PolicyLimits` via admin APIs if a tenant is legitimately hitting concurrency caps.
+3. For key rotation, use `KeyHierarchy::rotate_kek` to re-wrap DEKs online without re-encrypting underlying data segments.

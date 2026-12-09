@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -22,14 +23,24 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, warn};
 use uuid::Uuid;
-use varta_core::{CdcOp, Engine};
+use varta_core::{
+    parse_vql_contract_def, parse_vql_guarded_mutation, CdcOp, ContractAccess, Engine,
+    RegisteredContractInfo,
+};
 use varta_protocol::{
-    decode_params, encode_row, BeginTxnResponse, CdcEventDto, CdcResponse, CommitRequest,
-    CommitResponse, CreateUserRequest, ErrorResponse, IdempotencyLookupResponse, LoginRequest,
-    LoginResponse, OidcLoginRequest, QueryRequest, QueryResponse, StatusResponse,
+    decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
+    BackupRequest, BackupResponse, BeginTxnResponse, CapabilitiesResponse, CatalogCollectionDto,
+    CatalogFieldDto, CatalogIndexDto, CatalogResponse, CdcEventDto, CdcResponse, CommitRequest,
+    CommitResponse, ContractExecuteResponse, ContractInfoDto, ContractsListResponse,
+    CreateUserRequest, ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest,
+    ExecuteGuardedResponse, IdempotencyLookupResponse, LoginRequest, LoginResponse,
+    OidcLoginRequest, PreviewDiffItemDto, PreviewGuardedMutationRequest, PreviewGuardedResponse,
+    QueryLanguage, QueryRequest, QueryResponse, RegisterContractRequest,
+    RegisterGuardedMutationRequest, RestoreRequest, RestoreResponse, SetCollectionGuardRequest,
+    StatusResponse,
 };
 use varta_query::QueryOutput;
-use varta_security::{AuthToken, Credentials, Permission, SecretString};
+use varta_security::{AuthToken, Credentials, EncryptionKey, Permission, SecretString};
 use varta_txn::TxnId;
 use varta_types::{ErrorCode, Limits, Result, VartaError};
 
@@ -45,6 +56,8 @@ pub struct ServerConfig {
     pub allow_insecure_loopback_plaintext: bool,
     pub max_body_bytes: usize,
     pub limits: Limits,
+    /// Optional server-side root directory for isolated `/v1/admin/backup` & `/v1/admin/restore`.
+    pub backup_root_dir: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -57,6 +70,7 @@ impl Default for ServerConfig {
             allow_insecure_loopback_plaintext: false,
             max_body_bytes: 2 * 1024 * 1024, // 2 MiB
             limits: Limits::default(),
+            backup_root_dir: None,
         }
     }
 }
@@ -65,14 +79,31 @@ impl Default for ServerConfig {
 struct AppState {
     engine: Engine,
     limits: Limits,
+    backup_root_dir: Option<PathBuf>,
 }
 
 /// Builds the [`axum::Router`] for `/v1` endpoints.
 pub fn build_router(engine: Engine, limits: Limits, max_body_bytes: usize) -> Router {
-    let state = AppState { engine, limits };
+    build_router_with_backup_root(engine, limits, max_body_bytes, None)
+}
+
+/// Builds the [`axum::Router`] with an explicit optional backup root directory (`GAP-06`).
+pub fn build_router_with_backup_root(
+    engine: Engine,
+    limits: Limits,
+    max_body_bytes: usize,
+    backup_root_dir: Option<PathBuf>,
+) -> Router {
+    let state = AppState {
+        engine,
+        limits,
+        backup_root_dir,
+    };
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/ready", get(ready))
+        .route("/v1/capabilities", get(capabilities_endpoint))
+        .route("/v1/catalog", get(catalog_endpoint))
         .route("/v1/metrics", get(prometheus_metrics))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/oidc", post(oidc_login))
@@ -84,8 +115,39 @@ pub fn build_router(engine: Engine, limits: Limits, max_body_bytes: usize) -> Ro
         .route("/v1/transactions/{id}/rollback", post(txn_rollback))
         .route("/v1/idempotency/{request_id}", get(idempotency_lookup))
         .route("/v1/cdc", get(cdc_stream))
-        .route("/v1/admin/users", post(admin_create_user))
+        .route(
+            "/v1/admin/users",
+            get(admin_list_users).post(admin_create_user),
+        )
+        .route("/v1/admin/audit", get(admin_audit))
+        .route("/v1/admin/backup", post(admin_backup))
+        .route("/v1/admin/restore", post(admin_restore))
         .route("/v1/admin/checkpoint", post(admin_checkpoint))
+        .route(
+            "/v1/contracts",
+            get(contracts_list).post(contracts_register),
+        )
+        .route(
+            "/v1/contracts/{name}/{version}/execute",
+            post(contracts_execute),
+        )
+        .route("/v1/mutations/register", post(mutations_register))
+        .route(
+            "/v1/mutations/policy/{collection}",
+            post(mutations_set_policy),
+        )
+        .route(
+            "/v1/mutations/{name}/{version}/preview",
+            post(mutations_preview),
+        )
+        .route(
+            "/v1/mutations/previews/{preview_id}/approve",
+            post(mutations_approve),
+        )
+        .route(
+            "/v1/mutations/previews/{preview_id}/execute",
+            post(mutations_execute),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
@@ -145,7 +207,12 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         .local_addr()
         .map_err(|e| VartaError::storage_error(format!("failed to read local_addr: {e}")))?;
 
-    let app = build_router(engine.clone(), config.limits, config.max_body_bytes);
+    let app = build_router_with_backup_root(
+        engine.clone(),
+        config.limits,
+        config.max_body_bytes,
+        config.backup_root_dir.clone(),
+    );
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
@@ -340,6 +407,85 @@ async fn health() -> Json<StatusResponse> {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+async fn capabilities_endpoint(State(state): State<AppState>) -> Json<CapabilitiesResponse> {
+    Json(CapabilitiesResponse {
+        api_version: "/v1".to_string(),
+        engine_version: env!("CARGO_PKG_VERSION").to_string(),
+        languages: vec![QueryLanguage::VartaQl, QueryLanguage::Sql],
+        catalog_discovery: true,
+        metrics: true,
+        cdc_stream: true,
+        max_result_rows: 100_000,
+        admin_users_list: true,
+        admin_audit_read: true,
+        admin_backup_restore: state.backup_root_dir.is_some(),
+        query_contracts: true,
+        guarded_mutations: true,
+    })
+}
+
+async fn catalog_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<CatalogResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let cat = state.engine.catalog_snapshot().map_err(api_err)?;
+
+    let mut collections = Vec::new();
+    for coll_name in cat.list_collections() {
+        let coll = cat.get_collection(coll_name).map_err(api_err)?;
+        let can_read = principal.has_permission(Permission::Admin, "*")
+            || principal.has_permission(Permission::Read, &coll.name);
+        if !can_read {
+            continue;
+        }
+        let (strict, schema_version, fields) = match &coll.schema {
+            Some(s) => (
+                s.strict,
+                Some(s.version),
+                s.fields
+                    .iter()
+                    .map(|(fname, fdef)| CatalogFieldDto {
+                        name: fname.clone(),
+                        field_type: format!("{:?}", fdef.field_type),
+                        required: fdef.required,
+                        nullable: fdef.nullable,
+                    })
+                    .collect(),
+            ),
+            None => (false, None, Vec::new()),
+        };
+        let indexes = coll
+            .indexes
+            .iter()
+            .map(|(iname, idef)| CatalogIndexDto {
+                name: iname.clone(),
+                fields: idef
+                    .index_fields()
+                    .into_iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                unique: idef.unique,
+                online_ready: idef.online_ready,
+            })
+            .collect();
+        collections.push(CatalogCollectionDto {
+            name: coll.name.clone(),
+            strict,
+            schema_version,
+            fields,
+            indexes,
+        });
+    }
+
+    Ok(Json(CatalogResponse {
+        catalog_version: cat.version(),
+        collections,
+    }))
 }
 
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
@@ -632,6 +778,391 @@ async fn admin_checkpoint(
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
     let seq = session.checkpoint().await.map_err(api_err)?;
     Ok(Json(CommitResponse { commit_seq: seq }))
+}
+
+async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<AdminUsersResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principals = session.list_users().map_err(api_err)?;
+    let users = principals
+        .into_iter()
+        .map(|p| AdminUserDto {
+            username: p.username,
+            grants: p
+                .grants
+                .into_iter()
+                .map(|(k, ps)| {
+                    (
+                        k,
+                        ps.into_iter()
+                            .map(|perm| match perm {
+                                Permission::Read => "read".to_string(),
+                                Permission::Write => "write".to_string(),
+                                Permission::Ddl => "ddl".to_string(),
+                                Permission::Backup => "backup".to_string(),
+                                Permission::Admin => "admin".to_string(),
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(Json(AdminUsersResponse { users }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+}
+
+async fn admin_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AuditQuery>,
+) -> std::result::Result<Json<AdminAuditResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let (entries, chain_valid) = session.audit_chain_snapshot(limit).map_err(api_err)?;
+    let dto_entries = entries
+        .into_iter()
+        .map(|e| AuditEntryDto {
+            seq: e.seq,
+            actor: e.actor,
+            tenant_id: e.tenant_id,
+            action: e.action,
+            target: e.target,
+            decision: e.decision,
+            request_id: e.request_id,
+            outcome: e.outcome,
+        })
+        .collect();
+    Ok(Json(AdminAuditResponse {
+        chain_valid,
+        entries: dto_entries,
+    }))
+}
+
+fn validate_safe_backup_label(label: &str, kind: &str) -> std::result::Result<(), ApiError> {
+    if label.is_empty()
+        || label.len() > 64
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(api_err(VartaError::invalid_query(format!(
+            "invalid {kind} '{label}': must be 1..=64 [A-Za-z0-9_-] chars"
+        ))));
+    }
+    Ok(())
+}
+
+fn decode_optional_key_hex(
+    hex_opt: Option<&str>,
+) -> std::result::Result<Option<EncryptionKey>, ApiError> {
+    let Some(hex_str) = hex_opt else {
+        return Ok(None);
+    };
+    let trimmed = hex_str.trim();
+    if trimmed.len() != 64 {
+        return Err(api_err(VartaError::invalid_query(
+            "encryption key hex must be exactly 64 hex characters (32 bytes)",
+        )));
+    }
+    let mut bytes = [0u8; 32];
+    for (i, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk)
+            .map_err(|_| api_err(VartaError::invalid_query("invalid UTF-8 in key hex")))?;
+        bytes[i] = u8::from_str_radix(s, 16)
+            .map_err(|_| api_err(VartaError::invalid_query("invalid hex digit in key")))?;
+    }
+    Ok(Some(EncryptionKey::from_bytes(bytes)))
+}
+
+async fn admin_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BackupRequest>,
+) -> std::result::Result<Json<BackupResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    validate_safe_backup_label(&req.backup_name, "backup_name")?;
+    let Some(root) = state.backup_root_dir.clone() else {
+        return Err(api_err(VartaError::forbidden(
+            "backup_root_dir is not configured on server",
+        )));
+    };
+    let backup_key = decode_optional_key_hex(req.backup_key_hex.as_deref())?;
+    let dest = root.join("backups").join(&req.backup_name);
+    let commit_seq = session
+        .backup(dest, backup_key, req.allow_unencrypted)
+        .await
+        .map_err(api_err)?;
+    Ok(Json(BackupResponse {
+        backup_name: req.backup_name,
+        commit_seq,
+    }))
+}
+
+async fn admin_restore(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreRequest>,
+) -> std::result::Result<Json<RestoreResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    principal.require(Permission::Admin, "*").map_err(api_err)?;
+    principal
+        .require(Permission::Backup, "*")
+        .map_err(api_err)?;
+    validate_safe_backup_label(&req.backup_name, "backup_name")?;
+    validate_safe_backup_label(&req.target_name, "target_name")?;
+    let Some(root) = state.backup_root_dir.clone() else {
+        return Err(api_err(VartaError::forbidden(
+            "backup_root_dir is not configured on server",
+        )));
+    };
+    let backup_key = decode_optional_key_hex(req.backup_key_hex.as_deref())?;
+    let target_key = decode_optional_key_hex(req.target_key_hex.as_deref())?;
+    let backup_dir = root.join("backups").join(&req.backup_name);
+    let target_dir = root.join("restored").join(&req.target_name);
+    let allow_unencrypted = req.allow_unencrypted;
+
+    let seq = tokio::task::spawn_blocking(move || {
+        varta_core::restore_backup(
+            backup_dir,
+            target_dir,
+            backup_key.as_ref(),
+            target_key.as_ref(),
+            allow_unencrypted,
+        )
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("restore task panicked: {e}"))))?
+    .map_err(api_err)?;
+
+    Ok(Json(RestoreResponse {
+        target_name: req.target_name,
+        commit_seq: seq,
+    }))
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn map_contract_info(info: RegisteredContractInfo) -> ContractInfoDto {
+    ContractInfoDto {
+        name: info.name,
+        version: info.version,
+        language: match info.language {
+            varta_core::QueryLanguage::VartaQl => QueryLanguage::VartaQl,
+            varta_core::QueryLanguage::Sql => QueryLanguage::Sql,
+        },
+        effect: format!("{:?}", info.effect),
+        access: match info.access {
+            ContractAccess::ReadOnly => "read_only".to_string(),
+            ContractAccess::ReadWrite => "read_write".to_string(),
+        },
+        max_rows: info.limits.max_rows,
+        timeout_ms: info.limits.timeout_ms,
+    }
+}
+
+async fn contracts_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<ContractsListResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let _session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let infos = state.engine.list_query_contracts().map_err(api_err)?;
+    Ok(Json(ContractsListResponse {
+        contracts: infos.into_iter().map(map_contract_info).collect(),
+    }))
+}
+
+async fn contracts_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterContractRequest>,
+) -> std::result::Result<(StatusCode, Json<ContractInfoDto>), ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let engine = state.engine.clone();
+    let info = tokio::task::spawn_blocking(move || {
+        let def = parse_vql_contract_def(&req.source, req.version)?;
+        engine.register_query_contract(&principal, def)
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("contract task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok((StatusCode::CREATED, Json(map_contract_info(info))))
+}
+
+async fn contracts_execute(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, version)): Path<(String, u32)>,
+    Json(req): Json<ExecuteContractRequest>,
+) -> std::result::Result<Json<ContractExecuteResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let engine = state.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine.execute_query_contract(&principal, &name, version, &params)
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("contract task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok(Json(ContractExecuteResponse {
+        contract_name: res.contract_name,
+        contract_version: res.contract_version,
+        output: encode_query_output(res.output),
+        audit_fingerprint: res.audit_fingerprint,
+        elapsed_ms: res.stats.elapsed_ms,
+        scanned_rows: res.stats.scanned_rows,
+        returned_rows: res.stats.returned_rows,
+    }))
+}
+
+async fn mutations_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterGuardedMutationRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let def = parse_vql_guarded_mutation(&req.source, req.version)?;
+        engine.register_guarded_mutation(&principal, def)
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("mutation task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn mutations_set_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(collection): Path<String>,
+    Json(req): Json<SetCollectionGuardRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    state
+        .engine
+        .set_guarded_mutation_required(&principal, &collection, req.required)
+        .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mutations_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, version)): Path<(String, u32)>,
+    Json(req): Json<PreviewGuardedMutationRequest>,
+) -> std::result::Result<Json<PreviewGuardedResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let engine = state.engine.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine.preview_guarded_mutation(&principal, &name, version, &params, now_unix_ms())
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("preview task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok(Json(PreviewGuardedResponse {
+        preview_id: res.preview_id,
+        intent_name: res.intent_name,
+        intent_version: res.intent_version,
+        collection: res.collection,
+        affected_count: res.affected_count,
+        sample_diffs: res
+            .sample_diffs
+            .into_iter()
+            .map(|d| PreviewDiffItemDto {
+                id: d.id,
+                redacted_doc: encode_row(&d.redacted_doc),
+            })
+            .collect(),
+        collection_epoch: res.collection_epoch,
+        catalog_version: res.catalog_version,
+        expires_at_unix_ms: res.expires_at_unix_ms,
+        requires_approval: res.requires_approval,
+    }))
+}
+
+async fn mutations_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(preview_id): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        engine.approve_guarded_mutation(&principal, &preview_id, now_unix_ms())
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("approve task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn mutations_execute(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(preview_id): Path<String>,
+    Json(req): Json<ExecuteGuardedMutationRequest>,
+) -> std::result::Result<Json<ExecuteGuardedResponse>, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal().clone();
+    let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let engine = state.engine.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        engine.execute_guarded_mutation(
+            &principal,
+            &preview_id,
+            &params,
+            req.idempotency_key.as_deref(),
+            now_unix_ms(),
+        )
+    })
+    .await
+    .map_err(|e| api_err(VartaError::internal(format!("execute task panicked: {e}"))))?
+    .map_err(api_err)?;
+    Ok(Json(ExecuteGuardedResponse {
+        preview_id: outcome.preview_id,
+        intent_name: outcome.intent_name,
+        intent_version: outcome.intent_version,
+        affected: outcome.affected,
+        commit_seq: outcome.commit_seq,
+        replayed_idempotency: outcome.replayed_idempotency,
+        audit_fingerprint: outcome.audit_fingerprint,
+    }))
 }
 
 fn encode_query_output(out: QueryOutput) -> QueryResponse {

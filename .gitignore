@@ -9,3 +9,4 @@ __pycache__/
 *.pyc
 varta_data/
 varta_cms_data/
+studio/

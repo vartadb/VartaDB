@@ -1054,6 +1054,26 @@ impl Session {
             .create_user(&actor, username, password, grants, &req_id)
     }
 
+    /// Lists all registered principals without secrets (requires `Admin`).
+    pub fn list_users(&self) -> Result<Vec<Principal>> {
+        let actor = self.ensure_valid()?;
+        self.engine.inner.security.list_users(&actor)
+    }
+
+    /// Returns the most recent chained audit log entries and chain verification status (requires `Admin`).
+    pub fn audit_chain_snapshot(&self, limit: usize) -> Result<(Vec<ChainedAuditEntry>, bool)> {
+        let actor = self.ensure_valid()?;
+        actor.require(Permission::Admin, "*")?;
+        let mut entries = self.engine.audit_chain_entries()?;
+        let cap = limit.clamp(1, 500);
+        if entries.len() > cap {
+            let start = entries.len() - cap;
+            entries = entries.split_off(start);
+        }
+        let valid = self.engine.verify_audit_chain().is_ok();
+        Ok((entries, valid))
+    }
+
     /// Executes a single VartaQL statement in an implicit transaction (or DDL).
     pub async fn query(&self, vql: &str, params: Params) -> Result<QueryOutput> {
         self.query_with_language(vql, params, QueryLanguage::VartaQl)

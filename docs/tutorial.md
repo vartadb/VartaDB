@@ -1,10 +1,10 @@
 # Panduan Lengkap VartaDB — Administrator & User
 
-Dokumen ini berisi panduan praktis **VartaDB** (Phase 2 Production Candidate) yang dibagi menjadi dua bagian:
-- **Bagian A — Administrator:** Install, inisialisasi, menjalankan server TLS 1.3, manajemen operasional (user/RBAC, checkpoint, monitoring `/v1/metrics`, backup & PITR restore), serta troubleshooting.
-- **Bagian B — User & Developer:** Penggunaan CLI (`vartadb query`, `vartadb shell`), sintaks VQL (CRUD, `join`, `group_by`, `agg`, `union`), transaksi, serta SDK (Rust, Python, TypeScript/JS, dan Embedded Engine).
+Dokumen ini berisi panduan praktis **VartaDB** (**Phase 2.5 — Stabilization and PRD Alignment**) yang dibagi menjadi dua bagian:
+- **Bagian A — Administrator:** Install, inisialisasi, menjalankan server TLS 1.3, manajemen operasional (user/RBAC, multi-tenancy & OIDC, typed query contracts, guarded mutations, checkpoint, monitoring `/v1/metrics`, backup & PITR restore), serta troubleshooting.
+- **Bagian B — User & Developer:** Penggunaan CLI (`vartadb query`, `vartadb shell --language vartaql|sql`), sintaks **VartaQL v0.2-draft** & **SQL S1/S2** (CRUD, `.take`, `.group`, `.aggregate`, `join`, `union`, kontrak kueri, mutasi terjaga), transaksi, serta SDK (Rust, Python, TypeScript/JS, dan Embedded Engine).
 
-> **Catatan:** Untuk prosedur respons insiden mendalam, lihat juga [runbook.md](runbook.md) dan daftar batasan di [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
+> **Catatan:** Untuk prosedur respons insiden mendalam, lihat juga [runbook.md](runbook.md) dan daftar batasan di [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Status rilis `v0.1.0-alpha` dan keterbatasan saat ini dicatat di [STATUS.md](STATUS.md).
 
 ---
 
@@ -27,8 +27,8 @@ vartadb --help
 Subcommand utama `vartadb`:
 - `init` — Inisialisasi direktori data & kunci enkripsi baru
 - `serve` — Menjalankan server HTTP/TLS `/v1`
-- `query` — Menjalankan satu VQL atau skrip `.vql` batch (`--file`)
-- `shell` — REPL VQL interaktif dengan transaksi
+- `query` — Menjalankan satu query VartaQL/SQL (`--language vartaql|sql`) atau skrip batch (`--file`)
+- `shell` — REPL interaktif VartaQL & SQL (`--language vartaql|sql`, `.language`, transaksi)
 - `backup` — Membuat backup terenkripsi + arsip WAL
 - `restore` — Memulihkan backup (mendukung PITR `--to-seq`)
 - `inspect` — Inspeksi read-only manifest, checkpoint, dan WAL
@@ -166,6 +166,17 @@ chmod 600 /var/lib/vartadb-demo/restored.key
   --to-seq 25
 ```
 
+### 5. Keamanan Enterprise: Multi-Tenancy, OIDC & Audit Berantai (`S05`)
+- **OIDC Login (`POST /v1/auth/oidc`):** Server mendukung autentikasi token JWT HS256 yang diverifikasi oleh `OidcVerifier` (`Engine::configure_oidc`), lengkap dengan pemetaan klaim ke tenant dan role RBAC.
+- **Isolasi Tenant & Kuota (`TenantManager`):** Setiap user dan koleksi dapat dipetakan ke `tenant_id`. Akses lintas-tenant otomatis ditolak (`Forbidden`) kecuali untuk global admin, dan jumlah kueri konkuren per tenant dibatasi oleh `TenantQuota`.
+- **Dynamic Field Masking & Audit (`RowFieldPolicy` & `ChainedAuditLog`):** Field sensitif dapat disamarkan (`Redact`, `PartialEmail`, `Nullify`) baik pada output maupun pada predikat `WHERE`/`SORT`. Seluruh kejadian otorisasi, kontrak, dan mutasi tercatat pada `ChainedAuditLog` berantai SHA-256 (`verify_audit_chain()`).
+
+### 6. Mengelola Typed Query Contracts (`S06`) & Guarded Mutations (`S07`)
+- **Query Contracts (Admin-Only):** Gunakan `Engine::register_query_contract` untuk mendaftarkan kontrak versi imutabel `(name, version)` (dari VartaQL `query ... -> List<{...}>: contract: ...` atau SQL). Kontrak **tidak pernah** bisa didaftarkan sebagai efek samping baca biasa, dan batas tenant/server selalu mendominasi deklarasi kontrak (`L18`).
+- **Guarded Mutations & Proteksi Bypass SQL/VartaQL (`L19`–`L20`):**
+  - Aktifkan kewajiban mutasi terjaga pada koleksi sensitif lewat `Engine::set_guarded_mutation_required(&admin, "customers", true)` — ini memblokir `UPDATE`/`DELETE` langsung baik dari VartaQL maupun SQL.
+  - Alur wajib: `register_guarded_mutation` → `preview_guarded_mutation` (read-only, diff teredaksi, mengembalikan `preview_id` berbatas waktu) → `approve_guarded_mutation` (oleh approver terpisah) → `execute_guarded_mutation` (one-use atomik dengan pengecekan epoch mutasi koleksi).
+
 ---
 
 ## A.5. Troubleshoot (Masalah Umum)
@@ -174,9 +185,12 @@ chmod 600 /var/lib/vartadb-demo/restored.key
 |---|---|---|
 | `Forbidden: key file ... insecure permissions` atau `must not be a symlink` | Izin file kunci terlalu terbuka (mis. `0644`) atau path berupa symlink | Pastikan file kunci adalah file reguler dan jalankan `chmod 600 <key-file>`. |
 | `Forbidden: plaintext binding on non-loopback address is forbidden` | Menjalankan `vartadb serve --bind 0.0.0.0:...` tanpa `--tls-cert` dan `--tls-key` | Wajib sertakan `--tls-cert` dan `--tls-key` untuk bind non-loopback. |
+| `Forbidden: direct mutation on '...' denied` | Koleksi dilindungi oleh kebijakan guarded mutation (`S07`, `L20`) | Jalankan mutasi lewat alur `preview` → `approve` → `execute_guarded_mutation`, jangan lewat `UPDATE`/`DELETE` mentah. |
+| `Conflict: stale preview` | Ada penulisan konkuren atau perubahan katalog antara `preview` dan `execute` (`L19`) | Minta user menjalankan `preview` baru dan ulangi approval sebelum eksekusi. |
+| `UnknownField` / `UnsupportedFeature` | Field sort/filter tidak ada setelah `select()`, atau sintaks SQL/VartaQL di luar cakupan S1/S2 | Cek proyeksi field di pipeline atau gunakan fitur SQL S1/S2 yang didukung. |
 | `StorageError` / `write_disabled` atau `UNKNOWN_COMMIT` | Disk penuh atau kegagalan `fsync` saat commit WAL | 1) Kosongkan ruang disk. 2) Hentikan server (`Ctrl-C`/`SIGTERM`). 3) Cek `vartadb inspect`. 4) Restart server (torn write di akhir WAL akan dipangkas otomatis). |
 | `Corruption` saat startup / `inspect` | Kerusakan CRC32 atau tag AEAD pada bagian interior WAL/checkpoint, atau salah `master.key` | Pastikan `master.key` benar. Jika file rusak di interior (fail-closed), **jangan** paksa jalan; restore dari backup terverifikasi ke direktori baru. |
-| `ResourceLimit` / query lambat | Query melakukan `CollectionScan` penuh atau melewati batas sort memori | Jalankan `explain <query>` lalu buat index dengan `create index <koleksi>.<field>`. |
+| `ResourceLimit` / query lambat | Query melakukan `CollectionScan` penuh atau melewati batas sort memori / batas kontrak (`max_rows`, `max_scanned_rows`) | Jalankan `explain <query>` lalu buat index dengan `create index <koleksi>.<field>`, atau sesuaikan batas kebijakan tenant/kontrak. |
 
 Detail langkah insiden lengkap tersedia di [runbook.md](runbook.md).
 
@@ -228,16 +242,28 @@ Detail langkah insiden lengkap tersedia di [runbook.md](runbook.md).
   --vql 'users.where(_id == "u1").delete()'
 ```
 
-### 2. Query Lanjutan P2 (`join`, `group_by`, `agg`, `union`, `explain`)
+### 2. Query Lanjutan VartaQL v0.2-draft & SQL S1/S2 (`--language sql`)
+VartaQL mendukung pipeline terurut dengan `.take(n)`, `.group(...)`, `.aggregate(...)` (serta alias lama `.limit`, `.group_by`, `.agg`), `join`, `union`, dan `explain`:
 ```sh
-# Join + Group By + Agregasi + Sort
-orders.where(status == "paid").join(users, customer_id == _id).group_by(name).agg(total = sum(amount), cnt = count()).sort(total desc)
+# VartaQL v0.2-draft: Filter -> Group -> Aggregate -> Sort -> Take
+orders.where(status == "paid").group(customer_id).aggregate(total = sum(amount), cnt = count()).sort(total desc).take(10)
 
-# Union dua pipeline
+# Join + Union
+orders.where(status == "paid").join(users, customer_id == _id).select(name, amount)
 orders_eu.where(total >= 10).union(orders_us.where(total >= 10))
 
-# Cek rencana eksekusi
-explain users.where(age >= 18).sort(age desc)
+# SQL S1/S2 lewat CLI (--language sql)
+./target/release/vartadb query \
+  --url https://127.0.0.1:7443 --ca-cert /var/lib/vartadb-demo/tls.crt \
+  --username admin --password-file /var/lib/vartadb-demo/owner.pw \
+  --language sql \
+  --vql 'CREATE TABLE items (_id TEXT PRIMARY KEY, name TEXT NOT NULL, price INT NOT NULL)'
+
+./target/release/vartadb query \
+  --url https://127.0.0.1:7443 --ca-cert /var/lib/vartadb-demo/tls.crt \
+  --username admin --password-file /var/lib/vartadb-demo/owner.pw \
+  --language sql \
+  --vql 'SELECT _id, name, price FROM items WHERE price >= 20 ORDER BY price DESC LIMIT 5'
 ```
 
 ### 3. Menjalankan Skrip Batch (`.vql`)
@@ -254,23 +280,25 @@ explain users.where(age >= 18).sort(age desc)
 
 ## B.2. Interactive Shell (`vartadb shell`)
 
-Gunakan `vartadb shell` untuk menjalankan query dan transaksi multi-statement secara interaktif:
+Gunakan `vartadb shell` untuk menjalankan query dan transaksi multi-statement secara interaktif dalam **VartaQL** atau **SQL** (bisa dimulai dengan `--language sql` atau diganti kapan saja dengan `.language vartaql|sql`):
 
 ```sh
 ./target/release/vartadb shell \
   --url https://127.0.0.1:7443 \
   --ca-cert /var/lib/vartadb-demo/tls.crt \
   --username admin \
-  --password-file /var/lib/vartadb-demo/owner.pw
+  --password-file /var/lib/vartadb-demo/owner.pw \
+  --language vartaql
 ```
 
-Contoh sesi di dalam shell:
+Contoh sesi transaksi campuran VartaQL + SQL di dalam shell:
 ```text
 vql> begin
 vql(txn)> users.insert({"_id": "u2", "name": "Bob", "age": 25})
-vql(txn)> users.where(_id == "u1").update({"age": 32})
-vql(txn)> commit
-vql> .exit
+vql(txn)> .language sql
+sql(txn)> UPDATE users SET age = 32 WHERE _id = 'u1'
+sql(txn)> commit
+sql> .exit
 ```
 
 ---
@@ -280,24 +308,43 @@ vql> .exit
 ### 1. Async Rust SDK (`varta-client`)
 ```rust
 use std::collections::BTreeMap;
+use std::time::Duration;
 use varta_client::VartaClient;
+use varta_protocol::QueryLanguage;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_pem = std::fs::read("/var/lib/vartadb-demo/tls.crt")?;
-    let mut client = VartaClient::connect("https://127.0.0.1:7443", Some(&ca_pem))?;
+    let mut client = VartaClient::connect_with_timeout(
+        "https://127.0.0.1:7443",
+        Some(&ca_pem),
+        Some(Duration::from_secs(10)),
+    )?;
     client.login("admin", "Ganti-Password-Kuat-Anda!").await?;
 
     let txn_id = client.begin_transaction().await?;
     client
-        .txn_query(
+        .txn_query_with_language(
             &txn_id,
             r#"users.where(_id == "u1").update({"age": 31})"#,
             BTreeMap::new(),
+            QueryLanguage::VartaQl,
         )
         .await?;
     let commit_seq = client.commit_transaction(&txn_id).await?;
     println!("Committed seq: {commit_seq}");
+
+    // Query SQL dengan parameter $1
+    let mut sql_params = BTreeMap::new();
+    sql_params.insert("1".to_string(), serde_json::json!(25));
+    let rows = client
+        .query_with_language(
+            "SELECT _id, name FROM users WHERE age >= $1",
+            sql_params,
+            QueryLanguage::Sql,
+        )
+        .await?;
+    println!("SQL rows: {rows:?}");
 
     client.logout().await?;
     Ok(())
@@ -319,6 +366,14 @@ client.txn_query(txn_id, 'users.insert({"_id": "u3", "name": "Citra", "age": 27}
 seq = client.commit_transaction(txn_id, request_id="req-py-001")
 print("Committed seq:", seq)
 
+# Query SQL dengan parameter $1
+rows = client.query(
+    "SELECT _id, name FROM users WHERE age >= $1",
+    params={"1": 25},
+    language="sql",
+)
+print("SQL rows:", rows)
+
 # Streaming CDC setelah seq 0
 events = client.cdc_since(after_seq=0, limit=50)
 print("CDC events:", events)
@@ -336,6 +391,16 @@ const txnId = await client.beginTransaction();
 await client.txnQuery(txnId, 'users.insert({"_id": "u4", "name": "Dian", "age": 29})');
 const seq = await client.commitTransaction(txnId, "req-ts-001");
 console.log("Committed seq:", seq);
+
+// Query SQL dengan AbortController timeout (mapped ke DEADLINE_EXCEEDED)
+const controller = new AbortController();
+const sqlRes = await client.query(
+  "SELECT _id, name FROM users WHERE age >= $1",
+  { "1": 25 },
+  "sql",
+  controller.signal
+);
+console.log("SQL rows:", sqlRes);
 
 await client.logout();
 ```

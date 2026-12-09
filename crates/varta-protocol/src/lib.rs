@@ -152,3 +152,237 @@ pub struct ErrorResponse {
     pub message: String,
     pub request_id: String,
 }
+
+/// `GET /v1/capabilities` server capability advertisement (`GAP-02`, `GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilitiesResponse {
+    pub api_version: String,
+    pub engine_version: String,
+    pub languages: Vec<QueryLanguage>,
+    pub catalog_discovery: bool,
+    pub metrics: bool,
+    pub cdc_stream: bool,
+    pub max_result_rows: usize,
+    #[serde(default)]
+    pub admin_users_list: bool,
+    #[serde(default)]
+    pub admin_audit_read: bool,
+    #[serde(default)]
+    pub admin_backup_restore: bool,
+    #[serde(default)]
+    pub query_contracts: bool,
+    #[serde(default)]
+    pub guarded_mutations: bool,
+}
+
+/// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUserDto {
+    pub username: String,
+    pub grants: BTreeMap<String, Vec<String>>,
+}
+
+/// `GET /v1/admin/users` response payload (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUsersResponse {
+    pub users: Vec<AdminUserDto>,
+}
+
+/// Chained audit log entry returned by `GET /v1/admin/audit` (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntryDto {
+    pub seq: u64,
+    pub actor: String,
+    pub tenant_id: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub decision: String,
+    pub request_id: String,
+    pub outcome: String,
+}
+
+/// `GET /v1/admin/audit` response payload (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAuditResponse {
+    pub chain_valid: bool,
+    pub entries: Vec<AuditEntryDto>,
+}
+
+/// `POST /v1/admin/backup` request payload (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRequest {
+    pub backup_name: String,
+    #[serde(default)]
+    pub backup_key_hex: Option<String>,
+    #[serde(default)]
+    pub allow_unencrypted: bool,
+}
+
+/// `POST /v1/admin/backup` response payload (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupResponse {
+    pub backup_name: String,
+    pub commit_seq: u64,
+}
+
+/// `POST /v1/admin/restore` request payload (`GAP-06`, always restores to an isolated target).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub backup_name: String,
+    pub target_name: String,
+    #[serde(default)]
+    pub backup_key_hex: Option<String>,
+    #[serde(default)]
+    pub target_key_hex: Option<String>,
+    #[serde(default)]
+    pub allow_unencrypted: bool,
+}
+
+/// `POST /v1/admin/restore` response payload (`GAP-06`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreResponse {
+    pub target_name: String,
+    pub commit_seq: u64,
+}
+
+/// `POST /v1/contracts` request payload (`GAP-04`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterContractRequest {
+    pub source: String,
+    pub version: u32,
+}
+
+/// Public typed contract summary (`GAP-04`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractInfoDto {
+    pub name: String,
+    pub version: u32,
+    pub language: QueryLanguage,
+    pub effect: String,
+    pub access: String,
+    pub max_rows: usize,
+    pub timeout_ms: u64,
+}
+
+/// `GET /v1/contracts` response payload (`GAP-04`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractsListResponse {
+    pub contracts: Vec<ContractInfoDto>,
+}
+
+/// `POST /v1/contracts/{name}/{version}/execute` request payload (`GAP-04`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecuteContractRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, JsonValue>,
+}
+
+/// `POST /v1/contracts/{name}/{version}/execute` response payload (`GAP-04`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractExecuteResponse {
+    pub contract_name: String,
+    pub contract_version: u32,
+    pub output: QueryResponse,
+    pub audit_fingerprint: String,
+    pub elapsed_ms: u64,
+    pub scanned_rows: usize,
+    pub returned_rows: usize,
+}
+
+/// `POST /v1/mutations/register` request payload (`GAP-05`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterGuardedMutationRequest {
+    pub source: String,
+    pub version: u32,
+}
+
+/// `POST /v1/mutations/policy/{collection}` request payload (`GAP-05`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetCollectionGuardRequest {
+    pub required: bool,
+}
+
+/// `POST /v1/mutations/{name}/{version}/preview` request payload (`GAP-05`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreviewGuardedMutationRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, JsonValue>,
+}
+
+/// Redacted diff sample item returned by `/v1/mutations/.../preview` (`GAP-05`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewDiffItemDto {
+    pub id: String,
+    pub redacted_doc: BTreeMap<String, JsonValue>,
+}
+
+/// `POST /v1/mutations/{name}/{version}/preview` response payload (`GAP-05`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewGuardedResponse {
+    pub preview_id: String,
+    pub intent_name: String,
+    pub intent_version: u32,
+    pub collection: String,
+    pub affected_count: usize,
+    pub sample_diffs: Vec<PreviewDiffItemDto>,
+    pub collection_epoch: u64,
+    pub catalog_version: u64,
+    pub expires_at_unix_ms: u64,
+    pub requires_approval: bool,
+}
+
+/// `POST /v1/mutations/previews/{preview_id}/execute` request payload (`GAP-05`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecuteGuardedMutationRequest {
+    #[serde(default)]
+    pub params: BTreeMap<String, JsonValue>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// `POST /v1/mutations/previews/{preview_id}/execute` response payload (`GAP-05`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteGuardedResponse {
+    pub preview_id: String,
+    pub intent_name: String,
+    pub intent_version: u32,
+    pub affected: usize,
+    pub commit_seq: u64,
+    pub replayed_idempotency: bool,
+    pub audit_fingerprint: String,
+}
+
+/// Field metadata returned by `GET /v1/catalog` (`GAP-01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogFieldDto {
+    pub name: String,
+    pub field_type: String,
+    pub required: bool,
+    pub nullable: bool,
+}
+
+/// Index metadata returned by `GET /v1/catalog` (`GAP-01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogIndexDto {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub unique: bool,
+    pub online_ready: bool,
+}
+
+/// Collection metadata returned by `GET /v1/catalog` (`GAP-01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogCollectionDto {
+    pub name: String,
+    pub strict: bool,
+    pub schema_version: Option<u32>,
+    pub fields: Vec<CatalogFieldDto>,
+    pub indexes: Vec<CatalogIndexDto>,
+}
+
+/// `GET /v1/catalog` response payload (`GAP-01`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogResponse {
+    pub catalog_version: u64,
+    pub collections: Vec<CatalogCollectionDto>,
+}

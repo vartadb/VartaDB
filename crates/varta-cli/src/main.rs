@@ -53,6 +53,9 @@ enum Commands {
         /// Path to a protected file containing the owner bootstrap password (never pass via CLI args).
         #[arg(long)]
         owner_password_file: Option<PathBuf>,
+        /// Optional isolated root directory enabling `/v1/admin/backup` and `/v1/admin/restore`.
+        #[arg(long)]
+        backup_root_dir: Option<PathBuf>,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     Query {
@@ -178,6 +181,7 @@ async fn main() {
             allow_insecure_loopback_plaintext,
             owner_user,
             owner_password_file,
+            backup_root_dir,
         } => {
             async {
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
@@ -217,6 +221,7 @@ async fn main() {
                         tls_cert_pem,
                         tls_key_pem,
                         allow_insecure_loopback_plaintext,
+                        backup_root_dir,
                         ..varta_server::ServerConfig::default()
                     },
                 )
