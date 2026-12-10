@@ -1,5 +1,7 @@
 # VartaDB Connectors Developer Guide & User Manual
 
+> **Language / Bahasa:** **English** | [Bahasa Indonesia](CONNECTORS_DEVELOPER_GUIDE.id.md)
+
 This document is a comprehensive end-to-end developer guide and user manual for all language SDKs, standard database drivers (**JDBC** & **ODBC**), **Business Intelligence** connectors (**Power BI** & **Tableau**), and **Streaming & Orchestration** connectors (**Apache Kafka**, **Apache Flink**, & **Apache Airflow**) in **VartaDB**.
 
 > **Engine Status & Feature Scope:** All connectors communicate exclusively with the official VartaDB `/v1` HTTP JSON API over **TLS 1.3** (`SEC-01`). No connector ever accesses WAL directories, raw data files, or encryption keys directly. Features marked `PLANNED` in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) are not claimed as available; for CLI administration, server setup, and a general VartaQL/SQL overview, see [tutorial.md](tutorial.md).

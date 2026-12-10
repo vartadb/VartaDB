@@ -4,7 +4,7 @@ Dokumen ini berisi panduan praktis **VartaDB** (**Phase 2.5 — Stabilization an
 - **Bagian A — Administrator:** Install, inisialisasi, menjalankan server TLS 1.3, manajemen operasional (user/RBAC, multi-tenancy & OIDC, typed query contracts, guarded mutations, checkpoint, monitoring `/v1/metrics`, backup & PITR restore), serta troubleshooting.
 - **Bagian B — User & Developer:** Penggunaan CLI (`vartadb query`, `vartadb shell --language vartaql|sql`), sintaks **VartaQL v0.2-draft** & **SQL S1/S2** (CRUD, `.take`, `.group`, `.aggregate`, `join`, `union`, kontrak kueri, mutasi terjaga), transaksi, serta SDK (Rust, Python, TypeScript/JS, dan Embedded Engine).
 
-> **Catatan:** Untuk panduan lengkap seluruh SDK & konektor (Go, Java, PHP, .NET, Ruby, C/C++, Python, TS, Rust, JDBC, ODBC, Power BI, Tableau, Kafka, Flink, Airflow) beserta contoh 1 siklus, lihat [CONNECTORS_DEVELOPER_GUIDE.md](CONNECTORS_DEVELOPER_GUIDE.md). Untuk prosedur respons insiden mendalam, lihat juga [runbook.md](runbook.md) dan daftar batasan di [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Status rilis `v0.1.0-alpha` dan keterbatasan saat ini dicatat di [STATUS.md](STATUS.md).
+> **Catatan:** Untuk panduan lengkap seluruh SDK & konektor (Go, Java, PHP, .NET, Ruby, C/C++, Python, TS, Rust, JDBC, ODBC, Power BI, Tableau, Kafka, Flink, Airflow) beserta contoh 1 siklus, lihat [CONNECTORS_DEVELOPER_GUIDE.md](CONNECTORS_DEVELOPER_GUIDE.md) (EN) dan [CONNECTORS_DEVELOPER_GUIDE.id.md](CONNECTORS_DEVELOPER_GUIDE.id.md) (ID). Untuk prosedur respons insiden mendalam, lihat juga [runbook.md](runbook.md) dan daftar batasan di [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). Status rilis `v0.1.0-alpha` dan keterbatasan saat ini dicatat di [STATUS.md](STATUS.md).
 
 ---
 
