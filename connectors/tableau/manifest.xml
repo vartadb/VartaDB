@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<connector-plugin class="vartadb_jdbc" superclass="jdbc" plugin-version="0.1.0" name="VartaDB" version="18.1">
+  <vendor-information>
+    <company name="VartaDB"/>
+    <support-link url="https://github.com/vartadb/VartaDB"/>
+  </vendor-information>
+  <connection-customization class="vartadb_jdbc" enabled="true" version="18.1">
+    <vendor name="VartaDB"/>
+    <driver name="vartadb_jdbc"/>
+    <customizations>
+      <customization name="CAP_SELECT_INTO" value="no"/>
+      <customization name="CAP_CREATE_TEMP_TABLES" value="no"/>
+      <customization name="CAP_QUERY_SUBQUERIES" value="no"/>
+      <customization name="CAP_QUERY_HAVING_REQUIRES_GROUP_BY" value="no"/>
+      <customization name="CAP_SUPPRESS_DISCOVERY_QUERIES" value="yes"/>
+    </customizations>
+  </connection-customization>
+  <connection-fields file="connectionFields.xml"/>
+  <connection-properties file="connectionProperties.js"/>
+  <connection-builder file="connectionBuilder.js"/>
+  <connection-resolver file="connectionResolver.tdr"/>
+  <dialect file="dialect.tdd"/>
+</connector-plugin>

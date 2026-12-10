@@ -44,16 +44,49 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Java SDK build & tests
+      - name: Java SDK, JDBC, Kafka & Flink tests
         run: |
-          mkdir -p /tmp/vartadb-java-test
+          mkdir -p /tmp/vartadb-java-test /tmp/vartadb-jdbc-test /tmp/vartadb-kafka-test /tmp/vartadb-flink-test
           javac -d /tmp/vartadb-java-test sdks/java/src/main/java/io/vartadb/client/*.java sdks/java/src/test/java/io/vartadb/client/*.java
           java -cp /tmp/vartadb-java-test io.vartadb.client.VartaClientTest
-          rm -rf /tmp/vartadb-java-test
+          javac -d /tmp/vartadb-jdbc-test sdks/java/src/main/java/io/vartadb/client/*.java sdks/jdbc/src/main/java/io/vartadb/jdbc/*.java sdks/jdbc/src/test/java/io/vartadb/jdbc/*.java
+          cp -r sdks/jdbc/src/main/resources/* /tmp/vartadb-jdbc-test/
+          java -cp /tmp/vartadb-jdbc-test io.vartadb.jdbc.VartaJdbcTest
+          javac -d /tmp/vartadb-kafka-test sdks/java/src/main/java/io/vartadb/client/*.java connectors/kafka/src/main/java/io/vartadb/kafka/*.java connectors/kafka/src/test/java/io/vartadb/kafka/*.java
+          java -cp /tmp/vartadb-kafka-test io.vartadb.kafka.VartaKafkaConnectorTest
+          javac -d /tmp/vartadb-flink-test sdks/java/src/main/java/io/vartadb/client/*.java connectors/flink/src/main/java/io/vartadb/flink/*.java connectors/flink/src/test/java/io/vartadb/flink/*.java
+          java -cp /tmp/vartadb-flink-test io.vartadb.flink.VartaFlinkConnectorTest
+          rm -rf /tmp/vartadb-java-test /tmp/vartadb-jdbc-test /tmp/vartadb-kafka-test /tmp/vartadb-flink-test
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: C# / .NET 8 SDK & ADO.NET tests
+        run: |
+          DOTNET_CLI_TELEMETRY_OPTOUT=1 dotnet run --project sdks/dotnet/VartaDB.Client.Tests/VartaDB.Client.Tests.csproj
+          rm -rf sdks/dotnet/*/bin sdks/dotnet/*/obj
+      - name: Ruby SDK tests
+        run: ruby -I sdks/ruby/lib sdks/ruby/test/test_client.rb
+      - name: Native C/C++ & ODBC 3.x SDK tests
+        run: |
+          sudo apt-get update && sudo apt-get install -y unixodbc-dev libcurl4-openssl-dev
+          make -C sdks/odbc test && make -C sdks/odbc clean
+          make -C sdks/cpp test && make -C sdks/cpp clean
       - name: PHP SDK lint & tests
         run: |
           for f in sdks/php/src/*.php sdks/php/tests/*.php; do php -l "$f"; done
           php sdks/php/tests/run_tests.php
+      - name: Airflow provider & BI connector checks
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=sdks/python:connectors/airflow python3 -m unittest discover -s connectors/airflow/tests -v
+          python3 -c '
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          pq = Path("connectors/powerbi/VartaDB.pq").read_text(encoding="utf-8")
+          assert "section VartaDB;" in pq and "VartaDB.Contents" in pq and "VartaDB.Query" in pq
+          for x in ("connectors/tableau/manifest.xml", "connectors/tableau/connectionFields.xml", "connectors/tableau/connectionResolver.tdr", "connectors/tableau/dialect.tdd"):
+              ET.parse(x)
+          print("BI connector checks: PASS")
+          '
 
   test-matrix:
     name: Test (${{ matrix.os }})

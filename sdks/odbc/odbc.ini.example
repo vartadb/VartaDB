@@ -1,0 +1,7 @@
+[VartaDB_Local]
+Driver   = VartaDB
+Server   = https://127.0.0.1:7443
+Database = default
+CaCert   = /path/to/server.crt
+Language = sql
+TimeoutMs = 15000

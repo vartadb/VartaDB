@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<connection-fields>
+  <field name="server" label="Server Host" value-type="string" category="endpoint"/>
+  <field name="port" label="Port" value-type="string" category="endpoint" default-value="7443"/>
+  <field name="dbname" label="Database" value-type="string" category="endpoint" default-value="default"/>
+  <field name="username" label="Username" value-type="string" category="authentication"/>
+  <field name="password" label="Password" value-type="string" category="authentication" secure="true"/>
+  <field name="v-cacert" label="CA Certificate PEM Path (Optional)" value-type="file" category="advanced" optional="true"/>
+  <field name="v-language" label="Default Language (sql or vartaql)" value-type="string" category="advanced" default-value="sql"/>
+</connection-fields>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<dialect name="VartaDBDialect" class="vartadb_jdbc" version="18.1">
+  <function-map>
+    <function group="aggregate" name="COUNT" return-type="int">
+      <formula>COUNT(%1)</formula>
+      <argument type="any"/>
+    </function>
+    <function group="aggregate" name="SUM" return-type="real">
+      <formula>SUM(%1)</formula>
+      <argument type="real"/>
+    </function>
+  </function-map>
+</dialect>

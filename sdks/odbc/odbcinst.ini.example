@@ -1,0 +1,5 @@
+[VartaDB]
+Description = VartaDB Native ODBC 3.x Driver (/v1 TLS HTTPS)
+Driver      = /usr/local/lib/libvartadb_odbc.dylib
+Setup       =
+UsageCount  = 1
