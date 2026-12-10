@@ -606,15 +606,41 @@ impl Transaction {
         lower: Bound<&IndexKey>,
         upper: Bound<&IndexKey>,
     ) -> Result<Vec<Document>> {
+        self.index_range_scan_limit(collection, field, lower, upper, None)
+    }
+
+    /// Performs an index range scan with an optional early-exit limit when no staged writes
+    /// exist for `collection` in the current transaction.
+    pub fn index_range_scan_limit(
+        &self,
+        collection: &str,
+        field: &str,
+        lower: Bound<&IndexKey>,
+        upper: Bound<&IndexKey>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Document>> {
         self.ensure_active()?;
+        let has_staged_for_coll = self.write_set.keys().any(|(c, _)| c == collection);
         let guard = self.lock_inner()?;
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
                 VartaError::not_found(format!("collection '{collection}' not found"))
             })?;
 
-        let mut base =
-            coll.index_range_scan_at(collection, field, lower, upper, self.snapshot_seq)?;
+        let effective_limit = if has_staged_for_coll { None } else { limit };
+        let mut base = coll.index_range_scan_at_limit(
+            collection,
+            field,
+            lower,
+            upper,
+            self.snapshot_seq,
+            effective_limit,
+        )?;
+        drop(guard);
+
+        if !has_staged_for_coll {
+            return Ok(base);
+        }
 
         // Remove records modified/deleted in `write_set`, then re-insert matching staged docs.
         base.retain(|doc| {
@@ -646,17 +672,17 @@ impl Transaction {
             }
         }
 
-        if staged_matches.is_empty() {
-            return Ok(base);
-        }
-
         let mut combined: Vec<(IndexKey, Document)> = base
             .into_iter()
             .filter_map(|d| index_key_for_doc(&d, field).ok().map(|k| (k, d)))
             .collect();
         combined.extend(staged_matches);
         combined.sort_by(|(ka, da), (kb, db)| ka.cmp(kb).then_with(|| da.id.cmp(&db.id)));
-        Ok(combined.into_iter().map(|(_, d)| d).collect())
+        let mut docs: Vec<Document> = combined.into_iter().map(|(_, d)| d).collect();
+        if let Some(lim) = limit {
+            docs.truncate(lim);
+        }
+        Ok(docs)
     }
 
     /// Commits the transaction atomically. Read-only transactions do not bump commit sequence.

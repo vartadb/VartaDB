@@ -526,7 +526,12 @@ fn plan_ir_query(
     };
 
     let mut plan = if let Some(ref filter) = initial_filter {
-        if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
+        if let Some(id) = extract_primary_key_eq(filter, limits) {
+            PhysicalPlan::PrimaryKeyLookup {
+                collection: q.collection.clone(),
+                id,
+            }
+        } else if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
             PhysicalPlan::IndexRangeScan {
                 collection: q.collection.clone(),
                 field,
@@ -555,6 +560,34 @@ fn plan_ir_query(
             limit: None,
         }
     };
+
+    // Push down ordered `.sort(field asc[, _id asc]).take(N)` directly into `IndexRangeScan`
+    // when `residual_filter` is already completely satisfied by the lower-bounded index range.
+    if let PhysicalPlan::IndexRangeScan {
+        field,
+        lower,
+        residual_filter,
+        sort: None,
+        limit,
+        ..
+    } = &mut plan
+    {
+        let lower_excludes_null = !matches!(lower, Bound::Unbounded);
+        let exact_single_range_cmp = residual_filter
+            .as_ref()
+            .is_some_and(|expr| is_exact_index_bound_expr(expr, field));
+        if lower_excludes_null && exact_single_range_cmp {
+            if let (Some(IrStage::Sort(keys)), Some(IrStage::Limit(n))) =
+                (q.stages.get(stage_idx), q.stages.get(stage_idx + 1))
+            {
+                if is_matching_index_asc_sort(keys, field) {
+                    *residual_filter = None;
+                    *limit = Some(*n);
+                    stage_idx += 2;
+                }
+            }
+        }
+    }
 
     let mut pending_stages: Vec<PhysicalStage> = Vec::new();
     let mut has_joined = false;
@@ -706,6 +739,38 @@ fn plan_ir_query(
     }
 
     Ok(plan)
+}
+
+fn extract_primary_key_eq(expr: &BoundExpr, limits: &Limits) -> Option<RecordId> {
+    match expr {
+        BoundExpr::Compare {
+            field,
+            op: Comparator::Eq,
+            value: Value::String(s),
+        } if field == "_id" => RecordId::new(s.clone(), limits).ok(),
+        _ => None,
+    }
+}
+
+fn is_exact_index_bound_expr(expr: &BoundExpr, index_field: &str) -> bool {
+    matches!(
+        expr,
+        BoundExpr::Compare {
+            field,
+            op: Comparator::Eq | Comparator::Ge | Comparator::Gt,
+            value,
+        } if field == index_field && !matches!(value, Value::Null)
+    )
+}
+
+fn is_matching_index_asc_sort(keys: &[IrOrderKey], index_field: &str) -> bool {
+    match keys {
+        [k1] => k1.field == index_field && !k1.descending,
+        [k1, k2] => {
+            k1.field == index_field && !k1.descending && k2.field == "_id" && !k2.descending
+        }
+        _ => false,
+    }
 }
 
 fn extract_index_range(

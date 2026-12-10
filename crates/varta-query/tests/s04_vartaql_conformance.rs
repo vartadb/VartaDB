@@ -263,3 +263,173 @@ fn vartaql_comments_backticks_aliases_and_group_aggregate() {
     );
     assert!(!aliased[0].contains_key("name"));
 }
+
+#[test]
+fn pk_lookup_and_ordered_index_pushdown_preserve_semantics_and_ryow() {
+    let (catalog, mgr) = setup_users_fixture();
+
+    // 1. PrimaryKeyLookup pushdown verified via EXPLAIN for SELECT, UPDATE, DELETE
+    for query in [
+        r#"explain users.where(_id == "u1")"#,
+        r#"explain users.where(_id == "u1").update({ "name": "updated" })"#,
+        r#"explain users.where(_id == "u1").delete()"#,
+    ] {
+        let stmt = parse_statement(query, &VqlLimits::default()).expect("parse explain");
+        let plan = plan_statement(
+            &stmt,
+            &catalog,
+            &Params::new(),
+            &Limits::default(),
+            &AllowAllAuthorizer,
+        )
+        .expect("plan explain");
+        let explain = plan.explain_string();
+        assert!(
+            explain.contains("PrimaryKeyLookup"),
+            "expected PrimaryKeyLookup in '{explain}' for '{query}'"
+        );
+        assert!(
+            !explain.contains("CollectionScan"),
+            "unexpected CollectionScan in '{explain}' for '{query}'"
+        );
+    }
+
+    // Negative: missing _id update affects 0 rows cleanly
+    let miss_stmt = parse_statement(
+        r#"users.where(_id == "missing_id").update({ "name": "noop" })"#,
+        &VqlLimits::default(),
+    )
+    .expect("parse miss");
+    let miss_plan = plan_statement(
+        &miss_stmt,
+        &catalog,
+        &Params::new(),
+        &Limits::default(),
+        &AllowAllAuthorizer,
+    )
+    .expect("plan miss");
+    let mut tx_miss = mgr.begin().expect("begin miss");
+    let miss_out = execute_in_txn(
+        &mut tx_miss,
+        &miss_plan,
+        &ExecutionLimits::default(),
+        &CancelToken::new(),
+    )
+    .expect("exec miss");
+    assert_eq!(miss_out, QueryOutput::Mutated { affected: 0 });
+    tx_miss.rollback();
+
+    // Negative: immutable _id update rejected
+    let immut_stmt = parse_statement(
+        r#"users.where(_id == "u1").update({ "_id": "u99" })"#,
+        &VqlLimits::default(),
+    )
+    .expect("parse immut");
+    let err_immut = plan_statement(
+        &immut_stmt,
+        &catalog,
+        &Params::new(),
+        &Limits::default(),
+        &AllowAllAuthorizer,
+    )
+    .expect_err("immutable _id must fail");
+    assert_eq!(err_immut.code, ErrorCode::InvalidQuery);
+
+    // 2. Ordered IndexRangeScan Sort+Limit pushdown verified via EXPLAIN
+    let range_stmt = parse_statement(
+        "users.where(age >= 28).sort(age asc).take(2)",
+        &VqlLimits::default(),
+    )
+    .expect("parse range");
+    let range_plan = plan_statement(
+        &range_stmt,
+        &catalog,
+        &Params::new(),
+        &Limits::default(),
+        &AllowAllAuthorizer,
+    )
+    .expect("plan range");
+    let range_explain = range_plan.explain_string();
+    assert!(
+        range_explain.starts_with("IndexRangeScan(") && range_explain.contains("limit=Some(2)"),
+        "expected pushed-down IndexRangeScan with limit in '{range_explain}'"
+    );
+    let rows = run_vql(
+        "users.where(age >= 28).sort(age asc).take(2)",
+        Params::new(),
+        &catalog,
+        &mgr,
+    )
+    .expect("exec range");
+    assert_eq!(extract_ids(&rows), vec!["u1", "u5"]);
+
+    // Negative: heterogeneous index type mismatch still fails with TypeError even under take(1)
+    let err_type = run_vql(
+        r#"users.where(age >= "not-an-int").sort(age asc).take(1)"#,
+        Params::new(),
+        &catalog,
+        &mgr,
+    )
+    .expect_err("heterogeneous comparison must raise TypeError");
+    assert_eq!(err_type.code, ErrorCode::TypeError);
+
+    // 3. Read-your-own-writes inside an open transaction under pushed-down IndexRangeScan + Limit
+    let mut tx_ryow = mgr.begin().expect("begin ryow");
+    let mut new_fields = BTreeMap::new();
+    new_fields.insert("_id".to_string(), Value::String("u0".to_string()));
+    new_fields.insert("name".to_string(), Value::String("u0".to_string()));
+    new_fields.insert("age".to_string(), Value::Int(27));
+    tx_ryow
+        .insert(
+            "users",
+            Document::from_object(new_fields, &Limits::default()).expect("doc u0"),
+        )
+        .expect("insert u0");
+    let del_u5 = parse_statement(
+        r#"users.where(_id == "u5").delete()"#,
+        &VqlLimits::default(),
+    )
+    .expect("parse del u5");
+    let del_u5_plan = plan_statement(
+        &del_u5,
+        &catalog,
+        &Params::new(),
+        &Limits::default(),
+        &AllowAllAuthorizer,
+    )
+    .expect("plan del u5");
+    execute_in_txn(
+        &mut tx_ryow,
+        &del_u5_plan,
+        &ExecutionLimits::default(),
+        &CancelToken::new(),
+    )
+    .expect("exec del u5");
+
+    let ryow_stmt = parse_statement(
+        "users.where(age >= 27).sort(age asc).take(2)",
+        &VqlLimits::default(),
+    )
+    .expect("parse ryow");
+    let ryow_plan = plan_statement(
+        &ryow_stmt,
+        &catalog,
+        &Params::new(),
+        &Limits::default(),
+        &AllowAllAuthorizer,
+    )
+    .expect("plan ryow");
+    let ryow_out = execute_in_txn(
+        &mut tx_ryow,
+        &ryow_plan,
+        &ExecutionLimits::default(),
+        &CancelToken::new(),
+    )
+    .expect("exec ryow");
+    let QueryOutput::Rows { chunks, .. } = ryow_out else {
+        unreachable!("ryow SELECT must yield QueryOutput::Rows");
+    };
+    let flat: Vec<BTreeMap<String, Value>> = chunks.into_iter().flatten().collect();
+    assert_eq!(extract_ids(&flat), vec!["u0", "u1"]);
+    tx_ryow.rollback();
+}

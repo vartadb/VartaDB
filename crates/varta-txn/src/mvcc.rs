@@ -19,11 +19,13 @@ pub(crate) struct VersionEntry {
 type CompositeIndexEntries = BTreeSet<(Vec<IndexKey>, RecordId)>;
 type CompositeIndexState = (Vec<String>, CompositeIndexEntries);
 
+type SingleFieldIndex = BTreeMap<IndexKey, BTreeSet<RecordId>>;
+
 #[derive(Debug, Default)]
 pub(crate) struct MvccCollection {
     versions: BTreeMap<RecordId, Vec<VersionEntry>>,
-    /// Candidate single-field index entries `(key, id)` preserved across snapshots until GC.
-    indexes: BTreeMap<String, BTreeSet<(IndexKey, RecordId)>>,
+    /// Candidate single-field index entries `key -> set<id>` preserved across snapshots until GC.
+    indexes: BTreeMap<String, SingleFieldIndex>,
     /// Candidate composite/unique index entries `(fields, set<(tuple, id)>)` keyed by index name.
     composite_indexes: BTreeMap<String, CompositeIndexState>,
 }
@@ -48,9 +50,9 @@ impl MvccCollection {
 
     pub fn apply_mutation(&mut self, seq: CommitSeq, id: RecordId, doc: Option<Document>) {
         if let Some(ref d) = doc {
-            for (field, set) in &mut self.indexes {
+            for (field, key_map) in &mut self.indexes {
                 if let Ok(key) = index_key_for_doc(d, field) {
-                    set.insert((key, id.clone()));
+                    key_map.entry(key).or_default().insert(id.clone());
                 }
             }
             for (fields, set) in self.composite_indexes.values_mut() {
@@ -65,16 +67,16 @@ impl MvccCollection {
     }
 
     pub fn create_index(&mut self, field: String) -> Result<()> {
-        let mut set = BTreeSet::new();
+        let mut key_map: SingleFieldIndex = BTreeMap::new();
         for (id, chain) in &self.versions {
             for entry in chain {
                 if let Some(ref doc) = entry.doc {
                     let key = index_key_for_doc(doc, &field)?;
-                    set.insert((key, id.clone()));
+                    key_map.entry(key).or_default().insert(id.clone());
                 }
             }
         }
-        self.indexes.insert(field, set);
+        self.indexes.insert(field, key_map);
         Ok(())
     }
 
@@ -173,15 +175,16 @@ impl MvccCollection {
         out
     }
 
-    pub fn index_range_scan_at(
+    pub fn index_range_scan_at_limit(
         &self,
         collection: &str,
         field: &str,
         lower: Bound<&IndexKey>,
         upper: Bound<&IndexKey>,
         snapshot_seq: CommitSeq,
+        limit: Option<usize>,
     ) -> Result<Vec<Document>> {
-        let set = self.indexes.get(field).ok_or_else(|| {
+        let key_map = self.indexes.get(field).ok_or_else(|| {
             VartaError::not_found(format!("index '{collection}.{field}' not found"))
         })?;
 
@@ -191,45 +194,54 @@ impl MvccCollection {
             _ => None,
         };
 
-        let mut out = Vec::new();
-        for (key, id) in set {
-            if let Some(tk) = target_key {
-                if !matches!(tk, IndexKey::Null | IndexKey::Missing)
-                    && !matches!(key, IndexKey::Null | IndexKey::Missing)
-                    && std::mem::discriminant(key) != std::mem::discriminant(tk)
-                {
-                    if let Some(doc) = self.visible_at(id, snapshot_seq) {
-                        if let Ok(actual_key) = index_key_for_doc(doc, field) {
-                            if &actual_key == key {
-                                return Err(VartaError::type_error(format!(
-                                    "cannot compare indexed field '{field}' against incompatible key type"
-                                )));
+        if let Some(tk) = target_key {
+            if !matches!(tk, IndexKey::Null | IndexKey::Missing) {
+                // `IndexKey` discriminant order groups each type contiguously above `Null`,
+                // so checking first non-null and last keys detects any heterogeneous types in O(log N).
+                let first_mismatch = key_map
+                    .range((Bound::Excluded(&IndexKey::Null), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(k, _)| std::mem::discriminant(k) != std::mem::discriminant(tk));
+                let last_mismatch = key_map.last_key_value().is_some_and(|(k, _)| {
+                    !matches!(k, IndexKey::Null | IndexKey::Missing)
+                        && std::mem::discriminant(k) != std::mem::discriminant(tk)
+                });
+                if first_mismatch || last_mismatch {
+                    for (key, ids) in
+                        key_map.range((Bound::Excluded(&IndexKey::Null), Bound::Unbounded))
+                    {
+                        if std::mem::discriminant(key) != std::mem::discriminant(tk) {
+                            for id in ids {
+                                if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                                    if let Ok(actual_key) = index_key_for_doc(doc, field) {
+                                        if &actual_key == key {
+                                            return Err(VartaError::type_error(format!(
+                                                "cannot compare indexed field '{field}' against incompatible key type"
+                                            )));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            let in_lower = match lower {
-                Bound::Unbounded => true,
-                Bound::Included(k) => key >= k,
-                Bound::Excluded(k) => key > k,
-            };
-            if !in_lower {
-                continue;
-            }
-            let in_upper = match upper {
-                Bound::Unbounded => true,
-                Bound::Included(k) => key <= k,
-                Bound::Excluded(k) => key < k,
-            };
-            if !in_upper {
-                break;
-            }
+        }
 
-            if let Some(doc) = self.visible_at(id, snapshot_seq) {
-                if let Ok(actual_key) = index_key_for_doc(doc, field) {
-                    if &actual_key == key {
-                        out.push(doc.clone());
+        let mut out = Vec::new();
+        if limit == Some(0) {
+            return Ok(out);
+        }
+        for (key, ids) in key_map.range((lower, upper)) {
+            for id in ids {
+                if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                    if let Ok(actual_key) = index_key_for_doc(doc, field) {
+                        if &actual_key == key {
+                            out.push(doc.clone());
+                            if limit.is_some_and(|l| out.len() >= l) {
+                                return Ok(out);
+                            }
+                        }
                     }
                 }
             }
@@ -271,17 +283,17 @@ impl MvccCollection {
     fn rebuild_indexes(&mut self) {
         let fields: Vec<String> = self.indexes.keys().cloned().collect();
         for field in fields {
-            let mut set = BTreeSet::new();
+            let mut key_map: SingleFieldIndex = BTreeMap::new();
             for (id, chain) in &self.versions {
                 for entry in chain {
                     if let Some(ref doc) = entry.doc {
                         if let Ok(key) = index_key_for_doc(doc, &field) {
-                            set.insert((key, id.clone()));
+                            key_map.entry(key).or_default().insert(id.clone());
                         }
                     }
                 }
             }
-            self.indexes.insert(field, set);
+            self.indexes.insert(field, key_map);
         }
     }
 }

@@ -213,7 +213,11 @@ fn execute_in_txn_inner(
         } => {
             let lower_ref = bound_as_ref(lower);
             let upper_ref = bound_as_ref(upper);
-            let docs = tx.index_range_scan(collection, field, lower_ref, upper_ref)?;
+            let docs = if residual_filter.is_none() && sort.is_none() {
+                tx.index_range_scan_limit(collection, field, lower_ref, upper_ref, *limit)?
+            } else {
+                tx.index_range_scan(collection, field, lower_ref, upper_ref)?
+            };
             finish_read_pipeline(
                 docs,
                 residual_filter.as_ref(),
@@ -300,6 +304,13 @@ fn collect_docs_for_mutation(
 ) -> Result<Vec<Document>> {
     cancel.check()?;
     let (docs, filter) = match scan_plan {
+        PhysicalPlan::PrimaryKeyLookup { collection, id } => {
+            record_scanned_row(stats, limits)?;
+            return Ok(match tx.get(collection, id)? {
+                Some(doc) => vec![doc],
+                None => Vec::new(),
+            });
+        }
         PhysicalPlan::CollectionScan {
             collection, filter, ..
         } => (tx.scan(collection)?, filter.as_ref()),

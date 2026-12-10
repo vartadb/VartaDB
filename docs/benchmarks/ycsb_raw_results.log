@@ -1,0 +1,132 @@
+=== RUN 1 (AFTER): YCSB Workloads A-F (Profile: disk, Language: vartaql, 10k records, 10k ops, 8 threads, seed=42) ===
+   Compiling varta-txn v0.1.0-dev (/Users/daniel/DEV/VARTADB/crates/varta-txn)
+   Compiling varta-query v0.1.0-dev (/Users/daniel/DEV/VARTADB/crates/varta-query)
+   Compiling varta-core v0.1.0-dev (/Users/daniel/DEV/VARTADB/crates/varta-core)
+    Finished `release` profile [optimized] target(s) in 8.68s
+     Running `target/release/examples/ycsb_bench --workload ALL --profile disk --language vartaql --recordcount 10000 --operationcount 10000 --threads 8 --seed 42`
+VartaDB YCSB Benchmark Harness | os=macos arch=aarch64
+
+============================================================
+YCSB Workload A — Update heavy (50% read / 50% update, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=66840.1, Throughput(ops/sec)=149.6, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=53435.3, MinLatency(us)=5975, p50(us)=46952, p95(us)=105239, p99(us)=158673, p99.9(us)=282743, MaxLatency(us)=488814
+[OVERALL], RunTime(ms)=34572.8, Throughput(ops/sec)=289.2, RSS(KiB)=119952, CPU=(time=0:10.27,cpu=10.9%), Disk(KiB)=20801, Errors=0, ConflictRetries=151
+[READ], Operations=5022, AvgLatency(us)=21862.4, MinLatency(us)=29, p50(us)=20000, p95(us)=49963, p99(us)=72046, p99.9(us)=97690, MaxLatency(us)=126050
+[UPDATE], Operations=4978, AvgLatency(us)=33484.9, MinLatency(us)=4555, p50(us)=29078, p95(us)=67988, p99(us)=96959, p99.9(us)=135067, MaxLatency(us)=144044
+
+============================================================
+YCSB Workload B — Read mostly (95% read / 5% update, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=68156.5, Throughput(ops/sec)=146.7, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=54491.3, MinLatency(us)=6414, p50(us)=48976, p95(us)=104360, p99(us)=148964, p99.9(us)=249328, MaxLatency(us)=350437
+[OVERALL], RunTime(ms)=4980.3, Throughput(ops/sec)=2007.9, RSS(KiB)=83552, CPU=(time=0:17.47,cpu=29.3%), Disk(KiB)=14586, Errors=0, ConflictRetries=2
+[READ], Operations=9495, AvgLatency(us)=3436.9, MinLatency(us)=13, p50(us)=205, p95(us)=13384, p99(us)=25114, p99.9(us)=243989, MaxLatency(us)=427479
+[UPDATE], Operations=505, AvgLatency(us)=14158.4, MinLatency(us)=4015, p50(us)=7327, p95(us)=22493, p99(us)=182106, p99.9(us)=474404, MaxLatency(us)=474404
+
+============================================================
+YCSB Workload C — Read only (100% read, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=69586.7, Throughput(ops/sec)=143.7, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=55633.8, MinLatency(us)=7840, p50(us)=49891, p95(us)=109391, p99(us)=149955, p99.9(us)=238023, MaxLatency(us)=364897
+[OVERALL], RunTime(ms)=137.4, Throughput(ops/sec)=72772.5, RSS(KiB)=86752, CPU=(time=0:24.54,cpu=145.8%), Disk(KiB)=13884, Errors=0, ConflictRetries=0
+[READ], Operations=10000, AvgLatency(us)=107.6, MinLatency(us)=8, p50(us)=75, p95(us)=283, p99(us)=558, p99.9(us)=3041, MaxLatency(us)=3961
+
+============================================================
+YCSB Workload D — Read latest (95% read / 5% insert, latest)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=68661.0, Throughput(ops/sec)=145.6, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=54890.0, MinLatency(us)=12989, p50(us)=48991, p95(us)=105208, p99(us)=152108, p99.9(us)=256985, MaxLatency(us)=662604
+[OVERALL], RunTime(ms)=3703.8, Throughput(ops/sec)=2699.9, RSS(KiB)=81760, CPU=(time=0:31.80,cpu=30.9%), Disk(KiB)=14614, Errors=0, ConflictRetries=0
+[READ], Operations=9475, AvgLatency(us)=2597.9, MinLatency(us)=12, p50(us)=190, p95(us)=12417, p99(us)=17523, p99.9(us)=24929, MaxLatency(us)=29034
+[INSERT], Operations=525, AvgLatency(us)=9437.9, MinLatency(us)=4822, p50(us)=7020, p95(us)=19026, p99(us)=24691, p99.9(us)=27594, MaxLatency(us)=27594
+
+============================================================
+YCSB Workload E — Short ranges (95% scan 1..100 / 5% insert, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=69474.6, Throughput(ops/sec)=143.9, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=55543.5, MinLatency(us)=5024, p50(us)=48923, p95(us)=108942, p99(us)=169061, p99.9(us)=337268, MaxLatency(us)=446295
+[OVERALL], RunTime(ms)=5010.8, Throughput(ops/sec)=1995.7, RSS(KiB)=108320, CPU=(time=0:43.21,cpu=119.3%), Disk(KiB)=14608, Errors=0, ConflictRetries=0
+[INSERT], Operations=520, AvgLatency(us)=8537.2, MinLatency(us)=4125, p50(us)=7120, p95(us)=15545, p99(us)=20802, p99.9(us)=32520, MaxLatency(us)=32520
+[SCAN], Operations=9480, AvgLatency(us)=3655.5, MinLatency(us)=55, p50(us)=1387, p95(us)=13157, p99(us)=17332, p99.9(us)=23797, MaxLatency(us)=36617
+
+============================================================
+YCSB Workload F — Read-modify-write (50% read / 50% atomic RMW, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=67406.1, Throughput(ops/sec)=148.4, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=53887.1, MinLatency(us)=5950, p50(us)=47943, p95(us)=104750, p99(us)=148819, p99.9(us)=259426, MaxLatency(us)=478066
+[OVERALL], RunTime(ms)=33817.7, Throughput(ops/sec)=295.7, RSS(KiB)=95664, CPU=(time=0:53.20,cpu=7.4%), Disk(KiB)=20812, Errors=0, ConflictRetries=355
+[READ], Operations=5014, AvgLatency(us)=16069.1, MinLatency(us)=34, p50(us)=14036, p95(us)=37956, p99(us)=48056, p99.9(us)=61070, MaxLatency(us)=84040
+[READ-MODIFY-WRITE], Operations=4986, AvgLatency(us)=38067.0, MinLatency(us)=4892, p50(us)=34921, p95(us)=71775, p99(us)=106143, p99.9(us)=162700, MaxLatency(us)=295049
+
+=== RUN 2 (AFTER): YCSB Workloads A-F (Profile: memory, Language: vartaql, 10k records, 10k ops, 8 threads, seed=42) ===
+    Finished `release` profile [optimized] target(s) in 0.30s
+     Running `target/release/examples/ycsb_bench --workload ALL --profile memory --language vartaql --recordcount 10000 --operationcount 10000 --threads 8 --seed 42`
+VartaDB YCSB Benchmark Harness | os=macos arch=aarch64
+
+============================================================
+YCSB Workload A — Update heavy (50% read / 50% update, zipfian)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=181.6, Throughput(ops/sec)=55065.3, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=141.4, MinLatency(us)=23, p50(us)=116, p95(us)=342, p99(us)=489, p99.9(us)=720, MaxLatency(us)=1630
+[OVERALL], RunTime(ms)=164.8, Throughput(ops/sec)=60674.6, RSS(KiB)=160048, CPU=(time=0:01.39,cpu=239.8%), Disk(KiB)=0, Errors=0, ConflictRetries=152
+[READ], Operations=5022, AvgLatency(us)=113.0, MinLatency(us)=8, p50(us)=92, p95(us)=273, p99(us)=388, p99.9(us)=543, MaxLatency(us)=710
+[UPDATE], Operations=4978, AvgLatency(us)=148.2, MinLatency(us)=23, p50(us)=122, p95(us)=343, p99(us)=528, p99.9(us)=825, MaxLatency(us)=1093
+
+============================================================
+YCSB Workload B — Read mostly (95% read / 5% update, zipfian)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=183.4, Throughput(ops/sec)=54528.9, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=142.7, MinLatency(us)=20, p50(us)=114, p95(us)=350, p99(us)=516, p99.9(us)=820, MaxLatency(us)=1107
+[OVERALL], RunTime(ms)=116.9, Throughput(ops/sec)=85569.3, RSS(KiB)=151136, CPU=(time=0:02.61,cpu=305.4%), Disk(KiB)=0, Errors=0, ConflictRetries=0
+[READ], Operations=9492, AvgLatency(us)=90.1, MinLatency(us)=7, p50(us)=74, p95(us)=209, p99(us)=316, p99.9(us)=857, MaxLatency(us)=2455
+[UPDATE], Operations=508, AvgLatency(us)=112.7, MinLatency(us)=23, p50(us)=101, p95(us)=235, p99(us)=339, p99.9(us)=609, MaxLatency(us)=609
+
+============================================================
+YCSB Workload C — Read only (100% read, zipfian)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=183.4, Throughput(ops/sec)=54513.2, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=142.9, MinLatency(us)=22, p50(us)=114, p95(us)=348, p99(us)=530, p99.9(us)=1006, MaxLatency(us)=1595
+[OVERALL], RunTime(ms)=90.7, Throughput(ops/sec)=110272.2, RSS(KiB)=150240, CPU=(time=0:03.73,cpu=349.1%), Disk(KiB)=0, Errors=0, ConflictRetries=0
+[READ], Operations=10000, AvgLatency(us)=70.5, MinLatency(us)=7, p50(us)=59, p95(us)=163, p99(us)=231, p99.9(us)=376, MaxLatency(us)=512
+
+============================================================
+YCSB Workload D — Read latest (95% read / 5% insert, latest)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=174.9, Throughput(ops/sec)=57173.4, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=136.1, MinLatency(us)=22, p50(us)=111, p95(us)=325, p99(us)=466, p99.9(us)=655, MaxLatency(us)=790
+[OVERALL], RunTime(ms)=88.8, Throughput(ops/sec)=112554.9, RSS(KiB)=150384, CPU=(time=0:04.86,cpu=321.0%), Disk(KiB)=0, Errors=0, ConflictRetries=0
+[READ], Operations=9476, AvgLatency(us)=68.2, MinLatency(us)=5, p50(us)=58, p95(us)=158, p99(us)=219, p99.9(us)=322, MaxLatency(us)=477
+[INSERT], Operations=524, AvgLatency(us)=77.5, MinLatency(us)=23, p50(us)=66, p95(us)=152, p99(us)=235, p99.9(us)=513, MaxLatency(us)=513
+
+============================================================
+YCSB Workload E — Short ranges (95% scan 1..100 / 5% insert, zipfian)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=172.7, Throughput(ops/sec)=57901.3, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=134.5, MinLatency(us)=21, p50(us)=109, p95(us)=318, p99(us)=447, p99.9(us)=678, MaxLatency(us)=815
+[OVERALL], RunTime(ms)=1185.6, Throughput(ops/sec)=8434.7, RSS(KiB)=112192, CPU=(time=0:08.24,cpu=249.5%), Disk(KiB)=0, Errors=0, ConflictRetries=0
+[INSERT], Operations=520, AvgLatency(us)=493.7, MinLatency(us)=29, p50(us)=304, p95(us)=1042, p99(us)=5533, p99.9(us)=14902, MaxLatency(us)=14902
+[SCAN], Operations=9480, AvgLatency(us)=908.2, MinLatency(us)=28, p50(us)=681, p95(us)=1736, p99(us)=6248, p99.9(us)=20432, MaxLatency(us)=41281
+
+============================================================
+YCSB Workload F — Read-modify-write (50% read / 50% atomic RMW, zipfian)
+Profile: memory (ephemeral RAM) | Language: VartaQl | Threads: 8 | Seed: 42 | Records: 10000 | Ops: 10000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=204.9, Throughput(ops/sec)=48801.1, Errors=0
+[LOAD], Operations=10000, AvgLatency(us)=159.8, MinLatency(us)=25, p50(us)=127, p95(us)=385, p99(us)=597, p99.9(us)=932, MaxLatency(us)=2575
+[OVERALL], RunTime(ms)=200.8, Throughput(ops/sec)=49806.9, RSS(KiB)=157056, CPU=(time=0:09.75,cpu=303.2%), Disk(KiB)=0, Errors=0, ConflictRetries=287
+[READ], Operations=5017, AvgLatency(us)=110.4, MinLatency(us)=8, p50(us)=92, p95(us)=258, p99(us)=368, p99.9(us)=509, MaxLatency(us)=776
+[READ-MODIFY-WRITE], Operations=4983, AvgLatency(us)=208.2, MinLatency(us)=31, p50(us)=179, p95(us)=455, p99(us)=657, p99.9(us)=1010, MaxLatency(us)=1566
+
+=== RUN 3 (AFTER): YCSB Workload A SQL S1/S2 Parity (Profile: disk, Language: sql, 2k records, 2k ops, 8 threads, seed=42) ===
+    Finished `release` profile [optimized] target(s) in 0.04s
+     Running `target/release/examples/ycsb_bench --workload A --profile disk --language sql --recordcount 2000 --operationcount 2000 --threads 8 --seed 42`
+VartaDB YCSB Benchmark Harness | os=macos arch=aarch64
+
+============================================================
+YCSB Workload A — Update heavy (50% read / 50% update, zipfian)
+Profile: disk (XChaCha20-Poly1305 + GroupCommit fsync) | Language: Sql | Threads: 8 | Seed: 42 | Records: 2000 | Ops: 2000 | Fields: 10x100B
+[LOAD_OVERALL], RunTime(ms)=13453.1, Throughput(ops/sec)=148.7, Errors=0
+[LOAD], Operations=2000, AvgLatency(us)=53704.9, MinLatency(us)=7028, p50(us)=46361, p95(us)=107095, p99(us)=160537, p99.9(us)=264572, MaxLatency(us)=269987
+[OVERALL], RunTime(ms)=6811.4, Throughput(ops/sec)=293.6, RSS(KiB)=29136, CPU=(time=0:02.00,cpu=10.7%), Disk(KiB)=4179, Errors=0, ConflictRetries=43
+[READ], Operations=989, AvgLatency(us)=21074.7, MinLatency(us)=37, p50(us)=19244, p95(us)=47929, p99(us)=65110, p99.9(us)=93880, MaxLatency(us)=93880
+[UPDATE], Operations=1011, AvgLatency(us)=33117.7, MinLatency(us)=5750, p50(us)=29034, p95(us)=66959, p99(us)=93027, p99.9(us)=121908, MaxLatency(us)=211025
