@@ -1,9 +1,9 @@
 # VartaDB Project Status
 
 ## Current baseline
-- **Commit/branch:** `phase-2.5-validation` at `99687d8b40adfa0a08a862c1a331e69d3f7e714b` (`origin/phase-2.5-validation` synced at `99687d8b40`; no tags or releases)
-- **Current milestone:** **Phase 2.5 — Stabilization and PRD Alignment (`S01–S11` VERIFIED; `S12` Awaiting Independent Human Review & Owner Sign-Off — Release Decision: `NO-GO` until `S12` review/approval)**
-- **Next actionable task:** Complete independent human security/code review (`S12`) over commit `99687d8b40` + `v0.1.0-alpha` artifacts (`target/release-dist/`) and obtain owner `GO` decision before tagging, merging to `main`, or authorizing Phase 3 (`M14`/`EP01`). **PRD v1.5 ([VartaDB_PRD_V4.md](plan/VartaDB_PRD_V4.md)) & Development Plan v2.3 (`FMC01–FMC10` + `10A`) roadmap reconciliation complete; all `P3–P5` & `FMC01–FMC10` features remain `PLANNED` (zero FMC code implemented); VartaQL/SQL shared `varta-ir` preserved and proposed financial syntax requires separate specification review.**
+- **Commit/branch:** `phase-2.5-validation` at `83055d98d6bc1815f4019a54042b09bf18930582` (migrated standalone SDKs/connectors to `vartadb/VartaDB-Connector`; preparing `v0.1.0-alpha` pre-release tag & merge to `main`)
+- **Current milestone:** **Phase 2.5 — Stabilization and PRD Alignment (`S01–S12` VERIFIED — Release Decision: `GO` for `v0.1.0-alpha` Pre-Release; Phase 3 remains `PLANNED` awaiting separate authorization)**
+- **Next actionable task:** Complete `v0.1.0-alpha` pre-release tagging/merge after CI confirmation (`S12 PASS`, Owner `GO`), then await separate explicit owner authorization before initiating Phase 3 (`M14`/`EP01`). **PRD v1.5 ([VartaDB_PRD_V4.md](plan/VartaDB_PRD_V4.md)) & Development Plan v2.3 (`FMC01–FMC10` + `10A`) roadmap reconciliation complete; all `P3–P5` & `FMC01–FMC10` features remain `PLANNED` (zero FMC code implemented); VartaQL/SQL shared `varta-ir` preserved and proposed financial syntax requires separate specification review.**
 - **Verified tasks and evidence (2026-12-09 on `aarch64-apple-darwin`, Rust `1.100.1`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS** (0 warnings across 14 workspace packages)
@@ -28,13 +28,13 @@
   - **`S01` Remote CI Matrix (`VERIFIED`):** GitHub Actions run `48473615185` on commit `99687d8b40adfa0a08a862c1a331e69d3f7e714b` ([workflow URL](https://github.com/vartadb/VartaDB/actions/runs/48473615185)) **PASSED across all 4 jobs**: `Format, Clippy & Dependency Checks` (includes `fmt`, `clippy`, `validate_governance.py --ci`, `cargo-deny`, `cargo-audit`, TypeScript `tsc --noEmit`), `Test (ubuntu-latest)`, `Test (macos-latest)`, and `Test (windows-latest)`.
 - **Failed tests/blockers & Not-Run checks:**
   - **`cargo-deny`, `cargo-audit`, `cargo-fuzz`, `node`/`tsc` (Local Only):** **NOT RUN** locally (not installed locally; `cargo-deny`, `cargo-audit`, and `tsc --noEmit` executed and passed remotely in GitHub Actions run `48473615185`). `cargo-fuzz` remains `NOT RUN`.
-  - **`S12` Release & Independent Review (`BLOCKED`):** Reproducible `v0.1.0-alpha` SBOM & `SHA256SUMS` artifacts generated (`scripts/package_alpha.py`), awaiting independent human review and explicit owner `GO` before merging, tagging, or starting Phase 3.
+  - **`S12` Alpha Release Gate (`VERIFIED` / Owner `GO`):** Reproducible `v0.1.0-alpha` SBOM & `SHA256SUMS` artifacts generated (`scripts/package_alpha.py`), owner review & explicit `GO` authorization recorded on `2026-12-10` for `v0.1.0-alpha` pre-release. Phase 3 (`P3A`/`P3B`/`P3C`/`P3-FMC`) remains `PLANNED` and gated on separate owner authorization.
 - **Security and durability risks (from S02 / S08 / S09 Audit):**
   1. **Single-Writer Unbatched Sync `fsync` (`246 ops/s` APFS):** Individual unbatched single-writer disk commits remain latency-bound by hardware `fsync`; concurrent workloads meet P1 throughput (`2,045 ops/s`, `p99=10.86 ms`) via `GroupCommitter`.
   2. **Snapshot Isolation (No Serializability Until `M15`):** MVCC provides Snapshot Isolation with write-write conflict detection; cross-record invariants (`TD02`) remain `PLANNED` and gated on `M15`.
 - **Open decisions:**
-  - Independent human security/code review (`S12`) and explicit owner approval to tag `v0.1.0-alpha` / merge `phase-2.5-validation` to `main`.
-  - Owner approval before initiating the first dependency-ready Phase 3 milestone (`P3A`/`P3B`/`P3C`).
+  - Owner review & `GO` completed for `v0.1.0-alpha` pre-release (`2026-12-10`).
+  - Explicit separate owner authorization required before initiating the first dependency-ready Phase 3 milestone (`P3A`/`P3B`/`P3C`).
 - **Last update:** 2026-12-10 (PRD v1.5 §10B `FMC01–FMC10` & Plan v2.3 roadmap reconciliation completed; zero Phase 3 / FMC code implemented)
 
 ---

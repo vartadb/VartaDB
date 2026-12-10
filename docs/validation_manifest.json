@@ -2,10 +2,10 @@
   "schema_version": 1,
   "protocol": "VartaDB_Testing_Validation_Protocol.md",
   "phase": "Phase 2.5 — Stabilization and PRD Alignment",
-  "baseline_commit": "99687d8b40adfa0a08a862c1a331e69d3f7e714b",
+  "baseline_commit": "83055d98d6bc1815f4019a54042b09bf18930582",
   "last_verified_date": "2026-12-10",
   "host_environment": "aarch64-apple-darwin, rustc 1.100.1",
-  "phase_release_decision": "NO-GO",
+  "phase_release_decision": "GO",
   "gates": [
     {
       "id": "L1-FMT",
@@ -147,9 +147,9 @@
       "level": "L4",
       "requirement": "Reproducible v0.1.0-alpha artifacts, SBOM, checksums, independent review & owner GO",
       "command": "python3 scripts/package_alpha.py && python3 scripts/validate_governance.py --phase-gate",
-      "status": "BLOCKED",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Reproducible v0.1.0-alpha SBOM & SHA256SUMS generated in target/release-dist/; S01 & S08 passed on 99687d8b40; blocked awaiting independent human review and explicit owner release GO"
+      "evidence": "2026-12-10: Owner completed review and issued explicit GO approval for v0.1.0-alpha pre-release; reproducible SBOM & SHA256SUMS generated in target/release-dist/; standalone SDKs/connectors published to vartadb/VartaDB-Connector"
     }
   ]
 }

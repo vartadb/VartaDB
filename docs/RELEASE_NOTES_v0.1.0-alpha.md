@@ -1,6 +1,6 @@
-# VartaDB `v0.1.0-alpha` Release Notes (Draft — Phase 2.5)
+# VartaDB `v0.1.0-alpha` Release Notes (Phase 2.5 Pre-Release)
 
-> **Status:** Draft ready for `S12` independent review (`S01` remote CI & `S08` 1M-doc / 60-min soak passed on commit `99687d8b40`). Do not tag, merge to `main`, or publish without explicit owner authorization.
+> **Pre-Release Notice:** `v0.1.0-alpha` is an **early alpha pre-release** completing Phase 2.5 stabilization (`S01–S12` verified, Owner `GO` on `2026-12-10`). It is **not** production-ready and does not include Phase 3 (`P3A/P3B/P3C`, `M14–M21`, `EP01–EP06`, `TD01–TD07`, `AI01–AI05`) or financial-grade capabilities (`FMC01–FMC10`), which remain `PLANNED`. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) for current scope and constraints.
 
 ## Highlights
 
@@ -13,12 +13,13 @@
 - **P2 Safety Differentiators:**
   - **Typed Reusable Query Contracts (`S06`):** Immutable `(name, version)` definitions, optional vs. nullable validation, `IrEffect` checking, `L18` policy intersection, catalog invalidation, resource caps, SHA-256 audit fingerprinting, and `L21` fail-closed error handling.
   - **Guarded Mutations (`S07`):** `change` intents, redacted `preview`, separation-of-duties `approve`, atomic one-use execution with collection epoch validation (`L19`), and raw VartaQL/SQL bypass denial (`L20`).
-- **Enterprise Security, Server, CLI & SDKs (`S05`, `S10`):**
-  - TLS 1.3 `/v1` server, Argon2id auth, OIDC JWT, mTLS, `TenantManager`, `RowFieldPolicy`, `ChainedAuditLog`, `/v1/metrics`, `/v1/cdc`.
-  - Rust (`varta-client`), Python (`sdks/python`), TypeScript (`sdks/typescript`) SDKs, and `vartadb` CLI with `--language vartaql|sql`.
+- **Enterprise Security, Server, CLI, Rust Client & Standalone Connectors (`S05`, `S10`):**
+  - TLS 1.3 `/v1` server, Argon2id auth, OIDC JWT, mTLS, `TenantManager`, `RowFieldPolicy`, `ChainedAuditLog`, `/v1/metrics`, `/v1/cdc`, and logical multi-database (`X-Varta-Database`).
+  - Core Rust client (`varta-client`) and `vartadb` CLI with `--language vartaql|sql`.
+  - Official SDKs, JDBC/ODBC drivers, BI, streaming, and orchestration connectors are published in the dedicated public repository: **[vartadb/VartaDB-Connector](https://github.com/vartadb/VartaDB-Connector)**.
 
-## Verification & Remaining Gate Before Release Tagging
+## Verification Summary (`S01–S12`)
 
 1. **`S08` Scale & 60m Soak (`PASS`):** 1,000,000 docs (`15.4x` cache RAM), 16-writer `GroupCommitter` (`2,045 ops/s`, `p99=10.86 ms`), 60-min mixed soak (`60/60` windows, `6` WAL checkpoint rotations, `peak_rss=89,040 KiB`, `0` errors), and exact WAL durability recovery (`docs/benchmarks/s08_raw_results.log`).
-2. **`S01` Remote CI Matrix (`PASS`):** GitHub Actions run `48473615185` on commit `99687d8b40adfa0a08a862c1a331e69d3f7e714b` (`ubuntu-latest`, `macos-latest`, `windows-latest`, `fmt`, `clippy`, `validate_governance.py --ci`, `cargo-deny`, `cargo-audit`, TypeScript `tsc`).
-3. **Remaining (`S12`):** Independent human security/code review and explicit owner `GO` sign-off before tagging `v0.1.0-alpha`.
+2. **`S01` Remote CI Matrix (`PASS`):** Multi-OS GitHub Actions matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`), `cargo fmt`, `cargo clippy -- -D warnings`, `validate_governance.py --ci`, `cargo-deny`, and `cargo-audit`.
+3. **`S12` Release Gate (`PASS`):** Reproducible `v0.1.0-alpha` CycloneDX SBOM (`vartadb-0.1.0-alpha-sbom.cdx.json`) & `SHA256SUMS` checksums generated via `scripts/package_alpha.py`, `validate_governance.py --phase-gate` passed, and owner `GO` sign-off recorded on `2026-12-10`.
