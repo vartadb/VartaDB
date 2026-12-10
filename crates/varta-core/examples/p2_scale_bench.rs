@@ -6,7 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
@@ -14,9 +16,17 @@ use std::time::{Duration, Instant};
 
 use varta_security::{AeadCipher, EncryptionKey};
 use varta_storage::{
-    DiskConfig, DiskJournal, GroupCommitConfig, GroupCommitter, HybridBlockCache,
+    CheckpointState, DiskConfig, DiskJournal, GroupCommitConfig, GroupCommitter, HybridBlockCache,
     HybridCacheConfig, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp,
 };
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn percentile_us(samples: &mut [u128], pct: f64) -> u128 {
     if samples.is_empty() {
@@ -52,6 +62,7 @@ fn sample_rss_and_cpu() -> (u64, String) {
 fn main() {
     let dir = std::env::temp_dir().join(format!("varta_p2_bench_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
+    let _dir_guard = TempDirGuard(dir.clone());
     let seg_path = dir.join("scale_4x.vdb");
     let key = EncryptionKey::generate();
 
@@ -63,6 +74,10 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let wal_rotate_bytes: u64 = std::env::var("VARTA_SOAK_WAL_ROTATE_BYTES")
+        .ok()
+        .and_then(|v| v.replace('_', "").parse().ok())
+        .unwrap_or(16 * 1024 * 1024);
     let cache_budget = if num_docs >= 100_000 {
         64 * 1024 * 1024usize // 64 MiB cache for 1M docs (~1 GiB segment -> ~15x cache RAM)
     } else {
@@ -151,8 +166,18 @@ fn main() {
     );
 
     // 2. Concurrent GroupCommitter benchmark (16 writers x 25 commits = 400 durable commits).
+    let disk_cfg = DiskConfig {
+        encryption_key: Some(key.clone()),
+        ..DiskConfig::default()
+    };
+    // Initialize manifest & WAL cleanly under exclusive directory lock, then release before GroupCommitter.
+    {
+        let (journal, _) = DiskJournal::open(&dir, &disk_cfg).unwrap();
+        drop(journal);
+    }
+
     let wal_path = dir.join("wal.log");
-    let gc = Arc::new(
+    let mut gc = Some(Arc::new(
         GroupCommitter::open(
             &wal_path,
             0,
@@ -161,11 +186,11 @@ fn main() {
             GroupCommitConfig::default(),
         )
         .unwrap(),
-    );
+    ));
     let gc_start = Instant::now();
     let mut handles = Vec::new();
     for t in 0..16u8 {
-        let gc_ref = Arc::clone(&gc);
+        let gc_ref = Arc::clone(gc.as_ref().unwrap());
         handles.push(thread::spawn(move || {
             let mut lats = Vec::with_capacity(25);
             let mut errs = 0u64;
@@ -196,7 +221,13 @@ fn main() {
         gc_errors += errs;
     }
     let gc_elapsed = gc_start.elapsed().as_secs_f64();
-    let gc_stats = gc.stats();
+    let gc_stats = gc.as_ref().unwrap().stats();
+    let mut total_committed_seq = gc_stats.total_commits;
+    let mut commits_since_checkpoint = gc_stats.total_commits;
+    let mut last_checkpoint_seq = 0u64;
+    let mut checkpoint_count = 0u64;
+    assert_eq!(gc_stats.last_seq, total_committed_seq);
+
     let gc_ops = (gc_stats.total_commits as f64) / gc_elapsed;
     let gc_p50 = percentile_us(&mut gc_lats, 0.50);
     let gc_p95 = percentile_us(&mut gc_lats, 0.95);
@@ -215,7 +246,7 @@ fn main() {
         gc_stats.total_fsyncs,
     );
 
-    // 3. Mixed read/write soak loop with 60s window degradation monitoring.
+    // 3. Mixed read/write soak loop with bounded WAL checkpoint rotation & 60s degradation monitoring.
     let mut soak_ops = 0u64;
     let mut soak_errors = 0u64;
     if soak_secs > 0 {
@@ -236,20 +267,58 @@ fn main() {
             {
                 soak_errors += 1;
             }
-            if gc
-                .append_and_sync(
-                    [0xAA; 16],
-                    vec![StorageOp::DeleteRecord {
-                        collection: "scale".to_string(),
-                        id: format!("soak_{soak_ops}"),
-                    }],
-                )
-                .is_err()
-            {
-                soak_errors += 1;
+            match gc.as_ref().unwrap().append_and_sync(
+                [0xAA; 16],
+                vec![StorageOp::DeleteRecord {
+                    collection: "scale".to_string(),
+                    id: format!("soak_{soak_ops}"),
+                }],
+            ) {
+                Ok(_seq) => {
+                    total_committed_seq += 1;
+                    commits_since_checkpoint += 1;
+                }
+                Err(e) => {
+                    soak_errors += 1;
+                    if soak_errors == 1 {
+                        eprintln!("First soak write error at op={soak_ops}: {e}");
+                    }
+                }
             }
             window_lats.push(op_start.elapsed().as_micros());
             soak_ops += 1;
+
+            let wal_bytes_now = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+            if wal_bytes_now >= wal_rotate_bytes {
+                drop(gc.take());
+                let (mut journal, recovered_mid) = DiskJournal::open(&dir, &disk_cfg).unwrap();
+                assert_eq!(
+                    recovered_mid.replayed_wal_entries.len(),
+                    commits_since_checkpoint as usize,
+                    "mid-soak WAL replay count mismatch before checkpoint #{checkpoint_count}"
+                );
+                assert_eq!(recovered_mid.latest_seq, total_committed_seq);
+                journal
+                    .checkpoint(&CheckpointState {
+                        seq: total_committed_seq,
+                        collections: BTreeMap::new(),
+                    })
+                    .unwrap();
+                drop(journal);
+                last_checkpoint_seq = total_committed_seq;
+                commits_since_checkpoint = 0;
+                checkpoint_count += 1;
+                gc = Some(Arc::new(
+                    GroupCommitter::open(
+                        &wal_path,
+                        last_checkpoint_seq,
+                        16 * 1024 * 1024,
+                        Some(AeadCipher::new(&key)),
+                        GroupCommitConfig::default(),
+                    )
+                    .unwrap(),
+                ));
+            }
 
             if window_start.elapsed() >= Duration::from_secs(60) || Instant::now() >= soak_deadline
             {
@@ -259,7 +328,7 @@ fn main() {
                 peak_rss_kib = peak_rss_kib.max(rss_now);
                 let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
                 println!(
-                    "Soak window #{window_idx} ({:.0}s): {:.1} ops/s | p50={} us | p95={} us | p99={} us | p99.9={} us | errors={soak_errors} | wal_bytes={wal_bytes} | rss={rss_now} KiB | {cpu_now}",
+                    "Soak window #{window_idx} ({:.0}s): {:.1} ops/s | p50={} us | p95={} us | p99={} us | p99.9={} us | errors={soak_errors} | wal_bytes={wal_bytes} | checkpoints={checkpoint_count} | rss={rss_now} KiB | {cpu_now}",
                     soak_start.elapsed().as_secs_f64(),
                     w_ops,
                     percentile_us(&mut window_lats, 0.50),
@@ -274,23 +343,21 @@ fn main() {
         }
     }
 
-    // 4. Durability verification: drop GroupCommitter and reopen WAL via DiskJournal.
-    drop(gc);
-    let expected_wal_commits = (gc_stats.total_commits as usize) + (soak_ops as usize);
-    let (_journal, recovered) = DiskJournal::open(
-        &dir,
-        &DiskConfig {
-            encryption_key: Some(key),
-            ..DiskConfig::default()
-        },
-    )
-    .unwrap();
+    // 4. Durability verification: drop GroupCommitter and reopen checkpoint + WAL via DiskJournal.
+    drop(gc.take());
+    let (_journal, recovered) = DiskJournal::open(&dir, &disk_cfg).unwrap();
     let wal_replayed = recovered.replayed_wal_entries.len();
+    let total_errors = lookup_errors + gc_errors + soak_errors;
     println!(
-        "Durability recovery check: expected_commits={expected_wal_commits} | replayed_wal_entries={wal_replayed} | peak_rss={peak_rss_kib} KiB | total_errors={}",
-        lookup_errors + gc_errors + soak_errors
+        "Durability recovery check: checkpoint_seq={} | latest_seq={} | expected_total_commits={total_committed_seq} | expected_tail_wal={commits_since_checkpoint} | replayed_wal_entries={wal_replayed} | checkpoints={checkpoint_count} | peak_rss={peak_rss_kib} KiB | total_errors={total_errors}",
+        recovered.checkpoint_seq,
+        recovered.latest_seq,
     );
-    assert!(wal_replayed >= expected_wal_commits);
-
-    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(recovered.checkpoint_seq, last_checkpoint_seq);
+    assert_eq!(wal_replayed, commits_since_checkpoint as usize);
+    assert_eq!(recovered.latest_seq, total_committed_seq);
+    assert_eq!(
+        total_errors, 0,
+        "benchmark completed with unexpected errors"
+    );
 }

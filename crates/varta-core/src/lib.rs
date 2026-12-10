@@ -399,13 +399,13 @@ impl Engine {
                 let data_dir_buf = data_dir.clone();
                 let group_committer = if let Some(ref gc_cfg) = disk_config.group_commit {
                     let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
+                    let initial_seq = journal_arc
+                        .lock()
+                        .map_err(|_| VartaError::internal("journal lock poisoned"))?
+                        .last_seq();
                     let gc = GroupCommitter::open(
                         data_dir.join("wal.log"),
-                        journal_arc
-                            .lock()
-                            .map_err(|_| VartaError::internal("journal lock poisoned"))?
-                            .last_seq()
-                            .saturating_add(1),
+                        initial_seq,
                         disk_config.max_frame_bytes,
                         cipher,
                         *gc_cfg,
@@ -1301,6 +1301,29 @@ impl Session {
         engine.apply_row_field_policy_to_output(principal, primary_coll.as_deref(), out)
     }
 
+    fn persist_ddl_ops(engine: &Engine, ops: Vec<StorageOp>) -> Result<()> {
+        if let Some(ref gc_slot) = engine.inner.group_committer {
+            let gc = {
+                let guard = gc_slot
+                    .lock()
+                    .map_err(|_| VartaError::internal("group_committer lock poisoned"))?;
+                Arc::clone(&*guard)
+            };
+            gc.append_and_sync(*Uuid::new_v4().as_bytes(), ops)?;
+        } else if let Some(ref journal_arc) = engine.inner.journal {
+            let mut guard = journal_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            let wal_seq = guard.last_seq().saturating_add(1);
+            guard.append_commit(&WalEntry {
+                seq: wal_seq,
+                txn_id: *Uuid::new_v4().as_bytes(),
+                ops,
+            })?;
+        }
+        Ok(())
+    }
+
     fn apply_create_collection(
         engine: &Engine,
         collection: &str,
@@ -1310,20 +1333,13 @@ impl Session {
             .inner
             .txn_mgr
             .create_collection(collection, schema.clone())?;
-        if let Some(ref journal_arc) = engine.inner.journal {
-            let mut guard = journal_arc
-                .lock()
-                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let wal_seq = guard.last_seq().saturating_add(1);
-            guard.append_commit(&WalEntry {
-                seq: wal_seq,
-                txn_id: *Uuid::new_v4().as_bytes(),
-                ops: vec![StorageOp::CreateCollection {
-                    name: collection.to_string(),
-                    schema: schema.clone(),
-                }],
-            })?;
-        }
+        Self::persist_ddl_ops(
+            engine,
+            vec![StorageOp::CreateCollection {
+                name: collection.to_string(),
+                schema: schema.clone(),
+            }],
+        )?;
         let mut cat = engine
             .inner
             .catalog
@@ -1346,19 +1362,12 @@ impl Session {
         if !dropped {
             return Ok(false);
         }
-        if let Some(ref journal_arc) = engine.inner.journal {
-            let mut guard = journal_arc
-                .lock()
-                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let wal_seq = guard.last_seq().saturating_add(1);
-            guard.append_commit(&WalEntry {
-                seq: wal_seq,
-                txn_id: *Uuid::new_v4().as_bytes(),
-                ops: vec![StorageOp::DropCollection {
-                    name: collection.to_string(),
-                }],
-            })?;
-        }
+        Self::persist_ddl_ops(
+            engine,
+            vec![StorageOp::DropCollection {
+                name: collection.to_string(),
+            }],
+        )?;
         let mut cat = engine
             .inner
             .catalog
@@ -1376,21 +1385,14 @@ impl Session {
             .inner
             .txn_mgr
             .create_index(collection, field, false)?;
-        if let Some(ref journal_arc) = engine.inner.journal {
-            let mut guard = journal_arc
-                .lock()
-                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let wal_seq = guard.last_seq().saturating_add(1);
-            guard.append_commit(&WalEntry {
-                seq: wal_seq,
-                txn_id: *Uuid::new_v4().as_bytes(),
-                ops: vec![StorageOp::CreateIndex {
-                    collection: collection.to_string(),
-                    field: field.to_string(),
-                    unique: false,
-                }],
-            })?;
-        }
+        Self::persist_ddl_ops(
+            engine,
+            vec![StorageOp::CreateIndex {
+                collection: collection.to_string(),
+                field: field.to_string(),
+                unique: false,
+            }],
+        )?;
         let mut cat = engine
             .inner
             .catalog
@@ -1697,12 +1699,17 @@ impl Session {
             let mut j = journal_arc
                 .lock()
                 .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let ckpt_seq = j.last_seq().max(seq);
+            let gc_last_seq = engine
+                .inner
+                .group_committer
+                .as_ref()
+                .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
+                .unwrap_or(0);
+            let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
             j.checkpoint(&CheckpointState {
                 seq: ckpt_seq,
                 collections,
             })?;
-            let next_wal_seq = ckpt_seq.saturating_add(1);
             drop(j);
 
             if let (
@@ -1718,7 +1725,7 @@ impl Session {
                     let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
                     let fresh_gc = GroupCommitter::open(
                         data_dir.join("wal.log"),
-                        next_wal_seq,
+                        ckpt_seq,
                         disk_config.max_frame_bytes,
                         cipher,
                         *gc_cfg,

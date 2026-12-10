@@ -2,8 +2,8 @@
   "schema_version": 1,
   "protocol": "VartaDB_Testing_Validation_Protocol.md",
   "phase": "Phase 2.5 — Stabilization and PRD Alignment",
-  "baseline_commit": "39cd6264e955128cb667a9671904440ec603b98d",
-  "last_verified_date": "2026-12-09",
+  "baseline_commit": "ba6a6e049088589e248a97ad06847c524142d65c",
+  "last_verified_date": "2026-12-10",
   "host_environment": "aarch64-apple-darwin, rustc 1.100.1",
   "phase_release_decision": "NO-GO",
   "gates": [
@@ -48,9 +48,9 @@
       "level": "L3",
       "requirement": "Multi-OS GitHub Actions CI (ubuntu-latest, macos-latest, windows-latest) & cargo-deny",
       "command": "gh workflow run ci.yml",
-      "status": "NOT_RUN",
+      "status": "BLOCKED",
       "mandatory": true,
-      "evidence": ".github/workflows/ci.yml fixed locally; remote CI awaiting owner push authorization"
+      "evidence": "Remote CI passed on origin/phase-2.5-validation (51e9a1c); unpushed local commits 2bfbfa5 (GAP-08), ba6a6e0 (GAP-09), S08 remediation, and 2026-12-10 doc updates pending push authorization"
     },
     {
       "id": "S02-INVENTORY-AUDIT",
@@ -101,55 +101,55 @@
       "id": "S06-QUERY-CONTRACTS",
       "level": "L3",
       "requirement": "Typed reusable query contracts (L18, L21)",
-      "command": "cargo test -p varta-query",
-      "status": "NOT_RUN",
+      "command": "cargo test -p varta-core --test s06_query_contracts",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Not yet implemented"
+      "evidence": "crates/varta-core/tests/s06_query_contracts.rs (3 passed) + ADR-0009"
     },
     {
       "id": "S07-GUARDED-MUTATIONS",
       "level": "L3",
       "requirement": "Guarded mutations preview/approval/epoch/replay protection (L19, L20)",
-      "command": "cargo test -p varta-core -p varta-server",
-      "status": "NOT_RUN",
+      "command": "cargo test -p varta-core --test s07_guarded_mutations",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Not yet implemented"
+      "evidence": "crates/varta-core/tests/s07_guarded_mutations.rs (3 passed) + ADR-0010"
     },
     {
       "id": "S08-SCALE-SOAK-BENCH",
       "level": "L3",
       "requirement": "1M-doc benchmark (>=4x cache RAM), 60-min soak, P1 durable write target (500 ops/s)",
-      "command": "cargo run --release -p varta-core --example p2_scale_bench",
-      "status": "NOT_RUN",
+      "command": "VARTA_BENCH_DOCS=1000000 VARTA_SOAK_SECS=3600 cargo run --release -p varta-core --example p2_scale_bench",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "1M-doc & 60-min soak not executed; P1 sync write at 246 ops/s prior to GroupCommitter wiring"
+      "evidence": "2026-12-10 full run (docs/benchmarks/s08_raw_results.log, 1h0m51s, exit 0): 1M segment write (30,179 docs/s, 15.4x cache), 4x+ lookups (908 ops/s, p99=3.65ms, 0 errs), 16-writer GroupCommit (2,045 ops/s, p99=10.86ms, 0 errs), 60m soak 60/60 windows (6 WAL checkpoint rotations, peak_rss=89,040 KiB, 0 errs), exact recovery (checkpoint_seq=458631, latest_seq=476865, replayed_wal_entries=18234)"
     },
     {
       "id": "S10-SDK-INTEROP",
       "level": "L3",
       "requirement": "Rust/Python/TS SDK & CLI language selection interoperability",
-      "command": "PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v",
-      "status": "NOT_RUN",
+      "command": "cargo test -p varta-server --test s10_sdk_cli_interop && PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Python unit test (1 pass) ran; cross-language SQL/VartaQL SDK & TS test suite pending S03"
+      "evidence": "Rust/CLI/Server s10_sdk_cli_interop + Python (4 pass) verified locally; TS tsc --noEmit passed in remote CI on 51e9a1c (NOT RUN locally)"
     },
     {
       "id": "S11-DOC-RECONCILIATION",
       "level": "L3",
-      "requirement": "Reconcile all docs and feature matrix to verified evidence",
+      "requirement": "Reconcile all docs and feature matrix to verified evidence (incl. PRD v1.4 / Plan v2.2)",
       "command": "python3 scripts/validate_governance.py --ci",
-      "status": "NOT_RUN",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Pending completion of S03-S10"
+      "evidence": "Updated VartaDB_Development_Plan.md (v2.2), IMPLEMENTATION_PLAN.md, STATUS.md, KNOWN_LIMITATIONS.md, TEST_MATRIX.md, validation_manifest.json, AGENTS.md on 2026-12-10"
     },
     {
       "id": "S12-ALPHA-RELEASE-GATE",
       "level": "L4",
       "requirement": "Reproducible v0.1.0-alpha artifacts, SBOM, checksums, independent review & owner GO",
       "command": "python3 scripts/validate_governance.py --phase-gate",
-      "status": "NOT_RUN",
+      "status": "BLOCKED",
       "mandatory": true,
-      "evidence": "Blocked until S01-S11 are PASS"
+      "evidence": "Blocked until S01 remote CI passes on latest HEAD (incl. S08 remediation), independent review completes, and owner issues GO"
     }
   ]
 }

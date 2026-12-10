@@ -1,9 +1,9 @@
 # VartaDB — Antigravity Master Development Plan
 
-**Version:** 2.1 | **Date:** 2026-12-09 (Asia/Jakarta)  
-**Status:** Current execution plan — Phase 2.5 stabilization; baseline reviewed 2026-12-09.  
+**Version:** 2.2 | **Date:** 2026-12-10 (Asia/Jakarta)  
+**Status:** Reconciled roadmap — Phase 2.5 (`S01–S12`) stabilization remains active and gating; P3–P5 tracks reconciled with PRD v1.4 Section 10A.  
 **Audience:** Antigravity, Codex, engineering agents and maintainers.  
-**Companion specifications:** VartaDB_PRD.md v1.3 (2026-12-09), VartaQL_Language_Specification.md v0.2-draft.
+**Companion specifications:** [VartaDB_PRD_V3.md](VartaDB_PRD_V3.md) (**v1.4**, canonical; original [VartaDB_PRD.md](VartaDB_PRD.md) v1.3 preserved for history), [VartaQL_Language_Specification.md](VartaQL_Language_Specification.md) (v0.2-draft), and [VartaDB_Testing_Validation_Protocol.md](../../VartaDB_Testing_Validation_Protocol.md).
 
 ## 0. START HERE — existing repository, not greenfield
 
@@ -123,10 +123,13 @@ Dependency direction: types → storage/catalog/IR → transaction/query/securit
 | P0 foundations | M0.1–M0.4 | Architecture, semantics, CI and test harness reviewed |
 | P1 developer preview | M1–M7 | Functional secure single-node product; memory/disk, SQL and VartaQL |
 | P2 production candidate | M8–M13 | Bounded hybrid, contracts, guarded writes, relational constraints, isolation, CDC/PITR |
-| P2.5 stabilization (current) | S01–S12 | All mandatory P1/P2 requirements independently verified; owner review before P3 |
-| P3 enterprise growth | M14–M17 | Historical/branching, tested replication, serializability and driver interoperability |
-| P4 differentiated platform | M18–M21 | Policy-aware AI/vector/graph/HTAP prototypes promoted only on correctness and workload evidence |
-| R research | R1–R6 | Separate experiments, no auto-promotion to product |
+| P2.5 stabilization (current) | S01–S12 | All mandatory P1/P2 requirements independently verified; owner review before P3 (`S08` currently FAILED, `S01` remote push pending, `S12` BLOCKED) |
+| P3A enterprise programmability | EP01–EP06 | Views, SQL analytics, VartaScript DSL, triggers, durable outbox/scheduler, programmable catalog (`PLANNED`; gated on P2.5 exit + M14/M15 prerequisites) |
+| P3B trusted database | TD01–TD07 | VartaGuard, VartaRules, VartaUndo, Data Passport, Query SLA, purpose access, behavioral firewall (`PLANNED`; M14 before undo, M15 before cross-record rules) |
+| P3C distributed & core enterprise | M14–M17 | Temporal/branches (`M14`), serializability (`M15`), replication/sharding (`M16`), PostgreSQL wire (`M17`) (`PLANNED`) |
+| P4A intelligent database | M18, AI01–AI05 | Delegated agent identity (`M18`), VartaSim (`AI01`), VartaAgent (`AI02`), explainable results (`AI03`), advisor (`AI04`), policy simulation (`AI05`) (`PLANNED`) |
+| P4B unified workloads | M19–M21, UP01–UP04 | Graph/vector/full-text/HTAP/WASM (`M19–M21`), geo/time-series (`UP01`), continuous queries/HTAP (`UP02`), federation (`UP03`), edge sync (`UP04`) (`PLANNED`) |
+| P5 research only | R1–R6, RD01–RD05 | Separate research hypotheses (`RD01–RD05` + `R1–R6`); no promotion without evidence, ADR, security review, portable fallback, and owner approval (`PLANNED`) |
 
 ### P0 — foundations (M0)
 
@@ -253,6 +256,189 @@ AI integration is not synonymous with vector search. Agent governance is the abi
 | R6 | Confidential computing, SIMD/GPU, CXL exploration | hardware availability, threat model, portable fallback, CPU-equivalent correctness |
 
 Research is a hypothesis backlog, not an independent literature review or promise of novelty. Before implementing, validate prior art and current peer-reviewed research, record papers, reproducible prototype results and applicability. Never adopt complexity purely because it is fashionable.
+
+---
+
+## 5A. PRD v1.4 Section 10A Extended Roadmap & Dependency Graph
+
+> **Status & Guardrail:** Every capability in `P3A`, `P3B`, `P3C`, `P4A`, `P4B`, and `P5` is **`PLANNED`** and **NOT IMPLEMENTED** in the engine. PRD v1.4 extends future scope and does **not** alter Phase 2.5 (`S01–S12`) completion criteria. Phase labels (`P3A`/`P3B`/`P3C`) never override hard technical dependencies: e.g., `M14` local history precedes `TD03` (`VartaUndo`), `M15` serializability (or proven equivalent predicate locking) precedes cross-record `TD02` (`VartaRules`), `M14` copy-on-write branch isolation precedes `AI01`/`AI02`, and `TD01`/`TD04`/`TD06` + `M18` delegated identity precede autonomous `AI02` writes.
+
+### Dependency-Ordered Milestone Graph
+
+```mermaid
+flowchart TD
+    P25["Phase 2.5 Exit Gate: S01-S12 PASS + Independent Review + Owner Approval"]
+
+    subgraph P3C["P3C: Core Enterprise Foundations (M14-M17)"]
+        M14["M14: Temporal History & Copy-on-Write Branches"]
+        M15["M15: Serializable Isolation & Anomaly Detection"]
+        M16["M16: Consensus Replication, Fencing & Failover"]
+        M17["M17: PostgreSQL Wire Profile & Driver Interop"]
+    end
+
+    subgraph P3A["P3A: Enterprise Programmability (EP01-EP06)"]
+        EP01["EP01: Persistent & Materialized Views"]
+        EP02["EP02: SQL Window Functions, Recursive CTEs & Temp Tables"]
+        EP03["EP03: VartaScript Typed Procedural DSL (Separate Spec First)"]
+        EP04["EP04: Transactional BEFORE/AFTER Row Triggers"]
+        EP05["EP05: Durable Outbox Async Handlers & Scheduler"]
+        EP06["EP06: Programmable Catalog Lifecycle & Grants"]
+    end
+
+    subgraph P3B["P3B: Trusted Database (TD01-TD07)"]
+        TD01["TD01: VartaGuard Extended Impact Graph & Approvals"]
+        TD02["TD02: VartaRules Declarative Cross-Record Invariants"]
+        TD03["TD03: VartaUndo Compensating Transactions"]
+        TD04["TD04: Data Passport Metadata & Lineage"]
+        TD05["TD05: Query SLA Contracts & Fair Scheduling"]
+        TD06["TD06: Purpose-Based Access Control"]
+        TD07["TD07: Behavioral Database Firewall"]
+    end
+
+    subgraph P4A["P4A: Intelligent Database (M18, AI01-AI05)"]
+        M18["M18: Delegated AI Agent Identity & Scoped Contracts"]
+        AI01["AI01: VartaSim Isolated What-If Branch Execution"]
+        AI02["AI02: VartaAgent Sandboxed Workspace & Reviewed Merge"]
+        AI03["AI03: Explainable Query Results & Bounded Provenance"]
+        AI04["AI04: Autonomous Index/Rewrite Advisor (Shadow Eval)"]
+        AI05["AI05: Policy & Schema Migration Simulation"]
+    end
+
+    subgraph P4B["P4B: Unified Platform & Workloads (M19-M21, UP01-UP04)"]
+        M19["M19: Vector & Full-Text Search"]
+        M20["M20: Bounded Graph Traversal"]
+        M21["M21: Incremental Materialized Views / HTAP & WASM Sandbox"]
+        UP01["UP01: Geo & Time-Series Operators/Indexes"]
+        UP02["UP02: Continuous Queries, Streaming Windows & HTAP"]
+        UP03["UP03: Typed Federation"]
+        UP04["UP04: Offline Edge Sync & Adaptive Placement"]
+    end
+
+    subgraph P5["P5: Research Only (Explicit Promotion Required)"]
+        RD["R1-R6 & RD01-RD05"]
+    end
+
+    P25 --> M14
+    P25 --> M15
+    P25 --> M17
+    P25 --> EP01
+    P25 --> EP02
+    P25 --> TD04
+    P25 --> TD05
+    P25 --> TD07
+
+    M14 --> M16
+    EP01 --> EP03
+    EP01 --> EP06
+    EP02 --> EP03
+    EP03 --> EP04
+    EP04 --> EP05
+    EP06 --> TD01
+    M15 --> EP04
+    M15 --> TD02
+    M14 --> TD03
+    TD04 --> TD06
+    TD01 --> AI05
+    M14 --> AI01
+    TD01 --> AI01
+    TD02 --> AI01
+    M14 --> AI02
+    M18 --> AI02
+    TD01 --> AI02
+    TD04 --> AI02
+    TD06 --> AI02
+    TD04 --> AI03
+    EP01 --> M21
+    M21 --> UP02
+    M16 --> UP03
+    M14 --> UP04
+    P4A -.->|Evidence + ADR + Owner Gate| RD
+    P4B -.->|Evidence + ADR + Owner Gate| RD
+```
+
+### Track P3A — Enterprise Programmability (`EP01–EP06`)
+
+| ID | Capability | Track | Prerequisites | Acceptance Tests | Threats | Initial Priority | Expected Evidence | Status |
+|---|---|---|---|---|---|---|---|---|
+| `EP01` | Persistent logical views & transactional materialized views (catalog deps, security invoker default) | P3A | `P2.5 (S01–S12)`, `S03`, `S04` | View/base equivalence, nested view cycles rejected, dep invalidation on ALTER/DROP, row/field policy, refresh crash recovery | Stale cached view leakage, cycle DoS, SECURITY DEFINER escalation | P1 | `varta-ir` / `varta-catalog` / `varta-core` integration tests + ADR | `PLANNED` |
+| `EP02` | SQL window functions, bounded recursive CTEs, temp tables, reusable expressions & complex joins (plus matching VartaQL) | P3A | `P2.5 (S01–S12)`, `S03`, `S04` | Differential tests vs reference SQL, recursion bound/termination, NULL/missing semantics, overflow, temp spill isolation | Unbounded recursion OOM/CPU DoS, temp spill plaintext exposure | P1 | Cross-dialect conformance suite + spill encryption tests | `PLANNED` |
+| `EP03` | `VartaScript` typed procedural DSL (Python-style flow, functions/procedures, packages, declared effects — not arbitrary Python/PL-SQL) | P3A | `P2.5`, `EP01`, `EP02`, approved VartaScript Spec ADR | Shared IR for all data access, deterministic semantics, CPU/mem/recursion bounds, cancellation, rollback, privilege & dep invalidation | Arbitrary OS/network execution, eval injection, resource exhaustion, ambient privileges | P2 | Dedicated normative spec + parser fuzz + sandbox enforcement tests | `PLANNED` |
+| `EP04` | Transactional `BEFORE`/`AFTER` row triggers (`OLD`/`NEW` bounded context, synchronous atomic tx) | P3A | `EP03` (or scoped IR subset), `M15` for cross-record invariants | Trigger execution order, rollback atomicity, WAL replay without re-executing external side effects, cascade depth/deadlock bounds | Infinite trigger loops, hidden privilege escalation, replay double-execution | P2 | Trigger cascade/conflict & crash-recovery replay tests | `PLANNED` |
+| `EP05` | Async `AFTER COMMIT` handlers via durable transactional outbox & persistent lease scheduler | P3A | `EP04`, `S09` recovery invariants | Zero event on rollback, committed recovery, at-least-once duplicate tolerance, lease fencing, DLQ, missed-run/tz tests | Phantom events after rollback, lease split-brain, unbounded queue/DLQ growth | P2 | Outbox failpoint/crash suite + scheduler lease tests | `PLANNED` |
+| `EP06` | Programmable-object lifecycle (`CREATE`/`ALTER`/`DROP`/`CALL`, grants, dependency graph, versioning, audit, backup/restore) | P3A | `EP01–EP05` incrementally | Auth on create/alter/execute, mid-execution revocation, migration/rollback, backup/restore round-trip, cross-language contracts | Unauthorized DDL/CALL, stale grant execution, dependency corruption on DROP | P1 | DDL negative security matrix + backup/restore integration tests | `PLANNED` |
+
+### Track P3B — Trusted Database (`TD01–TD07`)
+
+| ID | Capability | Track | Prerequisites | Acceptance Tests | Threats | Initial Priority | Expected Evidence | Status |
+|---|---|---|---|---|---|---|---|---|
+| `TD01` | `VartaGuard` — extend `S07` guarded mutations with redacted impact graph (FKs, views, triggers, policies), bounded preview & explicit incompleteness | P3B | `S07`, `EP01`/`EP06` (for derived objects) | Stale preview rejection, concurrent modification race, hidden row non-disclosure, trigger cascade preview, approval replay & SQL/proc bypass denied | Side-channel disclosure of masked/hidden rows in impact preview, TOCTOU bypass | P1 | Redacted impact graph security tests + `L19`/`L20` extension suite | `PLANNED` |
+| `TD02` | `VartaRules` — versioned declarative cross-record business invariants validated on existing data and enforced atomically at commit | P3B | `M15` (serializable isolation or proven predicate locking), `M9` constraints | Concurrent write-skew counterexamples blocked, constraint race tests, rollback, existing-data precheck, rule version migration | Write-skew invariant bypass under Snapshot Isolation, denial-of-service by unindexed global rules | P1 | Concurrent Jepsen/Loom/proptest anomaly suite proving zero invariant violation | `PLANNED` |
+| `TD03` | `VartaUndo` — selective compensating transactions from retained before/after history + conflict preview vs later writes/external outbox | P3B | `M14` durable provenance/history, `TD01`, `EP05` | Conflict detection vs later writes, irreversible external effect warnings, authorization/retention/erasure compliance, idempotent compensation + crash recovery | Rewriting committed audit trail, resurrecting lawfully erased PII (`GDPR`/retention violation), partial compensation | P2 | `M14` provenance integration + conflict/crash recovery tests | `PLANNED` |
+| `TD04` | `Data Passport` — typed origin, owner, classification, purpose, retention & lineage metadata across transforms/joins/backups | P3B | `P2.5` (`S05`), `varta-catalog` metadata ext | Propagation through joins/views/derived objects, completeness vs unknown origin, redaction, retention across cache/index/backup/branches | Metadata stripping on join/derive, unintended payload capture in lineage logs, covert inference | P2 | Lineage propagation matrix + backup/branch retention audit tests | `PLANNED` |
+| `TD05` | `Query SLA Contract` — extend `S06` contracts with workload classes, admission control, fair scheduling, deadlines & resource reservation | P3B | `S06`, `varta-core` execution budgets | Multi-tenant noisy-neighbor isolation, backpressure, starvation prevention, deadline cancellation, p99 per class (no unconditional SLA guarantees) | Starvation DoS, high-priority quota spoofing, unbounded admission queue memory | P2 | Multi-class load/starvation benchmark with raw p50/p95/p99 per class | `PLANNED` |
+| `TD06` | `Purpose-Based Access` — require declared purpose & independently authorized context intersected with RBAC/ABAC/row-field/retention policy | P3B | `S05`, `TD04` | Purpose spoofing rejected, revoked policy mid-session, aggregate/error/timing leakage review, redacted policy simulation, fail-closed checks | Client-asserted unverified purpose strings, predicate/error timing channel | P2 | Negative security matrix + redacted simulation tests | `PLANNED` |
+| `TD07` | `Behavioral Database Firewall` — explainable anomaly detection on query patterns, effects & resource bursts (observe-only default -> explicit block mode) | P3B | `P2.5` (`S05`), `S09` audit log | Precision/recall eval, SQL/VartaQL/VartaScript bypass tests, audit protection, latency overhead measurement, emergency recovery bypass | Firewall evasion across query dialects, admin lockout DoS, false-positive outages | P2 | Dual-language evasion suite + throughput overhead benchmark (< budget) | `PLANNED` |
+
+### Track P3C — Distributed & Core Enterprise (`M14–M17`)
+
+> `M14` (Temporal history & copy-on-write branches), `M15` (Serializability ADR & implementation), `M16` (Vetted consensus replication, fencing & failover), and `M17` (PostgreSQL wire profile & driver interoperability) retain their definitions in §5 above and PRD §10/§10A. Status: **`PLANNED`**.
+
+### Track P4A — Intelligent Database (`M18`, `AI01–AI05`)
+
+> Prerequisite boundary: **`M18`** (delegated AI agent identity) retains its §5 definition. **`AI01`–`AI05`** must never autonomously write without `M14` branch isolation, `TD` guards/lineage/purpose, and `M18` delegation.
+
+| ID | Capability | Track | Prerequisites | Acceptance Tests | Threats | Initial Priority | Expected Evidence | Status |
+|---|---|---|---|---|---|---|---|---|
+| `AI01` | `VartaSim` — isolated what-if execution on quota-bound copy-on-write branch comparing data, invariants & plans (outbound effects disabled) | P4A | `M14` branches, `TD01`, `TD02`, `EP05` | Branch isolation, deterministic parity with base semantics, policy enforcement, merge conflict report, TTL cleanup, blocked outbox/network side effects | Simulation mutating primary branch, firing outbox webhooks during what-if, quota exhaustion | P2 | Branch isolation & disabled-side-effect integration suite | `PLANNED` |
+| `AI02` | `VartaAgent` — `M18` delegated identity + isolated branch workspace, typed contracts, budgets, read-only default & reviewed merge | P4A | `M18`, `M14`, `TD01`, `TD04`, `TD06` | Adversarial prompt/retrieved-record injection tests, no ambient credentials/network, instant revocation, stale approval rejection, cross-tenant leakage, budget cap | Indirect prompt injection via DB rows, autonomous privilege escalation, model bypassing guarded mutation | P2 | Adversarial agent security suite + bounded merge audit tests | `PLANNED` |
+| `AI03` | `Explainable Query Results` — optional bounded provenance identifying source records/operators/rule versions without exposing hidden rows | P4A | `TD04`, `varta-ir` explain hooks | Reconstruct supported results from authorized lineage, exact vs approximate distinction, aggregation/join/null/missing & hidden-row policy tests | Inference/exfiltration of filtered or row-masked records through provenance graph | P2 | Lineage reconstruction & row/field redaction negative tests | `PLANNED` |
+| `AI04` | `Autonomous Advisor` — recommend indexes/rewrites/placement via telemetry + shadow replay (approval required for DDL; versioned rollback) | P4A | `P2.5` metrics, `AI01` (or shadow harness) | Reproducible A/B replay delta, regression gate, workload drift & rollback tests; zero autonomous privilege/durability/destructive DDL changes | Unverified index bloat/regression, advisor triggering unauthorized index drop or security downgrade | P3 | Shadow A/B replay benchmark + rollback verification | `PLANNED` |
+| `AI05` | `Policy & Schema Simulation` — preview policy/schema migrations against authorized snapshots, deps, compatibility & cost with version-bound approval | P4A | `TD01`, `TD06`, `M14` (optional snapshot) | Invalid dependency detection, policy regression/privacy leak detection, stale version rejection, crash-safe migration & rollback | Migration preview exposing protected records or leaving half-applied schema/policy state | P2 | Policy/schema dry-run regression & crash recovery tests | `PLANNED` |
+
+### Track P4B — Unified Platform & Workloads (`M19–M21`, `UP01–UP04`)
+
+| ID | Capability | Track | Prerequisites | Acceptance Tests | Threats | Initial Priority | Expected Evidence | Status |
+|---|---|---|---|---|---|---|---|---|
+| `UP01` | Geo and time-series operators/indexes, automated retention & downsampling | P4B | `P2.5` indexes, `varta-ir`, `M9` Timestamp | Reference correctness, antimeridian/precision/timezone boundaries, retention purge & index crash recovery | Precision drift, timezone confusion, retention purge skipping secondary/branch indexes | P3 | Spatial/TS reference test suite + recovery tests | `PLANNED` |
+| `UP02` | Continuous queries, streaming windows & incremental materialized views / HTAP (`M21`) | P4B | `EP01`, `M21`, `S09` CDC | Recompute equivalence vs batch, late/out-of-order events, watermarks, bounded state, crash recovery & OLTP CPU/RAM isolation | Unbounded window state OOM, HTAP queries starving OLTP GroupCommitter/workers | P3 | Watermark/out-of-order suite + mixed OLTP/HTAP isolation benchmark | `PLANNED` |
+| `UP03` | Federation with typed contracts, explicit remote consistency & scoped credentials | P4B | `S06`, `M16` / network isolation | Pushdown equivalence, timeouts, partial remote failure handling, data residency, credential scoping (zero implied distributed ACID) | SSRF via federation targets, remote credential leakage, hanging sync coordinator locks | P3 | Mock/faulted remote federation failure & SSRF negative suite | `PLANNED` |
+| `UP04` | Offline edge sync & adaptive memory/disk placement | P4B | `M14` / versioning, `M8` HybridBlockCache | Explicit deterministic merge/conflict policy (no blind LWW for financial docs), interrupted sync resume, bounded cache, unchanged durability | Silent financial overwrite via LWW, unauthorized unencrypted export, broken sync resume | P3 | Edge conflict/interruption tests + durability parity verification | `PLANNED` |
+
+### Track P5 — Research Only (`R1–R6`, `RD01–RD05`)
+
+> Status: **`PLANNED` (Research Hypotheses Only — Do Not Promote Without Evidence, Prior-Art Validation, ADR, Threat Model, Portable Fallback & Owner Approval)**.
+
+| ID | Research Direction | Linked Track | Promotion & Acceptance Gate | Threats | Priority | Status |
+|---|---|---|---|---|---|---|
+| `RD01` | Self-healing infrastructure (anomaly detection, replica repair, safe recovery recommendations) | `M16`, `R5` | Fault injection + verified backup parity; fencing & rollback; zero autonomous destructive repair | Automated split-brain repair destroying divergent valid history | P4 (Research) | `PLANNED` |
+| `RD02` | Confidential computing, privacy budgets & verifiable query receipts | `TD04`, `R6` | Separate enclave/attestation threat model, DP privacy accounting, key management review, proof verification, portable CPU fallback | Side-channel enclave leakage, exhausted privacy budget bypass | P4 (Research) | `PLANNED` |
+| `RD03` | Semantic catalog/cache, data-quality rules & approximate query processing (AQP) | `S06`, `R1`/`R5` | Policy/version-bound cache invalidation, formal AQP error bounds vs exact reference queries | Serving stale or cross-principal cached semantic answers | P4 (Research) | `PLANNED` |
+| `RD04` | Schema time travel, historical event replay & data residency automation | `M14`, `TD04`, `R2` | Version-aware schema evolution, lawful erasure limits vs history, deterministic replay, no historical bypass of current access policy | Residency violation or resurrecting deleted data via time-travel replay | P4 (Research) | `PLANNED` |
+| `RD05` | Disaggregated storage/object cache, adaptive indexing & SIMD/GPU/CXL hardware acceleration | `M8`, `R4`/`R6` | Explicit durable commit protocol, partition/recovery faults, measurable economics, portable CPU-equivalent fallback | Partial cloud-object durability assumptions causing committed data loss | P4 (Research) | `PLANNED` |
+
+---
+
+## 5B. Proposed (Non-Finalized) VartaQL Extensions & Separate VartaScript Outline
+
+> **NON-NORMATIVE PROPOSAL ONLY:** Nothing in §5B modifies `VartaQL_Language_Specification.md` (v0.2-draft) or current parser behavior. Currently unsupported keywords/stages **must continue returning `ErrorCode::UnsupportedFeature` (`UNSUPPORTED_FEATURE`)**. Promoting any extension requires an ADR, grammar/type-system proof, `varta-ir` binder design, and explicit owner sign-off. `VartaScript` (`EP03`) is a **separate procedural language**, never a replacement for declarative VartaQL.
+
+### Proposed VartaQL P3/P4 Declarative Extensions (Draft Only — Require ADR)
+
+| Proposal Area | Candidate Clause / Operator | Linked Milestone | Design Constraints (Must Preserve) |
+|---|---|---|---|
+| Views (`EP01`) | `create view <name> as <vql_query>`, `refresh view <name>` | `EP01` | Static type check via `varta-ir`; security invoker by default; acyclic dependency check |
+| Window / Analytics (`EP02`) | `.window(partition: [...], order: [...], fn: ...)` | `EP02` | Exact SQL `S2+`/window parity via shared `varta-ir` node; bounded memory/spill |
+| Temporal / Branch (`M14`) | `.as_of(<timestamp\|tx_id>)`, `.in_branch(<branch>)` | `M14` | Policy revalidated against historical/branch context; respects lawful retention/erasure |
+| Impact / Simulation (`TD01`, `AI01`) | `simulate <vql_mutation>`, `change.impact()` | `TD01`, `AI01` | Read-only dry-run / isolated CoW branch only; never disables authorization or triggers outbox |
+| Purpose Declaration (`TD06`) | `with purpose($p)` metadata envelope / clause | `TD06` | Client declaration never self-authorizes; intersected server-side with RBAC/ABAC/policy |
+
+### Proposed Separate Specification Scope: `docs/plan/VartaScript_Language_Specification.md` (Future `EP03` Deliverable)
+
+Before implementing `EP03`, author and owner-approve a standalone `VartaScript` specification defining:
+1. **Execution Model & Safety:** Statically typed, Python-inspired readable control flow compiled to a deterministic bytecode/IR over `varta-ir` — **not** embedded CPython, eval, or ambient FFI/OS/network/filesystem I/O.
+2. **Effects System:** Functions default to `[read_only]`; procedures must explicitly declare `[writes(collections...)]` or `[outbox(topics...)]`. Pure expressions share exact VartaQL/SQL 3-valued `Null`/`Missing` and numeric overflow rules.
+3. **Resource & Transaction Bounds:** Mandatory loop iteration limits, recursion depth caps, memory/CPU metering, cooperative Tokio cancellation, and transaction-atomic execution under caller identity (no nested independent commits).
+4. **Interoperability:** Callable through `CALL` (SQL), `.call()` / procedure endpoints, and `varta-core` contracts (`S06`) with shared `Value` encoding and stable error codes.
 
 ## 6. Security release checklist
 

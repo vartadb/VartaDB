@@ -1,0 +1,66 @@
+    Finished `release` profile [optimized] target(s) in 0.71s
+     Running `target/release/examples/p2_scale_bench`
+Segment written: docs=1000000 | file_size=1009864 KiB | cache_budget=65536 KiB | ratio=15.4x | write_rate=30179 docs/s | rss=59664 KiB | time=0:24.39,cpu=71.8%
+4x+ HybridCache Point Lookups (10000 ops): 908 ops/s | p50=1006 us | p95=2153 us | p99=3654 us | p99.9=9567 us | errors=0 | cache_bytes=67100360 / 67108864 | evictions=6092 | hits=0 | misses=10000 | rss=68672 KiB | time=0:28.23,cpu=31.0%
+GroupCommit (16 writers, 400 commits): 2045 ops/s | p50=7525 us | p95=9799 us | p99=10864 us (10.86 ms) | p99.9=10948 us | errors=0 | total_fsyncs=25 | wal_bytes=74282
+Soak window #1 (60s): 138.5 ops/s | p50=6951 us | p95=9055 us | p99=14311 us | p99.9=31267 us | errors=0 | wal_bytes=1867533 | checkpoints=0 | rss=42752 KiB | time=0:35.50,cpu=13.8%
+Soak window #2 (120s): 141.4 ops/s | p50=6945 us | p95=8687 us | p99=12342 us | p99.9=23016 us | errors=0 | wal_bytes=3714284 | checkpoints=0 | rss=46816 KiB | time=0:43.16,cpu=13.8%
+Soak window #3 (180s): 140.8 ops/s | p50=6954 us | p95=8805 us | p99=11607 us | p99.9=21963 us | errors=0 | wal_bytes=5555512 | checkpoints=0 | rss=41360 KiB | time=0:50.64,cpu=12.9%
+Soak window #4 (240s): 133.8 ops/s | p50=6975 us | p95=9020 us | p99=14333 us | p99.9=26199 us | errors=0 | wal_bytes=7305834 | checkpoints=0 | rss=51456 KiB | time=0:57.96,cpu=13.5%
+Soak window #5 (300s): 130.5 ops/s | p50=6983 us | p95=10738 us | p99=14924 us | p99.9=29176 us | errors=0 | wal_bytes=9012774 | checkpoints=0 | rss=83952 KiB | time=1:05.30,cpu=12.8%
+Soak window #6 (360s): 131.8 ops/s | p50=6979 us | p95=9295 us | p99=15099 us | p99.9=25879 us | errors=0 | wal_bytes=10736282 | checkpoints=0 | rss=83984 KiB | time=1:12.70,cpu=13.3%
+Soak window #7 (420s): 129.2 ops/s | p50=6987 us | p95=10731 us | p99=16429 us | p99.9=37390 us | errors=0 | wal_bytes=12426436 | checkpoints=0 | rss=68496 KiB | time=1:19.98,cpu=13.2%
+Soak window #8 (480s): 131.3 ops/s | p50=6982 us | p95=9122 us | p99=14869 us | p99.9=41042 us | errors=0 | wal_bytes=14144276 | checkpoints=0 | rss=81616 KiB | time=1:27.43,cpu=12.8%
+Soak window #9 (540s): 126.5 ops/s | p50=7044 us | p95=10920 us | p99=17628 us | p99.9=35526 us | errors=0 | wal_bytes=15798460 | checkpoints=0 | rss=60736 KiB | time=1:34.25,cpu=12.6%
+Soak window #10 (600s): 127.7 ops/s | p50=6986 us | p95=8908 us | p99=13345 us | p99.9=45656 us | errors=0 | wal_bytes=691278 | checkpoints=1 | rss=49872 KiB | time=1:41.76,cpu=12.7%
+Soak window #11 (660s): 127.9 ops/s | p50=6993 us | p95=11110 us | p99=15963 us | p99.9=39925 us | errors=0 | wal_bytes=2364210 | checkpoints=1 | rss=45504 KiB | time=1:48.82,cpu=11.7%
+Soak window #12 (720s): 143.7 ops/s | p50=6942 us | p95=7982 us | p99=10373 us | p99.9=17791 us | errors=0 | wal_bytes=4244242 | checkpoints=1 | rss=80240 KiB | time=1:56.90,cpu=13.8%
+Soak window #13 (780s): 131.1 ops/s | p50=6982 us | p95=9479 us | p99=15031 us | p99.9=42457 us | errors=0 | wal_bytes=5967095 | checkpoints=1 | rss=52224 KiB | time=2:04.06,cpu=11.8%
+Soak window #14 (840s): 129.9 ops/s | p50=6980 us | p95=10788 us | p99=15772 us | p99.9=36279 us | errors=0 | wal_bytes=7682215 | checkpoints=1 | rss=63056 KiB | time=2:11.11,cpu=11.7%
+Soak window #15 (900s): 128.8 ops/s | p50=7019 us | p95=9606 us | p99=15841 us | p99.9=40006 us | errors=0 | wal_bytes=9381935 | checkpoints=1 | rss=37120 KiB | time=2:17.88,cpu=10.1%
+Soak window #16 (960s): 127.2 ops/s | p50=6994 us | p95=11133 us | p99=17610 us | p99.9=41245 us | errors=0 | wal_bytes=11061635 | checkpoints=1 | rss=62192 KiB | time=2:24.61,cpu=12.3%
+Soak window #17 (1020s): 130.0 ops/s | p50=6980 us | p95=9772 us | p99=17260 us | p99.9=40882 us | errors=0 | wal_bytes=12778075 | checkpoints=1 | rss=41264 KiB | time=2:31.49,cpu=13.1%
+Soak window #18 (1080s): 129.6 ops/s | p50=6977 us | p95=10759 us | p99=16714 us | p99.9=35478 us | errors=0 | wal_bytes=14489455 | checkpoints=1 | rss=66880 KiB | time=2:38.54,cpu=12.4%
+Soak window #19 (1140s): 130.4 ops/s | p50=6983 us | p95=10264 us | p99=15374 us | p99.9=27779 us | errors=0 | wal_bytes=16210955 | checkpoints=1 | rss=50144 KiB | time=2:45.71,cpu=12.9%
+Soak window #20 (1200s): 129.8 ops/s | p50=6984 us | p95=9368 us | p99=14966 us | p99.9=33229 us | errors=0 | wal_bytes=1147740 | checkpoints=2 | rss=64704 KiB | time=2:53.14,cpu=12.7%
+Soak window #21 (1260s): 136.7 ops/s | p50=6957 us | p95=9601 us | p99=14486 us | p99.9=24206 us | errors=0 | wal_bytes=2952840 | checkpoints=2 | rss=64272 KiB | time=3:00.49,cpu=9.2%
+Soak window #22 (1320s): 134.0 ops/s | p50=6980 us | p95=9269 us | p99=14967 us | p99.9=27244 us | errors=0 | wal_bytes=4721860 | checkpoints=2 | rss=45888 KiB | time=3:07.73,cpu=12.7%
+Soak window #23 (1380s): 129.0 ops/s | p50=6985 us | p95=10900 us | p99=14996 us | p99.9=43584 us | errors=0 | wal_bytes=6424880 | checkpoints=2 | rss=85456 KiB | time=3:15.10,cpu=13.3%
+Soak window #24 (1440s): 131.9 ops/s | p50=6991 us | p95=8927 us | p99=14610 us | p99.9=27941 us | errors=0 | wal_bytes=8165740 | checkpoints=2 | rss=83664 KiB | time=3:22.76,cpu=13.3%
+Soak window #25 (1500s): 124.2 ops/s | p50=7079 us | p95=11828 us | p99=16166 us | p99.9=42279 us | errors=0 | wal_bytes=9804960 | checkpoints=2 | rss=46896 KiB | time=3:29.94,cpu=12.0%
+Soak window #26 (1560s): 124.4 ops/s | p50=7251 us | p95=11889 us | p99=17918 us | p99.9=42144 us | errors=0 | wal_bytes=11446820 | checkpoints=2 | rss=49232 KiB | time=3:37.21,cpu=12.7%
+Soak window #27 (1620s): 123.5 ops/s | p50=7820 us | p95=10567 us | p99=16523 us | p99.9=37307 us | errors=0 | wal_bytes=13077680 | checkpoints=2 | rss=57360 KiB | time=3:44.61,cpu=11.1%
+Soak window #28 (1680s): 120.9 ops/s | p50=7867 us | p95=11396 us | p99=17694 us | p99.9=39464 us | errors=0 | wal_bytes=14673560 | checkpoints=2 | rss=37136 KiB | time=3:51.41,cpu=9.0%
+Soak window #29 (1740s): 128.3 ops/s | p50=7044 us | p95=9947 us | p99=15054 us | p99.9=37072 us | errors=0 | wal_bytes=16367780 | checkpoints=2 | rss=64112 KiB | time=3:58.56,cpu=12.5%
+Soak window #30 (1800s): 122.7 ops/s | p50=7022 us | p95=10879 us | p99=16294 us | p99.9=42032 us | errors=0 | wal_bytes=1210220 | checkpoints=3 | rss=34848 KiB | time=4:05.43,cpu=10.2%
+Soak window #31 (1860s): 123.7 ops/s | p50=7024 us | p95=11842 us | p99=21449 us | p99.9=48392 us | errors=0 | wal_bytes=2843500 | checkpoints=3 | rss=18000 KiB | time=4:11.67,cpu=3.3%
+Soak window #32 (1920s): 136.0 ops/s | p50=6967 us | p95=9091 us | p99=13935 us | p99.9=37449 us | errors=0 | wal_bytes=4638480 | checkpoints=3 | rss=15408 KiB | time=4:18.49,cpu=8.5%
+Soak window #33 (1980s): 123.3 ops/s | p50=7583 us | p95=11713 us | p99=17228 us | p99.9=41114 us | errors=0 | wal_bytes=6266700 | checkpoints=3 | rss=37152 KiB | time=4:25.62,cpu=14.0%
+Soak window #34 (2040s): 123.9 ops/s | p50=7655 us | p95=11130 us | p99=17072 us | p99.9=33268 us | errors=0 | wal_bytes=7902180 | checkpoints=3 | rss=23504 KiB | time=4:32.53,cpu=10.2%
+Soak window #35 (2100s): 124.0 ops/s | p50=7241 us | p95=11854 us | p99=16252 us | p99.9=37714 us | errors=0 | wal_bytes=9538760 | checkpoints=3 | rss=25344 KiB | time=4:39.56,cpu=10.6%
+Soak window #36 (2160s): 125.1 ops/s | p50=7103 us | p95=11575 us | p99=16872 us | p99.9=40163 us | errors=0 | wal_bytes=11190080 | checkpoints=3 | rss=47424 KiB | time=4:46.72,cpu=8.7%
+Soak window #37 (2220s): 126.1 ops/s | p50=7307 us | p95=10175 us | p99=15580 us | p99.9=35413 us | errors=0 | wal_bytes=12854820 | checkpoints=3 | rss=30864 KiB | time=4:53.87,cpu=12.0%
+Soak window #38 (2281s): 122.6 ops/s | p50=7053 us | p95=13011 us | p99=17442 us | p99.9=41965 us | errors=0 | wal_bytes=14473140 | checkpoints=3 | rss=42208 KiB | time=5:00.86,cpu=8.3%
+Soak window #39 (2341s): 135.7 ops/s | p50=6953 us | p95=9912 us | p99=15371 us | p99.9=24341 us | errors=0 | wal_bytes=16264820 | checkpoints=3 | rss=25040 KiB | time=5:09.04,cpu=13.0%
+Soak window #40 (2401s): 135.7 ops/s | p50=6968 us | p95=9079 us | p99=13038 us | p99.9=21008 us | errors=0 | wal_bytes=1279300 | checkpoints=4 | rss=54048 KiB | time=5:17.64,cpu=13.6%
+Soak window #41 (2461s): 140.2 ops/s | p50=6952 us | p95=8094 us | p99=10632 us | p99.9=19360 us | errors=0 | wal_bytes=3130380 | checkpoints=4 | rss=71104 KiB | time=5:26.30,cpu=14.5%
+Soak window #42 (2521s): 141.5 ops/s | p50=6946 us | p95=8013 us | p99=10286 us | p99.9=18742 us | errors=0 | wal_bytes=4998620 | checkpoints=4 | rss=87072 KiB | time=5:35.01,cpu=14.0%
+Soak window #43 (2581s): 141.6 ops/s | p50=6943 us | p95=8007 us | p99=11174 us | p99.9=19177 us | errors=0 | wal_bytes=6867960 | checkpoints=4 | rss=70064 KiB | time=5:43.73,cpu=14.3%
+Soak window #44 (2641s): 130.7 ops/s | p50=7884 us | p95=8916 us | p99=10968 us | p99.9=20569 us | errors=0 | wal_bytes=8593200 | checkpoints=4 | rss=69520 KiB | time=5:51.84,cpu=13.9%
+Soak window #45 (2701s): 130.2 ops/s | p50=7895 us | p95=8827 us | p99=12157 us | p99.9=18123 us | errors=0 | wal_bytes=10312500 | checkpoints=4 | rss=77040 KiB | time=6:00.03,cpu=12.7%
+Soak window #46 (2761s): 128.5 ops/s | p50=7894 us | p95=9238 us | p99=12909 us | p99.9=21906 us | errors=0 | wal_bytes=12008260 | checkpoints=4 | rss=64656 KiB | time=6:07.93,cpu=12.6%
+Soak window #47 (2821s): 135.0 ops/s | p50=6975 us | p95=8987 us | p99=15444 us | p99.9=24249 us | errors=0 | wal_bytes=13789820 | checkpoints=4 | rss=89040 KiB | time=6:15.82,cpu=15.6%
+Soak window #48 (2881s): 141.7 ops/s | p50=6943 us | p95=8027 us | p99=11899 us | p99.9=20099 us | errors=0 | wal_bytes=15660040 | checkpoints=4 | rss=28704 KiB | time=6:24.26,cpu=14.3%
+Soak window #49 (2941s): 137.7 ops/s | p50=6947 us | p95=8363 us | p99=14510 us | p99.9=25442 us | errors=0 | wal_bytes=700480 | checkpoints=5 | rss=34528 KiB | time=6:32.83,cpu=14.3%
+Soak window #50 (3001s): 141.4 ops/s | p50=6946 us | p95=8354 us | p99=13163 us | p99.9=21081 us | errors=0 | wal_bytes=2566740 | checkpoints=5 | rss=15840 KiB | time=6:41.02,cpu=12.9%
+Soak window #51 (3061s): 141.2 ops/s | p50=6944 us | p95=8192 us | p99=13140 us | p99.9=21282 us | errors=0 | wal_bytes=4430360 | checkpoints=5 | rss=42624 KiB | time=6:49.35,cpu=12.7%
+Soak window #52 (3121s): 139.0 ops/s | p50=6958 us | p95=8970 us | p99=13942 us | p99.9=21263 us | errors=0 | wal_bytes=6265600 | checkpoints=5 | rss=26480 KiB | time=6:57.31,cpu=12.2%
+Soak window #53 (3181s): 141.1 ops/s | p50=6945 us | p95=8149 us | p99=13370 us | p99.9=23278 us | errors=0 | wal_bytes=8127900 | checkpoints=5 | rss=27616 KiB | time=7:05.60,cpu=14.0%
+Soak window #54 (3241s): 138.6 ops/s | p50=6948 us | p95=9111 us | p99=14467 us | p99.9=26917 us | errors=0 | wal_bytes=9957640 | checkpoints=5 | rss=20176 KiB | time=7:13.51,cpu=14.3%
+Soak window #55 (3301s): 139.9 ops/s | p50=6951 us | p95=8932 us | p99=14022 us | p99.9=21449 us | errors=0 | wal_bytes=11804540 | checkpoints=5 | rss=21824 KiB | time=7:21.63,cpu=12.0%
+Soak window #56 (3361s): 139.9 ops/s | p50=6947 us | p95=8934 us | p99=14272 us | p99.9=27069 us | errors=0 | wal_bytes=13651660 | checkpoints=5 | rss=12896 KiB | time=7:29.51,cpu=11.7%
+Soak window #57 (3421s): 138.1 ops/s | p50=6950 us | p95=9759 us | p99=14784 us | p99.9=28648 us | errors=0 | wal_bytes=15474140 | checkpoints=5 | rss=25920 KiB | time=7:36.93,cpu=13.6%
+Soak window #58 (3481s): 136.7 ops/s | p50=6955 us | p95=9333 us | p99=14477 us | p99.9=25624 us | errors=0 | wal_bytes=501600 | checkpoints=6 | rss=21168 KiB | time=7:44.81,cpu=12.6%
+Soak window #59 (3541s): 134.6 ops/s | p50=6963 us | p95=10012 us | p99=15903 us | p99.9=36293 us | errors=0 | wal_bytes=2278760 | checkpoints=6 | rss=14976 KiB | time=7:51.83,cpu=12.7%
+Soak window #60 (3600s): 133.0 ops/s | p50=6961 us | p95=10935 us | p99=18041 us | p99.9=49863 us | errors=0 | wal_bytes=4011480 | checkpoints=6 | rss=12448 KiB | time=7:58.56,cpu=10.3%
+Durability recovery check: checkpoint_seq=458631 | latest_seq=476865 | expected_total_commits=476865 | expected_tail_wal=18234 | replayed_wal_entries=18234 | checkpoints=6 | peak_rss=89040 KiB | total_errors=0

@@ -1,9 +1,9 @@
 # VartaDB Implementation Plan
 
-Governed by [VartaDB_PRD.md](plan/VartaDB_PRD.md) (v1.3), [VartaQL_Language_Specification.md](plan/VartaQL_Language_Specification.md) (v0.2-draft), [VartaDB_Development_Plan.md](plan/VartaDB_Development_Plan.md) (v2.1), and [VartaDB_Testing_Validation_Protocol.md](../VartaDB_Testing_Validation_Protocol.md) (`L1–L4`, [validation_manifest.json](validation_manifest.json)).
+Governed by [VartaDB_PRD_V3.md](plan/VartaDB_PRD_V3.md) (**v1.4**, canonical; [VartaDB_PRD.md](plan/VartaDB_PRD.md) v1.3 preserved for history), [VartaQL_Language_Specification.md](plan/VartaQL_Language_Specification.md) (v0.2-draft), [VartaDB_Development_Plan.md](plan/VartaDB_Development_Plan.md) (**v2.2**), and [VartaDB_Testing_Validation_Protocol.md](../VartaDB_Testing_Validation_Protocol.md) (`L1–L4`, [validation_manifest.json](validation_manifest.json)).
 
 > **Current Stage:** **Phase 2.5 — Stabilization and PRD Alignment (`S01–S12`)**.  
-> Historical repository milestones (`M0–M13`) are preserved below for traceability, reconciled against Plan v2.1 requirements. **Do not start Phase 3 (`M14–M17`)** until all mandatory `S01–S12` gates pass and the owner approves advancement.
+> Historical repository milestones (`M0–M13`) are preserved below for traceability, reconciled against Plan v2.2 requirements. **Do not start Phase 3 (`P3A`/`P3B`/`P3C`, `M14–M17`, `EP01–EP06`, `TD01–TD07`)** until all mandatory `S01–S12` gates pass (including `S08` remediation, `S01` remote CI on latest HEAD, and `S12` independent review) and the owner explicitly approves advancement.
 
 ---
 
@@ -11,18 +11,23 @@ Governed by [VartaDB_PRD.md](plan/VartaDB_PRD.md) (v1.3), [VartaQL_Language_Spec
 
 | ID | Priority | Depends on | Action & Acceptance Gate | Status |
 |---|---|---|---|---|
-| `S01` | P0 | None | Fix Rust CI (`.github/workflows/ci.yml`: `dtolnay/rust-toolchain@master` + `toolchain: 1.100.1`), verify local toolchain/fmt/clippy/tests; native Ubuntu/Windows/macOS CI green | `IN_PROGRESS` *(local fix & checks pass; remote CI pending push)* |
-| `S02` | P0 | None | Audit codebase vs PRD v1.3 & VartaQL v0.2-draft, reconcile `M0–M13`, produce `TEST_MATRIX.md` & `THREAT_MODEL.md`, update governance docs | `VERIFIED` |
+| `S01` | P0 | None | Fix Rust CI (`.github/workflows/ci.yml`: `dtolnay/rust-toolchain@master` + `toolchain: 1.100.1`), verify local toolchain/fmt/clippy/tests; native Ubuntu/Windows/macOS CI + `cargo-deny`/`cargo-audit` + TS `tsc` green | `IN_PROGRESS` *(remote CI passed on `51e9a1c`; local commits `2bfbfa5`, `ba6a6e0`, and `S08` remediation pending push; `cargo-deny`/`audit`/`fuzz`/`node` `NOT RUN` locally)* |
+| `S02` | P0 | None | Audit codebase vs PRD & VartaQL v0.2-draft, reconcile `M0–M13`, produce `TEST_MATRIX.md` & `THREAT_MODEL.md`, update governance docs | `VERIFIED` *(reconciled to PRD v1.4 / Dev Plan v2.2 on `2026-12-10`)* |
 | `S04` | P0 | `S01, S02` | Shared typed IR (`varta-ir`), ordered VartaQL pipeline stages (`.take()`, `.group()`, `.aggregate()`, legacy aliases), 3-valued predicate logic (`T/F/U`), `UNKNOWN_FIELD` / `UNSUPPORTED_FEATURE` | `VERIFIED` |
-| `S03` | P0 | `S04` | SQL S1 (`varta-sql`) over shared IR (`SELECT`, `WHERE`, `ORDER BY`, `LIMIT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE/INDEX`, `BEGIN/COMMIT/ROLLBACK`, `$1`), `SQL-01..07`, plus scoped S2 joins/aggs | `VERIFIED` |
-| `S05` | P0 | `S01, S02` | End-to-end security audit & wiring: wire M12 `TenantManager`, `OidcVerifier`, `RowFieldPolicy` (including predicates), `KeyHierarchy`, `ChainedAuditLog` into `varta-core`/`varta-server`; `cargo-deny`/`audit`/`fuzz` | `VERIFIED` *(code/e2e wired & passing; `cargo-deny`/`audit` pending CI)* |
+| `S03` | P0 | `S04` | SQL S1 (`varta-sql`) over shared IR (`SELECT`, `WHERE`, `ORDER BY`, `LIMIT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE/DROP TABLE/INDEX`, `BEGIN/COMMIT/ROLLBACK`, `$1`), `SQL-01..07`, plus scoped S2 joins/aggs | `VERIFIED` |
+| `S05` | P0 | `S01, S02` | End-to-end security audit & wiring: wire M12 `TenantManager`, `OidcVerifier`, `RowFieldPolicy` (including predicates), `KeyHierarchy`, `ChainedAuditLog` into `varta-core`/`varta-server`; `cargo-deny`/`audit`/`fuzz` | `VERIFIED` *(runtime/e2e wired & tested; remote `cargo-deny`/`audit` passed on `51e9a1c`, re-check pending push of `2bfbfa5`/`ba6a6e0`)* |
 | `S09` | P0 | `S01, S02` | Wire M8 `VDBS` v2 segments, `HybridBlockCache`, and `GroupCommitter` into `Engine` Disk mode; fault-inject WAL, compaction, checkpoint, disk-full, PITR, CDC, idempotency | `VERIFIED` |
 | `S06` | P1 | `S04, S05` | Typed reusable query contracts (versioned, parameter/result validation, effect inference, policy intersection, resource caps, `L18`/`L21`) | `VERIFIED` |
 | `S07` | P1 | `S06, S03` | Guarded mutations (`change`/`preview`, redacted dry-run, approvals, expiry, collection mutation epoch check, one-use atomic token, `L19`/`L20`, SQL bypass denied) | `VERIFIED` |
-| `S08` | P1 | `S01, S04` | End-to-end 1M-doc benchmark (>=4× cache RAM, bounded RSS), 60-min soak, meet P1 durable write target (500 ops/s, p99 <= 50 ms) | `IN_PROGRESS` *(10k/3s release bench & 16-writer GroupCommit 2,073 ops/s p99=23.77ms pass; 1M/60m soak `NOT RUN`)* |
-| `S10` | P1 | `S03, S05` | Verify Rust/Python/TS SDK & CLI `--language vartaql\|sql` interoperability, parameter binding, cancellation, error mapping | `VERIFIED` *(Rust/Python/CLI pass; TS `tsc` pending Node/CI)* |
-| `S11` | P1 | `S02..S10` | Reconcile `README.md`, `AGENTS.md`, `STATUS.md`, `KNOWN_LIMITATIONS.md`, `docs/spec/`, feature matrix against verified evidence | `VERIFIED` |
-| `S12` | P1 | `S01–S11` | Reproducible `v0.1.0-alpha` artifacts, checksums, SBOM, release notes, clean OS validation, human review | `IN_PROGRESS` *(`scripts/package_alpha.py` & draft release notes ready; awaits `S08`, remote CI, & owner review)* |
+| `S08` | P1 | `S01, S04` | End-to-end 1M-doc benchmark (>=4× cache RAM, bounded RSS), larger-than-RAM workload, 60-min soak, meet P1 durable write target (500 ops/s, p99 <= 50 ms) | `VERIFIED` *(2026-12-10 full run in [benchmarks/s08_raw_results.log](benchmarks/s08_raw_results.log), `1h0m51s`, exit `0`: 1M segment write `30,179 docs/s` `15.4x` cache, 4x+ lookups `908 ops/s` p99=`3.65 ms`, 16-writer GroupCommit `2,045 ops/s` p99=`10.86 ms`, 60m soak `60/60` windows with `6` WAL checkpoint rotations, `peak_rss=89,040 KiB`, `total_errors=0`, exact recovery `checkpoint_seq=458631`, `latest_seq=476865`, `replayed_wal_entries=18234`)* |
+| `S10` | P1 | `S03, S05` | Verify Rust/Python/TS SDK & CLI `--language vartaql\|sql` interoperability, parameter binding, cancellation, error mapping | `VERIFIED` *(Rust/Python/CLI verified locally; TS `tsc` passed remotely at `51e9a1c`, `NOT RUN` locally)* |
+| `S11` | P1 | `S02..S10` | Reconcile `README.md`, `AGENTS.md`, `STATUS.md`, `KNOWN_LIMITATIONS.md`, `docs/spec/`, feature matrix against verified evidence | `VERIFIED` *(docs updated for `GAP-08`/`GAP-09`, verified `S08`, and PRD v1.4 / Plan v2.2)* |
+| `S12` | P1 | `S01–S11` | Reproducible `v0.1.0-alpha` artifacts, checksums, SBOM, release notes, clean OS validation, independent human review | `BLOCKED` *(`scripts/package_alpha.py` & draft notes exist; blocked on `S01` remote CI for latest HEAD including `S08` remediation, independent review & owner sign-off)* |
+
+### Post-Audit Phase 2.5 Remediation Increments (GAP-08 / GAP-09)
+
+- **`GAP-08` (`2bfbfa5`):** Added `DROP TABLE` / drop collection DDL across `varta-vql`, `varta-sql`, `varta-ir`, `varta-catalog`, `varta-core`, WAL replay, guarded mutation check, and checkpoint WAL sequence synchronization (verified locally; awaits remote CI push).
+- **`GAP-09` (`ba6a6e0`, [ADR-0011](adr/0011-multi-database-registry.md)):** Added Multi-Database Registry, `/v1/databases` routes, and `X-Varta-Database` request scoping (verified locally; awaits remote CI push).
 
 ---
 
@@ -62,3 +67,60 @@ Governed by [VartaDB_PRD.md](plan/VartaDB_PRD.md) (v1.3), [VartaQL_Language_Spec
 - **M13 (`M13-01`..`M13-03`):** `/v1/metrics`, Python & TS SDKs, `p2_scale_bench.rs`.
 
 </details>
+
+---
+
+## Future Roadmap Backlog (PRD v1.4 / Plan v2.2 — `PLANNED`, Gated on Phase 2.5 Exit)
+
+> **Guardrail:** All items below are **`PLANNED`** and **NOT IMPLEMENTED**. Phase track labels (`P3A`, `P3B`, `P3C`, `P4A`, `P4B`, `P5`) do not override hard dependencies; see [VartaDB_Development_Plan.md §5A](plan/VartaDB_Development_Plan.md) for the dependency graph, threat model expectations, and acceptance evidence.
+
+### Phase 3 — Core Enterprise, Programmability & Trusted Database (`P3A`, `P3B`, `P3C`)
+
+| ID | Track | Depends on | Scope Summary | Status |
+|---|---|---|---|---|
+| `M14` | `P3C` | `S01–S12` + Owner GO | Temporal system-time snapshots, provenance (`as_of`), copy-on-write branches, bounded quota & merge conflict rules | `PLANNED` |
+| `M15` | `P3C` | `S01–S12` + Owner GO | Serializability ADR & implementation (write-skew elimination, reference histories, anomaly detection, retry policy) | `PLANNED` |
+| `M16` | `P3C` | `M14`, `S09` | Vetted consensus replication, fencing, failover, partition tolerance (`no cross-shard ACID` unless separately validated) | `PLANNED` |
+| `M17` | `P3C` | `S03`, `S10` + Owner GO | PostgreSQL wire profile & selected driver/ORM interoperability | `PLANNED` |
+| `EP01` | `P3A` | `S03`, `S04` + Owner GO | Persistent logical views (security invoker default) & transactional materialized views with acyclic dependency tracking | `PLANNED` |
+| `EP02` | `P3A` | `S03`, `S04` + Owner GO | SQL window functions, bounded recursive CTEs, temporary tables & complex joins via `varta-ir` | `PLANNED` |
+| `EP03` | `P3A` | `EP01`, `EP02`, VartaScript Spec ADR | `VartaScript` typed procedural DSL over shared IR (bounded loops/recursion/CPU/mem, zero OS/eval access) | `PLANNED` |
+| `EP04` | `P3A` | `EP03`, `M15` *(where serializable)* | Transactional `BEFORE`/`AFTER` row triggers (`OLD`/`NEW`, rollback atomicity, deterministic WAL replay) | `PLANNED` |
+| `EP05` | `P3A` | `EP04`, `S09` | Async `AFTER COMMIT` durable transactional outbox & persistent lease scheduler (at-least-once, DLQ, fencing) | `PLANNED` |
+| `EP06` | `P3A` | `EP01–EP05` incrementally | Programmable-object DDL lifecycle (`CREATE`/`ALTER`/`DROP`/`CALL`), grants, versioning, audit & backup/restore | `PLANNED` |
+| `TD01` | `P3B` | `S07`, `EP01`/`EP06` | `VartaGuard` — redacted impact graph preview, explicit incompleteness bounds & replay/TOCTOU defenses | `PLANNED` |
+| `TD02` | `P3B` | `M15` (mandatory), `M9` | `VartaRules` — versioned declarative cross-record invariants enforced atomically at commit | `PLANNED` |
+| `TD03` | `P3B` | `M14` (mandatory), `TD01`, `EP05` | `VartaUndo` — selective compensating transactions with conflict & external-effect checks; respects erasure/retention | `PLANNED` |
+| `TD04` | `P3B` | `S05`, `varta-catalog` | `Data Passport` — typed origin, classification, purpose, retention & lineage propagation | `PLANNED` |
+| `TD05` | `P3B` | `S06`, `varta-core` | `Query SLA Contract` — workload classes, admission control, fair scheduling & bounded deadlines | `PLANNED` |
+| `TD06` | `P3B` | `S05`, `TD04` | `Purpose-Based Access` — independently authorized purpose intersected with RBAC/ABAC/row-field/retention | `PLANNED` |
+| `TD07` | `P3B` | `S05`, `S09` | `Behavioral Database Firewall` — explainable anomaly rules across SQL/VartaQL/VartaScript (observe default -> explicit block) | `PLANNED` |
+
+### Phase 4 — Intelligent Database & Unified Platform (`P4A`, `P4B`)
+
+| ID | Track | Depends on | Scope Summary | Status |
+|---|---|---|---|---|
+| `M18` | `P4A` | `S05`, `S06`, `S07` | First-class delegated AI agent identity, read-only default, per-agent quotas & delegation audit | `PLANNED` |
+| `AI01` | `P4A` | `M14`, `TD01`, `TD02`, `EP05` | `VartaSim` — quota-bound CoW branch what-if execution with outbound effects disabled | `PLANNED` |
+| `AI02` | `P4A` | `M18`, `M14`, `TD01`, `TD04`, `TD06` | `VartaAgent` — sandboxed branch workspace, typed contracts, prompt-injection defense & reviewed merge | `PLANNED` |
+| `AI03` | `P4A` | `TD04`, `varta-ir` | `Explainable Query Results` — bounded authorized lineage without exposing hidden records | `PLANNED` |
+| `AI04` | `P4A` | `S08`, `AI01` | `Autonomous Advisor` — shadow-evaluated index/rewrite recommendations with approval & rollback | `PLANNED` |
+| `AI05` | `P4A` | `TD01`, `TD06`, `M14` | `Policy & Schema Simulation` — pre-migration regression & privacy impact preview | `PLANNED` |
+| `M19` | `P4B` | `S04`, `S05`, `S08` | Vector similarity (`exact` vs `ANN`, `recall@k`) & full-text search under unified IDs & RBAC | `PLANNED` |
+| `M20` | `P4B` | `S04`, `S05` | Bounded graph traversal (visited-set, depth & expansion budgets, per-step policy checks) | `PLANNED` |
+| `M21` | `P4B` | `EP01`, `S09` | Incremental materialized views / HTAP isolation & metered capability-based WASM sandbox | `PLANNED` |
+| `UP01` | `P4B` | `S04`, `M9` | Geo & time-series operators/indexes, retention & downsampling | `PLANNED` |
+| `UP02` | `P4B` | `EP01`, `M21`, `S09` | Continuous queries, streaming windows & HTAP workload isolation | `PLANNED` |
+| `UP03` | `P4B` | `S06`, `M16` | Federation with typed contracts, pushdown equivalence, residency & scoped credentials | `PLANNED` |
+| `UP04` | `P4B` | `M14`, `M8` | Offline edge sync & adaptive placement (explicit conflict semantics; no blind LWW for financial records) | `PLANNED` |
+
+### Phase 5 — Research Track (`R1–R6`, `RD01–RD05` — Explicit Promotion Required)
+
+| ID | Linked Track | Scope Summary | Status |
+|---|---|---|---|
+| `R1–R6` | Core Research | Semantic operators, speculative transactions, IVM, disaggregated storage, adaptive indexes, confidential/hardware exploration | `PLANNED` *(Research)* |
+| `RD01` | `M16`, `R5` | Self-healing infrastructure & fenced replica repair recommendations | `PLANNED` *(Research)* |
+| `RD02` | `TD04`, `R6` | Confidential computing, privacy budgets & verifiable query receipts | `PLANNED` *(Research)* |
+| `RD03` | `S06`, `R1`/`R5` | Semantic catalog/cache, data-quality rules & bounded AQP | `PLANNED` *(Research)* |
+| `RD04` | `M14`, `TD04`, `R2` | Schema time travel, historical event replay & automated residency | `PLANNED` *(Research)* |
+| `RD05` | `M8`, `R4`/`R6` | Disaggregated storage, adaptive indexing & SIMD/GPU/CXL exploration | `PLANNED` *(Research)* |

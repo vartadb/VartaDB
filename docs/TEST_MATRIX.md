@@ -1,6 +1,6 @@
 # VartaDB Requirement-to-Implementation & Test Matrix (`S02`)
 
-**Baseline:** `main` (`39cd626` + Phase 2.5 S01/S02 updates) | **Date:** 2026-12-09 | **Host:** `aarch64-apple-darwin`, Rust `1.100.1`
+**Baseline:** `phase-2.5-validation` (`ba6a6e049088589e248a97ad06847c524142d65c`) | **Date:** 2026-12-10 | **Host:** `aarch64-apple-darwin`, Rust `1.100.1`
 
 ## 1. PRD v1.3 & Architecture Matrix
 
@@ -18,7 +18,8 @@
 | Guarded Mutations | `change`/`preview`, approvals, epoch check, atomic one-use token (`L19`, `L20`) | `IMPLEMENTED` | `varta-core` (`s07_guarded_mutations`: 3 tests) | — |
 | Server, CLI & SDKs | TLS 1.3 `/v1`, `/v1/metrics`, `/v1/cdc`, Rust/Python/TS SDKs, `vartadb` CLI | `IMPLEMENTED` | `varta-server` (4 tests incl. `s10_sdk_cli_interop`), `varta-cli` (1 test), Python (4 tests) | TS `tsc` build `NOT RUN` (Node not installed locally) |
 | Enterprise Security | `KeyHierarchy`, `TenantManager`, `OidcVerifier`, `RowFieldPolicy`, `ChainedAuditLog`, mTLS | `IMPLEMENTED` | `varta-security` (3 unit + 4 `m12` tests), `varta-server` (`s05_enterprise_security_e2e`: 1 pass) | `cargo-deny`/`audit`/`fuzz` pending CI (`S01`) |
-| Benchmarks & Soak | 1M-doc benchmark, >=4× cache RAM, 500 ops/s durable write, 60-min soak | `PARTIAL` / `NOT_RUN` | `p1_bench` (2k docs: 246 ops/s sync write), `p2_scale_bench` (4k segments) | Below P1 sync write target; 1M-doc & 60-min soak `NOT RUN` (`S08`) |
+| Benchmarks & Soak | 1M-doc benchmark, >=4× cache RAM, 500 ops/s durable write, 60-min soak | `VERIFIED` | `p2_scale_bench` (`docs/benchmarks/s08_raw_results.log`, `1h0m51s`): 1M segment `15.4x` cache (`30,179 docs/s`), 4x+ lookup `908 ops/s` p99=`3.65ms`, 16-writer GroupCommit `2,045 ops/s` p99=`10.86ms`, 60m soak `60/60` windows (`6` WAL checkpoint rotations, `peak_rss=89,040 KiB`, `0` errors), exact recovery (`checkpoint_seq=458631`, `latest_seq=476865`, `replayed_wal_entries=18234`) | Unbatched single-writer APFS sync remains ~246 ops/s (`p1_bench`); GroupCommit meets P1 target |
+| Multi-DB & Drop DDL (`GAP-08`/`09`) | `DROP TABLE` / drop collection DDL (`GAP-08`), Multi-Database Registry & `X-Varta-Database` scoping (`GAP-09`, `ADR-0011`) | `IMPLEMENTED` | Local workspace `--all-features` tests pass (`2bfbfa5`, `ba6a6e0`) | Unpushed locally; awaits remote CI matrix (`S01`) |
 
 ## 2. VartaQL Conformance (`L01–L21`) & SQL (`SQL-01–07`) Summary
 
@@ -33,3 +34,43 @@
 
 - `SEC-01`..`SEC-09`, `SEC-11`, `SEC-12`: Core P1 controls implemented and tested in `varta-security` & `varta-server` (`3` unit + `3` server tests + `backup_restore`). End-to-end wiring of P2 `enterprise.rs` controls + predicate-level masking audit scheduled in `S05`.
 - `SEC-10` (Dependency audit/deny, fuzzing, CI): `deny.toml` configured; `cargo-deny`, `cargo-audit`, `cargo-fuzz` `NOT RUN` locally; CI workflow fixed in `S01` (awaiting remote run).
+
+---
+
+## 4. PRD v1.4 & Phase 3–5 Requirements-to-Tests Traceability Matrix (`PLANNED / NOT_RUN`)
+
+> All capabilities below are governed by [VartaDB_PRD_V3.md](plan/VartaDB_PRD_V3.md) (v1.4 §10/§10A) and [VartaDB_Development_Plan.md](plan/VartaDB_Development_Plan.md) (v2.2 §5/§5A). All are currently **`PLANNED`** and **`NOT_RUN`** until Phase 2.5 (`S01–S12`) completes and owner approval is granted.
+
+| Req ID | Track | Prerequisites | Planned Automated Test Suites (Positive / Negative / Security / Recovery / Perf) | Status |
+|---|---|---|---|---|
+| `M14` | `P3C` | `S01–S12`, Owner GO | `as_of` temporal correctness, CoW branch isolation & quota limits, merge conflicts, retention vs lawful erasure policy tests | `PLANNED / NOT_RUN` |
+| `M15` | `P3C` | `S01–S12`, Owner GO | Serializability ADR + Loom/Jepsen-style anomaly histories (write skew rejected), predicate conflict retry tests | `PLANNED / NOT_RUN` |
+| `M16` | `P3C` | `M14`, `S09` | Consensus leader loss, network partition, stale leader fencing, log divergence fault injection, failover p99 bench | `PLANNED / NOT_RUN` |
+| `M17` | `P3C` | `S03`, `S10`, Owner GO | PostgreSQL wire TLS/SCRAM auth, extended query protocol, prepared statements, cancellation, real driver/ORM suite | `PLANNED / NOT_RUN` |
+| `EP01` | `P3A` | `S03`, `S04`, Owner GO | View vs base query equivalence, nested view cycle rejection, dependency invalidation, row/field policy, materialized refresh recovery | `PLANNED / NOT_RUN` |
+| `EP02` | `P3A` | `S03`, `S04`, Owner GO | SQL/VartaQL differential window/CTE/temp-table tests, recursion cap enforcement, NULL/missing parity, encrypted temp spill | `PLANNED / NOT_RUN` |
+| `EP03` | `P3A` | `EP01`, `EP02`, Spec ADR | `VartaScript` parser fuzz, shared IR enforcement, CPU/mem/recursion bounds, rollback, privilege checks, zero OS/eval escape | `PLANNED / NOT_RUN` |
+| `EP04` | `P3A` | `EP03`, `M15` *(serializable)* | Trigger firing order, rollback atomicity, WAL recovery without double side effects, cascade depth/deadlock bounds, no escalation | `PLANNED / NOT_RUN` |
+| `EP05` | `P3A` | `EP04`, `S09` | Outbox rollback zero-event, committed recovery, crash between delivery & ack, lease fencing, DLQ & tz schedule tests | `PLANNED / NOT_RUN` |
+| `EP06` | `P3A` | `EP01–EP05` | `CREATE`/`ALTER`/`DROP`/`CALL` auth matrix, mid-flight grant revocation, dependency safety, backup/restore round-trip | `PLANNED / NOT_RUN` |
+| `TD01` | `P3B` | `S07`, `EP01`/`EP06` | `VartaGuard` stale preview rejection, concurrent race, masked/hidden row non-disclosure, SQL/proc bypass denied | `PLANNED / NOT_RUN` |
+| `TD02` | `P3B` | `M15`, `M9` | `VartaRules` concurrent write-skew counterexamples prevented, constraint races, pre-activation validation, rule migration | `PLANNED / NOT_RUN` |
+| `TD03` | `P3B` | `M14`, `TD01`, `EP05` | `VartaUndo` conflict vs later writes, external outbox warning, retention/erasure block, idempotent compensation & recovery | `PLANNED / NOT_RUN` |
+| `TD04` | `P3B` | `S05`, `varta-catalog` | `Data Passport` join/view propagation, completeness vs unknown origin, redaction, retention across cache/backup/branches | `PLANNED / NOT_RUN` |
+| `TD05` | `P3B` | `S06`, `varta-core` | `Query SLA` multi-class load/noisy-neighbor isolation, backpressure, starvation freedom, deadline cancellation, class p99 bench | `PLANNED / NOT_RUN` |
+| `TD06` | `P3B` | `S05`, `TD04` | `Purpose Access` spoofing rejection, mid-session revocation, aggregate/error timing leakage tests, redacted policy simulation | `PLANNED / NOT_RUN` |
+| `TD07` | `P3B` | `S05`, `S09` | `Behavioral Firewall` precision/recall tests, cross-dialect evasion (SQL/VartaQL/VartaScript), protected audit, overhead bench | `PLANNED / NOT_RUN` |
+| `M18` | `P4A` | `S05`, `S06`, `S07` | Delegated agent identity revocation, read-only default, per-agent quota caps, delegation chain audit, zero model-driven grants | `PLANNED / NOT_RUN` |
+| `AI01` | `P4A` | `M14`, `TD01`, `TD02`, `EP05` | `VartaSim` branch isolation, deterministic parity, merge conflict preview, TTL cleanup, blocked outbox/external side effects | `PLANNED / NOT_RUN` |
+| `AI02` | `P4A` | `M18`, `M14`, `TD01`, `TD04`, `TD06` | `VartaAgent` indirect prompt/data injection tests, zero ambient credentials/network, stale approval, cross-tenant leakage, budget caps | `PLANNED / NOT_RUN` |
+| `AI03` | `P4A` | `TD04`, `varta-ir` | `Explainable Results` lineage reconstruction, exact vs approx flag, null/missing/agg/join & hidden-record redaction tests | `PLANNED / NOT_RUN` |
+| `AI04` | `P4A` | `S08`, `AI01` | `Autonomous Advisor` reproducible shadow A/B replay delta, regression gate, rollback verification, zero autonomous destructive DDL | `PLANNED / NOT_RUN` |
+| `AI05` | `P4A` | `TD01`, `TD06`, `M14` | `Policy/Schema Simulation` dependency/regression/privacy leak checks, stale version rejection, crash-safe migration & rollback | `PLANNED / NOT_RUN` |
+| `M19` | `P4B` | `S04`, `S05`, `S08` | Vector metric/dimension bounds, exact vs ANN recall@k bench, FTS relevance & RBAC/row-policy filtering tests | `PLANNED / NOT_RUN` |
+| `M20` | `P4B` | `S04`, `S05` | Graph traversal cycle termination, visited/depth/expansion caps, deterministic outputs, per-hop authorization checks | `PLANNED / NOT_RUN` |
+| `M21` | `P4B` | `EP01`, `S09` | Incremental MV vs full recompute equivalence, freshness bounds, metered capability WASM sandbox with zero ambient I/O | `PLANNED / NOT_RUN` |
+| `UP01` | `P4B` | `S04`, `M9` | Geo/time-series boundary/timezone/precision tests, retention purge & index crash recovery | `PLANNED / NOT_RUN` |
+| `UP02` | `P4B` | `EP01`, `M21`, `S09` | Streaming window watermarks, late/out-of-order events, bounded window memory, OLTP vs HTAP isolation bench | `PLANNED / NOT_RUN` |
+| `UP03` | `P4B` | `S06`, `M16` | Federation pushdown equivalence, timeout/partial failure tests, SSRF/credential isolation, data residency checks | `PLANNED / NOT_RUN` |
+| `UP04` | `P4B` | `M14`, `M8` | Edge sync deterministic conflict policy (no silent financial LWW), interrupted sync resume, encrypted export, durability parity | `PLANNED / NOT_RUN` |
+| `R1–R6`, `RD01–RD05` | `P5` | `P4A`/`P4B`, ADR, Owner GO | Hypothesis-specific prior-art validation, fault injection, formal bounds, portable CPU fallback & security review before promotion | `PLANNED / NOT_RUN` |

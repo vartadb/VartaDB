@@ -217,3 +217,132 @@ async fn s09_failpoint_unknown_commit_disables_writes_and_si_conflict() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn s09_group_commit_post_checkpoint_writes_and_wal_rotation_recovery() {
+    let dir = temp_dir("gc_post_ckpt");
+    let key = EncryptionKey::generate();
+    let pass = SecretString::new("s09-ckpt-pass".to_string());
+
+    {
+        let engine = Engine::open(EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: dir.clone(),
+                disk_config: DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    group_commit: Some(GroupCommitConfig::default()),
+                    ..DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        engine.bootstrap_owner("owner", &pass).unwrap();
+        let session = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        session
+            .query("create collection orders", Params::new())
+            .await
+            .unwrap();
+
+        for i in 0..5 {
+            let mut p = Params::new();
+            p.insert("id".to_string(), Value::String(format!("pre1_{i}")));
+            p.insert("n".to_string(), Value::Int(i));
+            session
+                .query(r#"orders.insert({"_id": $id, "n": $n})"#, p)
+                .await
+                .unwrap();
+        }
+
+        // First checkpoint rotates WAL and preserves sequence continuity.
+        let ckpt1 = session.checkpoint().await.unwrap();
+        assert!(ckpt1 >= 6);
+
+        // Post-checkpoint writes and DDL must continue seamlessly through refreshed GroupCommitter.
+        for i in 0..5 {
+            let mut p = Params::new();
+            p.insert("id".to_string(), Value::String(format!("post1_{i}")));
+            p.insert("n".to_string(), Value::Int(100 + i));
+            session
+                .query(r#"orders.insert({"_id": $id, "n": $n})"#, p)
+                .await
+                .unwrap();
+        }
+
+        // Second checkpoint + further post-checkpoint writes (including DDL).
+        let ckpt2 = session.checkpoint().await.unwrap();
+        assert!(ckpt2 > ckpt1);
+        session
+            .query("create collection audit_items", Params::new())
+            .await
+            .unwrap();
+        session
+            .query(
+                r#"orders.insert({"_id": "post2_0", "n": 999})"#,
+                Params::new(),
+            )
+            .await
+            .unwrap();
+        session
+            .query(
+                r#"audit_items.insert({"_id": "au_1", "ok": true})"#,
+                Params::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Reopen from Disk and verify all pre-checkpoint, post-ckpt1, and post-ckpt2 writes survived cleanly.
+    let engine2 = Engine::open(EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                group_commit: Some(GroupCommitConfig::default()),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    })
+    .await
+    .unwrap();
+    engine2.bootstrap_owner("owner", &pass).unwrap();
+    let session2 = engine2
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+
+    let res = session2
+        .query("orders.aggregate(cnt = count())", Params::new())
+        .await
+        .unwrap();
+    match res {
+        QueryOutput::Rows { chunks, .. } => {
+            assert_eq!(chunks[0][0].get("cnt"), Some(&Value::Int(11)));
+        }
+        _ => panic!("expected rows"),
+    }
+
+    let res_audit = session2
+        .query("audit_items.aggregate(cnt = count())", Params::new())
+        .await
+        .unwrap();
+    match res_audit {
+        QueryOutput::Rows { chunks, .. } => {
+            assert_eq!(chunks[0][0].get("cnt"), Some(&Value::Int(1)));
+        }
+        _ => panic!("expected rows"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

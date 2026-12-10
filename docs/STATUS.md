@@ -1,9 +1,9 @@
 # VartaDB Project Status
 
 ## Current baseline
-- **Commit/branch:** `main` based on `39cd626` (`39cd6264e955128cb667a9671904440ec603b98d`), with local uncommitted Phase 2.5 updates + `examples/varta-admin` & `examples/varta-cms`
-- **Current milestone:** **Phase 2.5 — Stabilization and PRD Alignment (`S01–S07, S09–S11` Verified; `S08` & `S12` Harness/Draft Ready)**
-- **Next actionable task:** Run full `S08` (`VARTA_BENCH_DOCS=1000000 VARTA_SOAK_SECS=3600 cargo run --release -p varta-core --example p2_scale_bench`), push to validate remote CI (`S01`), and complete owner review (`S12`).
+- **Commit/branch:** `phase-2.5-validation` at `ba6a6e049088589e248a97ad06847c524142d65c` (`origin/phase-2.5-validation` at `51e9a1c` — 2 local commits unpushed: `2bfbfa5` GAP-08 `DROP TABLE`, `ba6a6e0` GAP-09 `ADR-0011` Multi-Database Registry; no tags or releases; untracked files `docs/benchmarks/s08_raw_results.log`, `docs/plan/VartaDB_PRD_V3.md`, `docs/plan/VartaDB_Antigravity_Roadmap_Update_Prompt.md`)
+- **Current milestone:** **Phase 2.5 — Stabilization and PRD Alignment (`S02–S11` Verified incl. `S08`; `S01` Remote CI Pending Latest Push; `S12` BLOCKED — Release Decision: `NO-GO`)**
+- **Next actionable task:** Push `phase-2.5-validation` (pending owner push authorization) to validate `S01` remote multi-OS CI matrix (`ubuntu/macos/windows`, `cargo-deny`, `cargo-audit`, TS `tsc`) on latest HEAD, then complete `S12` packaging & independent human review. **PRD v1.4 (`docs/plan/VartaDB_PRD_V3.md`) & Development Plan v2.2 roadmap reconciliation complete; Phase 3 remains gated.**
 - **Verified tasks and evidence (2026-12-09 on `aarch64-apple-darwin`, Rust `1.100.1`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS** (0 warnings across 14 workspace packages)
@@ -23,17 +23,18 @@
   - `S07` (Guarded Mutations): Implemented `varta-txn` serialized `collection_epochs` & `Transaction::require_collection_epoch` (`ADR-0010`) and `crates/varta-core/src/guarded_mutations.rs` (`parse_vql_guarded_mutation`, `register_guarded_mutation`, read-only redacted `preview_guarded_mutation`, separation-of-duties `approve_guarded_mutation`, atomic one-use + idempotent `execute_guarded_mutation`, and `set_guarded_mutation_required` blocking raw VartaQL/SQL `UPDATE`/`DELETE` bypasses); verified `L19` & `L20` in `crates/varta-core/tests/s07_guarded_mutations.rs` (3 tests).
   - `S06` (Typed Reusable Query Contracts): Implemented `varta-catalog` `Catalog::version()` epoch tracking, `ExecutionStats` (`scanned_rows`, `returned_rows`, `estimated_memory_bytes`) & `max_scanned_rows`/`max_memory_bytes` in `varta-query`, and `crates/varta-core/src/contracts.rs` (`ADR-0009`: immutable `(name, version)` registry, `parse_vql_contract_def`, optional vs nullable type distinction, `IrEffect` checking, `L18` policy intersection, catalog invalidation, `L21` fail-closed output validation, SHA-256 audit fingerprint) for both VartaQL and SQL; verified 3 tests in `crates/varta-core/tests/s06_query_contracts.rs`.
   - `S04` (Shared Typed IR & VartaQL v0.2-draft Alignment): Created `crates/varta-ir` (`ADR-0008`), added `UNKNOWN_FIELD`/`UNSUPPORTED_FEATURE` to `varta-types`, updated `varta-vql` to ordered `Vec<PipelineStage>` + `.take`/`.group`/`.aggregate`/backticks/aliases/multi-key `sort`, implemented Kleene 3-valued logic (`TruthValue`) and `PhysicalPlan::Pipeline` in `varta-query`, fixed `IndexRangeScan` vs `CollectionScan` type-mismatch equivalence (`L06`/`L15`), and verified `L01–L17` in `s04_vartaql_conformance.rs`.
+  - **`S08` Full 1M-Doc / 60-Min Soak (`VERIFIED`):** Remediated post-checkpoint `GroupCommitter` WAL sequence continuity (`Engine::checkpoint`, shared DDL `persist_ddl_ops`, `GroupCommitStats.last_seq`) and bounded `16 MiB` WAL checkpoint rotation + cleanup guard in `p2_scale_bench.rs`, then executed full qualification on `2026-12-10` ([docs/benchmarks/s08_raw_results.log](benchmarks/s08_raw_results.log), `1h0m51s`, exit `0`): Segment write (`1,000,000` docs = `1,009,864 KiB` vs `65,536 KiB` cache / `15.4x`, `30,179 docs/s`, RSS `59,664 KiB`), 4x+ HybridCache lookups (`10,000` ops = `908 ops/s`, `p99=3.65 ms`, `0` errors), 16-writer GroupCommit (`2,045 ops/s`, `p99=10.86 ms`, `0` errors vs `500 ops/s / 50 ms` target), **60-minute mixed soak (`60/60` windows, `6` WAL checkpoint rotations, `wal_bytes <= ~16.3 MiB`, `peak_rss=89,040 KiB`, `0` errors)**, and exact durability recovery (`checkpoint_seq=458631`, `latest_seq=476865`, `replayed_wal_entries=18234 == expected_tail_wal`).
 - **Failed tests/blockers & Not-Run checks:**
-  - `cargo-deny`, `cargo-audit`, `cargo-fuzz`: **NOT RUN** (not installed in local environment; `deny.toml` configured for CI).
-  - GitHub Actions Linux (`ubuntu-latest`), Windows (`windows-latest`), macOS (`macos-latest`) matrix: **NOT RUN** (local CI fix awaiting push authorization).
-  - 1M-document benchmark & 60-minute soak test: **NOT RUN**.
-- **Security and durability risks (from S02 Audit):**
-  1. **Active Disk Working Set:** `VDBS` v2 segments, `HybridBlockCache`, and `GroupCommitter` are now wired into `Engine`; 1M-doc larger-than-RAM end-to-end benchmark & 60-min soak remain `NOT RUN` (`S08`).
-  2. **1M-doc scale benchmark & 60-min soak (`S08`).**
+  - **`S01` Remote CI Matrix (`BLOCKED`):** Passed remotely on `51e9a1c` (`origin/phase-2.5-validation`), but local commits `2bfbfa5` (`GAP-08`), `ba6a6e0` (`GAP-09`), and `S08` remediation + doc updates have not yet been pushed to remote CI.
+  - **`cargo-deny`, `cargo-audit`, `cargo-fuzz`, `node`/`tsc`:** **NOT RUN** locally (tools not installed locally; `cargo-deny`, `cargo-audit`, and `tsc --noEmit` run in GitHub Actions `lint-and-audit`).
+  - **`S12` Release & Independent Review (`BLOCKED`):** Blocked on `S01` remote CI on latest HEAD, reproducible artifact verification, independent human review, and owner `GO`.
+- **Security and durability risks (from S02 / S08 / S09 Audit):**
+  1. **Single-Writer Unbatched Sync `fsync` (`246 ops/s` APFS):** Individual unbatched single-writer disk commits remain latency-bound by hardware `fsync`; concurrent workloads meet P1 throughput (`2,045 ops/s`, `p99=10.86 ms`) via `GroupCommitter`.
+  2. **Snapshot Isolation (No Serializability Until `M15`):** MVCC provides Snapshot Isolation with write-write conflict detection; cross-record invariants (`TD02`) remain `PLANNED` and gated on `M15`.
 - **Open decisions:**
-  - Owner authorization to push `S01`/`S02` updates to `origin/main` to validate GitHub Actions CI matrix.
-  - Confirmation of Phase 2.5 execution order (`S04 → S03 → S05/S09 → S06 → S07 → S08/S10 → S11 → S12`).
-- **Last update:** 2026-12-09
+  - Owner authorization to push `phase-2.5-validation` (`2bfbfa5`, `ba6a6e0`, `S08` remediation, doc reconciliation) to trigger remote multi-OS CI (`S01`).
+  - Independent `S12` review & explicit owner approval before Phase 2.5 release or any Phase 3 (`P3A`/`P3B`/`P3C`) milestone.
+- **Last update:** 2026-12-10 (`S08` full 1M-doc / 60-min soak PASSED; Phase 3 code remains gated)
 
 ---
 

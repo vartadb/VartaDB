@@ -39,6 +39,8 @@ pub struct GroupCommitStats {
     pub total_commits: u64,
     /// Total `sync_file` (`fsync`) calls executed.
     pub total_fsyncs: u64,
+    /// Latest WAL sequence number assigned and synced by this committer.
+    pub last_seq: u64,
     /// Whether writes are currently disabled due to a durability failure.
     pub write_disabled: bool,
 }
@@ -151,6 +153,7 @@ impl GroupCommitter {
         GroupCommitStats {
             total_commits: guard.total_commits,
             total_fsyncs: guard.total_fsyncs,
+            last_seq: guard.next_seq,
             write_disabled: guard.write_disabled,
         }
     }
