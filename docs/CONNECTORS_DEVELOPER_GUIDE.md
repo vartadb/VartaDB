@@ -1,17 +1,17 @@
-# Panduan Developer & User Manual Connector VartaDB
+# VartaDB Connectors Developer Guide & User Manual
 
-Dokumen ini adalah panduan lengkap (*end-to-end developer guide & user manual*) untuk seluruh SDK bahasa pemrograman, driver database standar (**JDBC** & **ODBC**), konektor **Business Intelligence** (**Power BI** & **Tableau**), serta konektor **Streaming & Orchestration** (**Apache Kafka**, **Apache Flink**, & **Apache Airflow**) pada **VartaDB**.
+This document is a comprehensive end-to-end developer guide and user manual for all language SDKs, standard database drivers (**JDBC** & **ODBC**), **Business Intelligence** connectors (**Power BI** & **Tableau**), and **Streaming & Orchestration** connectors (**Apache Kafka**, **Apache Flink**, & **Apache Airflow**) in **VartaDB**.
 
-> **Status Engine & Cakupan Fitur:** Seluruh konektor berbicara secara eksklusif ke endpoint resmi VartaDB `/v1` HTTP JSON API di atas **TLS 1.3** (`SEC-01`). Tidak ada konektor yang mengakses direktori WAL, file data, atau kunci enkripsi secara langsung. Fitur yang masih berstatus `PLANNED` di [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) tidak diklaim tersedia; untuk panduan CLI, admin server, dan pengenalan VartaQL/SQL, lihat [tutorial.md](tutorial.md).
+> **Engine Status & Feature Scope:** All connectors communicate exclusively with the official VartaDB `/v1` HTTP JSON API over **TLS 1.3** (`SEC-01`). No connector ever accesses WAL directories, raw data files, or encryption keys directly. Features marked `PLANNED` in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) are not claimed as available; for CLI administration, server setup, and a general VartaQL/SQL overview, see [tutorial.md](tutorial.md).
 
 ---
 
-## Daftar Isi
+## Table of Contents
 
-- [Bab 1 — Ringkasan Arsitektur & Matriks Connector](#bab-1--ringkasan-arsitektur--matriks-connector)
-- [Bab 2 — Prasyarat & Menjalankan Server VartaDB (TLS 1.3)](#bab-2--prasyarat--menjalankan-server-vartadb-tls-13)
-- [Bab 3 — Skenario Standar 1 Siklus End-to-End](#bab-3--skenario-standar-1-siklus-end-to-end)
-- [Bab 4 — Panduan & Contoh Lengkap 1 Siklus: SDK Bahasa Pemrograman](#bab-4--panduan--contoh-lengkap-1-siklus-sdk-bahasa-pemrograman)
+- [Chapter 1 — Architecture Overview & Connector Matrix](#chapter-1--architecture-overview--connector-matrix)
+- [Chapter 2 — Prerequisites & Running VartaDB Server (TLS 1.3)](#chapter-2--prerequisites--running-vartadb-server-tls-13)
+- [Chapter 3 — Standard End-to-End 1-Cycle Scenario](#chapter-3--standard-end-to-end-1-cycle-scenario)
+- [Chapter 4 — Complete 1-Cycle Guides: Language SDKs](#chapter-4--complete-1-cycle-guides-language-sdks)
   - [4.1 Go (`sdks/go`)](#41-go-sdksgo)
   - [4.2 Java (`sdks/java`)](#42-java-sdksjava)
   - [4.3 PHP (`sdks/php`)](#43-php-sdksphp)
@@ -21,28 +21,28 @@ Dokumen ini adalah panduan lengkap (*end-to-end developer guide & user manual*) 
   - [4.7 Rust (`crates/varta-client`)](#47-rust-cratesvarta-client)
   - [4.8 Python (`sdks/python`)](#48-python-sdkspython)
   - [4.9 TypeScript / JavaScript (`sdks/typescript`)](#49-typescript--javascript-sdkstypescript)
-- [Bab 5 — Panduan & Contoh Lengkap 1 Siklus: Driver Database Standar](#bab-5--panduan--contoh-lengkap-1-siklus-driver-database-standar)
+- [Chapter 5 — Complete 1-Cycle Guides: Standard Database Drivers](#chapter-5--complete-1-cycle-guides-standard-database-drivers)
   - [5.1 JDBC Type-4 (`sdks/jdbc`)](#51-jdbc-type-4-sdksjdbc)
   - [5.2 Native ODBC 3.x (`sdks/odbc`)](#52-native-odbc-3x-sdksodbc)
-- [Bab 6 — Panduan & Contoh Lengkap 1 Siklus: BI Connectors](#bab-6--panduan--contoh-lengkap-1-siklus-bi-connectors)
+- [Chapter 6 — Complete 1-Cycle Guides: BI Connectors](#chapter-6--complete-1-cycle-guides-bi-connectors)
   - [6.1 Microsoft Power BI (`connectors/powerbi`)](#61-microsoft-power-bi-connectorspowerbi)
   - [6.2 Tableau (`connectors/tableau`)](#62-tableau-connectorstableau)
-- [Bab 7 — Panduan & Contoh Lengkap 1 Siklus: Streaming & Orchestration](#bab-7--panduan--contoh-lengkap-1-siklus-streaming--orchestration)
+- [Chapter 7 — Complete 1-Cycle Guides: Streaming & Orchestration](#chapter-7--complete-1-cycle-guides-streaming--orchestration)
   - [7.1 Apache Kafka Connect (`connectors/kafka`)](#71-apache-kafka-connect-connectorskafka)
   - [7.2 Apache Flink (`connectors/flink`)](#72-apache-flink-connectorsflink)
   - [7.3 Apache Airflow (`connectors/airflow`)](#73-apache-airflow-connectorsairflow)
-- [Bab 8 — Penanganan Error (`ErrorCode`), Keamanan Produksi & Troubleshooting](#bab-8--penanganan-error-errorcode-keamanan-produksi--troubleshooting)
+- [Chapter 8 — Error Handling (`ErrorCode`), Production Security & Troubleshooting](#chapter-8--error-handling-errorcode-production-security--troubleshooting)
 
 ---
 
-## Bab 1 — Ringkasan Arsitektur & Matriks Connector
+## Chapter 1 — Architecture Overview & Connector Matrix
 
-Seluruh konektor VartaDB memakai kontrak API `/v1` yang seragam melalui HTTPS/TLS 1.3:
+Every VartaDB connector uses the same uniform `/v1` HTTP JSON contract over HTTPS/TLS 1.3:
 
 ```text
-  Aplikasi / BI / Pipeline (Go, Java, PHP, .NET, Ruby, C/C++, Python, TS, Rust, JDBC, ODBC, Power BI, Tableau, Kafka, Flink, Airflow)
+  Applications / BI / Pipelines (Go, Java, PHP, .NET, Ruby, C/C++, Python, TS, Rust, JDBC, ODBC, Power BI, Tableau, Kafka, Flink, Airflow)
         │
-        │  HTTPS / TLS 1.3 (Bearer Token + Header X-Varta-Database)
+        │  HTTPS / TLS 1.3 (Bearer Token + X-Varta-Database Header)
         ▼
   varta-server (/v1)
     ├── GET  /v1/health, /v1/ready, /v1/capabilities, /v1/metrics
@@ -58,56 +58,56 @@ Seluruh konektor VartaDB memakai kontrak API `/v1` yang seragam melalui HTTPS/TL
   varta-core / varta-ir / varta-storage (WAL + XChaCha20-Poly1305)
 ```
 
-### Matriks Seluruh Connector
+### Complete Connector Matrix
 
-| Kategori | Connector | Lokasi Repo | Runtime / Dependensi | Multi-DB (`X-Varta-Database`) | Bahasa Query | Perintah Test Terverifikasi |
+| Category | Connector | Repo Path | Runtime / Dependencies | Multi-DB (`X-Varta-Database`) | Query Dialects | Verified Test Command |
 |---|---|---|---|---|---|---|
-| Language SDK | **Rust** | [crates/varta-client](../crates/varta-client) | Rust 1.100+, `reqwest` + `rustls` | Lewat HTTP header/URL default | `vartaql`, `sql` | `cargo test -p varta-client` |
-| Language SDK | **Python** | [sdks/python](../sdks/python) | Python 3.9+ (stdlib `urllib`, `ssl`) | Server default (`_request` dapat diperluas) | `vartaql`, `sql` | `PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests` |
+| Language SDK | **Rust** | [crates/varta-client](../crates/varta-client) | Rust 1.100+, `reqwest` + `rustls` | Server default | `vartaql`, `sql` | `cargo test -p varta-client` |
+| Language SDK | **Python** | [sdks/python](../sdks/python) | Python 3.9+ (stdlib `urllib`, `ssl`) | Server default (`_request` extensible) | `vartaql`, `sql` | `PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests` |
 | Language SDK | **TypeScript / JS** | [sdks/typescript](../sdks/typescript) | Node 18+ / Browser (`fetch`) | Server default | `vartaql`, `sql` | `npm --prefix sdks/typescript run typecheck` |
-| Language SDK | **Go** | [sdks/go](../sdks/go) | Go 1.21+ (stdlib `net/http`, `crypto/tls`) | Ya (`WithDatabase` / `SetDatabase`) | `vartaql`, `sql` | `cd sdks/go && go test -v ./...` |
-| Language SDK | **Java** | [sdks/java](../sdks/java) | Java 17+ (`java.net.http.HttpClient`) | Ya (`setDatabase` + CRUD DB) | `vartaql`, `sql` | `javac` + `java io.vartadb.client.VartaClientTest` |
-| Language SDK | **PHP** | [sdks/php](../sdks/php) | PHP 8.1+ + `ext-curl`, `ext-json` | Ya (`setDatabase` + CRUD DB) | `vartaql`, `sql` | `php sdks/php/tests/run_tests.php` |
-| Language SDK | **C# / .NET 8 + ADO.NET** | [sdks/dotnet](../sdks/dotnet) | .NET 8 SDK (`HttpClient`, `DbConnection`) | Ya (`SetDatabase` / `ChangeDatabase` + CRUD DB) | `vartaql`, `sql` | `dotnet test sdks/dotnet/VartaDB.Client.Tests/VartaDB.Client.Tests.csproj` |
-| Language SDK | **Ruby** | [sdks/ruby](../sdks/ruby) | Ruby 2.6+ / 3.x (stdlib `net/http`, `openssl`) | Ya (`database=` + CRUD DB) | `vartaql`, `sql` | `ruby sdks/ruby/test/test_client.rb` |
-| Language SDK | **C11 & C++17** | [sdks/cpp](../sdks/cpp) | C11 / C++17 + `libcurl` + OpenSSL | Ya (`set_database` + `list_databases`) | `vartaql`, `sql` | `cd sdks/cpp && make test` |
-| DB Driver | **JDBC Type-4** | [sdks/jdbc](../sdks/jdbc) | Java 17+ + `sdks/java` | Ya (`jdbc:vartadb://.../db` & `setCatalog`) | `sql` (default), `vartaql` | `javac` + `java io.vartadb.jdbc.VartaJdbcTest` |
-| DB Driver | **ODBC 3.x Native** | [sdks/odbc](../sdks/odbc) | C11 + `unixODBC` + `libcurl` | Ya (`Database=...` di DSN / conn string) | `sql` (default), `vartaql` | `cd sdks/odbc && make test` |
-| BI Tool | **Microsoft Power BI** | [connectors/powerbi](../connectors/powerbi) | Power Query SDK (`.mez`) atau ODBC | Ya (`VartaDB.Contents(url, db)`) | `sql`, `vartaql` | Validasi struktur + `VartaDB.query.pq` |
-| BI Tool | **Tableau** | [connectors/tableau](../connectors/tableau) | Tableau Connector SDK + `sdks/jdbc` / ODBC | Ya (`connectionFields.xml` + JDBC catalog) | `sql` | Validasi XML (`dialect.tdd`, `manifest.xml`) |
-| Streaming | **Apache Kafka** | [connectors/kafka](../connectors/kafka) | Java 17+ + `sdks/java` | Ya (`VartaKafkaConfig.database`) | `vartaql` + CDC | `javac` + `java io.vartadb.kafka.VartaKafkaConnectorTest` |
-| Streaming | **Apache Flink** | [connectors/flink](../connectors/flink) | Java 17+ + `sdks/java` | Ya (`database` param) | `vartaql` + CDC | `javac` + `java io.vartadb.flink.VartaFlinkConnectorTest` |
-| Orchestration | **Apache Airflow** | [connectors/airflow](../connectors/airflow) | Python 3.9+ + `sdks/python` | Koneksi target (`VartaDBHook`) | `sql`, `vartaql` + CDC | `PYTHONPATH=sdks/python:connectors/airflow python3 -m unittest discover -s connectors/airflow/tests -v` |
+| Language SDK | **Go** | [sdks/go](../sdks/go) | Go 1.21+ (stdlib `net/http`, `crypto/tls`) | Yes (`WithDatabase` / `SetDatabase` + DB CRUD) | `vartaql`, `sql` | `cd sdks/go && go test -v ./...` |
+| Language SDK | **Java** | [sdks/java](../sdks/java) | Java 17+ (`java.net.http.HttpClient`) | Yes (`setDatabase` + DB CRUD) | `vartaql`, `sql` | `javac` + `java io.vartadb.client.VartaClientTest` |
+| Language SDK | **PHP** | [sdks/php](../sdks/php) | PHP 8.1+ + `ext-curl`, `ext-json` | Yes (`setDatabase` + DB CRUD) | `vartaql`, `sql` | `php sdks/php/tests/run_tests.php` |
+| Language SDK | **C# / .NET 8 + ADO.NET** | [sdks/dotnet](../sdks/dotnet) | .NET 8 SDK (`HttpClient`, `DbConnection`) | Yes (`SetDatabase` / `ChangeDatabase` + DB CRUD) | `vartaql`, `sql` | `dotnet test sdks/dotnet/VartaDB.Client.Tests/VartaDB.Client.Tests.csproj` |
+| Language SDK | **Ruby** | [sdks/ruby](../sdks/ruby) | Ruby 2.6+ / 3.x (stdlib `net/http`, `openssl`) | Yes (`database=` + DB CRUD) | `vartaql`, `sql` | `ruby sdks/ruby/test/test_client.rb` |
+| Language SDK | **C11 & C++17** | [sdks/cpp](../sdks/cpp) | C11 / C++17 + `libcurl` + OpenSSL | Yes (`set_database` + `list_databases`) | `vartaql`, `sql` | `cd sdks/cpp && make test` |
+| DB Driver | **JDBC Type-4** | [sdks/jdbc](../sdks/jdbc) | Java 17+ + `sdks/java` | Yes (`jdbc:vartadb://.../db` & `setCatalog`) | `sql` (default), `vartaql` | `javac` + `java io.vartadb.jdbc.VartaJdbcTest` |
+| DB Driver | **ODBC 3.x Native** | [sdks/odbc](../sdks/odbc) | C11 + `unixODBC` + `libcurl` | Yes (`Database=...` in DSN / conn string) | `sql` (default), `vartaql` | `cd sdks/odbc && make test` |
+| BI Tool | **Microsoft Power BI** | [connectors/powerbi](../connectors/powerbi) | Power Query SDK (`.mez`) or ODBC | Yes (`VartaDB.Contents(url, db)`) | `sql`, `vartaql` | Structure validation + `VartaDB.query.pq` |
+| BI Tool | **Tableau** | [connectors/tableau](../connectors/tableau) | Tableau Connector SDK + `sdks/jdbc` / ODBC | Yes (`connectionFields.xml` + JDBC catalog) | `sql` | XML validation (`dialect.tdd`, `manifest.xml`) |
+| Streaming | **Apache Kafka** | [connectors/kafka](../connectors/kafka) | Java 17+ + `sdks/java` | Yes (`VartaKafkaConfig.database`) | `vartaql` + CDC | `javac` + `java io.vartadb.kafka.VartaKafkaConnectorTest` |
+| Streaming | **Apache Flink** | [connectors/flink](../connectors/flink) | Java 17+ + `sdks/java` | Yes (`database` parameter) | `vartaql` + CDC | `javac` + `java io.vartadb.flink.VartaFlinkConnectorTest` |
+| Orchestration | **Apache Airflow** | [connectors/airflow](../connectors/airflow) | Python 3.9+ + `sdks/python` | Connection target (`VartaDBHook`) | `sql`, `vartaql` + CDC | `PYTHONPATH=sdks/python:connectors/airflow python3 -m unittest discover -s connectors/airflow/tests -v` |
 
-> **Verifikasi CI:** Seluruh konektor di atas terintegrasi pada workflow [ci.yml](../.github/workflows/ci.yml) (branch `phase-2.5-validation`, commit `a3d1efb`, CI Run `#48492249801` berstatus `4/4 success` di Ubuntu, macOS, dan Windows).
+> **CI Verification:** All connectors above are integrated into [ci.yml](../.github/workflows/ci.yml) (`phase-2.5-validation` branch, commit `a3d1efb`, GitHub Actions Run `#48492249801` completed `4/4 success` across Ubuntu, macOS, and Windows).
 
 ---
 
-## Bab 2 — Prasyarat & Menjalankan Server VartaDB (TLS 1.3)
+## Chapter 2 — Prerequisites & Running VartaDB Server (TLS 1.3)
 
-Sebelum menjalankan contoh 1 siklus pada bab-bab berikutnya, siapkan instance VartaDB lokal dengan TLS 1.3 aktif.
+Before running the 1-cycle examples in subsequent chapters, start a local TLS-1.3-enabled VartaDB instance.
 
-### 2.1. Build Binary Release
+### 2.1. Build the Release Binary
 
 ```sh
 cargo build --workspace --release
 ```
 
-### 2.2. Buat Direktori Data, Kunci Master, Password Owner & Sertifikat TLS 1.3
+### 2.2. Initialize Storage, Master Key, Owner Password & TLS Certificate
 
 ```sh
 mkdir -p /tmp/vartadb-dev/{data,tls,backups}
 
-# 1. Inisialisasi storage terenkripsi XChaCha20-Poly1305
+# 1. Initialize XChaCha20-Poly1305 encrypted storage
 ./target/release/vartadb init \
   --data-dir /tmp/vartadb-dev/data \
   --key-file /tmp/vartadb-dev/master.key
 
-# 2. Password akun owner awal (izin 0600, jangan kirim via CLI arg)
+# 2. Create protected owner password file (0600 permissions; never pass secrets via CLI args)
 printf 'DevOwnerPass!2026\n' > /tmp/vartadb-dev/owner.pw
 chmod 600 /tmp/vartadb-dev/owner.pw
 
-# 3. Sertifikat TLS lokal dengan SAN 127.0.0.1 & localhost
+# 3. Generate local TLS certificate with SANs for 127.0.0.1 & localhost
 openssl req -x509 -newkey rsa:2048 -nodes \
   -keyout /tmp/vartadb-dev/tls/server.key \
   -out /tmp/vartadb-dev/tls/server.crt \
@@ -116,7 +116,7 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 ```
 
-### 2.3. Jalankan Server VartaDB & Verifikasi Health
+### 2.3. Start VartaDB Server & Verify Health
 
 ```sh
 ./target/release/vartadb serve \
@@ -130,54 +130,54 @@ openssl req -x509 -newkey rsa:2048 -nodes \
   --backup-root-dir /tmp/vartadb-dev/backups
 ```
 
-Verifikasi di terminal baru:
+Verify in another terminal:
 
 ```sh
 curl --cacert /tmp/vartadb-dev/tls/server.crt https://127.0.0.1:7443/v1/health
-# Output: {"status":"ok","version":"0.1.0-alpha"}
+# Expected output: {"status":"ok","version":"0.1.0-alpha"}
 ```
 
-> **Peringatan Keamanan (`SEC-01`):**
-> - Seluruh SDK/driver menolak `http://` untuk alamat non-loopback dengan kode error `08001` / `FORBIDDEN`.
-> - Gunakan `https://` + CA pinning (`server.crt` atau CA produksi) untuk koneksi lintas host/produksi.
-> - Jangan menyimpan password, bearer token, atau `master.key` di source code maupun log aplikasi.
+> **Security Warning (`SEC-01`):**
+> - Every SDK and driver rejects plaintext `http://` for non-loopback hosts with error code `08001` / `FORBIDDEN`.
+> - Always use `https://` with CA certificate pinning (`server.crt` or your production CA) for remote connections.
+> - Never hardcode passwords, bearer tokens, or `master.key` paths into source control or application logs.
 
 ---
 
-## Bab 3 — Skenario Standar 1 Siklus End-to-End
+## Chapter 3 — Standard End-to-End 1-Cycle Scenario
 
-Agar konsisten dan mudah dibandingkan, setiap contoh kode pada Bab 4, 5, dan 7 mengikuti **1 siklus lengkap 10 langkah**:
+For consistency and easy comparison, every code example in Chapters 4, 5, and 7 demonstrates one complete **10-step lifecycle**:
 
-1. **Inisialisasi Client & TLS:** Konfigurasi `https://127.0.0.1:7443`, `caCertPath = /tmp/vartadb-dev/tls/server.crt`, dan timeout request (`15 detik`).
-2. **Health & Capabilities Check:** Memastikan server siap (`GET /v1/health` / `capabilities`).
-3. **Autentikasi Login:** `POST /v1/auth/login` untuk memperoleh bearer session token.
-4. **Multi-Database:** Membuat/memilih database logis (mis. `ecommerce`) lewat header `X-Varta-Database` (untuk SDK/driver yang mendukung multi-DB).
-5. **Schema / DDL (SQL):** Membuat tabel/koleksi `orders` (`CREATE TABLE IF NOT EXISTS orders ...`).
-6. **Insert & Parameterized Query (SQL & VartaQL):** Memasukkan data awal serta membaca ulang dengan parameter binding (`$1`, `$name`) — tidak pernah string concatenation SQL.
-7. **Update & Delete Terarah:** Memperbarui status dokumen dan menghapus baris uji menggunakan kondisi `WHERE` eksplisit.
-8. **Transaksi MVCC + Idempotency + Rollback:** Membuka transaksi (`begin`), menyisipkan data, commit dengan `request_id` idempotent; disertai contoh cabang `rollback` bila terjadi error.
-9. **Change Data Capture (CDC):** Polling perubahan terbaru melalui `/v1/cdc?after_seq=0&limit=50`.
-10. **Error Handling & Logout/Close:** Menangkap `VartaError` (`code`, `message`, `request_id`) dan menutup sesi (`POST /v1/auth/logout`).
+1. **Client Initialization & TLS:** Configure `https://127.0.0.1:7443`, `caCertPath = /tmp/vartadb-dev/tls/server.crt`, and a `15s` request timeout.
+2. **Health & Capabilities Check:** Confirm server readiness (`GET /v1/health` / `capabilities`).
+3. **Authentication Login:** `POST /v1/auth/login` to obtain a scoped bearer session token.
+4. **Multi-Database Routing:** Create/select a logical database (e.g., `ecommerce`) via `X-Varta-Database` (where supported by the SDK/driver).
+5. **Schema / DDL (SQL):** Create the `orders` table/collection (`CREATE TABLE IF NOT EXISTS orders ...`).
+6. **Insert & Parameterized Query (SQL & VartaQL):** Insert records and read them back using bound parameters (`$1`, `$status`) — never string concatenation.
+7. **Targeted Update & Delete:** Update status and remove test records with explicit `WHERE` clauses.
+8. **MVCC Transaction + Idempotency + Rollback:** Begin a transaction (`begin`), insert data, commit with an idempotent `request_id`, plus an explicit `rollback` path on failure and `UNKNOWN_COMMIT` reconciliation.
+9. **Change Data Capture (CDC):** Poll committed changes via `/v1/cdc?after_seq=0&limit=50`.
+10. **Error Handling & Logout/Close:** Handle structured `VartaError` (`code`, `message`, `request_id`) and cleanly revoke the session (`POST /v1/auth/logout`).
 
-> **Catatan tentang Sintaks VartaQL vs SQL:**
-> - **SQL (`"sql"`):** Mendukung placeholder `$1, $2` (atau `?` khusus JDBC) untuk `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `JOIN`, `GROUP BY`.
-> - **VartaQL (`"vartaql"`):** Mendukung koleksi bergaya Pythonic, misalnya `orders.insert($doc)` atau `orders.filter(status == $status).take(20)`.
+> **VartaQL vs. SQL Syntax Notes:**
+> - **SQL (`"sql"`):** Supports positional `$1, $2` placeholders (or JDBC `?`) for `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `JOIN`, and `GROUP BY`.
+> - **VartaQL (`"vartaql"`):** Pythonic collection expressions such as `orders.insert($doc)` or `orders.filter(status == $status).take(10)`.
 
 ---
 
-## Bab 4 — Panduan & Contoh Lengkap 1 Siklus: SDK Bahasa Pemrograman
+## Chapter 4 — Complete 1-Cycle Guides: Language SDKs
 
 ### 4.1. Go (`sdks/go`)
 
-- **Lokasi modul:** `module github.com/vartadb/VartaDB/sdks/go` ([sdks/go/go.mod](../sdks/go/go.mod))
-- **Prasyarat:** Go 1.21+ (tanpa dependensi eksternal).
+- **Module path:** `module github.com/vartadb/VartaDB/sdks/go` ([sdks/go/go.mod](../sdks/go/go.mod))
+- **Prerequisites:** Go 1.21+ (zero external dependencies).
 
 ```sh
-# Jalankan unit test resmi Go SDK
+# Run official Go SDK unit tests
 cd sdks/go && go test -v ./...
 ```
 
-#### Contoh Lengkap 1 Siklus (`main.go`)
+#### Complete 1-Cycle Example (`main.go`)
 
 ```go
 package main
@@ -203,38 +203,38 @@ func main() {
 		password = "DevOwnerPass!2026"
 	}
 
-	// 1. Inisialisasi client TLS 1.3 + CA pinning + timeout
+	// 1. Initialize TLS 1.3 client with CA pinning and timeout
 	client, err := vartadb.NewClient(
 		"https://127.0.0.1:7443",
 		vartadb.WithCACertFile(caPath),
 		vartadb.WithTimeout(15*time.Second),
 	)
 	if err != nil {
-		log.Fatalf("init client gagal: %v", err)
+		log.Fatalf("client init failed: %v", err)
 	}
 
-	// 2. Health & Capabilities check
+	// 2. Health check
 	health, err := client.Health(ctx)
 	if err != nil {
-		log.Fatalf("health check gagal: %v", err)
+		log.Fatalf("health check failed: %v", err)
 	}
 	fmt.Printf("[Health] status=%s version=%s\n", health.Status, health.Version)
 
 	// 3. Login
 	loginResp, err := client.Login(ctx, "admin", password)
 	if err != nil {
-		log.Fatalf("login gagal: %v", err)
+		log.Fatalf("login failed: %v", err)
 	}
 	fmt.Printf("[Login] user=%s\n", loginResp.Username)
 	defer func() {
 		_ = client.Logout(context.Background())
 	}()
 
-	// 4. Multi-database: buat & pilih database 'ecommerce'
+	// 4. Multi-database: create & select 'ecommerce'
 	if _, err := client.CreateDatabase(ctx, "ecommerce"); err != nil {
 		var verr *vartadb.VartaError
 		if !(errors.As(err, &verr) && verr.Code == "CONFLICT") {
-			log.Fatalf("create database gagal: %v", err)
+			log.Fatalf("create database failed: %v", err)
 		}
 	}
 	client.SetDatabase("ecommerce")
@@ -243,48 +243,48 @@ func main() {
 	if _, err := client.Query(ctx,
 		`CREATE TABLE IF NOT EXISTS orders (_id TEXT PRIMARY KEY, customer TEXT, total BIGINT, status TEXT)`,
 		nil, vartadb.LanguageSQL); err != nil {
-		log.Fatalf("DDL gagal: %v", err)
+		log.Fatalf("DDL failed: %v", err)
 	}
 
-	// 6a. Insert terparameterisasi (SQL)
+	// 6a. Parameterized Insert (SQL)
 	if _, err := client.Query(ctx,
 		`INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)`,
-		map[string]any{"$1": "ord-101", "$2": "Budi", "$3": 250000, "$4": "pending"},
+		map[string]any{"$1": "ord-101", "$2": "Alice", "$3": 250000, "$4": "pending"},
 		vartadb.LanguageSQL); err != nil {
-		log.Fatalf("insert SQL gagal: %v", err)
+		log.Fatalf("SQL insert failed: %v", err)
 	}
 
-	// 6b. Select dengan VartaQL
+	// 6b. Parameterized Select (VartaQL)
 	vqlRes, err := client.Query(ctx,
 		`orders.filter(status == $status).take(10)`,
 		map[string]any{"status": "pending"},
 		vartadb.LanguageVartaQL)
 	if err != nil {
-		log.Fatalf("select VartaQL gagal: %v", err)
+		log.Fatalf("VartaQL select failed: %v", err)
 	}
 	fmt.Printf("[VartaQL Select] total_rows=%d rows=%v\n", vqlRes.TotalRows, vqlRes.Rows)
 
-	// 7. Update terparameterisasi (SQL)
+	// 7. Parameterized Update (SQL)
 	upd, err := client.Query(ctx,
 		`UPDATE orders SET status = $1 WHERE _id = $2`,
 		map[string]any{"$1": "paid", "$2": "ord-101"},
 		vartadb.LanguageSQL)
 	if err != nil {
-		log.Fatalf("update gagal: %v", err)
+		log.Fatalf("update failed: %v", err)
 	}
 	fmt.Printf("[Update] affected=%d\n", upd.Affected)
 
-	// 8. Transaksi MVCC + Idempotency Request ID + Rollback Safety
+	// 8. MVCC Transaction + Idempotency Request ID + Rollback Safety
 	tx, err := client.BeginTransaction(ctx)
 	if err != nil {
-		log.Fatalf("begin tx gagal: %v", err)
+		log.Fatalf("begin tx failed: %v", err)
 	}
 	if _, err := tx.Query(ctx,
 		`INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)`,
-		map[string]any{"$1": "ord-102", "$2": "Sari", "$3": 420000, "$4": "paid"},
+		map[string]any{"$1": "ord-102", "$2": "Bob", "$3": 420000, "$4": "paid"},
 		vartadb.LanguageSQL); err != nil {
 		_ = tx.Rollback(ctx)
-		log.Fatalf("tx query gagal (sudah rollback): %v", err)
+		log.Fatalf("tx query failed (rolled back): %v", err)
 	}
 	commitSeq, err := tx.Commit(ctx, "go-cycle-ord-102")
 	if err != nil {
@@ -294,7 +294,7 @@ func main() {
 				commitSeq = *existing
 			}
 		} else {
-			log.Fatalf("commit gagal: %v", err)
+			log.Fatalf("commit failed: %v", err)
 		}
 	}
 	fmt.Printf("[Txn Commit] commit_seq=%d\n", commitSeq)
@@ -302,19 +302,19 @@ func main() {
 	// 9. Poll CDC Events
 	cdc, err := client.CdcSince(ctx, 0, 50)
 	if err != nil {
-		log.Fatalf("cdc poll gagal: %v", err)
+		log.Fatalf("CDC poll failed: %v", err)
 	}
 	fmt.Printf("[CDC] events=%d latest_seq=%d\n", len(cdc.Events), cdc.LatestSeq)
 
-	// 10. Hapus data uji & error handling
+	// 10. Cleanup test record (Logout runs via defer)
 	del, err := client.Query(ctx,
 		`DELETE FROM orders WHERE _id = $1`,
 		map[string]any{"$1": "ord-101"},
 		vartadb.LanguageSQL)
 	if err != nil {
-		log.Fatalf("delete gagal: %v", err)
+		log.Fatalf("delete failed: %v", err)
 	}
-	fmt.Printf("[Delete] affected=%d (logout otomatis lewat defer)\n", del.Affected)
+	fmt.Printf("[Delete] affected=%d\n", del.Affected)
 }
 ```
 
@@ -323,10 +323,10 @@ func main() {
 ### 4.2. Java (`sdks/java`)
 
 - **Package:** `io.vartadb.client` ([sdks/java/pom.xml](../sdks/java/pom.xml))
-- **Prasyarat:** Java 17+ (`java.net.http.HttpClient`, tanpa dependensi eksternal).
+- **Prerequisites:** Java 17+ (`java.net.http.HttpClient`, zero external dependencies).
 
 ```sh
-# Compile & jalankan test resmi Java SDK
+# Compile & run official Java SDK tests
 mkdir -p /tmp/vartadb-java-test
 javac -d /tmp/vartadb-java-test \
   sdks/java/src/main/java/io/vartadb/client/*.java \
@@ -334,7 +334,7 @@ javac -d /tmp/vartadb-java-test \
 java -cp /tmp/vartadb-java-test io.vartadb.client.VartaClientTest
 ```
 
-#### Contoh Lengkap 1 Siklus (`VartaJavaCycleExample.java`)
+#### Complete 1-Cycle Example (`VartaJavaCycleExample.java`)
 
 ```java
 import io.vartadb.client.QueryLanguage;
@@ -349,7 +349,7 @@ public final class VartaJavaCycleExample {
     public static void main(String[] args) {
         String password = System.getenv().getOrDefault("VARTADB_PASSWORD", "DevOwnerPass!2026");
 
-        // 1. Inisialisasi TLS 1.3 + CA Pinning + Timeout 15s
+        // 1. Initialize TLS 1.3 client with CA pinning and 15s timeout
         VartaClient client = new VartaClient(
                 "https://127.0.0.1:7443",
                 Path.of("/tmp/vartadb-dev/tls/server.crt"),
@@ -377,10 +377,10 @@ public final class VartaJavaCycleExample {
                     Map.of(),
                     QueryLanguage.SQL);
 
-            // 6. Insert SQL & Select VartaQL
+            // 6. SQL Insert & VartaQL Select
             client.query(
                     "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-                    Map.of("$1", "ord-201", "$2", "Andi", "$3", 175000, "$4", "pending"),
+                    Map.of("$1", "ord-201", "$2", "Carol", "$3", 175000, "$4", "pending"),
                     QueryLanguage.SQL);
 
             Map<String, Object> rows = client.query(
@@ -389,17 +389,17 @@ public final class VartaJavaCycleExample {
                     QueryLanguage.VARTAQL);
             System.out.println("[VartaQL Select] " + rows);
 
-            // 7. Update SQL
+            // 7. SQL Update
             client.query(
                     "UPDATE orders SET status = $1 WHERE _id = $2",
                     Map.of("$1", "paid", "$2", "ord-201"),
                     QueryLanguage.SQL);
 
-            // 8. Transaksi AutoCloseable (rollback otomatis jika gagal sebelum commit)
+            // 8. AutoCloseable Transaction (auto-rolls back if closed before commit)
             try (VartaClient.VartaTransaction tx = client.beginTransaction()) {
                 tx.query(
                         "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-                        Map.of("$1", "ord-202", "$2", "Dewi", "$3", 310000, "$4", "paid"),
+                        Map.of("$1", "ord-202", "$2", "David", "$3", 310000, "$4", "paid"),
                         QueryLanguage.SQL);
                 long commitSeq = tx.commit("java-cycle-ord-202");
                 System.out.println("[Txn Commit] commit_seq=" + commitSeq);
@@ -417,7 +417,7 @@ public final class VartaJavaCycleExample {
             List<?> events = (List<?>) cdc.getOrDefault("events", List.of());
             System.out.println("[CDC] events=" + events.size() + " latest_seq=" + cdc.get("latest_seq"));
 
-            // 10. Cleanup row uji
+            // 10. Cleanup test record
             client.query("DELETE FROM orders WHERE _id = $1", Map.of("$1", "ord-201"), QueryLanguage.SQL);
         } catch (VartaException e) {
             System.err.printf("VartaError[%s] req=%s: %s%n", e.getCode(), e.getRequestId(), e.getMessage());
@@ -435,15 +435,15 @@ public final class VartaJavaCycleExample {
 ### 4.3. PHP (`sdks/php`)
 
 - **Namespace:** `VartaDB\VartaClient`, `VartaDB\Transaction`, `VartaDB\VartaException` ([sdks/php/composer.json](../sdks/php/composer.json))
-- **Prasyarat:** PHP 8.1+ dengan ekstensi `ext-curl` dan `ext-json`.
+- **Prerequisites:** PHP 8.1+ with `ext-curl` and `ext-json`.
 
 ```sh
-# Jalankan lint & test suite PHP SDK
+# Run lint & official PHP SDK test suite
 php -l sdks/php/src/VartaClient.php sdks/php/src/Transaction.php sdks/php/src/VartaException.php
 php sdks/php/tests/run_tests.php
 ```
 
-#### Contoh Lengkap 1 Siklus (`cycle_example.php`)
+#### Complete 1-Cycle Example (`cycle_example.php`)
 
 ```php
 <?php
@@ -459,7 +459,7 @@ use VartaDB\VartaException;
 
 $password = getenv('VARTADB_PASSWORD') ?: 'DevOwnerPass!2026';
 
-// 1. Inisialisasi TLS 1.3 + CA cert
+// 1. Initialize TLS 1.3 client + CA certificate
 $client = new VartaClient(
     'https://127.0.0.1:7443',
     '/tmp/vartadb-dev/tls/server.crt',
@@ -491,10 +491,10 @@ try {
         'sql'
     );
 
-    // 6. Insert SQL & Select VartaQL
+    // 6. SQL Insert & VartaQL Select
     $client->query(
         'INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)',
-        ['$1' => 'ord-301', '$2' => 'Rina', '$3' => 150000, '$4' => 'pending'],
+        ['$1' => 'ord-301', '$2' => 'Elena', '$3' => 150000, '$4' => 'pending'],
         'sql'
     );
     $res = $client->query(
@@ -511,12 +511,12 @@ try {
         'sql'
     );
 
-    // 8. Transaksi + Idempotency + Rollback bila gagal
+    // 8. Transaction + Idempotency + Rollback on error
     $tx = $client->beginTransaction();
     try {
         $tx->query(
             'INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)',
-            ['$1' => 'ord-302', '$2' => 'Fajar', '$3' => 275000, '$4' => 'paid'],
+            ['$1' => 'ord-302', '$2' => 'Frank', '$3' => 275000, '$4' => 'paid'],
             'sql'
         );
         $commitSeq = $tx->commit('php-cycle-ord-302');
@@ -551,14 +551,14 @@ try {
 ### 4.4. C# / .NET 8 & ADO.NET (`sdks/dotnet`)
 
 - **Namespace:** `VartaDB.Client` (`VartaClient`, `VartaTransaction`, `VartaDbConnection`)
-- **Prasyarat:** .NET 8 SDK ([sdks/dotnet/VartaDB.Client/VartaDB.Client.csproj](../sdks/dotnet/VartaDB.Client/VartaDB.Client.csproj))
+- **Prerequisites:** .NET 8 SDK ([sdks/dotnet/VartaDB.Client/VartaDB.Client.csproj](../sdks/dotnet/VartaDB.Client/VartaDB.Client.csproj))
 
 ```sh
-# Jalankan unit test resmi (.NET 8 + ADO.NET)
+# Run official .NET 8 + ADO.NET tests
 dotnet test sdks/dotnet/VartaDB.Client.Tests/VartaDB.Client.Tests.csproj
 ```
 
-#### Contoh Lengkap 1 Siklus (`Program.cs` — Native Client + ADO.NET)
+#### Complete 1-Cycle Example (`Program.cs` — Native Client + ADO.NET)
 
 ```csharp
 using System;
@@ -569,7 +569,7 @@ using VartaDB.Client;
 string caCert = "/tmp/vartadb-dev/tls/server.crt";
 string password = Environment.GetEnvironmentVariable("VARTADB_PASSWORD") ?? "DevOwnerPass!2026";
 
-// === Bagian A: Native VartaClient ===
+// === Part A: Native VartaClient ===
 using var client = new VartaClient("https://127.0.0.1:7443", caCert, TimeSpan.FromSeconds(15));
 try
 {
@@ -588,7 +588,7 @@ try
 
     await client.QueryAsync(
         "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-        new Dictionary<string, object?> { ["$1"] = "ord-401", ["$2"] = "Lina", ["$3"] = 99000, ["$4"] = "pending" },
+        new Dictionary<string, object?> { ["$1"] = "ord-401", ["$2"] = "Grace", ["$3"] = 99000, ["$4"] = "pending" },
         QueryLanguage.Sql);
 
     var res = await client.QueryAsync(
@@ -606,7 +606,7 @@ try
     {
         await tx.QueryAsync(
             "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-            new Dictionary<string, object?> { ["$1"] = "ord-402", ["$2"] = "Eko", ["$3"] = 180000, ["$4"] = "paid" },
+            new Dictionary<string, object?> { ["$1"] = "ord-402", ["$2"] = "Henry", ["$3"] = 180000, ["$4"] = "paid" },
             QueryLanguage.Sql);
         ulong seq = await tx.CommitAsync("dotnet-cycle-ord-402");
         Console.WriteLine($"[Txn Commit] commit_seq={seq}");
@@ -623,7 +623,7 @@ finally
     if (client.Token is not null) await client.LogoutAsync();
 }
 
-// === Bagian B: ADO.NET (DbConnection / DbCommand / DbDataReader) ===
+// === Part B: ADO.NET (DbConnection / DbCommand / DbDataReader) ===
 var connStr = $"Server=https://127.0.0.1:7443;Database=ecommerce;Username=admin;Password={password};CaCert={caCert};Language=sql;Timeout=15;";
 await using var conn = new VartaDbConnection(connStr);
 await conn.OpenAsync();
@@ -642,14 +642,14 @@ while (await reader.ReadAsync())
 }
 
 using var adoTx = conn.BeginTransaction();
-await using var ins = conn.CreateCommand();
-ins.Transaction = adoTx;
-ins.CommandText = "DELETE FROM orders WHERE _id = $1";
-var pDel = ins.CreateParameter();
+await using var delCmd = conn.CreateCommand();
+delCmd.Transaction = adoTx;
+delCmd.CommandText = "DELETE FROM orders WHERE _id = $1";
+var pDel = delCmd.CreateParameter();
 pDel.ParameterName = "$1";
 pDel.Value = "ord-402";
-ins.Parameters.Add(pDel);
-await ins.ExecuteNonQueryAsync();
+delCmd.Parameters.Add(pDel);
+await delCmd.ExecuteNonQueryAsync();
 adoTx.Commit();
 ```
 
@@ -658,14 +658,14 @@ adoTx.Commit();
 ### 4.5. Ruby (`sdks/ruby`)
 
 - **Gem / Module:** `VartaDB::Client`, `VartaDB::Transaction`, `VartaDB::Error` ([sdks/ruby/vartadb.gemspec](../sdks/ruby/vartadb.gemspec))
-- **Prasyarat:** Ruby 2.6+ / 3.x (stdlib `json`, `net/http`, `openssl`).
+- **Prerequisites:** Ruby 2.6+ / 3.x (stdlib `json`, `net/http`, `openssl`).
 
 ```sh
-# Jalankan unit test resmi Ruby SDK
+# Run official Ruby SDK unit tests
 ruby sdks/ruby/test/test_client.rb
 ```
 
-#### Contoh Lengkap 1 Siklus (`cycle_example.rb`)
+#### Complete 1-Cycle Example (`cycle_example.rb`)
 
 ```ruby
 # frozen_string_literal: true
@@ -675,7 +675,7 @@ require "vartadb"
 
 password = ENV.fetch("VARTADB_PASSWORD", "DevOwnerPass!2026")
 
-# 1. Inisialisasi TLS 1.3 + CA Pinning
+# 1. Initialize TLS 1.3 client with CA pinning
 client = VartaDB::Client.new(
   "https://127.0.0.1:7443",
   ca_cert_path: "/tmp/vartadb-dev/tls/server.crt",
@@ -703,10 +703,10 @@ begin
     {}, "sql"
   )
 
-  # 6. Insert SQL & Select VartaQL
+  # 6. SQL Insert & VartaQL Select
   client.query(
     "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-    { "$1" => "ord-501", "$2" => "Bima", "$3" => 85_000, "$4" => "pending" },
+    { "$1" => "ord-501", "$2" => "Irene", "$3" => 85_000, "$4" => "pending" },
     "sql"
   )
   rows = client.query(
@@ -716,19 +716,19 @@ begin
   )
   puts "[VartaQL Select] #{rows}"
 
-  # 7. Update SQL
+  # 7. SQL Update
   client.query(
     "UPDATE orders SET status = $1 WHERE _id = $2",
     { "$1" => "paid", "$2" => "ord-501" },
     "sql"
   )
 
-  # 8. Transaksi + Idempotency + Rollback
+  # 8. Transaction + Idempotency + Rollback
   tx = client.begin_transaction
   begin
     tx.query(
       "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-      { "$1" => "ord-502", "$2" => "Citra", "$3" => 125_000, "$4" => "paid" },
+      { "$1" => "ord-502", "$2" => "Jack", "$3" => 125_000, "$4" => "paid" },
       "sql"
     )
     seq = tx.commit("ruby-cycle-ord-502")
@@ -759,17 +759,17 @@ end
 
 ### 4.6. C11 & C++17 (`sdks/cpp`)
 
-- **Header:** [sdks/cpp/include/vartadb.h](../sdks/cpp/include/vartadb.h) (C11) & [sdks/cpp/include/vartadb.hpp](../sdks/cpp/include/vartadb.hpp) (C++17 RAII)
-- **Prasyarat:** Compiler C11/C++17 + `libcurl` + OpenSSL.
+- **Headers:** [sdks/cpp/include/vartadb.h](../sdks/cpp/include/vartadb.h) (C11) & [sdks/cpp/include/vartadb.hpp](../sdks/cpp/include/vartadb.hpp) (C++17 RAII)
+- **Prerequisites:** C11/C++17 compiler + `libcurl` + OpenSSL.
 
 ```sh
-# Build library statis & jalankan test resmi C/C++
+# Build static library & run official C/C++ tests
 cd sdks/cpp
 make
 make test
 ```
 
-#### Contoh Lengkap 1 Siklus C++17 (`cycle_example.cpp`)
+#### Complete 1-Cycle C++17 Example (`cycle_example.cpp`)
 
 ```cpp
 #include "vartadb.hpp"
@@ -781,7 +781,7 @@ int main() {
     std::string password = pw_env ? pw_env : "DevOwnerPass!2026";
 
     try {
-        // 1. Inisialisasi TLS 1.3 + CA Pinning + Timeout 15000ms
+        // 1. Initialize TLS 1.3 client + CA pinning + 15000ms timeout
         vartadb::Client client("https://127.0.0.1:7443", "/tmp/vartadb-dev/tls/server.crt", 15000);
 
         // 2. Health check
@@ -790,7 +790,7 @@ int main() {
         // 3. Login
         client.login("admin", password);
 
-        // 4. Multi-database (pilih 'default' atau DB yang sudah dibuat)
+        // 4. Multi-database selection
         std::cout << "[Databases] " << client.list_databases() << "\n";
         client.set_database("default");
 
@@ -799,10 +799,10 @@ int main() {
             "CREATE TABLE IF NOT EXISTS orders (_id TEXT PRIMARY KEY, customer TEXT, total BIGINT, status TEXT)",
             "{}", "sql");
 
-        // 6. Insert SQL & Select VartaQL
+        // 6. SQL Insert & VartaQL Select
         client.query(
             "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-            R"({"$1":"ord-601","$2":"Dian","$3":140000,"$4":"pending"})",
+            R"({"$1":"ord-601","$2":"Karen","$3":140000,"$4":"pending"})",
             "sql");
 
         std::string selected = client.query(
@@ -811,18 +811,18 @@ int main() {
             "vartaql");
         std::cout << "[VartaQL Select] " << selected << "\n";
 
-        // 7. Update SQL
+        // 7. SQL Update
         client.query(
             "UPDATE orders SET status = $1 WHERE _id = $2",
             R"({"$1":"paid","$2":"ord-601"})",
             "sql");
 
-        // 8. Transaksi RAII (otomatis rollback di destructor jika belum commit)
+        // 8. RAII Transaction (auto-rolls back in destructor if uncommitted)
         {
             auto tx = client.begin_transaction();
             tx->query(
                 "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-                R"({"$1":"ord-602","$2":"Gita","$3":220000,"$4":"paid"})",
+                R"({"$1":"ord-602","$2":"Liam","$3":220000,"$4":"paid"})",
                 "sql");
             std::string commit_json = tx->commit("cpp-cycle-ord-602");
             std::cout << "[Txn Commit] " << commit_json << "\n";
@@ -842,26 +842,26 @@ int main() {
 }
 ```
 
-Compile contoh di atas:
+Compile and run:
 
 ```sh
 g++ -std=c++17 -O2 -Isdks/cpp/include cycle_example.cpp sdks/cpp/libvartadb.a -lcurl -o /tmp/cycle_cpp
 /tmp/cycle_cpp
 ```
 
-> Untuk bahasa **C11 murni**, gunakan API pada [vartadb.h](../sdks/cpp/include/vartadb.h): `varta_client_new`, `varta_client_login`, `varta_client_query`, `varta_client_begin_txn`, `varta_client_txn_query`, `varta_client_commit_txn`, `varta_client_rollback_txn`, `varta_client_cdc_since`, `varta_client_logout`, dan selalu bebaskan memori lewat `varta_result_free(&res)` serta `varta_client_free(client)`.
+> For pure **C11**, use [vartadb.h](../sdks/cpp/include/vartadb.h): `varta_client_new`, `varta_client_login`, `varta_client_query`, `varta_client_begin_txn`, `varta_client_txn_query`, `varta_client_commit_txn`, `varta_client_rollback_txn`, `varta_client_cdc_since`, `varta_client_logout`, and always release allocated memory with `varta_result_free(&res)` and `varta_client_free(client)`.
 
 ---
 
 ### 4.7. Rust (`crates/varta-client`)
 
-- **Crate:** `varta-client` + `varta-protocol` ([crates/varta-client/src/lib.rs](../crates/varta-client/src/lib.rs))
+- **Crates:** `varta-client` + `varta-protocol` ([crates/varta-client/src/lib.rs](../crates/varta-client/src/lib.rs))
 
 ```sh
 cargo test -p varta-client
 ```
 
-#### Contoh Lengkap 1 Siklus (`main.rs`)
+#### Complete 1-Cycle Example (`main.rs`)
 
 ```rust
 use std::collections::BTreeMap;
@@ -875,7 +875,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_pem = std::fs::read("/tmp/vartadb-dev/tls/server.crt")?;
     let password = std::env::var("VARTADB_PASSWORD").unwrap_or_else(|_| "DevOwnerPass!2026".into());
 
-    // 1. Inisialisasi TLS + CA pinning + timeout
+    // 1. Initialize TLS client with CA pinning and timeout
     let mut client = VartaClient::connect_with_timeout(
         "https://127.0.0.1:7443",
         Some(&ca_pem),
@@ -893,10 +893,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         QueryLanguage::Sql,
     ).await?;
 
-    // 5. Insert SQL & Select VartaQL
+    // 5. SQL Insert & VartaQL Select
     let mut ins = BTreeMap::new();
     ins.insert("$1".into(), json!("ord-701"));
-    ins.insert("$2".into(), json!("Hadi"));
+    ins.insert("$2".into(), json!("Maya"));
     ins.insert("$3".into(), json!(195_000));
     ins.insert("$4".into(), json!("pending"));
     client.query_with_language(
@@ -916,11 +916,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     upd.insert("$2".into(), json!("ord-701"));
     client.query_with_language("UPDATE orders SET status = $1 WHERE _id = $2", upd, QueryLanguage::Sql).await?;
 
-    // 7. Transaksi MVCC + Rollback jika gagal
+    // 7. MVCC Transaction + Rollback on failure
     let txn_id = client.begin_transaction().await?;
     let mut tparams = BTreeMap::new();
     tparams.insert("$1".into(), json!("ord-702"));
-    tparams.insert("$2".into(), json!("Indah"));
+    tparams.insert("$2".into(), json!("Noah"));
     tparams.insert("$3".into(), json!(300_000));
     tparams.insert("$4".into(), json!("paid"));
     if let Err(e) = client.txn_query_with_language(
@@ -935,7 +935,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let commit_seq = client.commit_transaction(&txn_id).await?;
     println!("[Txn Commit] commit_seq={commit_seq}");
 
-    // 8. CDC Poll & 9. Cleanup & 10. Logout
+    // 8. Poll CDC, 9. Cleanup & 10. Logout
     println!("[CDC] {:?}", client.cdc(0, 50).await?);
     let mut del = BTreeMap::new();
     del.insert("$1".into(), json!("ord-701"));
@@ -949,13 +949,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### 4.8. Python (`sdks/python`)
 
-- **Modul:** `vartadb.client` (`VartaClient`, `VartaError`) ([sdks/python/vartadb/client.py](../sdks/python/vartadb/client.py))
+- **Module:** `vartadb.client` (`VartaClient`, `VartaError`) ([sdks/python/vartadb/client.py](../sdks/python/vartadb/client.py))
 
 ```sh
 PYTHONPATH=sdks/python python3 -m unittest discover -s sdks/python/tests -v
 ```
 
-#### Contoh Lengkap 1 Siklus (`cycle_example.py`)
+#### Complete 1-Cycle Example (`cycle_example.py`)
 
 ```python
 import os
@@ -978,7 +978,7 @@ try:
     )
     client.query(
         "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-        params={"$1": "ord-801", "$2": "Joko", "$3": 110000, "$4": "pending"},
+        params={"$1": "ord-801", "$2": "Olivia", "$3": 110000, "$4": "pending"},
         language="sql",
     )
     res = client.query(
@@ -999,7 +999,7 @@ try:
         client.txn_query(
             txn_id,
             "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-            params={"$1": "ord-802", "$2": "Kartika", "$3": 205000, "$4": "paid"},
+            params={"$1": "ord-802", "$2": "Paul", "$3": 205000, "$4": "paid"},
             language="sql",
         )
         seq = client.commit_transaction(txn_id, request_id="py-cycle-ord-802")
@@ -1028,12 +1028,12 @@ finally:
 npm --prefix sdks/typescript run typecheck
 ```
 
-#### Contoh Lengkap 1 Siklus (`cycle_example.ts`, Node 18+)
+#### Complete 1-Cycle Example (`cycle_example.ts`, Node 18+)
 
 ```ts
 import { VartaClient, VartaError } from "@vartadb/sdk";
 
-// Untuk cert self-signed dev di Node.js, jalankan dengan: NODE_EXTRA_CA_CERTS=/tmp/vartadb-dev/tls/server.crt
+// For self-signed dev certs in Node.js, run with: NODE_EXTRA_CA_CERTS=/tmp/vartadb-dev/tls/server.crt
 async function main() {
   const client = new VartaClient("https://127.0.0.1:7443");
   const password = process.env.VARTADB_PASSWORD ?? "DevOwnerPass!2026";
@@ -1052,7 +1052,7 @@ async function main() {
     );
     await client.query(
       "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-      { $1: "ord-901", $2: "Lestari", $3: 165000, $4: "pending" },
+      { $1: "ord-901", $2: "Quinn", $3: 165000, $4: "pending" },
       "sql",
       controller.signal
     );
@@ -1076,7 +1076,7 @@ async function main() {
       await client.txnQuery(
         txnId,
         "INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-        { $1: "ord-902", $2: "Mega", $3: 245000, $4: "paid" },
+        { $1: "ord-902", $2: "Rachel", $3: 245000, $4: "paid" },
         "sql"
       );
       const seq = await client.commitTransaction(txnId, "ts-cycle-ord-902");
@@ -1106,19 +1106,19 @@ main().catch((err) => {
 
 ---
 
-## Bab 5 — Panduan & Contoh Lengkap 1 Siklus: Driver Database Standar
+## Chapter 5 — Complete 1-Cycle Guides: Standard Database Drivers
 
 ### 5.1. JDBC Type-4 (`sdks/jdbc`)
 
-- **Class Driver:** `io.vartadb.jdbc.VartaJdbcDriver` (terdaftar via `META-INF/services/java.sql.Driver`)
-- **Format URL:** `jdbc:vartadb://host:port[/database][?caCert=...&language=sql&timeoutMs=15000&scheme=https]`
-- **Fitur utama:**
-  - Otomatis menerjemahkan placeholder JDBC `?` (di luar string literal `'...'`) menjadi `$1, $2, ...`.
-  - Memetakan `conn.setCatalog("db")` ke header `X-Varta-Database`.
-  - Memetakan `conn.setAutoCommit(false)` / `commit()` / `rollback()` ke MVCC `/v1/transactions`.
+- **Driver Class:** `io.vartadb.jdbc.VartaJdbcDriver` (auto-registered via `META-INF/services/java.sql.Driver`)
+- **URL Format:** `jdbc:vartadb://host:port[/database][?caCert=...&language=sql&timeoutMs=15000&scheme=https]`
+- **Key Capabilities:**
+  - Automatically translates JDBC `?` placeholders (outside string literals `'...'`) to `$1, $2, ...`.
+  - Maps `conn.setCatalog("db")` to the `X-Varta-Database` header.
+  - Maps `conn.setAutoCommit(false)` / `commit()` / `rollback()` to MVCC `/v1/transactions`.
 
 ```sh
-# Compile & jalankan test resmi JDBC Type-4
+# Compile & run official JDBC Type-4 tests
 mkdir -p /tmp/vartadb-jdbc-test
 javac -d /tmp/vartadb-jdbc-test \
   sdks/java/src/main/java/io/vartadb/client/*.java \
@@ -1128,7 +1128,7 @@ cp -r sdks/jdbc/src/main/resources/* /tmp/vartadb-jdbc-test/
 java -cp /tmp/vartadb-jdbc-test io.vartadb.jdbc.VartaJdbcTest
 ```
 
-#### Contoh Lengkap 1 Siklus (`VartaJdbcCycleExample.java`)
+#### Complete 1-Cycle Example (`VartaJdbcCycleExample.java`)
 
 ```java
 import java.sql.Connection;
@@ -1155,7 +1155,7 @@ public final class VartaJdbcCycleExample {
                         "CREATE TABLE IF NOT EXISTS orders (_id TEXT PRIMARY KEY, customer TEXT, total BIGINT, status TEXT)");
             }
 
-            // Insert terparameterisasi JDBC (?)
+            // Parameterized Insert via JDBC (?)
             try (PreparedStatement ins = conn.prepareStatement(
                     "INSERT INTO orders (_id, customer, total, status) VALUES (?, ?, ?, ?)")) {
                 ins.setString(1, "ord-jdbc-1");
@@ -1165,7 +1165,7 @@ public final class VartaJdbcCycleExample {
                 ins.executeUpdate();
             }
 
-            // Transaksi JDBC eksplisit
+            // Explicit JDBC Transaction
             conn.setAutoCommit(false);
             try {
                 try (PreparedStatement upd = conn.prepareStatement(
@@ -1182,7 +1182,7 @@ public final class VartaJdbcCycleExample {
                 conn.setAutoCommit(true);
             }
 
-            // Query hasil + cek NULL
+            // Query results & handle NULL cleanly
             try (PreparedStatement sel = conn.prepareStatement(
                     "SELECT _id, customer, total, status FROM orders WHERE total >= ?")) {
                 sel.setLong(1, 100000L);
@@ -1201,7 +1201,7 @@ public final class VartaJdbcCycleExample {
                 del.setString(1, "ord-jdbc-1");
                 del.executeUpdate();
             }
-        } // close() otomatis memanggil logout
+        } // close() automatically logs out
     }
 }
 ```
@@ -1210,19 +1210,19 @@ public final class VartaJdbcCycleExample {
 
 ### 5.2. Native ODBC 3.x (`sdks/odbc`)
 
-- **Shared Library:** `sdks/odbc/libvartadb_odbc.dylib` (macOS) atau `libvartadb_odbc.so` (Linux)
-- **Prasyarat:** `unixODBC` + `libcurl` + OpenSSL
+- **Shared Library:** `sdks/odbc/libvartadb_odbc.dylib` (macOS) or `libvartadb_odbc.so` (Linux)
+- **Prerequisites:** `unixODBC` + `libcurl` + OpenSSL
 
 ```sh
-# Build & jalankan test resmi ODBC 3.x
+# Build & run official ODBC 3.x tests
 cd sdks/odbc
 make
 make test
 ```
 
-#### Konfigurasi `odbcinst.ini` & `odbc.ini`
+#### `odbcinst.ini` & `odbc.ini` Configuration
 
-Lihat contoh lengkap pada [odbcinst.ini.example](../sdks/odbc/odbcinst.ini.example) dan [odbc.ini.example](../sdks/odbc/odbc.ini.example):
+See [odbcinst.ini.example](../sdks/odbc/odbcinst.ini.example) and [odbc.ini.example](../sdks/odbc/odbc.ini.example):
 
 ```ini
 # ~/.odbcinst.ini
@@ -1234,16 +1234,16 @@ Driver      = /Users/daniel/DEV/VARTADB/sdks/odbc/libvartadb_odbc.dylib
 ```ini
 # ~/.odbc.ini
 [VartaDB_Ecommerce]
-Driver   = VartaDB ODBC Driver
-Server   = https://127.0.0.1:7443
-Database = ecommerce
-UID      = admin
-CaCert   = /tmp/vartadb-dev/tls/server.crt
-Language = sql
+Driver    = VartaDB ODBC Driver
+Server    = https://127.0.0.1:7443
+Database  = ecommerce
+UID       = admin
+CaCert    = /tmp/vartadb-dev/tls/server.crt
+Language  = sql
 TimeoutMs = 15000
 ```
 
-#### Contoh Lengkap 1 Siklus C11 ODBC (`odbc_cycle.c`)
+#### Complete 1-Cycle C11 ODBC Example (`odbc_cycle.c`)
 
 ```c
 #include <sql.h>
@@ -1283,15 +1283,15 @@ int main(void) {
 
     SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt);
 
-    // 1. DDL & Insert
+    // 1. DDL
     if (!SQL_SUCCEEDED(SQLExecDirect(stmt,
         (SQLCHAR *)"CREATE TABLE IF NOT EXISTS orders (_id TEXT PRIMARY KEY, customer TEXT, total BIGINT, status TEXT)",
         SQL_NTS))) die_odbc(SQL_HANDLE_STMT, stmt, "DDL");
 
-    // 2. Transaksi Manual (AUTOCOMMIT OFF -> INSERT -> COMMIT)
+    // 2. Manual Transaction (AUTOCOMMIT OFF -> INSERT -> COMMIT)
     SQLSetConnectAttr(dbc, SQL_ATTR_AUTOCOMMIT, (SQLPOINTER)SQL_AUTOCOMMIT_OFF, 0);
     if (!SQL_SUCCEEDED(SQLExecDirect(stmt,
-        (SQLCHAR *)"INSERT INTO orders (_id, customer, total, status) VALUES ('ord-odbc-1', 'Oki', 510000, 'paid')",
+        (SQLCHAR *)"INSERT INTO orders (_id, customer, total, status) VALUES ('ord-odbc-1', 'Owen', 510000, 'paid')",
         SQL_NTS))) {
         SQLEndTran(SQL_HANDLE_DBC, dbc, SQL_ROLLBACK);
         die_odbc(SQL_HANDLE_STMT, stmt, "INSERT");
@@ -1328,36 +1328,36 @@ int main(void) {
 
 ---
 
-## Bab 6 — Panduan & Contoh Lengkap 1 Siklus: BI Connectors
+## Chapter 6 — Complete 1-Cycle Guides: BI Connectors
 
 ### 6.1. Microsoft Power BI (`connectors/powerbi`)
 
-Power BI Desktop mendukung dua jalur koneksi ke VartaDB (`/v1` HTTPS/TLS 1.3):
+Power BI Desktop supports two official integration paths into VartaDB (`/v1` HTTPS/TLS 1.3):
 
-#### Opsi A: Power Query M Custom Connector ([VartaDB.pq](../connectors/powerbi/VartaDB.pq))
+#### Option A: Power Query M Custom Connector ([VartaDB.pq](../connectors/powerbi/VartaDB.pq))
 
-1. **Build ekstensi `.mez`:**
-   - Buka folder `connectors/powerbi/` di Power Query SDK (VS Code *Power Query SDK* atau Visual Studio).
-   - Build project menghasilkan `VartaDB.mez`.
-   - Salin `VartaDB.mez` ke `%USERPROFILE%\Documents\Power BI Desktop\Custom Connectors\`.
-   - Di Power BI Desktop: **File → Options → Security → Data Extensions**, pilih opsi izin ekstensi terverifikasi (atau mode dev lokal bila memakai sertifikat dev).
-2. **Siklus 1 Kali di Power BI Desktop:**
-   - Klik **Get Data → Other → VartaDB**, masukkan `serverUrl` (`https://127.0.0.1:7443`) dan `database` (`ecommerce`).
-   - Saat diminta kredensial, pilih **Basic (`UsernamePassword`)**, isi `admin` + password. Konektor otomatis memanggil `POST /v1/auth/login` dan menolak `http://` non-loopback.
-   - Jelajahi tabel dari Navigation Table (`GET /v1/catalog`), atau jalankan custom query di **Power Query Editor** sesuai [VartaDB.query.pq](../connectors/powerbi/VartaDB.query.pq):
+1. **Build the `.mez` package:**
+   - Open `connectors/powerbi/` in the Power Query SDK (VS Code *Power Query SDK* or Visual Studio).
+   - Build the project to produce `VartaDB.mez`.
+   - Copy `VartaDB.mez` to `%USERPROFILE%\Documents\Power BI Desktop\Custom Connectors\`.
+   - In Power BI Desktop: **File → Options → Security → Data Extensions**, allow the verified extension (or enable local development extensions when testing with a dev certificate).
+2. **Complete 1-Cycle Workflow in Power BI Desktop:**
+   - Select **Get Data → Other → VartaDB**, enter `serverUrl` (`https://127.0.0.1:7443`) and `database` (`ecommerce`).
+   - When prompted for credentials, select **Basic (`UsernamePassword`)**, enter `admin` and your password. The connector calls `POST /v1/auth/login` and rejects non-loopback `http://` URLs.
+   - Browse tables from the Navigation Table (`GET /v1/catalog`), or run a bounded SQL/VartaQL query in **Power Query Editor** as shown in [VartaDB.query.pq](../connectors/powerbi/VartaDB.query.pq):
 
 ```powerquery
 let
-    // 1. Jelajahi seluruh koleksi pada database 'ecommerce'
+    // 1. Browse all collections in the 'ecommerce' database
     Catalog = VartaDB.Contents("https://127.0.0.1:7443", "ecommerce"),
-    // 2. Atau jalankan SQL S1/S2 langsung dengan batas baris aman
+    // 2. Or execute bounded SQL S1/S2
     OrdersSql = VartaDB.Query(
         "https://127.0.0.1:7443",
         "SELECT _id, customer, total, status FROM orders WHERE status = 'paid' LIMIT 500",
         "sql",
         "ecommerce"
     ),
-    // 3. Atau jalankan VartaQL native
+    // 3. Or execute native VartaQL
     OrdersVql = VartaDB.Query(
         "https://127.0.0.1:7443",
         "orders.take(500)",
@@ -1368,21 +1368,21 @@ in
     OrdersSql
 ```
 
-   - Klik **Close & Apply**, buat visualisasi dashboard, lalu tekan **Refresh** kapan saja untuk menarik snapshot terbaru.
+   - Click **Close & Apply**, build your dashboard visuals, and click **Refresh** anytime to pull updated snapshots.
 
-#### Opsi B: Jalur Cepat via ODBC DSN
+#### Option B: ODBC DSN Path
 
-Jika belum memasang `.mez`, daftarkan DSN menggunakan driver native `sdks/odbc`, lalu di Power BI pilih **Get Data → Other → ODBC → VartaDB_Ecommerce**.
+If you prefer not to deploy `.mez`, register an ODBC DSN using `sdks/odbc` and choose **Get Data → Other → ODBC → VartaDB_Ecommerce** in Power BI Desktop.
 
 ---
 
 ### 6.2. Tableau (`connectors/tableau`)
 
-Konektor Tableau (`vartadb_jdbc`) menghubungkan Tableau Desktop / Server ke VartaDB menggunakan driver **JDBC Type-4** ([sdks/jdbc/](../sdks/jdbc/README.md)) dengan metadata pada [manifest.xml](../connectors/tableau/manifest.xml) dan [dialect.tdd](../connectors/tableau/dialect.tdd).
+The Tableau connector package (`vartadb_jdbc`) connects Tableau Desktop / Tableau Server to VartaDB using the **JDBC Type-4 Driver** ([sdks/jdbc/](../sdks/jdbc/README.md)) and metadata defined in [manifest.xml](../connectors/tableau/manifest.xml) and [dialect.tdd](../connectors/tableau/dialect.tdd).
 
-#### Langkah Instalasi & 1 Siklus Penggunaan
+#### Installation & Complete 1-Cycle Usage
 
-1. **Bangun & pasang driver JDBC VartaDB ke folder `Drivers` Tableau:**
+1. **Build & install the JDBC driver into Tableau's `Drivers` directory:**
    ```sh
    mkdir -p /tmp/vartadb-jdbc-dist ~/Library/Tableau/Drivers
    javac -d /tmp/vartadb-jdbc-dist \
@@ -1391,34 +1391,34 @@ Konektor Tableau (`vartadb_jdbc`) menghubungkan Tableau Desktop / Server ke Vart
    cp -r sdks/jdbc/src/main/resources/* /tmp/vartadb-jdbc-dist/
    jar cf ~/Library/Tableau/Drivers/vartadb-jdbc-0.1.0-alpha.jar -C /tmp/vartadb-jdbc-dist .
    ```
-   *(Di Windows salin ke `C:\Program Files\Tableau\Drivers\`; di Linux ke `/opt/tableau/tableau_driver/jdbc/`).*
-2. **Muat plugin konektor Tableau:**
-   - Gunakan Tableau Connector SDK (`taco pack` pada folder [connectors/tableau/](../connectors/tableau/)) **atau** jalankan Tableau Desktop dari terminal dev dengan flag:
+   *(On Windows, copy to `C:\Program Files\Tableau\Drivers\`; on Linux, copy to `/opt/tableau/tableau_driver/jdbc/`).*
+2. **Load the Tableau connector plugin:**
+   - Package [connectors/tableau/](../connectors/tableau/) using Tableau Connector SDK (`taco pack`), **or** launch Tableau Desktop in dev mode:
      ```sh
      /Applications/Tableau\ Desktop*.app/Contents/MacOS/Tableau -DConnectPluginsPath=/Users/daniel/DEV/VARTADB/connectors/tableau
      ```
-3. **Koneksi & Visualisasi (1 Siklus):**
-   - Pada menu **Connect → To a Server → VartaDB (JDBC)**, isi:
-     - **Server:** `127.0.0.1` (atau domain produksi TLS)
+3. **Connect & Visualize (1 Cycle):**
+   - Go to **Connect → To a Server → VartaDB (JDBC)** and enter:
+     - **Server:** `127.0.0.1` (or your production TLS hostname)
      - **Port:** `7443`
      - **Database:** `ecommerce`
-     - **Username / Password:** `admin` / password Anda
+     - **Username / Password:** `admin` / your password
      - **CA Certificate:** `/tmp/vartadb-dev/tls/server.crt`
-   - Drag tabel `orders` ke kanvas **Data Source**, atau klik **New Custom SQL** (`SELECT _id, customer, total, status FROM orders`).
-   - Buka **Sheet 1**, buat chart/tabel agregasi, dan tekan **Refresh** (atau jadwalkan Extract Refresh di Tableau Server).
+   - Drag the `orders` table onto the **Data Source** canvas, or click **New Custom SQL** (`SELECT _id, customer, total, status FROM orders`).
+   - Open **Sheet 1**, create charts/aggregations, and trigger **Refresh** (or schedule Extract Refreshes on Tableau Server).
 
-Alternatif tanpa `.taco`: pilih **Other Databases (ODBC)** di Tableau memakai DSN dari `sdks/odbc`.
+Alternative without `.taco`: choose **Other Databases (ODBC)** in Tableau using a DSN configured via `sdks/odbc`.
 
 ---
 
-## Bab 7 — Panduan & Contoh Lengkap 1 Siklus: Streaming & Orchestration
+## Chapter 7 — Complete 1-Cycle Guides: Streaming & Orchestration
 
 ### 7.1. Apache Kafka Connect (`connectors/kafka`)
 
-Menyediakan **CDC Source** (`VartaCdcSourceEngine`) yang membaca `/v1/cdc` berurutan (`after_seq`) dan **Idempotent Sink** (`VartaSinkWriter`) yang menulis batch ke VartaDB dalam transaksi MVCC dengan lookup `GET /v1/idempotency/{request_id}`.
+Provides a resumable **CDC Source** (`VartaCdcSourceEngine`) polling `/v1/cdc` sequentially (`after_seq`) and an **Idempotent Sink** (`VartaSinkWriter`) committing batches atomically via `/v1/transactions` with `GET /v1/idempotency/{request_id}` replay protection.
 
 ```sh
-# Compile & jalankan test resmi Kafka Connector
+# Compile & run official Kafka Connector tests
 mkdir -p /tmp/vartadb-kafka-test
 javac -d /tmp/vartadb-kafka-test \
   sdks/java/src/main/java/io/vartadb/client/*.java \
@@ -1427,7 +1427,7 @@ javac -d /tmp/vartadb-kafka-test \
 java -cp /tmp/vartadb-kafka-test io.vartadb.kafka.VartaKafkaConnectorTest
 ```
 
-#### Contoh Lengkap 1 Siklus (`KafkaCycleExample.java`)
+#### Complete 1-Cycle Example (`KafkaCycleExample.java`)
 
 ```java
 import io.vartadb.kafka.VartaCdcSourceEngine;
@@ -1442,7 +1442,7 @@ public final class KafkaCycleExample {
     public static void main(String[] args) {
         String password = System.getenv().getOrDefault("VARTADB_PASSWORD", "DevOwnerPass!2026");
 
-        // 1. Konfigurasi TLS 1.3 + topic prefix + batch limit
+        // 1. Configure TLS 1.3 + topic prefix + batch limit
         VartaKafkaConfig cfg = new VartaKafkaConfig(
                 "https://127.0.0.1:7443",
                 "ecommerce",
@@ -1454,16 +1454,16 @@ public final class KafkaCycleExample {
                 100,
                 Duration.ofSeconds(15));
 
-        // 2. Sink: tulis batch dokumen secara atomik & idempotent (aman di-retry Kafka Connect)
+        // 2. Sink: write batch atomically & idempotently (safe on at-least-once Kafka Connect retries)
         try (VartaSinkWriter sink = new VartaSinkWriter(cfg)) {
             List<Map<String, Object>> batch = List.of(
-                    Map.of("_id", "kfk-101", "customer", "Putra", "total", 120000, "status", "paid"),
-                    Map.of("_id", "kfk-102", "customer", "Qori", "total", 230000, "status", "paid"));
+                    Map.of("_id", "kfk-101", "customer", "Peter", "total", 120000, "status", "paid"),
+                    Map.of("_id", "kfk-102", "customer", "Sofia", "total", 230000, "status", "paid"));
             long seq = sink.upsertBatch("orders", batch, "kafka-partition0-offset-100");
             System.out.println("[Kafka Sink] committed commit_seq=" + seq);
         }
 
-        // 3. CDC Source: poll event commit terbaru dari seq=0 ke topik 'varta.<collection>'
+        // 3. CDC Source: poll committed events from seq=0 into 'varta.<collection>' records
         try (VartaCdcSourceEngine source = new VartaCdcSourceEngine(cfg)) {
             List<VartaCdcSourceEngine.CdcRecord> records = source.poll();
             for (var rec : records) {
@@ -1480,10 +1480,10 @@ public final class KafkaCycleExample {
 
 ### 7.2. Apache Flink (`connectors/flink`)
 
-Menyediakan **Checkpointable CDC Source** (`VartaFlinkCdcSource`) dengan `snapshotState()` / `restoreState()` dan **Checkpoint-Aligned Idempotent Sink** (`VartaFlinkTransactionalSink`) yang menghasilkan `request_id = "flink-<jobTaskId>-ckpt-<checkpointId>"`.
+Provides a **Checkpointable CDC Source** (`VartaFlinkCdcSource`) with `snapshotState()` / `restoreState()` and a **Checkpoint-Aligned Idempotent Sink** (`VartaFlinkTransactionalSink`) generating deterministic `request_id = "flink-<jobTaskId>-ckpt-<checkpointId>"`.
 
 ```sh
-# Compile & jalankan test resmi Flink Connector
+# Compile & run official Flink Connector tests
 mkdir -p /tmp/vartadb-flink-test
 javac -d /tmp/vartadb-flink-test \
   sdks/java/src/main/java/io/vartadb/client/*.java \
@@ -1492,7 +1492,7 @@ javac -d /tmp/vartadb-flink-test \
 java -cp /tmp/vartadb-flink-test io.vartadb.flink.VartaFlinkConnectorTest
 ```
 
-#### Contoh Lengkap 1 Siklus (`FlinkCycleExample.java`)
+#### Complete 1-Cycle Example (`FlinkCycleExample.java`)
 
 ```java
 import io.vartadb.flink.VartaFlinkCdcSource;
@@ -1508,17 +1508,17 @@ public final class FlinkCycleExample {
         Path caCert = Path.of("/tmp/vartadb-dev/tls/server.crt");
         String password = System.getenv().getOrDefault("VARTADB_PASSWORD", "DevOwnerPass!2026");
 
-        // 1. Flink Sink terikat ke checkpoint ID (aman terhadap restart subtask)
+        // 1. Checkpoint-bound Flink Sink (safe across subtask restarts)
         try (VartaFlinkTransactionalSink sink = new VartaFlinkTransactionalSink(
                 url, "ecommerce", "admin", password, caCert, "orders-writer-0", Duration.ofSeconds(15))) {
             long seq = sink.commitCheckpointBatch(
                     42L,
                     "orders",
-                    List.of(Map.of("_id", "flk-42", "customer", "Rama", "total", 540000, "status", "paid")));
+                    List.of(Map.of("_id", "flk-42", "customer", "Victor", "total", 540000, "status", "paid")));
             System.out.println("[Flink Sink] checkpoint=42 commit_seq=" + seq);
         }
 
-        // 2. Flink CDC Source dengan restore & snapshot offset state
+        // 2. Checkpointable Flink CDC Source with restore & snapshot state
         try (VartaFlinkCdcSource source = new VartaFlinkCdcSource(
                 url, "ecommerce", "admin", password, caCert, 0L, 100, Duration.ofSeconds(15))) {
             source.restoreState(0L);
@@ -1534,15 +1534,15 @@ public final class FlinkCycleExample {
 
 ### 7.3. Apache Airflow (`connectors/airflow`)
 
-Provider resmi Airflow (`vartadb_provider`) membungkus Python SDK (`sdks/python`) lewat `VartaDBHook`, `VartaDBQueryOperator`, dan `VartaDBCdcSensor`.
+The official Airflow provider (`vartadb_provider`) wraps the TLS-first Python SDK (`sdks/python`) via `VartaDBHook`, `VartaDBQueryOperator`, and `VartaDBCdcSensor`.
 
 ```sh
-# Jalankan unit test resmi Airflow Provider
+# Run official Airflow Provider unit tests
 PYTHONPATH=sdks/python:connectors/airflow \
   python3 -m unittest discover -s connectors/airflow/tests -v
 ```
 
-#### Langkah 1: Daftarkan Connection di Airflow CLI
+#### Step 1: Register the Connection in Airflow CLI
 
 ```sh
 airflow connections add vartadb_default \
@@ -1554,7 +1554,7 @@ airflow connections add vartadb_default \
   --conn-extra '{"scheme":"https","ca_cert_path":"/tmp/vartadb-dev/tls/server.crt","timeout_seconds":15}'
 ```
 
-#### Langkah 2: Contoh DAG Lengkap 1 Siklus (`dags/vartadb_orders_etl.py`)
+#### Step 2: Complete 1-Cycle Airflow DAG (`dags/vartadb_orders_etl.py`)
 
 ```python
 from datetime import datetime
@@ -1570,7 +1570,7 @@ with DAG(
     schedule="@hourly",
     catchup=False,
 ) as dag:
-    # 1. Pastikan schema tersedia
+    # 1. Ensure schema exists
     ensure_schema = VartaDBQueryOperator(
         task_id="ensure_schema",
         vartadb_conn_id="vartadb_default",
@@ -1578,16 +1578,16 @@ with DAG(
         language="sql",
     )
 
-    # 2. Sisipkan record harian terparameterisasi
+    # 2. Insert daily parameterized record
     insert_order = VartaDBQueryOperator(
         task_id="insert_order",
         vartadb_conn_id="vartadb_default",
         statement="INSERT INTO orders (_id, customer, total, status) VALUES ($1, $2, $3, $4)",
-        params={"$1": "ord-af-{{ ds_nodash }}", "$2": "Sinta", "$3": 290000, "$4": "paid"},
+        params={"$1": "ord-af-{{ ds_nodash }}", "$2": "Wendy", "$3": 290000, "$4": "paid"},
         language="sql",
     )
 
-    # 3. Tunggu event CDC masuk
+    # 3. Wait for committed CDC event
     wait_cdc = VartaDBCdcSensor(
         task_id="wait_cdc_event",
         vartadb_conn_id="vartadb_default",
@@ -1596,13 +1596,13 @@ with DAG(
         timeout=120,
     )
 
-    # 4. Agregasi ringkas memakai VartaDBHook lalu tutup sesi
+    # 4. Run summary aggregation via VartaDBHook and close session cleanly
     @task
     def summarize_orders() -> dict:
         hook = VartaDBHook(vartadb_conn_id="vartadb_default")
         try:
             return hook.run_query(
-                "SELECT status, COUNT(*) AS jumlah FROM orders GROUP BY status",
+                "SELECT status, COUNT(*) AS order_count FROM orders GROUP BY status",
                 language="sql",
             )
         finally:
@@ -1613,35 +1613,35 @@ with DAG(
 
 ---
 
-## Bab 8 — Penanganan Error (`ErrorCode`), Keamanan Produksi & Troubleshooting
+## Chapter 8 — Error Handling (`ErrorCode`), Production Security & Troubleshooting
 
-### 8.1. Tabel Kode Error `/v1` & Tindakan yang Benar
+### 8.1. `/v1` Error Codes & Recovery Actions
 
-| Kode Error | Arti | Tindakan yang Direkomendasikan |
+| Error Code | Meaning | Recommended Action |
 |---|---|---|
-| `UNAUTHENTICATED` | Token kosong, kedaluwarsa, atau kredensial salah | Lakukan `login` ulang. Jangan pernah mem-bypass atau me-log password. |
-| `FORBIDDEN` / `08001` | Akses ditolak oleh RBAC, atau mencoba `http://` pada host non-loopback | Gunakan `https://` + TLS 1.3; periksa role akun (`admin`/`writer`/`reader`) serta izin database. |
-| `INVALID_QUERY` | Kesalahan sintaks SQL/VartaQL, bahasa bukan `"sql"`/`"vartaql"`, atau parameter tidak cocok | Perbaiki query atau tipe parameter; selalu pakai bound params (`$1` / `$param`). |
-| `NOT_FOUND` | Koleksi, database, atau transaksi ID tidak ditemukan | Verifikasi nama database (`X-Varta-Database`) dan koleksi lewat `/v1/catalog` atau `/v1/databases`. |
-| `CONFLICT` | Konflik transaksi MVCC (write-write conflict) atau resource sudah ada | Untuk create database/idempotency boleh diabaikan; untuk konflik transaksi lakukan `rollback` lalu ulangi transaksi dengan data terbaru. |
-| `DEADLINE_EXCEEDED` | Request melewati batas timeout client/server atau dibatalkan | Naikkan timeout pada operasi batch besar, batasi `LIMIT`/paginasi, dan cek beban server. |
-| `UNKNOWN_COMMIT` | Koneksi terputus saat `commit` sedang berjalan; **hasil belum pasti** | **DILARANG mengulang transaksi secara membabi-buta!** Panggil `GET /v1/idempotency/{request_id}` (`lookupRequestId`) untuk rekonsiliasi apakah commit sudah masuk atau belum. |
-| `UNSUPPORTED_FEATURE` | Klausa SQL/VartaQL atau fitur belum diimplementasikan di engine saat ini | Lihat daftar kemampuan aktual di [FEATURES_AND_SPECIFICATIONS.md](FEATURES_AND_SPECIFICATIONS.md) dan [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). |
-| `STORAGE_ERROR` | Gangguan transport/TLS/I/O atau validasi sertifikat CA gagal | Periksa path `server.crt`, SAN host sertifikat, firewall port `7443`, dan status server `/v1/health`. |
+| `UNAUTHENTICATED` | Missing/expired token or invalid credentials | Re-authenticate via `login`. Never bypass auth or log passwords. |
+| `FORBIDDEN` / `08001` | RBAC permission denied, or plaintext `http://` attempted on a non-loopback host | Switch to `https://` + TLS 1.3; verify account role (`admin`/`writer`/`reader`) and database grants. |
+| `INVALID_QUERY` | SQL/VartaQL syntax error, unsupported language, or invalid parameter binding | Fix statement syntax or parameter types; always use bound parameters (`$1` / `$param`). |
+| `NOT_FOUND` | Collection, database, or transaction ID not found | Verify active database (`X-Varta-Database`) and collection via `/v1/catalog` or `/v1/databases`. |
+| `CONFLICT` | MVCC write-write conflict or resource already exists | Safe to ignore when expected on idempotent `createDatabase`; for MVCC write conflicts, `rollback` and retry with fresh reads. |
+| `DEADLINE_EXCEEDED` | Request exceeded client/server timeout or was cancelled | Increase timeout for large batches, enforce `LIMIT`/pagination, and monitor server load. |
+| `UNKNOWN_COMMIT` | Connection lost during `commit`; **commit outcome is uncertain** | **NEVER blindly retry a mutation!** Call `GET /v1/idempotency/{request_id}` (`lookupRequestId`) to reconcile whether the transaction committed. |
+| `UNSUPPORTED_FEATURE` | Requested SQL/VartaQL clause or capability is not yet implemented in the engine | Check verified engine capabilities in [FEATURES_AND_SPECIFICATIONS.md](FEATURES_AND_SPECIFICATIONS.md) and [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md). |
+| `STORAGE_ERROR` | Transport/TLS/I/O failure or CA certificate validation error | Check `server.crt` path, certificate Subject Alternative Names (SANs), port `7443` reachability, and `/v1/health`. |
 
-### 8.2. Checklist Keamanan Produksi Connector
+### 8.2. Production Security Checklist
 
-1. **Wajib HTTPS / TLS 1.3** — Gunakan CA internal/publik terpercaya; non-loopback `http://` ditolak di level client maupun driver (`08001`).
-2. **Least Privilege & Isolasi Database** — Jangan berikan akun `owner`/`admin` ke aplikasi harian atau dashboard BI; pisahkan user `reader` untuk Power BI/Tableau/Airflow sensor.
-3. **Selalu Gunakan Parameter Binding** — Gunakan `$1, $2` (SQL), `$name` (VartaQL), atau `?` (JDBC) untuk mencegah injeksi query.
-4. **Batasi Ukuran Hasil (`LIMIT` / `take`)** — Selalu pasang batas baris wajar pada aplikasi BI, editor, maupun API backend.
-5. **Idempotency pada Operasi Kritis & Sink** — Selalu sertakan `request_id` unik saat memanggil `commit` dan lakukan rekonsiliasi lewat `/v1/idempotency/{request_id}` bila terjadi timeout saat commit.
+1. **Enforce HTTPS / TLS 1.3** — Use trusted internal or public CAs; plaintext `http://` is blocked for non-loopback hosts (`08001`).
+2. **Least Privilege & Database Isolation** — Do not configure application services or BI dashboards with `owner`/`admin` accounts; issue scoped `reader` accounts for Power BI, Tableau, and read-only Airflow tasks.
+3. **Always Use Parameterized Queries** — Use `$1, $2` (SQL), `$name` (VartaQL), or `?` (JDBC) to eliminate query injection.
+4. **Bound Result Sizes (`LIMIT` / `take`)** — Always specify explicit row limits on BI connectors, editors, and API queries.
+5. **Idempotent Critical Writes & Sinks** — Supply a deterministic `request_id` on `commit` and reconcile uncertain timeouts via `/v1/idempotency/{request_id}`.
 
-### 8.3. Troubleshooting Cepat
+### 8.3. Quick Troubleshooting
 
-- **Error sertifikat TLS (`TLS error` / `PKIX path building failed` / `SSLHandshakeException`):**
-  Pastikan `server.crt` menyertakan Subject Alternative Name (SAN) sesuai hostname/IP (`DNS:localhost,IP:127.0.0.1` atau domain server Anda) dan path `caCertPath` terbaca oleh proses aplikasi.
-- **Query selalu membaca database `default` padahal sudah membuat database baru:**
-  Pastikan `setDatabase("nama_db")` (Go/Java/PHP/.NET/Ruby/C++), `setCatalog("nama_db")` (JDBC), atau parameter `Database=nama_db` (ODBC/Power BI/Tableau) dipanggil sebelum query dijalankan.
-- **ODBC tidak menemukan driver di macOS/Linux:**
-  Cek `odbcinst -j` untuk memastikan path `~/.odbcinst.ini` dan `~/.odbc.ini` menunjuk ke `libvartadb_odbc.dylib` (macOS) atau `libvartadb_odbc.so` (Linux).
+- **TLS certificate validation failure (`TLS error` / `PKIX path building failed` / `SSLHandshakeException`):**
+  Ensure `server.crt` includes the target hostname/IP in its Subject Alternative Name extension (`DNS:localhost,IP:127.0.0.1` or your server DNS name) and that the application process has read permission on `caCertPath`.
+- **Queries hit `default` even after creating a secondary database:**
+  Ensure `setDatabase("db_name")` (Go/Java/PHP/.NET/Ruby/C++), `setCatalog("db_name")` (JDBC), or `Database=db_name` (ODBC/Power BI/Tableau) is set prior to executing queries.
+- **ODBC driver not found on macOS/Linux:**
+  Run `odbcinst -j` to confirm `~/.odbcinst.ini` and `~/.odbc.ini` point to the compiled `libvartadb_odbc.dylib` (macOS) or `libvartadb_odbc.so` (Linux) path.
