@@ -1,9 +1,9 @@
 # VartaDB — Antigravity Master Development Plan
 
-**Version:** 2.2 | **Date:** 2026-12-10 (Asia/Jakarta)  
-**Status:** Reconciled roadmap — Phase 2.5 (`S01–S12`) stabilization remains active and gating; P3–P5 tracks reconciled with PRD v1.4 Section 10A.  
+**Version:** 2.3 | **Date:** 2026-12-10 (Asia/Jakarta)  
+**Status:** Reconciled roadmap — Phase 2.5 (`S01–S11` VERIFIED, `S12` BLOCKED on independent review/sign-off); `P3A/P3B/P3C/P3-FMC/P4/P5` reconciled with PRD v1.5 Section 10A & 10B (`PLANNED`, gated).  
 **Audience:** Antigravity, Codex, engineering agents and maintainers.  
-**Companion specifications:** [VartaDB_PRD_V3.md](VartaDB_PRD_V3.md) (**v1.4**, canonical; original [VartaDB_PRD.md](VartaDB_PRD.md) v1.3 preserved for history), [VartaQL_Language_Specification.md](VartaQL_Language_Specification.md) (v0.2-draft), and [VartaDB_Testing_Validation_Protocol.md](../../VartaDB_Testing_Validation_Protocol.md).
+**Companion specifications:** [VartaDB_PRD_V4.md](VartaDB_PRD_V4.md) (**v1.5**, canonical; [VartaDB_PRD_V3.md](VartaDB_PRD_V3.md) v1.4 and [VartaDB_PRD.md](VartaDB_PRD.md) v1.3 preserved for history), [VartaQL_Language_Specification.md](VartaQL_Language_Specification.md) (v0.2-draft), and [VartaDB_Testing_Validation_Protocol.md](../../VartaDB_Testing_Validation_Protocol.md).
 
 ## 0. START HERE — existing repository, not greenfield
 
@@ -123,10 +123,11 @@ Dependency direction: types → storage/catalog/IR → transaction/query/securit
 | P0 foundations | M0.1–M0.4 | Architecture, semantics, CI and test harness reviewed |
 | P1 developer preview | M1–M7 | Functional secure single-node product; memory/disk, SQL and VartaQL |
 | P2 production candidate | M8–M13 | Bounded hybrid, contracts, guarded writes, relational constraints, isolation, CDC/PITR |
-| P2.5 stabilization (current) | S01–S12 | All mandatory P1/P2 requirements independently verified; owner review before P3 (`S08` currently FAILED, `S01` remote push pending, `S12` BLOCKED) |
+| P2.5 stabilization (current) | S01–S12 | All mandatory P1/P2 requirements independently verified; owner review before P3 (`S01–S11` VERIFIED; `S12` BLOCKED awaiting independent review & owner GO) |
 | P3A enterprise programmability | EP01–EP06 | Views, SQL analytics, VartaScript DSL, triggers, durable outbox/scheduler, programmable catalog (`PLANNED`; gated on P2.5 exit + M14/M15 prerequisites) |
 | P3B trusted database | TD01–TD07 | VartaGuard, VartaRules, VartaUndo, Data Passport, Query SLA, purpose access, behavioral firewall (`PLANNED`; M14 before undo, M15 before cross-record rules) |
 | P3C distributed & core enterprise | M14–M17 | Temporal/branches (`M14`), serializability (`M15`), replication/sharding (`M16`), PostgreSQL wire (`M17`) (`PLANNED`) |
+| P3-FMC financial mission-critical | FMC01–FMC10 | Optional FMC qualification track: strict money/serializability (`FMC01`), durable outcomes (`FMC02`), ledger (`FMC03`), `2/2/1` Raft (`FMC04–05`), cross-shard 2PC (`FMC06`), HSM/audit (`FMC07`), cyber vault (`FMC08`), 72h benchmark (`FMC09`), staged pilot (`FMC10`) (`PLANNED`; not BI-certified) |
 | P4A intelligent database | M18, AI01–AI05 | Delegated agent identity (`M18`), VartaSim (`AI01`), VartaAgent (`AI02`), explainable results (`AI03`), advisor (`AI04`), policy simulation (`AI05`) (`PLANNED`) |
 | P4B unified workloads | M19–M21, UP01–UP04 | Graph/vector/full-text/HTAP/WASM (`M19–M21`), geo/time-series (`UP01`), continuous queries/HTAP (`UP02`), federation (`UP03`), edge sync (`UP04`) (`PLANNED`) |
 | P5 research only | R1–R6, RD01–RD05 | Separate research hypotheses (`RD01–RD05` + `R1–R6`); no promotion without evidence, ADR, security review, portable fallback, and owner approval (`PLANNED`) |
@@ -440,6 +441,102 @@ Before implementing `EP03`, author and owner-approve a standalone `VartaScript` 
 3. **Resource & Transaction Bounds:** Mandatory loop iteration limits, recursion depth caps, memory/CPU metering, cooperative Tokio cancellation, and transaction-atomic execution under caller identity (no nested independent commits).
 4. **Interoperability:** Callable through `CALL` (SQL), `.call()` / procedure endpoints, and `varta-core` contracts (`S06`) with shared `Value` encoding and stable error codes.
 
+---
+
+## 5C. PRD v1.5 Section 10B (`P3-FMC`: `FMC01–FMC10`) Dependency Graph, Reuse Matrix & Guardrails
+
+> **NON-CLAIMS & SCOPE GUARDRAIL:** `FMC01–FMC10` define an **optional future Financial Mission-Critical deployment profile (`PLANNED` / NOT implemented)**. They do **not** alter `S01–S12`, do **not** block general-purpose VartaDB releases unless a shared prerequisite is affected, and constitute **zero claim** of institutional approval or Bank Indonesia (BI-FAST / PADG) certification. VartaQL and SQL MUST continue lowering through the single shared `varta-ir` semantic binder; any proposed financial ledger/transfer syntax MUST be reviewed and ratified in `VartaQL_Language_Specification.md` / SQL specs prior to exposure. Security engineering (`FMC07`) begins early across ADRs/threat models, while final qualification gates strictly follow the dependency graph below. `P4`/`P5` research (`R1–R6`, `RD01–RD05`) never bypasses correctness gates.
+
+### FMC Dependency Graph (Integrated with `P2.5`, `P3A`, `P3B`, `P3C`)
+
+```mermaid
+flowchart TD
+    P25["Phase 2.5 Exit: S01-S12 PASS + Owner GO"]
+    SEC9["Existing SEC-01..12 & S05 Audit/OIDC/mTLS/Masking"]
+    M11["Existing M11 Idempotency & PITR"]
+    M14["M14: Temporal History & CoW Branches"]
+    M15["M15: Strict Serializability"]
+    M16["M16: Vetted Consensus Base"]
+    TD02["TD02: VartaRules Cross-Record Invariants"]
+    TD0467["TD04/TD06/TD07: Passport, Purpose, Firewall"]
+    TD05["TD05: Query SLA & Admission Control"]
+    EP05["EP05: Durable Transactional Outbox"]
+
+    subgraph P3FMC["P3-FMC Financial Mission-Critical Track (PLANNED)"]
+        FMC01["FMC01: Money Types & Strict Serializability"]
+        FMC02["FMC02: Durable Request/Outcome Registry"]
+        FMC03["FMC03: Native Ledger, Postings & Transfer"]
+        FMC04["FMC04: 5-Voter Raft & Replicated WAL (ADR-0012)"]
+        FMC05["FMC05: Multi-Site HA (2/2/1, RTO<=30s)"]
+        FMC06["FMC06: Cross-Shard Atomic Commit (2PC)"]
+        FMC07["FMC07: HSM/KMS, Dual Control & Anchored Audit"]
+        FMC08["FMC08: Cyber Recovery Vault & Ledger Reconciliation"]
+        FMC09["FMC09: 72h Synthetic Payment Bench & Soak"]
+        FMC10["FMC10: Independent Qualification & Staged Pilot"]
+    end
+
+    P25 --> M14
+    P25 --> M15
+    P25 --> EP05
+    M15 --> TD02
+    M15 --> FMC01
+    TD02 --> FMC01
+    P25 --> FMC01
+
+    M11 --> FMC02
+    FMC01 --> FMC02
+
+    FMC01 --> FMC03
+    FMC02 --> FMC03
+    TD02 --> FMC03
+    EP05 --> FMC03
+    M14 --> FMC03
+
+    M16 --> FMC04
+    FMC01 --> FMC04
+    FMC02 --> FMC04
+    FMC04 --> FMC05
+
+    FMC01 --> FMC06
+    FMC04 --> FMC06
+    FMC05 --> FMC06
+    M16 --> FMC06
+
+    SEC9 -.->|Early design & ongoing hardening| FMC07
+    TD0467 --> FMC07
+    FMC04 --> FMC07
+
+    FMC03 --> FMC08
+    FMC04 --> FMC08
+    FMC05 --> FMC08
+    FMC06 --> FMC08
+    FMC07 --> FMC08
+    M14 --> FMC08
+
+    FMC01 --> FMC09
+    FMC06 --> FMC09
+    FMC07 --> FMC09
+    FMC08 --> FMC09
+    TD05 --> FMC09
+
+    FMC09 --> FMC10
+```
+
+### Overlap, Reuse & Missing-Capability Gap Matrix
+
+| Requirement | Reused Existing Components (Zero Duplication) | Missing Capabilities / Gating Dependencies | Target Subtasks |
+|---|---|---|---|
+| `FMC01` Correctness & Money | `varta-types::Decimal` (`M9`), `varta-ir` (`S04`), `varta-txn` MVCC (`M2`/`M15`) | Strict serializability (`M15`), cross-record invariants (`TD02`), fixed-point rounding/currency rules, float accounting ban, isolation introspection | `FMC01.1–01.3` |
+| `FMC02` Durable Outcomes | `M11` `IdempotencyMarker`, `S07` one-use outcome token, `/v1` routes | Canonical payload digest binding (`tenant + op + payload`), TTL retention horizon enforcement, expired-key rejection, status inquiry API | `FMC02.1–02.3` |
+| `FMC03` Financial Primitives | `S03`/`S04` shared IR, `EP05` outbox, `M11` CDC, `TD02` invariants | Append-only ledger primitive, per-currency `debit == credit` checks, overdraft rules, compensating entries, **separate language spec review** | `FMC03.1–03.3` |
+| `FMC04` Shared-Nothing Raft | `DiskJournal` WAL framing (`M3`/`S09`), `AeadCipher` (`M5`), `GroupCommitter` | Vetted Rust Raft adapter (`M16`), `3/5` replicated WAL ack, leader fencing, replicated catalog, `TLA+` / deterministic fault model | `FMC04.1–04.3` |
+| `FMC05` Multi-Site `2/2/1` | `varta-server` TLS (`M5`), `varta-client` timeouts (`S10`), `FMC04` Raft | `2/2/1` placement policy, `ReadIndex` linearizable reads, redundant router/control plane, `<= 30s` RTO failover & `N-1` validation | `FMC05.1–05.3` |
+| `FMC06` Cross-Shard Atomicity | `varta-txn` coordinator, `FMC04`/`M16` consensus | Replicated coordinator 2PC log (`prepare`/`commit`/`abort`), strict cross-shard serializability, deadlock recovery, atomic CDC visibility | `FMC06.1–06.3` |
+| `FMC07` Secure Operations | `KeyHierarchy`, `ChainedAuditLog`, OIDC/mTLS (`M12`/`S05`), `CI` (`S01`/`S12`) | External KMS/HSM provider, dual control approvals, externally anchored audit, `TD04`/`06`/`07` enforcement, signed supply-chain gates | `FMC07.1–07.3` |
+| `FMC08` Cyber Recovery Vault | `M6`/`M11` encrypted backup & PITR (`varta-core`/`cli`) | Independent-credential immutable vault (`ADR-0012`), deterministic logical recovery, silent corruption scrubbing, rolling upgrade guards | `FMC08.1–08.3` |
+| `FMC09` Financial Benchmark | `p2_scale_bench` (`S08`), `TD05` workload classes | Topology-aware synthetic transfer loadgen ([FMC_BENCHMARK_PLAN.md](../benchmarks/FMC_BENCHMARK_PLAN.md)), 72h soak, `N-1` fault + reconciliation | `FMC09.1–09.3` |
+| `FMC10` Independent Pilot | `S12` release & `VartaDB_Testing_Validation_Protocol.md` `L3`/`L4` | Staged reporting/CDC shadow/parallel sim harness, independent security/correctness audit, 24/7 SLO runbooks, institutional + owner sign-off | `FMC10.1–10.3` |
+
 ## 6. Security release checklist
 
 | ID | Required engineering evidence |
@@ -564,5 +661,15 @@ Do not start Phase 3 until every mandatory gate passes and owner approves.
 - P2/P3/P4 ordering preserves PRD phase boundaries; research items are proposals, not scope promises. This document does not itself constitute a new normative grammar or a verified scientific novelty claim.
 - VartaQL naming has not been legally cleared. Do not claim trademark registration or unique prior art.
 - No external publishing, repository write, or actual code implementation was performed in preparing this document.
+
+---
+
+## 12. Roadmap Changelog
+
+| Plan Version | Date | Source Spec | Summary of Reconciled Changes |
+|---|---|---|---|
+| `v2.0 / v2.1` | 2026-12-09 | `VartaDB_PRD.md` v1.3, `VartaQL_Language_Specification.md` v0.2-draft | Established Phase 2.5 stabilization queue (`S01–S12`) over historical `M0–M13` repository milestones, enforcing `varta-ir` shared IR, `varta-sql` S1/S2, `SEC-01..12`, query contracts (`S06`), guarded mutations (`S07`), scale/soak (`S08`), and alpha gating (`S12`). |
+| `v2.2` | 2026-12-10 | `VartaDB_PRD_V3.md` v1.4 | Added §5A/§5B reconciling Section 10A tracks (`P3A` `EP01–EP06`, `P3B` `TD01–TD07`, `P3C` `M14–M17`, `P4A` `M18`/`AI01–AI05`, `P4B` `M19–M21`/`UP01–UP04`, `P5` `R1–R6`/`RD01–RD05`), cross-track dependency graph, and non-normative `VartaScript` outline; completed `S08` (1M-doc/60m soak `0` errors) and `S01` (4/4 remote CI matrix jobs `success` at `99687d8b40`). |
+| `v2.3` | 2026-12-10 | `VartaDB_PRD_V4.md` v1.5 | Integrated Section 10B **`P3-FMC` (`FMC01–FMC10`)** into §5, §5C, [IMPLEMENTATION_PLAN.md](../IMPLEMENTATION_PLAN.md), and [TEST_MATRIX.md](../TEST_MATRIX.md); added [ADR-0012](../adr/0012-fmc-shared-nothing-consensus-topology.md) (`2/2/1` shared-nothing Raft proposal) and [FMC_BENCHMARK_PLAN.md](../benchmarks/FMC_BENCHMARK_PLAN.md) (`PLANNED`); preserved `S01–S11` VERIFIED, `S12` BLOCKED, shared VartaQL/SQL IR invariant, and general-purpose positioning without financial/BI certification claims. |
 
 **End of plan.**

@@ -34,6 +34,26 @@ jobs:
       - name: TypeScript SDK type check
         working-directory: sdks/typescript
         run: npm install --no-save typescript @types/node && npx tsc --noEmit
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Go SDK tests
+        working-directory: sdks/go
+        run: go test -v ./...
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Java SDK build & tests
+        run: |
+          mkdir -p /tmp/vartadb-java-test
+          javac -d /tmp/vartadb-java-test sdks/java/src/main/java/io/vartadb/client/*.java sdks/java/src/test/java/io/vartadb/client/*.java
+          java -cp /tmp/vartadb-java-test io.vartadb.client.VartaClientTest
+          rm -rf /tmp/vartadb-java-test
+      - name: PHP SDK lint & tests
+        run: |
+          for f in sdks/php/src/*.php sdks/php/tests/*.php; do php -l "$f"; done
+          php sdks/php/tests/run_tests.php
 
   test-matrix:
     name: Test (${{ matrix.os }})

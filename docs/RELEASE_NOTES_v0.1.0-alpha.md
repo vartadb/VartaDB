@@ -1,6 +1,6 @@
 # VartaDB `v0.1.0-alpha` Release Notes (Draft — Phase 2.5)
 
-> **Status:** Draft awaiting completion of `S08` (1M-doc / 60-min soak), remote multi-OS CI (`S01`), and owner release approval (`S12`). Do not tag or publish without owner authorization.
+> **Status:** Draft ready for `S12` independent review (`S01` remote CI & `S08` 1M-doc / 60-min soak passed on commit `99687d8b40`). Do not tag, merge to `main`, or publish without explicit owner authorization.
 
 ## Highlights
 
@@ -17,8 +17,8 @@
   - TLS 1.3 `/v1` server, Argon2id auth, OIDC JWT, mTLS, `TenantManager`, `RowFieldPolicy`, `ChainedAuditLog`, `/v1/metrics`, `/v1/cdc`.
   - Rust (`varta-client`), Python (`sdks/python`), TypeScript (`sdks/typescript`) SDKs, and `vartadb` CLI with `--language vartaql|sql`.
 
-## Known Remaining Gates Before Release Tagging
+## Verification & Remaining Gate Before Release Tagging
 
-1. Full `S08` 1M-document benchmark and 60-minute mixed soak test.
-2. Remote GitHub Actions matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`), `cargo-deny`, `cargo-audit`, and TypeScript `tsc` verification.
-3. Independent human security/code review and owner sign-off.
+1. **`S08` Scale & 60m Soak (`PASS`):** 1,000,000 docs (`15.4x` cache RAM), 16-writer `GroupCommitter` (`2,045 ops/s`, `p99=10.86 ms`), 60-min mixed soak (`60/60` windows, `6` WAL checkpoint rotations, `peak_rss=89,040 KiB`, `0` errors), and exact WAL durability recovery (`docs/benchmarks/s08_raw_results.log`).
+2. **`S01` Remote CI Matrix (`PASS`):** GitHub Actions run `48473615185` on commit `99687d8b40adfa0a08a862c1a331e69d3f7e714b` (`ubuntu-latest`, `macos-latest`, `windows-latest`, `fmt`, `clippy`, `validate_governance.py --ci`, `cargo-deny`, `cargo-audit`, TypeScript `tsc`).
+3. **Remaining (`S12`):** Independent human security/code review and explicit owner `GO` sign-off before tagging `v0.1.0-alpha`.
