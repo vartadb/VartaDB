@@ -147,6 +147,9 @@ enum Commands {
         /// Disable ANSI syntax highlighting in interactive mode.
         #[arg(long)]
         no_color: bool,
+        /// Force interactive prompt output (for cross-platform terminal testing).
+        #[arg(long)]
+        interactive: bool,
     },
     /// Manage saved connection profiles (never stores passwords or tokens).
     Profile {
@@ -256,7 +259,7 @@ impl From<varta_types::VartaError> for CliExit {
     fn from(err: varta_types::VartaError) -> Self {
         Self {
             code: exit_code_for_error(&err),
-            message: err.to_string(),
+            message: format!("[SQLSTATE {}] {err}", err.sqlstate()),
         }
     }
 }
@@ -488,6 +491,7 @@ async fn main() -> std::process::ExitCode {
             timeout_ms,
             history_file,
             no_color,
+            interactive,
         } => {
             async {
                 let resolved = resolve_connection_args(
@@ -512,7 +516,8 @@ async fn main() -> std::process::ExitCode {
                 }
 
                 let hist_path = resolve_history_path(history_file);
-                let is_tty = io::IsTerminal::is_terminal(&io::stdin()) && !no_color;
+                let is_interactive_term = io::IsTerminal::is_terminal(&io::stdin()) || interactive;
+                let is_tty = is_interactive_term && !no_color;
                 eprintln!(
                     "Connected to VartaDB. Language: {:?}. Type '\\help' for meta-commands.",
                     current_lang
@@ -527,7 +532,7 @@ async fn main() -> std::process::ExitCode {
                         varta_protocol::QueryLanguage::Sql => "sql",
                     };
                     let db_tag = client.current_database().unwrap_or("default");
-                    if io::IsTerminal::is_terminal(&stdin) {
+                    if is_interactive_term {
                         if buffer.is_empty() {
                             if active_txn.is_some() {
                                 eprint!("vartadb({db_tag})[{lang_tag}](txn)> ");
@@ -677,6 +682,7 @@ async fn main() -> std::process::ExitCode {
                         let _hints = complete_token(
                             trimmed.split_whitespace().last().unwrap_or(""),
                             current_lang == varta_protocol::QueryLanguage::Sql,
+                            &[],
                             &[],
                         );
                     }
@@ -1103,7 +1109,7 @@ async fn run_shell_statement(
                         eprintln!("elapsed: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
                     }
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => eprintln!("error [SQLSTATE {}]: {e}", e.sqlstate()),
             }
         }
     }
@@ -1274,12 +1280,82 @@ async fn handle_shell_meta(
                                     f.name, f.field_type, f.required, f.nullable
                                 );
                             }
+                            let mut params = BTreeMap::new();
+                            params.insert(
+                                "1".to_string(),
+                                serde_json::Value::String(coll.name.clone()),
+                            );
+                            match client
+                                .query_with_language(
+                                    "SELECT constraint_name, constraint_type FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE table_name = $1 ORDER BY constraint_name ASC;",
+                                    params.clone(),
+                                    varta_protocol::QueryLanguage::Sql,
+                                )
+                                .await
+                            {
+                                Ok(varta_protocol::QueryResponse::Rows { rows, .. }) if !rows.is_empty() => {
+                                    println!("Constraints:");
+                                    for r in rows {
+                                        let cname = r
+                                            .get("constraint_name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let ctype = r
+                                            .get("constraint_type")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        println!("  {cname} : {ctype}");
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(e) => eprintln!("warning: constraint lookup failed: {e}"),
+                            }
+                            if let Ok(varta_protocol::QueryResponse::Rows { rows, .. }) = client
+                                .query_with_language(
+                                    "SELECT constraint_name, referenced_table_name, referenced_column_name FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS WHERE table_name = $1;",
+                                    params,
+                                    varta_protocol::QueryLanguage::Sql,
+                                )
+                                .await
+                            {
+                                for r in rows {
+                                    let cname = r
+                                        .get("constraint_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let rt = r
+                                        .get("referenced_table_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let rc = r
+                                        .get("referenced_column_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    println!("  {cname} -> REFERENCES {rt}({rc})");
+                                }
+                            }
                         } else {
                             eprintln!("error: table '{arg}' not found");
                         }
                     }
-                    Err(e) => eprintln!("error: {e}"),
+                    Err(e) => eprintln!("error [SQLSTATE {}]: {e}", e.sqlstate()),
                 }
+            }
+        }
+        "\\complete" => {
+            let is_sql = *current_lang == varta_protocol::QueryLanguage::Sql;
+            let (mut tables, mut cols) = (Vec::new(), Vec::new());
+            if let Ok(cat) = client.catalog().await {
+                for coll in cat.collections {
+                    tables.push(coll.name.clone());
+                    for f in coll.fields {
+                        cols.push(f.name.clone());
+                        cols.push(format!("{}.{}", coll.name, f.name));
+                    }
+                }
+            }
+            for m in complete_token(arg, is_sql, &tables, &cols) {
+                println!("{m}");
             }
         }
         "\\di" | "\\indexes" => {

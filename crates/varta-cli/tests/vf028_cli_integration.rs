@@ -362,3 +362,57 @@ sys.exit(rc)
         assert!(combined.contains("Canonical backslash meta-commands:"));
     }
 }
+
+#[test]
+fn vf028_cli_cross_platform_interactive_constraints_sqlstate_autocomplete() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let (_guard, url, pw_file) = spawn_test_server();
+
+    let mut shell = Command::new(bin)
+        .args([
+            "shell",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--language",
+            "sql",
+            "--interactive",
+            "--no-color",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = shell.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "CREATE TABLE parents (pid BIGINT PRIMARY KEY, code TEXT NOT NULL UNIQUE);"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "CREATE TABLE children (cid BIGINT PRIMARY KEY, pid BIGINT REFERENCES parents(pid), note TEXT);"
+        )
+        .unwrap();
+        writeln!(stdin, "\\describe children").unwrap();
+        writeln!(stdin, "\\complete children.").unwrap();
+        writeln!(stdin, "SELECT *\nFROM nonexistent;").unwrap();
+        writeln!(stdin, "\\quit").unwrap();
+    }
+    let out = shell.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("vartadb(default)[sql]>"));
+    assert!(stderr.contains("...>"));
+    assert!(stderr.contains("SQLSTATE"));
+    assert!(stdout.contains("Constraints:"));
+    assert!(stdout.contains("FOREIGN KEY"));
+    assert!(stdout.contains("REFERENCES parents(pid)"));
+    assert!(stdout.contains("children.note"));
+}

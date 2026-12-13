@@ -713,8 +713,13 @@ pub fn highlight_query_ansi(input: &str, is_sql: bool) -> String {
     out
 }
 
-/// Basic autocomplete suggestions for meta-commands, keywords, and table names (`CLI09`).
-pub fn complete_token(prefix: &str, is_sql: bool, tables: &[String]) -> Vec<String> {
+/// Basic autocomplete suggestions for meta-commands, keywords, tables, and schema columns (`CLI09`, `OD-25`).
+pub fn complete_token(
+    prefix: &str,
+    is_sql: bool,
+    tables: &[String],
+    columns: &[String],
+) -> Vec<String> {
     const META: &[&str] = &[
         "\\help",
         "\\language",
@@ -785,6 +790,11 @@ pub fn complete_token(prefix: &str, is_sql: bool, tables: &[String]) -> Vec<Stri
     for t in tables {
         if t.starts_with(prefix) {
             matches.push(t.clone());
+        }
+    }
+    for c in columns {
+        if c.starts_with(prefix) && !matches.contains(c) {
+            matches.push(c.clone());
         }
     }
     matches
@@ -861,9 +871,22 @@ mod tests {
         let ansi = highlight_query_ansi("SELECT * FROM users;", true);
         assert!(ansi.contains("\x1b[1;34mSELECT\x1b[0m"));
         assert_eq!(
-            complete_token("\\lang", true, &["users".to_string()]),
+            complete_token("\\lang", true, &["users".to_string()], &[]),
             vec!["\\language".to_string()]
         );
-        assert!(complete_token("us", true, &["users".to_string()]).contains(&"users".to_string()));
+        assert!(complete_token(
+            "us",
+            true,
+            &["users".to_string()],
+            &["users.email".to_string()]
+        )
+        .contains(&"users".to_string()));
+        assert!(complete_token(
+            "users.e",
+            true,
+            &["users".to_string()],
+            &["users.email".to_string()]
+        )
+        .contains(&"users.email".to_string()));
     }
 }
