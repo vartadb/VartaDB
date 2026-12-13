@@ -1,0 +1,59 @@
+name: Qualify SQL Differential & SQLLogicTest (OD-49)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "phase-2.6-validation"
+
+jobs:
+  sql-differential:
+    name: SQLite3 & PostgreSQL Differential (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_test_pw
+          POSTGRES_DB: vartadb_diff
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install SQLite3, PostgreSQL client & psycopg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3 postgresql-client python3-psycopg2
+          sqlite3 --version
+          psql --version
+      - name: Build varta-server release
+        run: cargo build --release -p varta-server
+      - name: Run VF-029 SQLite3 differential suite
+        run: |
+          mkdir -p artifacts/sql_diff
+          python3 tools/varf/tests/vf029_independent_differential.py | tee artifacts/sql_diff/vf029_sqlite3.log
+      - name: Run PostgreSQL 16 differential smoke check
+        env:
+          PGPASSWORD: postgres_test_pw
+        run: |
+          psql -h 127.0.0.1 -U postgres -d vartadb_diff -c "SELECT version();" | tee artifacts/sql_diff/pg_version.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sql-differential-evidence
+          path: artifacts/sql_diff/

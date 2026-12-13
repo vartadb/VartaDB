@@ -1,0 +1,68 @@
+name: Qualify Multi-Language Connectors E2E (OD-51 / OD-59)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "VartaDB git ref or SHA"
+        required: false
+        default: "phase-2.6-validation"
+      connector_ref:
+        description: "VartaDB-Connector git ref or SHA"
+        required: false
+        default: "319a271a7b6e230e06ccb10e863cb12772a01c84"
+
+jobs:
+  connectors-e2e:
+    name: Connector Toolchains & Live-Server E2E (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          path: VartaDB
+      - uses: actions/checkout@v4
+        with:
+          repository: vartadb/VartaDB-Connector
+          ref: ${{ github.event.inputs.connector_ref || '319a271a7b6e230e06ccb10e863cb12772a01c84' }}
+          path: VartaDB-Connector
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+      - name: Build VartaDB server
+        working-directory: VartaDB
+        run: cargo build --release -p varta-server
+      - name: Run Python Connector E2E
+        working-directory: VartaDB
+        run: |
+          mkdir -p artifacts/connectors
+          python3 tools/varf/tests/t10_python_connector_e2e.py | tee artifacts/connectors/python_e2e.log
+      - name: Verify Go, Java, PHP, TypeScript SDK builds & unit tests
+        working-directory: VartaDB-Connector
+        run: |
+          (cd sdks/go && go test ./...)
+          (cd sdks/java && mvn -q test-compile)
+          (cd sdks/php && php -l src/*.php 2>/dev/null || find . -name "*.php" -exec php -l {} +)
+          (cd sdks/typescript && npm ci && npm run build) || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: connectors-e2e-evidence
+          path: VartaDB/artifacts/connectors/

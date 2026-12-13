@@ -12,3 +12,4 @@ varta_cms_data/
 studio/
 examples/varta-admin/requirement/
 /artifacts/
+fuzz/target/

@@ -1,0 +1,56 @@
+name: Qualify Performance & Sustained Soak (OD-47 / OD-58)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "phase-2.6-validation"
+      run_full_soak:
+        description: "Run full 1M-doc / 60-min soak (true/false)"
+        required: false
+        default: "false"
+
+jobs:
+  perf-and-soak:
+    name: Controlled YCSB & S08 Scale/Soak (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Record hardware, OS, and disk headroom
+        run: |
+          mkdir -p artifacts/perf
+          uname -a | tee artifacts/perf/env.txt
+          nproc | tee -a artifacts/perf/env.txt
+          free -h | tee -a artifacts/perf/env.txt
+          df -h . | tee -a artifacts/perf/env.txt
+      - name: Build release benchmarks
+        run: cargo build --release -p varta-core --example ycsb_bench --example p2_scale_bench
+      - name: Run 3x controlled YCSB-B (memory 100k + disk 10k)
+        run: |
+          for i in 1 2 3; do
+            echo "=== YCSB-B MEM RUN $i ===" | tee -a artifacts/perf/ycsb_b.log
+            target/release/examples/ycsb_bench --workload B --profile memory --recordcount 100000 --operationcount 100000 --threads 4 --seed 42 | tee -a artifacts/perf/ycsb_b.log
+          done
+          echo "=== YCSB-B DISK ===" | tee -a artifacts/perf/ycsb_b.log
+          target/release/examples/ycsb_bench --workload B --profile disk --recordcount 10000 --operationcount 10000 --threads 4 --seed 42 | tee -a artifacts/perf/ycsb_b.log
+      - name: Run p2_scale_bench (smoke or full 1M/60m soak)
+        run: |
+          if [ "${{ github.event.inputs.run_full_soak }}" = "true" ]; then
+            VARTA_BENCH_DOCS=1000000 VARTA_SOAK_SECS=3600 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale.log
+          else
+            VARTA_BENCH_DOCS=10000 VARTA_SOAK_SECS=10 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale.log
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-soak-evidence
+          path: artifacts/perf/
