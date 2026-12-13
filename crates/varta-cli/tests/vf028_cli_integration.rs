@@ -416,3 +416,84 @@ fn vf028_cli_cross_platform_interactive_constraints_sqlstate_autocomplete() {
     assert!(stdout.contains("REFERENCES parents(pid)"));
     assert!(stdout.contains("children.note"));
 }
+
+#[cfg(windows)]
+#[test]
+fn vf028_cli_windows_conpty_interactive_session() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::Read;
+
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let (_guard, url, pw_file) = spawn_test_server();
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open Windows ConPTY");
+
+    let mut cmd = CommandBuilder::new(bin);
+    cmd.args([
+        "shell",
+        "--url",
+        &url,
+        "--username",
+        "admin",
+        "--password-file",
+        pw_file.to_str().unwrap(),
+        "--no-color",
+    ]);
+
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .expect("spawn vartadb shell inside ConPTY");
+    drop(pair.slave);
+
+    // Exercise ConPTY terminal resize (`OD-61`)
+    pair.master
+        .resize(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("resize Windows ConPTY");
+
+    let mut reader = pair.master.try_clone_reader().expect("clone ConPTY reader");
+    let mut writer = pair.master.take_writer().expect("take ConPTY writer");
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    writer
+        .write_all(
+            b"\\language sql\r\nCREATE TABLE conpty_t (_id TEXT PRIMARY KEY, val BIGINT);\r\nINSERT INTO conpty_t (_id, val) VALUES ('k1', 42);\r\nSELECT _id, val\r\nFROM conpty_t;\r\n\\language vartaql\r\n\\format json\r\n\\help\r\n\\quit\r\n",
+        )
+        .expect("write commands to ConPTY");
+    writer.flush().unwrap();
+    drop(writer);
+
+    let mut output = Vec::new();
+    let _ = reader.read_to_end(&mut output);
+    let status = child.wait().expect("wait ConPTY child");
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        status.success(),
+        "Windows ConPTY session failed ({status:?}): {text}"
+    );
+    assert!(
+        text.contains("vartadb(default)[vql]>"),
+        "missing VartaQL prompt in ConPTY output: {text}"
+    );
+    assert!(
+        text.contains("vartadb(default)[sql]>"),
+        "missing SQL prompt in ConPTY output: {text}"
+    );
+    assert!(
+        text.contains("Canonical backslash meta-commands:"),
+        "missing \\help output in ConPTY: {text}"
+    );
+}
