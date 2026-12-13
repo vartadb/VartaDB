@@ -388,7 +388,11 @@ def run_single_case(
         try:
             stdout_txt, stderr_txt = proc.communicate(timeout=timeout_secs)
             exit_code = proc.returncode
-            combined = stdout_txt + ("\n--- STDERR ---\n" + stderr_txt if stderr_txt else "")
+            combined = (
+                f"[VARF] case={case.case_id} exit_code={exit_code}\n"
+                + stdout_txt
+                + ("\n--- STDERR ---\n" + stderr_txt if stderr_txt else "")
+            )
             log_path.write_text(combined, encoding="utf-8")
             if exit_code == 0:
                 status = "PASS"
