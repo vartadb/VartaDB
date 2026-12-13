@@ -137,6 +137,7 @@ impl MvccCollection {
 
     /// Returns `true` if any live document at `snapshot_seq` (not in `excluded_ids`)
     /// has `field == value`.
+    #[allow(dead_code)]
     pub fn has_field_value_at(
         &self,
         field: &str,
@@ -144,12 +145,34 @@ impl MvccCollection {
         excluded_ids: &BTreeSet<RecordId>,
         snapshot_seq: CommitSeq,
     ) -> bool {
+        self.has_fields_tuple_at(
+            &[field],
+            std::slice::from_ref(value),
+            excluded_ids,
+            snapshot_seq,
+        )
+    }
+
+    pub fn has_fields_tuple_at(
+        &self,
+        fields: &[&str],
+        values: &[Value],
+        excluded_ids: &BTreeSet<RecordId>,
+        snapshot_seq: CommitSeq,
+    ) -> bool {
+        if fields.len() != values.len() {
+            return false;
+        }
         for id in self.versions.keys() {
             if excluded_ids.contains(id) {
                 continue;
             }
             if let Some(doc) = self.visible_at(id, snapshot_seq) {
-                if doc.get_field(field).as_ref() == Some(value) {
+                let all_match = fields
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(f, v)| doc.get_field(f).as_ref() == Some(v));
+                if all_match {
                     return true;
                 }
             }

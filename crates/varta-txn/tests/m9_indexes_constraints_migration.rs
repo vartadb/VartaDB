@@ -174,6 +174,7 @@ fn schema_constraints_and_foreign_key_referential_integrity() {
         fields: order_fields,
         strict: true,
         constraints,
+        ..CollectionSchema::default()
     };
     mgr.create_collection("orders", Some(order_schema)).unwrap();
 
@@ -249,6 +250,7 @@ fn online_schema_migration_adds_defaults_and_bumps_version() {
         fields: fields_v1.clone(),
         strict: true,
         constraints: BTreeMap::new(),
+        ..CollectionSchema::default()
     };
     mgr.create_collection("profiles", Some(schema_v1)).unwrap();
 
@@ -271,6 +273,7 @@ fn online_schema_migration_adds_defaults_and_bumps_version() {
         fields: fields_v2,
         strict: true,
         constraints: BTreeMap::new(),
+        ..CollectionSchema::default()
     };
 
     let mut add_fields = BTreeMap::new();

@@ -789,45 +789,156 @@ impl Transaction {
                     }
                 }
 
-                // Foreign key referential integrity check (M9-04).
+                // Outbound foreign key referential integrity check (M9-04, OD-33, OD-34).
                 if let Some(schema) = &coll_def.schema {
-                    for (fk_field, target_coll_name, target_field) in schema.foreign_keys() {
-                        if let Some(val) = doc.get_field(fk_field) {
-                            if matches!(val, Value::Null) {
-                                continue;
-                            }
-                            let staged_match =
-                                self.write_set.iter().any(|((c, _), target_staged)| {
-                                    c == target_coll_name
-                                        && target_staged.as_ref().is_some_and(|td| {
-                                            td.get_field(target_field).as_ref() == Some(&val)
-                                        })
-                                });
-                            if !staged_match {
-                                let target_coll = guard
-                                    .store
-                                    .collections
-                                    .get(target_coll_name)
-                                    .ok_or_else(|| {
-                                        VartaError::not_found(format!(
-                                            "foreign key target collection '{target_coll_name}' not found"
-                                        ))
-                                    })?;
-                                let excluded = staged_by_coll
-                                    .get(target_coll_name)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if !target_coll.has_field_value_at(
-                                    target_field,
-                                    &val,
-                                    &excluded,
-                                    guard.latest_seq,
-                                ) {
-                                    return Err(VartaError::invalid_query(format!(
-                                        "foreign key violation on '{coll_name}.{fk_field}' -> '{target_coll_name}.{target_field}'"
-                                    )));
+                    for (fk_fields, target_coll_name, target_fields) in schema.all_foreign_keys() {
+                        let mut fk_vals = Vec::with_capacity(fk_fields.len());
+                        let mut any_null_or_missing = false;
+                        for f in &fk_fields {
+                            match doc.get_field(f) {
+                                Some(Value::Null) | None => {
+                                    any_null_or_missing = true;
+                                    break;
                                 }
+                                Some(v) => fk_vals.push(v),
                             }
+                        }
+                        if any_null_or_missing {
+                            continue;
+                        }
+                        let staged_match = self.write_set.iter().any(|((c, _), target_staged)| {
+                            c == target_coll_name
+                                && target_staged.as_ref().is_some_and(|td| {
+                                    target_fields
+                                        .iter()
+                                        .zip(fk_vals.iter())
+                                        .all(|(tf, fv)| td.get_field(tf).as_ref() == Some(fv))
+                                })
+                        });
+                        if !staged_match {
+                            let target_coll = guard
+                                .store
+                                .collections
+                                .get(target_coll_name)
+                                .ok_or_else(|| {
+                                    VartaError::not_found(format!(
+                                        "foreign key target collection '{target_coll_name}' not found"
+                                    ))
+                                })?;
+                            let excluded = staged_by_coll
+                                .get(target_coll_name)
+                                .cloned()
+                                .unwrap_or_default();
+                            if !target_coll.has_fields_tuple_at(
+                                &target_fields,
+                                &fk_vals,
+                                &excluded,
+                                guard.latest_seq,
+                            ) {
+                                return Err(VartaError::invalid_query(format!(
+                                    "foreign key violation on '{coll_name}.({})' -> '{target_coll_name}.({})'",
+                                    fk_fields.join(","),
+                                    target_fields.join(",")
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Inbound foreign key referential integrity check on parent DELETE / key UPDATE (`OD-33`).
+            let parent_coll = guard.store.collections.get(coll_name).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{coll_name}' not found"))
+            })?;
+            if let Some(old_doc) = parent_coll.visible_at(id, guard.latest_seq) {
+                let child_names: Vec<String> = guard
+                    .store
+                    .catalog
+                    .list_collections()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                for child_name in child_names {
+                    let child_def = guard.store.catalog.get_collection(&child_name)?;
+                    let Some(child_schema) = &child_def.schema else {
+                        continue;
+                    };
+                    for (fk_fields, target_coll_name, target_fields) in
+                        child_schema.all_foreign_keys()
+                    {
+                        if target_coll_name != coll_name {
+                            continue;
+                        }
+                        let mut old_vals = Vec::with_capacity(target_fields.len());
+                        let mut any_null_or_missing = false;
+                        for tf in &target_fields {
+                            match old_doc.get_field(tf) {
+                                Some(Value::Null) | None => {
+                                    any_null_or_missing = true;
+                                    break;
+                                }
+                                Some(v) => old_vals.push(v),
+                            }
+                        }
+                        if any_null_or_missing {
+                            continue;
+                        }
+                        // Check if parent key still exists in staged write set or other committed parent rows.
+                        let still_in_staged_parent =
+                            self.write_set.iter().any(|((c, _), p_staged)| {
+                                c == coll_name
+                                    && p_staged.as_ref().is_some_and(|pd| {
+                                        target_fields
+                                            .iter()
+                                            .zip(old_vals.iter())
+                                            .all(|(tf, ov)| pd.get_field(tf).as_ref() == Some(ov))
+                                    })
+                            });
+                        if still_in_staged_parent {
+                            continue;
+                        }
+                        let parent_excluded =
+                            staged_by_coll.get(coll_name).cloned().unwrap_or_default();
+                        if parent_coll.has_fields_tuple_at(
+                            &target_fields,
+                            &old_vals,
+                            &parent_excluded,
+                            guard.latest_seq,
+                        ) {
+                            continue;
+                        }
+                        // Check if any staged or committed child row still references `old_vals`.
+                        let staged_child_ref = self.write_set.iter().any(|((c, _), c_staged)| {
+                            c == &child_name
+                                && c_staged.as_ref().is_some_and(|cd| {
+                                    fk_fields
+                                        .iter()
+                                        .zip(old_vals.iter())
+                                        .all(|(ff, ov)| cd.get_field(ff).as_ref() == Some(ov))
+                                })
+                        });
+                        if staged_child_ref {
+                            return Err(VartaError::constraint_violation(format!(
+                                "referential integrity violation: '{coll_name}' record is referenced by staged '{child_name}'"
+                            )));
+                        }
+                        let child_coll =
+                            guard.store.collections.get(&child_name).ok_or_else(|| {
+                                VartaError::not_found(format!(
+                                    "collection '{child_name}' not found"
+                                ))
+                            })?;
+                        let child_excluded =
+                            staged_by_coll.get(&child_name).cloned().unwrap_or_default();
+                        if child_coll.has_fields_tuple_at(
+                            &fk_fields,
+                            &old_vals,
+                            &child_excluded,
+                            guard.latest_seq,
+                        ) {
+                            return Err(VartaError::constraint_violation(format!(
+                                "referential integrity violation: '{coll_name}' record is referenced by '{child_name}'"
+                            )));
                         }
                     }
                 }

@@ -577,6 +577,7 @@ impl<'a> SqlParser<'a> {
                     fields,
                     strict: true,
                     constraints,
+                    ..CollectionSchema::default()
                 },
                 unique_indexes,
             });

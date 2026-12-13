@@ -130,10 +130,11 @@ async fn t05_concurrent_unique_fk_and_multi_row_rollback() {
     );
     assert!(c_rows.is_empty());
 
-    // 3. Concurrent parent deletion vs FK child insertion (Snapshot Isolation boundary check)
-    let mut tx_del = sess.begin().await.unwrap();
-    let mut tx_ins = sess.begin().await.unwrap();
-    tx_del
+    // 3. Concurrent parent deletion vs FK child insertion (`OD-33` / `ADR-0015`):
+    //    Must NEVER permit committed orphan records under either commit ordering!
+    let mut tx_del_1 = sess.begin().await.unwrap();
+    let mut tx_ins_1 = sess.begin().await.unwrap();
+    tx_del_1
         .query_with_language(
             "DELETE FROM parents WHERE pid = 1;",
             Params::new(),
@@ -141,7 +142,7 @@ async fn t05_concurrent_unique_fk_and_multi_row_rollback() {
         )
         .await
         .unwrap();
-    tx_ins
+    tx_ins_1
         .query_with_language(
             "INSERT INTO children (cid, pid, qty) VALUES (20, 1, 2);",
             Params::new(),
@@ -149,10 +150,64 @@ async fn t05_concurrent_unique_fk_and_multi_row_rollback() {
         )
         .await
         .unwrap();
-    // Both can commit under SI without panicking or corrupting index structures;
-    // serialized cross-record FK locking requires M15 (documented SI behavior per OD-26).
-    let _ = tx_del.commit().await;
-    let _ = tx_ins.commit().await;
+    // Ordering A: parent delete commits first -> child insert MUST fail at commit!
+    tx_del_1.commit().await.unwrap();
+    let ins_err = tx_ins_1.commit().await.unwrap_err();
+    assert_eq!(ins_err.code, ErrorCode::InvalidQuery);
+    let orphans_a = collect_rows(
+        sess.query_with_language(
+            "SELECT cid FROM children WHERE cid = 20;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(orphans_a.is_empty(), "orphan child must not commit");
+
+    // Ordering B: child insert commits first -> parent delete MUST fail at commit!
+    sess.query_with_language(
+        "INSERT INTO parents (pid, code) VALUES (1, 'P1_REINSERT');",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let mut tx_del_2 = sess.begin().await.unwrap();
+    let mut tx_ins_2 = sess.begin().await.unwrap();
+    tx_del_2
+        .query_with_language(
+            "DELETE FROM parents WHERE pid = 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_ins_2
+        .query_with_language(
+            "INSERT INTO children (cid, pid, qty) VALUES (21, 1, 3);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_ins_2.commit().await.unwrap();
+    let del_err = tx_del_2.commit().await.unwrap_err();
+    assert_eq!(del_err.code, ErrorCode::ConstraintViolation);
+    let parent_still_there = collect_rows(
+        sess.query_with_language(
+            "SELECT pid FROM parents WHERE pid = 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        parent_still_there.len(),
+        1,
+        "referenced parent must not be deleted"
+    );
 }
 
 #[tokio::test]

@@ -57,6 +57,14 @@ impl FieldDef {
     }
 }
 
+/// Multi-column foreign key constraint on a [`CollectionSchema`] (`OD-34`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompositeForeignKey {
+    pub columns: Vec<String>,
+    pub target_collection: String,
+    pub target_fields: Vec<String>,
+}
+
 /// Optional schema attached to a collection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionSchema {
@@ -68,6 +76,12 @@ pub struct CollectionSchema {
     /// Optional per-field constraints (range, non-empty, foreign keys).
     #[serde(default)]
     pub constraints: BTreeMap<String, Vec<FieldConstraint>>,
+    /// Optional composite multi-column foreign keys (`OD-34`).
+    #[serde(default)]
+    pub composite_foreign_keys: Vec<CompositeForeignKey>,
+    /// Optional general single-row CHECK expressions serialized as SQL boolean expressions (`OD-34`).
+    #[serde(default)]
+    pub check_expressions: Vec<String>,
 }
 
 impl Default for CollectionSchema {
@@ -77,6 +91,8 @@ impl Default for CollectionSchema {
             fields: BTreeMap::new(),
             strict: false,
             constraints: BTreeMap::new(),
+            composite_foreign_keys: Vec::new(),
+            check_expressions: Vec::new(),
         }
     }
 }
@@ -198,6 +214,23 @@ impl CollectionSchema {
                     ));
                 }
             }
+        }
+        out
+    }
+
+    /// Returns all single-column and composite foreign keys uniformly (`OD-33`, `OD-34`).
+    pub fn all_foreign_keys(&self) -> Vec<(Vec<&str>, &str, Vec<&str>)> {
+        let mut out: Vec<(Vec<&str>, &str, Vec<&str>)> = self
+            .foreign_keys()
+            .into_iter()
+            .map(|(f, tc, tf)| (vec![f], tc, vec![tf]))
+            .collect();
+        for cfk in &self.composite_foreign_keys {
+            out.push((
+                cfk.columns.iter().map(String::as_str).collect(),
+                cfk.target_collection.as_str(),
+                cfk.target_fields.iter().map(String::as_str).collect(),
+            ));
         }
         out
     }
