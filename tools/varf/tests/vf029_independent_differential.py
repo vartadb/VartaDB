@@ -173,6 +173,8 @@ def main() -> int:
             ("SELECT cid FROM orders UNION ALL SELECT cid FROM orders;", ["cid"]),
             ("SELECT cid FROM orders INTERSECT SELECT cid FROM orders WHERE status = 'paid';", ["cid"]),
             ("SELECT cid FROM orders EXCEPT SELECT cid FROM orders WHERE status = 'open';", ["cid"]),
+            ("SELECT d._id, d.amt FROM (SELECT _id, amt, status FROM orders WHERE amt >= 100) AS d WHERE d.status = 'paid' ORDER BY d._id ASC;", ["_id", "amt"]),
+            ("SELECT t.cid, t.tot FROM (SELECT cid, SUM(amt) AS tot FROM orders GROUP BY cid) AS t WHERE t.tot >= 150 ORDER BY t.cid ASC NULLS FIRST;", ["cid", "tot"]),
         ]
         for sql, cols in diff_queries:
             st_v, res_v = varta_sql(sql)
