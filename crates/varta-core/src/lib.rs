@@ -998,6 +998,11 @@ impl Engine {
         self.inner.hybrid_cache.stats()
     }
 
+    /// Reclaims superseded MVCC versions no longer visible to any active snapshot.
+    pub fn gc_versions(&self) -> Result<usize> {
+        self.inner.txn_mgr.gc_versions()
+    }
+
     /// Exports a collection's committed snapshot to an encrypted `VDBS` v2 segment file (`M8`, `S09`).
     pub fn write_v2_segment(&self, collection: &str, segment_path: &Path) -> Result<usize> {
         let tx = self.inner.txn_mgr.begin()?;

@@ -3,6 +3,10 @@ name: Qualify SQL Differential & SQLLogicTest (OD-49)
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +15,7 @@ on:
         required: false
         default: "phase-2.6-validation"
   push:
-    branches: [qualify-run-phase-2.6]
+    branches: [qualify-run-phase-2.6, qualify-run-sql-diff]
 
 jobs:
   sql-differential:

@@ -17,7 +17,7 @@ on:
       connector_ref:
         description: "VartaDB-Connector git ref or SHA"
         required: false
-        default: "7152558c10aa44b6bdb3a85a97c1a421beb1517a"
+        default: "5ca2a9dda1cfa0880de75a2247f8e46d7722dc79"
   push:
     branches: [qualify-run-phase-2.6, qualify-run-connectors]
 
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB-Connector
-          ref: ${{ github.event.inputs.connector_ref || '7152558c10aa44b6bdb3a85a97c1a421beb1517a' }}
+          ref: ${{ github.event.inputs.connector_ref || '5ca2a9dda1cfa0880de75a2247f8e46d7722dc79' }}
           path: VartaDB-Connector
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -177,35 +177,125 @@ jobs:
           echo "PHP_LIVE_E2E: PASS\n";
           EOF
           php "$TMP_DIR/live_php_e2e.php" "../VartaDB-Connector/sdks/php" "$TMP_DIR/tls.crt" | tee artifacts/connectors/php_e2e.log
-      - name: Run TypeScript/Node 20 Live TLS Server E2E
+      - name: Run TypeScript/Node 20 Live TLS Server E2E (Positive & Negative TLS)
         working-directory: VartaDB
         run: |
+          set -euo pipefail
           TMP_DIR=$(mktemp -d)
-          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          # 2-tier PKI: CA:TRUE root CA -> CA:FALSE leaf server cert with SAN IP:127.0.0.1,DNS:localhost
+          cat > "$TMP_DIR/ca.cnf" << 'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_ca
+          prompt = no
+          [dn]
+          CN = VartaDB Test Root CA
+          [v3_ca]
+          basicConstraints = critical, CA:TRUE
+          keyUsage = critical, keyCertSign, cRLSign
+          subjectKeyIdentifier = hash
+          EOF
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/ca.key" -out "$TMP_DIR/ca.crt" -days 1 -config "$TMP_DIR/ca.cnf"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/untrusted_ca.key" -out "$TMP_DIR/untrusted_ca.crt" -days 1 -config "$TMP_DIR/ca.cnf"
+
+          cat > "$TMP_DIR/srv.ext" << 'EOF'
+          basicConstraints = CA:FALSE
+          keyUsage = critical, digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          subjectAltName = IP:127.0.0.1,DNS:localhost
+          EOF
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$TMP_DIR/srv.key" -out "$TMP_DIR/srv.csr" -subj "/CN=127.0.0.1"
+          openssl x509 -req -in "$TMP_DIR/srv.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" -CAcreateserial -out "$TMP_DIR/srv.crt" -days 1 -extfile "$TMP_DIR/srv.ext"
+
+          cat > "$TMP_DIR/wrong_san.ext" << 'EOF'
+          basicConstraints = CA:FALSE
+          keyUsage = critical, digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          subjectAltName = DNS:wrong.vartadb.invalid
+          EOF
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$TMP_DIR/wrong.key" -out "$TMP_DIR/wrong.csr" -subj "/CN=wrong.vartadb.invalid"
+          openssl x509 -req -in "$TMP_DIR/wrong.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" -CAcreateserial -out "$TMP_DIR/wrong.crt" -days 1 -extfile "$TMP_DIR/wrong_san.ext"
+
           echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
-          ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
-          ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17446 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
-          SRV_PID=$!
-          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data1" --key-file "$TMP_DIR/db1.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data1" --key-file "$TMP_DIR/db1.key" --bind 127.0.0.1:17446 --tls-cert "$TMP_DIR/srv.crt" --tls-key "$TMP_DIR/srv.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server1.log" 2>&1 &
+          SRV1_PID=$!
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data2" --key-file "$TMP_DIR/db2.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data2" --key-file "$TMP_DIR/db2.key" --bind 127.0.0.1:17447 --tls-cert "$TMP_DIR/wrong.crt" --tls-key "$TMP_DIR/wrong.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server2.log" 2>&1 &
+          SRV2_PID=$!
+          trap "kill $SRV1_PID $SRV2_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+
           for i in $(seq 1 60); do
-            if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17446/v1/health | grep -q '"ok"'; then break; fi
+            if curl -s --cacert "$TMP_DIR/ca.crt" https://127.0.0.1:17446/v1/health | grep -q '"ok"'; then break; fi
             sleep 0.25
           done
+
           mkdir -p "$TMP_DIR/ts_out"
           npx --yes -p typescript tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+
           cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
+          const fs = require("node:fs");
+          const assert = require("node:assert/strict");
+          const { VartaClient, VartaError } = require(process.argv[2]);
+          const caPem = fs.readFileSync(process.argv[3], "utf8");
+          const untrustedPem = fs.readFileSync(process.argv[4], "utf8");
+
+          (async () => {
+            // 1. Positive TLS with explicit caCertPem
+            const c = new VartaClient("https://127.0.0.1:17446", { caCertPem: caPem });
+            const caps = await c.capabilities();
+            assert.equal(caps.default_vartaql_version, "0.4");
+            await c.login("admin", "ConnE2EPass#2026!");
+            await c.query("CREATE TABLE ts_t (_id TEXT PRIMARY KEY, grp BIGINT, amt BIGINT);", {}, "sql");
+            await c.query("INSERT INTO ts_t (_id, grp, amt) VALUES ('t1', 1, 17);", {}, "sql");
+            const r = await c.query('ts_t.group(grp).aggregate(tot = sum(amt))', {}, "vartaql", undefined, "0.4");
+            assert.equal(r.kind, "rows");
+            assert.equal(r.rows[0].tot, 17);
+
+            // Transaction + rollback + SQLSTATE
+            const txId = await c.beginTransaction();
+            await c.txnQuery(txId, "INSERT INTO ts_t (_id, grp, amt) VALUES ('t2', 1, 99);", {}, "sql");
+            await c.rollbackTransaction(txId);
+            const afterRb = await c.query("SELECT COUNT(*) AS cnt FROM ts_t;", {}, "sql");
+            assert.equal(afterRb.rows[0].cnt, 1);
+
+            await assert.rejects(
+              () => c.query("SELECT * FROM missing_ts_tbl;", {}, "sql"),
+              (err) => err instanceof VartaError && err.code === "NOT_FOUND" && err.sqlstate === "42P01"
+            );
+
+            // 2. Negative TLS: untrusted CA must fail
+            const cUntrusted = new VartaClient("https://127.0.0.1:17446", { caCertPem: untrustedPem });
+            await assert.rejects(() => cUntrusted.health());
+
+            // 3. Negative TLS: missing CA must fail
+            const cNoCa = new VartaClient("https://127.0.0.1:17446");
+            await assert.rejects(() => cNoCa.health());
+
+            // 4. Negative TLS: hostname/SAN mismatch must fail even with trusted CA
+            const cWrongSan = new VartaClient("https://127.0.0.1:17447", { caCertPem: caPem });
+            await assert.rejects(() => cWrongSan.health());
+
+            console.log("TS_LIVE_E2E_POSITIVE_AND_NEGATIVE_TLS: PASS");
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+          node "$TMP_DIR/live_ts_e2e.js" "$TMP_DIR/ts_out/index.js" "$TMP_DIR/ca.crt" "$TMP_DIR/untrusted_ca.crt" | tee artifacts/connectors/ts_e2e.log
+
+          # 5. Positive TLS via NODE_EXTRA_CA_CERTS + default fetch transport
+          cat > "$TMP_DIR/live_ts_fetch.js" << 'EOF'
+          const assert = require("node:assert/strict");
           const { VartaClient } = require(process.argv[2]);
           (async () => {
             const c = new VartaClient("https://127.0.0.1:17446");
+            const h = await c.health();
+            assert.equal(h.status, "ok");
             await c.login("admin", "ConnE2EPass#2026!");
-            await c.query("CREATE TABLE ts_t (_id TEXT PRIMARY KEY, n BIGINT);", {}, "sql");
-            await c.query("INSERT INTO ts_t (_id, n) VALUES ('t1', 17);", {}, "sql");
-            const r = await c.query('ts_t.where(_id == "t1")', {}, "vartaql");
-            if (!r.rows || r.rows.length !== 1) throw new Error("TS E2E failed");
-            console.log("TS_LIVE_E2E: PASS");
+            const r = await c.query("SELECT COUNT(*) AS cnt FROM ts_t;", {}, "sql");
+            assert.equal(r.rows[0].cnt, 1);
+            console.log("TS_NODE_EXTRA_CA_CERTS_FETCH: PASS");
           })().catch((e) => { console.error(e); process.exit(1); });
           EOF
-          NODE_EXTRA_CA_CERTS="$TMP_DIR/tls.crt" node "$TMP_DIR/live_ts_e2e.js" "$TMP_DIR/ts_out/index.js" | tee artifacts/connectors/ts_e2e.log
+          NODE_EXTRA_CA_CERTS="$TMP_DIR/ca.crt" node "$TMP_DIR/live_ts_fetch.js" "$TMP_DIR/ts_out/index.js" | tee -a artifacts/connectors/ts_e2e.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -26,6 +26,8 @@ jobs:
     name: Cargo-Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     strategy:
       fail-fast: false
       matrix:
@@ -51,10 +53,18 @@ jobs:
           git rev-parse HEAD | tee artifacts/fuzz/env_${{ matrix.target }}.txt
           rustc --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
           cargo fuzz --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
-      - name: Run cargo-fuzz target ${{ matrix.target }}
+      - name: Verify fuzz target discovery
+        run: |
+          cargo fuzz list --fuzz-dir fuzz | grep -Fx "${{ matrix.target }}"
+      - name: Run 5-second isolated fuzz smoke
         run: |
           set -euo pipefail
-          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=5 -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_smoke.log
+          grep -E "Done [0-9]+ runs|stat::number_of_executed_units" artifacts/fuzz/${{ matrix.target }}_smoke.log
+      - name: Run cargo-fuzz target ${{ matrix.target }} (900s)
+        run: |
+          set -euo pipefail
+          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
           grep -E "Done [0-9]+ runs|stat::number_of_executed_units" artifacts/fuzz/${{ matrix.target }}.log
       - uses: actions/upload-artifact@v4
         if: always()

@@ -541,6 +541,8 @@ def verify_manifest_dir(manifest_dir: pathlib.Path, *, expected_commit: str | No
             art_path = manifest_dir / rel
             if not art_path.is_file():
                 errors.append(f"{cid}: missing artifact file {art_path}")
+            elif art_path.stat().st_size == 0:
+                errors.append(f"{cid}: empty artifact file {art_path}")
             elif sha256_file(art_path) != digest:
                 errors.append(f"{cid}: SHA-256 mismatch for {rel}")
     return errors
@@ -630,6 +632,69 @@ def run_self_test() -> int:
         art_file.unlink()
         errs_missing = verify_manifest_dir(tamper_dir, expected_commit=git_commit)
         assert any("missing artifact file" in e for e in errs_missing), errs_missing
+
+        # Verify OD-80 pipeline failure propagation (bash -o pipefail)
+        if os.name != "nt":
+            pipe_case = VarfCase(
+                case_id="VARF-CANARY-PIPEFAIL",
+                test_id="VF-032",
+                suite="smoke",
+                requirements=["OD-80"],
+                command=["bash", "-o", "pipefail", "-c", "exit 9 | cat"],
+                expected="Must report FAIL with exit code 9",
+            )
+            rec_pipe = run_single_case(
+                pipe_case,
+                profile="memory",
+                seed=42,
+                out_dir=root_tmp / "pipe_run",
+                timeout_secs=10,
+                git_commit=git_commit,
+                git_dirty=git_dirty,
+                source_tree_sha256=src_sha,
+                tool_versions=tools,
+                fixture_sha256=fix_sha,
+            )
+            assert rec_pipe["status"] == "FAIL" and rec_pipe["exit_code"] == 9, rec_pipe
+
+        # Verify OD-80 empty artifact rejection
+        empty_dir = root_tmp / "empty_run"
+        rec_empty = run_single_case(
+            ok_case,
+            profile="memory",
+            seed=42,
+            out_dir=empty_dir,
+            timeout_secs=10,
+            git_commit=git_commit,
+            git_dirty=git_dirty,
+            source_tree_sha256=src_sha,
+            tool_versions=tools,
+            fixture_sha256=fix_sha,
+        )
+        empty_art = empty_dir / rec_empty["artifact_paths"][0]["path"]
+        empty_art.write_text("", encoding="utf-8")
+        rec_empty["artifact_paths"][0]["sha256"] = sha256_bytes(b"")
+        write_manifest(empty_dir, "smoke", "memory", 42, [rec_empty], source_tree_sha256=src_sha)
+        errs_empty = verify_manifest_dir(empty_dir, expected_commit=git_commit)
+        assert any("empty artifact file" in e for e in errs_empty), errs_empty
+
+        # Verify OD-80 skipped mandatory test rejection
+        skip_dir = root_tmp / "skip_run"
+        rec_skip = dict(rec_ok)
+        rec_skip["status"] = "NOT_RUN"
+        (skip_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+        (skip_dir / rec_skip["artifact_paths"][0]["path"]).write_text("skipped\n", encoding="utf-8")
+        rec_skip["artifact_paths"][0]["sha256"] = sha256_bytes(b"skipped\n")
+        write_manifest(skip_dir, "smoke", "memory", 42, [rec_skip], source_tree_sha256=src_sha)
+        errs_skip = verify_manifest_dir(skip_dir, expected_commit=git_commit)
+        assert any("mandatory case status" in e for e in errs_skip), errs_skip
+
+        # Verify OD-80 qualification workflow YAML integrity (shell: bash + no continue-on-error: true)
+        wf_dir = ROOT / ".github" / "workflows"
+        for wf_path in sorted(wf_dir.glob("qualify-*.yml")):
+            wf_txt = wf_path.read_text(encoding="utf-8")
+            assert "shell: bash" in wf_txt, f"{wf_path.name} missing defaults.run.shell: bash"
+            assert "continue-on-error: true" not in wf_txt, f"{wf_path.name} has continue-on-error: true"
 
     print("VARF self-test (VF-030 & VF-032 canaries): PASS")
     return 0

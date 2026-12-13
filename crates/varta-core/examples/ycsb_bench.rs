@@ -232,18 +232,81 @@ fn scrambled_zipfian(zipf: &ZipfianParams, item_count: u64, rng: &mut SplitMix64
     fnv_hash64(z) % item_count.max(1)
 }
 
-#[derive(Debug, Default, Clone)]
+const MAX_RESERVOIR_SAMPLES: usize = 500_000;
+
+#[derive(Debug, Clone)]
 struct OpMetrics {
+    count: usize,
+    sum_us: u128,
+    min_us: u64,
+    max_us: u64,
+    rng_state: u64,
     latencies_us: Vec<u64>,
 }
 
+impl Default for OpMetrics {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            sum_us: 0,
+            min_us: u64::MAX,
+            max_us: 0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            latencies_us: Vec::new(),
+        }
+    }
+}
+
 impl OpMetrics {
+    fn from_vec(latencies_us: Vec<u64>) -> Self {
+        let mut m = Self::default();
+        for v in latencies_us {
+            m.record(v);
+        }
+        m
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
     fn record(&mut self, elapsed_us: u64) {
-        self.latencies_us.push(elapsed_us);
+        self.count += 1;
+        self.sum_us += u128::from(elapsed_us);
+        self.min_us = self.min_us.min(elapsed_us);
+        self.max_us = self.max_us.max(elapsed_us);
+        if self.latencies_us.len() < MAX_RESERVOIR_SAMPLES {
+            self.latencies_us.push(elapsed_us);
+        } else {
+            let idx = (self.next_rand() % (self.count as u64)) as usize;
+            if idx < MAX_RESERVOIR_SAMPLES {
+                self.latencies_us[idx] = elapsed_us;
+            }
+        }
     }
 
     fn merge(&mut self, other: Self) {
-        self.latencies_us.extend(other.latencies_us);
+        if other.count == 0 {
+            return;
+        }
+        self.count += other.count;
+        self.sum_us += other.sum_us;
+        self.min_us = self.min_us.min(other.min_us);
+        self.max_us = self.max_us.max(other.max_us);
+        for v in other.latencies_us {
+            if self.latencies_us.len() < MAX_RESERVOIR_SAMPLES {
+                self.latencies_us.push(v);
+            } else {
+                let idx = (self.next_rand() % (self.count as u64)) as usize;
+                if idx < MAX_RESERVOIR_SAMPLES {
+                    self.latencies_us[idx] = v;
+                }
+            }
+        }
     }
 }
 
@@ -270,11 +333,11 @@ impl WorkerMetrics {
     }
 
     fn total_ops(&self) -> usize {
-        self.reads.latencies_us.len()
-            + self.updates.latencies_us.len()
-            + self.inserts.latencies_us.len()
-            + self.scans.latencies_us.len()
-            + self.rmws.latencies_us.len()
+        self.reads.count
+            + self.updates.count
+            + self.inserts.count
+            + self.scans.count
+            + self.rmws.count
     }
 }
 
@@ -290,20 +353,19 @@ fn percentile_us(sorted: &[u64], pct: f64) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn compute_op_summary(name: &str, mut lats: Vec<u64>) -> Option<serde_json::Value> {
-    if lats.is_empty() {
+fn compute_op_summary(name: &str, mut m: OpMetrics) -> Option<serde_json::Value> {
+    if m.count == 0 {
         return None;
     }
-    lats.sort_unstable();
-    let count = lats.len();
-    let sum: u128 = lats.iter().map(|&v| u128::from(v)).sum();
-    let avg = (sum as f64) / (count as f64);
-    let min = lats[0];
-    let p50 = percentile_us(&lats, 0.50);
-    let p95 = percentile_us(&lats, 0.95);
-    let p99 = percentile_us(&lats, 0.99);
-    let p999 = percentile_us(&lats, 0.999);
-    let max = lats[count - 1];
+    m.latencies_us.sort_unstable();
+    let count = m.count;
+    let avg = (m.sum_us as f64) / (count as f64);
+    let min = m.min_us;
+    let p50 = percentile_us(&m.latencies_us, 0.50);
+    let p95 = percentile_us(&m.latencies_us, 0.95);
+    let p99 = percentile_us(&m.latencies_us, 0.99);
+    let p999 = percentile_us(&m.latencies_us, 0.999);
+    let max = m.max_us;
 
     println!(
         "[{name}], Operations={count}, AvgLatency(us)={avg:.1}, MinLatency(us)={min}, p50(us)={p50}, p95(us)={p95}, p99(us)={p99}, p99.9(us)={p999}, MaxLatency(us)={max}"
@@ -672,12 +734,14 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
         Profile::Memory => DurabilityMode::Memory,
     };
 
-    let engine = Engine::open(EngineConfig {
-        durability,
-        ..EngineConfig::default()
-    })
-    .await
-    .expect("open engine");
+    let engine = Arc::new(
+        Engine::open(EngineConfig {
+            durability,
+            ..EngineConfig::default()
+        })
+        .await
+        .expect("open engine"),
+    );
     let pw = SecretString::new("YcsbBench!2026".to_string());
     engine.bootstrap_owner("ycsb", &pw).expect("bootstrap");
     let session = Arc::new(
@@ -718,7 +782,7 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
         "[LOAD_OVERALL], RunTime(ms)={:.1}, Throughput(ops/sec)={load_ops_s:.1}, Errors={load_errs}",
         load_secs * 1000.0
     );
-    let load_summary = compute_op_summary("LOAD", load_lats);
+    let load_summary = compute_op_summary("LOAD", OpMetrics::from_vec(load_lats));
 
     // 2. RUN phase
     let zipf_base = ZipfianParams::new(cfg.record_count as u64, ZIPFIAN_CONSTANT);
@@ -735,6 +799,20 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
         .then(|| run_start + std::time::Duration::from_secs(cfg.warmup_secs));
     let measure_end = (cfg.duration_secs > 0)
         .then(|| run_start + std::time::Duration::from_secs(cfg.warmup_secs + cfg.duration_secs));
+    let gc_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gc_handle = if cfg.duration_secs > 0 {
+        let eng_gc = Arc::clone(&engine);
+        let stop_flag = Arc::clone(&gc_stop);
+        Some(tokio::spawn(async move {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let _ = eng_gc.gc_versions();
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut handles = Vec::with_capacity(cfg.threads);
     for worker_id in 0..cfg.threads {
         let sess = Arc::clone(&session);
@@ -903,6 +981,10 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
     for h in handles {
         total.merge(h.await.expect("run worker join"));
     }
+    gc_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(h) = gc_handle {
+        let _ = h.await;
+    }
     let run_secs = match warmup_end {
         Some(w) => Instant::now().saturating_duration_since(w).as_secs_f64(),
         None => run_start.elapsed().as_secs_f64(),
@@ -934,7 +1016,7 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
         ("SCAN", total.scans),
         ("READ-MODIFY-WRITE", total.rmws),
     ] {
-        if let Some(v) = compute_op_summary(label, m.latencies_us) {
+        if let Some(v) = compute_op_summary(label, m) {
             ops_json.push(v);
         }
     }
