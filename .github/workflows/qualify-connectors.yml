@@ -46,9 +46,9 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
-      - name: Build VartaDB server
+      - name: Build vartadb server
         working-directory: VartaDB
-        run: cargo build --release -p varta-server
+        run: cargo build --release -p varta-cli
       - name: Run Python Connector E2E
         working-directory: VartaDB
         run: |

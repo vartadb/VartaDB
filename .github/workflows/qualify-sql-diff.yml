@@ -41,17 +41,18 @@ jobs:
           sudo apt-get install -y sqlite3 postgresql-client python3-psycopg2
           sqlite3 --version
           psql --version
-      - name: Build varta-server release
-        run: cargo build --release -p varta-server
+      - name: Build vartadb CLI/server release
+        run: cargo build --release -p varta-cli
       - name: Run VF-029 SQLite3 differential suite
         run: |
           mkdir -p artifacts/sql_diff
           python3 tools/varf/tests/vf029_independent_differential.py | tee artifacts/sql_diff/vf029_sqlite3.log
-      - name: Run PostgreSQL 16 differential smoke check
+      - name: Run PostgreSQL 16 differential & SQLLogicTest suite
         env:
           PGPASSWORD: postgres_test_pw
+          REQUIRE_POSTGRES: "1"
         run: |
-          psql -h 127.0.0.1 -U postgres -d vartadb_diff -c "SELECT version();" | tee artifacts/sql_diff/pg_version.txt
+          python3 tools/varf/tests/vf029_postgres_and_sqllogictest.py | tee artifacts/sql_diff/vf029_postgres_slt.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

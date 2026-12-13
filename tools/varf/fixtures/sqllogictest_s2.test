@@ -1,0 +1,62 @@
+# SQLLogicTest-compatible S1/S2 corpus for VartaDB (OD-49 / OD-67)
+
+statement ok
+CREATE TABLE slt_orders (_id TEXT PRIMARY KEY, cid BIGINT, amt BIGINT, status TEXT);
+
+statement ok
+INSERT INTO slt_orders (_id, cid, amt, status) VALUES ('o1', 1, 150, 'paid');
+
+statement ok
+INSERT INTO slt_orders (_id, cid, amt, status) VALUES ('o2', 1, 120, 'paid');
+
+statement ok
+INSERT INTO slt_orders (_id, cid, amt, status) VALUES ('o3', 2, 80, 'open');
+
+statement ok
+INSERT INTO slt_orders (_id, cid, amt, status) VALUES ('o4', NULL, 300, 'paid');
+
+query TI rowsort
+SELECT _id, amt FROM slt_orders WHERE status = 'paid' AND amt >= 120 ORDER BY _id ASC;
+----
+o1
+150
+o2
+120
+o4
+300
+
+query II rowsort
+SELECT cid, SUM(amt) AS tot FROM slt_orders GROUP BY cid HAVING SUM(amt) > 200 ORDER BY cid ASC;
+----
+1
+270
+NULL
+300
+
+query T rowsort
+SELECT DISTINCT status FROM slt_orders ORDER BY status ASC;
+----
+open
+paid
+
+query TI rowsort
+SELECT d._id, d.amt FROM (SELECT _id, amt, status FROM slt_orders WHERE amt >= 100) AS d WHERE d.status = 'paid' ORDER BY d._id ASC;
+----
+o1
+150
+o2
+120
+o4
+300
+
+query I rowsort
+SELECT cid FROM slt_orders INTERSECT SELECT cid FROM slt_orders WHERE status = 'paid';
+----
+1
+NULL
+
+query I rowsort
+SELECT cid FROM slt_orders EXCEPT SELECT cid FROM slt_orders WHERE status = 'open';
+----
+1
+NULL

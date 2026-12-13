@@ -8,9 +8,9 @@ on:
         required: false
         default: "phase-2.6-validation"
       seconds_per_target:
-        description: "Max fuzzing seconds per target"
+        description: "Max fuzzing seconds per target (900s = 15m)"
         required: false
-        default: "60"
+        default: "900"
 
 jobs:
   fuzz:
@@ -43,7 +43,7 @@ jobs:
           cargo fuzz --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
       - name: Run cargo-fuzz target ${{ matrix.target }}
         run: |
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '60' }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
