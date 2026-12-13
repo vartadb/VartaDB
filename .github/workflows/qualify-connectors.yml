@@ -259,7 +259,7 @@ jobs:
           done
 
           mkdir -p "$TMP_DIR/ts_out"
-          npx --yes -p typescript tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+          npx --yes -p typescript@5 tsc --target ES2022 --lib ES2022,DOM --module commonjs --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
 
           cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
           const fs = require("node:fs");
