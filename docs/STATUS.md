@@ -1,9 +1,9 @@
 # VartaDB Project Status
 
 ## Current baseline
-- **Commit/branch:** `phase-2.6-validation` (T02 CI baseline `db4b857`, CI run `49102345249`; `T03`/`SQLC03` `23c3ece`; `T04`/`SQLC04` `ceb89b4`; `CLI01–10` `43f8a65`; tag `v0.1.0-alpha` at `ef3babf`; archive branch `phase-2.5-validation` at `ef3babf`; standalone connectors & SDKs published in public repo `vartadb/VartaDB-Connector`)
-- **Current milestone:** **Phase 2.6 Stabilization (`T00–T04`, `SQLC03–04`, dependency-safe `CLI01–10` `TESTED_LOCALLY` — pending multi-OS CI & `OD-21` owner review; `VQL01–VQL07, VQL09–VQL12` `TESTED_LOCALLY`; `VQL08, VQL13, VQL14` `PARTIAL / TESTED_LOCALLY`; `VQL15` `IN_PROGRESS` — NOT QUALIFIED)**
-- **Next actionable task:** Complete **`OD-21`** multi-OS CI run on `phase-2.6-validation` and await owner review before **`SQLC05`**, remaining CLI metadata completion, and **`T05–T10`**. Phase 3 remains `PLANNED` and unauthorized.
+- **Commit/branch:** `phase-2.6-validation` (latest closure sprint commits: `OD-33` `1279cb2`, `OD-34` `b49b0cf`, `VF-029` `d8dafb6`; prior `OD-31` CI baseline `784a603` / CI run `49110103025`; `T02` CI baseline `db4b857`, CI run `49102345249`; tag `v0.1.0-alpha` at `ef3babf`; standalone connectors & SDKs in `vartadb/VartaDB-Connector` @ `319a271`)
+- **Current milestone:** **Phase 2.6 Closure Sprint (`OD-32`–`OD-42` `TESTED_LOCALLY` — `OD-33` FK race remediated via `ADR-0015`, `OD-34` SQL S2 closure complete, `SQLC05`, `CLI01–10`, `T05–T07`, `VF-028/029`, Python E2E + Java SDK compile verified; awaiting multi-OS CI on HEAD & `OD-42` Owner Review before `T11`)**
+- **Next actionable task:** Complete multi-OS CI on `phase-2.6-validation` and submit **`OD-42`** Mandatory Closure Report for owner review before **`T11`**. Phase 3 remains `PLANNED` and unauthorized.
 - **Verified tasks and evidence (`2026-12-13` on `aarch64-apple-darwin`, Rust `1.100.1`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS** (0 errors across workspace; pre-existing unused-dependency manifest warnings only in `varta-storage`/`varta-txn`)
@@ -51,7 +51,7 @@
 - **Open decisions:**
   - External `VartaDB-Studio` private repo (`studio/`): transport wire-compatible with `/v1/capabilities` & `/v1/query`, but Query Builder / AI templates still emit legacy `.agg(...)` (`studio-model/src/query_ir.rs:380`, `vartaql-adapter/index.ts:88`) — requires follow-up `.agg(` -> `.aggregate(` update in `VartaDB-Studio` repo when owner authorizes Studio edits (live Studio integration marked `NOT VERIFIED` in engine CI).
   - Explicit separate owner authorization required before committing/pushing `VQL01–VQL15` to remote CI or initiating Phase 3 (`P3A`/`P3B`/`P3C`/`P3-FMC`).
-- **Last update:** 2026-12-13 (`T03/SQLC03`, `T04/SQLC04`, dependency-safe `CLI01–10`, `VARF` `OD-17` process-tree isolation, and `OD-19` Studio/Connector compatibility fixtures completed locally on `phase-2.6-validation`; `OD-06` corrected states preserved)
+- **Last update:** 2026-12-13 (`OD-33`..`OD-40` Phase 2.6 Closure Sprint executed locally on `phase-2.6-validation`; awaiting multi-OS CI & `OD-42` owner review)
 
 ---
 

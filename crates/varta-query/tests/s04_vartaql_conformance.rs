@@ -1104,6 +1104,7 @@ fn vql07_vl26_017_left_join_missing_vartaql_vs_null_sql_and_null_keys() {
         collection: "orders".to_string(),
         alias: Some("o".to_string()),
         mode: SemanticMode::Sql,
+        derived_from: None,
         stages: vec![IrStage::Join(JoinSpec {
             right_collection: "customers".to_string(),
             right_alias: Some("c".to_string()),
@@ -1329,6 +1330,7 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
             collection: "items".to_string(),
             alias: None,
             mode: varta_ir::SemanticMode::Sql,
+            derived_from: None,
             stages: vec![
                 varta_ir::IrStage::Filter(varta_vql::Expr::Compare {
                     field: "age".to_string(),
@@ -1361,6 +1363,7 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
             collection: "items".to_string(),
             alias: None,
             mode: varta_ir::SemanticMode::Sql,
+            derived_from: None,
             stages: vec![varta_ir::IrStage::Filter(varta_vql::Expr::And(vec![
                 varta_vql::Expr::Compare {
                     field: "other".to_string(),

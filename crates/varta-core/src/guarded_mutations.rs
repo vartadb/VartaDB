@@ -365,6 +365,7 @@ fn target_read_ir(ir: &IrStatement) -> Result<IrStatement> {
                 mode: SemanticMode::VartaQl,
                 stages,
                 subqueries: Vec::new(),
+                derived_from: None,
             }))
         }
         _ => Err(VartaError::invalid_query(
