@@ -56,6 +56,10 @@ jobs:
       - name: Verify fuzz target discovery
         run: |
           cargo fuzz list --fuzz-dir fuzz | grep -Fx "${{ matrix.target }}"
+      - name: Build fuzz target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo fuzz build --fuzz-dir fuzz ${{ matrix.target }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_build.log
       - name: Run 5-second isolated fuzz smoke
         run: |
           set -euo pipefail
