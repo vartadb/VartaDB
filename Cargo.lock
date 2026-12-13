@@ -2199,6 +2199,7 @@ name = "varta-sql"
 version = "0.1.0-dev"
 dependencies = [
  "proptest",
+ "uuid",
  "varta-catalog",
  "varta-ir",
  "varta-types",
