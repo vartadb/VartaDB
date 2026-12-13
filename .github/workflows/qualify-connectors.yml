@@ -17,7 +17,7 @@ on:
       connector_ref:
         description: "VartaDB-Connector git ref or SHA"
         required: false
-        default: "5ca2a9dda1cfa0880de75a2247f8e46d7722dc79"
+        default: "0a50197874752bba672efed458fd12f48032148e"
   push:
     branches: [qualify-run-phase-2.6, qualify-run-connectors]
 
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB-Connector
-          ref: ${{ github.event.inputs.connector_ref || '5ca2a9dda1cfa0880de75a2247f8e46d7722dc79' }}
+          ref: ${{ github.event.inputs.connector_ref || '0a50197874752bba672efed458fd12f48032148e' }}
           path: VartaDB-Connector
       - uses: dtolnay/rust-toolchain@master
         with:
