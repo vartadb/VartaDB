@@ -69,7 +69,7 @@ jobs:
           (cd sdks/go && go test -v ./...) | tee ../VartaDB/artifacts/connectors/go_unit.log
           (cd sdks/java && mvn -q test) | tee ../VartaDB/artifacts/connectors/java_unit.log
           (cd sdks/php && php tests/run_tests.php) | tee ../VartaDB/artifacts/connectors/php_unit.log
-          (cd sdks/typescript && npx --yes tsc --noEmit) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
+          (cd sdks/typescript && npx --yes tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
       - name: Run Live TLS Server E2E for Go, Java, PHP & TypeScript
         working-directory: VartaDB
         run: |
@@ -156,7 +156,7 @@ jobs:
 
           # 4. TypeScript Live E2E (compiled via tsc -> Node.js 20 fetch)
           mkdir -p "$TMP_DIR/ts_out"
-          npx --yes tsc --target ES2022 --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+          npx --yes tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
           cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
           const { VartaClient } = require(process.argv[2]);
           (async () => {
