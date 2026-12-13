@@ -1,0 +1,364 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(1);
+
+struct ServerGuard {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+fn spawn_test_server() -> (ServerGuard, String, PathBuf) {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let seq = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+    let unique = format!(
+        "varta_vf028_{}_{}_{}",
+        std::process::id(),
+        seq,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    let data_dir = dir.join("data");
+    let key_file = dir.join("master.key");
+    let pw_file = dir.join("owner.pw");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&pw_file, "TestOwnerPass#2026!\n").unwrap();
+
+    let init_status = Command::new(bin)
+        .args([
+            "init",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run vartadb init");
+    assert!(init_status.success());
+
+    let port = free_port();
+    let bind_addr = format!("127.0.0.1:{port}");
+    let base_url = format!("http://{bind_addr}");
+
+    let child = Command::new(bin)
+        .args([
+            "serve",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--bind",
+            &bind_addr,
+            "--allow-insecure-loopback-plaintext",
+            "--owner-user",
+            "admin",
+            "--owner-password-file",
+            pw_file.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn vartadb serve");
+
+    let guard = ServerGuard {
+        child,
+        dir: dir.clone(),
+    };
+
+    // Wait for TCP port readiness (up to 10s).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(&bind_addr).is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+            return (guard, base_url, pw_file);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("vartadb server failed to bind {bind_addr}");
+}
+
+#[test]
+fn vf028_cli_noninteractive_file_formats_profiles_and_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let (guard, url, pw_file) = spawn_test_server();
+    let profiles_file = guard.dir.join("profiles.json");
+    let script_file = guard.dir.join("script.sql");
+    fs::write(
+        &script_file,
+        "CREATE TABLE items (_id TEXT PRIMARY KEY, name TEXT NOT NULL, qty BIGINT);\n\
+         INSERT INTO items (_id, name, qty) VALUES ('i1', 'Widget', 5);\n\
+         INSERT INTO items (_id, name, qty) VALUES ('i2', 'Gadget', 12);\n\
+         SELECT _id, name, qty FROM items ORDER BY _id ASC;\n",
+    )
+    .unwrap();
+
+    // 1. Save a secure connection profile and verify no password is stored.
+    let prof_out = Command::new(bin)
+        .env("VARTADB_PROFILES_FILE", &profiles_file)
+        .args([
+            "profile",
+            "set",
+            "local",
+            "--url",
+            &url,
+            "--user",
+            "admin",
+            "--language",
+            "sql",
+        ])
+        .output()
+        .unwrap();
+    assert!(prof_out.status.success());
+    let prof_json = fs::read_to_string(&profiles_file).unwrap();
+    assert!(!prof_json.contains("TestOwnerPass"));
+
+    // 2. Execute SQL script via --profile, --output csv, --timing.
+    let q_out = Command::new(bin)
+        .env("VARTADB_PROFILES_FILE", &profiles_file)
+        .args([
+            "query",
+            "--profile",
+            "local",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "-f",
+            script_file.to_str().unwrap(),
+            "--output",
+            "csv",
+            "--timing",
+            "--fail-fast",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(q_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&q_out.stdout);
+    let stderr = String::from_utf8_lossy(&q_out.stderr);
+    assert!(stdout.contains("_id,name,qty\ni1,Widget,5\ni2,Gadget,12\n"));
+    assert!(stderr.contains("elapsed:"));
+
+    // 3. Deterministic exit codes:
+    // Exit code 5 on query error
+    let err5 = Command::new(bin)
+        .args([
+            "query",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--language",
+            "sql",
+            "--vql",
+            "SELECT * FROM nonexistent_table;",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err5.status.code(), Some(5));
+
+    // Exit code 7 on unsupported feature
+    let err7 = Command::new(bin)
+        .args([
+            "query",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--language",
+            "sql",
+            "--vql",
+            "SELECT * FROM items WINDOW w AS (ORDER BY qty);",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err7.status.code(), Some(7));
+
+    // Exit code 4 on bad credentials
+    let bad_pw = guard.dir.join("bad.pw");
+    fs::write(&bad_pw, "WrongPassword\n").unwrap();
+    let err4 = Command::new(bin)
+        .args([
+            "query",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            bad_pw.to_str().unwrap(),
+            "--vql",
+            "items.take(1)",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(err4.status.code(), Some(4));
+
+    // Exit code 2 on missing --url / --profile
+    let err2 = Command::new(bin)
+        .args(["query", "--vql", "items.take(1)"])
+        .output()
+        .unwrap();
+    assert_eq!(err2.status.code(), Some(2));
+
+    // 4. --in-txn rollback on failure
+    let bad_txn_script = guard.dir.join("bad_txn.sql");
+    fs::write(
+        &bad_txn_script,
+        "INSERT INTO items (_id, name, qty) VALUES ('i3', 'ShouldRollback', 99);\n\
+         SELECT * FROM missing_tbl;\n",
+    )
+    .unwrap();
+    let txn_err = Command::new(bin)
+        .args([
+            "query",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--language",
+            "sql",
+            "-f",
+            bad_txn_script.to_str().unwrap(),
+            "--in-txn",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(txn_err.status.code(), Some(5));
+
+    let check_after = Command::new(bin)
+        .args([
+            "query",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--language",
+            "sql",
+            "--vql",
+            "SELECT _id FROM items WHERE _id = 'i3';",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_after.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&check_after.stdout).contains("\"total_rows\": 0"));
+
+    // 5. Interactive Shell with backslash meta-commands, multiline, deprecation warning, and redacted history
+    let hist_file = guard.dir.join("cli.history");
+    let mut shell = Command::new(bin)
+        .args([
+            "shell",
+            "--url",
+            &url,
+            "--username",
+            "admin",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--history-file",
+            hist_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = shell.stdin.as_mut().unwrap();
+        writeln!(stdin, "\\language sql").unwrap();
+        writeln!(stdin, "\\format table").unwrap();
+        writeln!(stdin, "\\timing on").unwrap();
+        writeln!(stdin, "\\databases").unwrap();
+        writeln!(stdin, "\\tables").unwrap();
+        writeln!(stdin, "\\describe items").unwrap();
+        writeln!(stdin, "\\features").unwrap();
+        writeln!(stdin, "SELECT _id, name\nFROM items\nORDER BY _id ASC;").unwrap();
+        writeln!(stdin, ".language vartaql").unwrap();
+        writeln!(stdin, "items.where(password == \"TopSecret123\")").unwrap();
+        writeln!(stdin, "\\quit").unwrap();
+    }
+    let shell_out = shell.wait_with_output().unwrap();
+    assert_eq!(shell_out.status.code(), Some(0));
+    let s_out = String::from_utf8_lossy(&shell_out.stdout);
+    let s_err = String::from_utf8_lossy(&shell_out.stderr);
+    assert!(s_out.contains("default"));
+    assert!(s_out.contains("items (strict=true"));
+    assert!(s_out.contains("Table: items"));
+    assert!(s_out.contains("| i1  | Widget |"));
+    assert!(s_err.contains("[DEPRECATED] dot-prefixed meta-command '.language' is deprecated"));
+    let hist_contents = fs::read_to_string(&hist_file).unwrap();
+    assert!(hist_contents.contains("\\language sql"));
+    assert!(!hist_contents.contains("TopSecret123"));
+}
+
+#[cfg(unix)]
+#[test]
+fn vf028_cli_pty_interactive_session() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let (_guard, url, pw_file) = spawn_test_server();
+    // Use Python stdlib pty to verify interactive TTY prompt + backslash commands
+    let py_script = r#"
+import os, pty, subprocess, sys, time
+bin_path, url, pw_file = sys.argv[1], sys.argv[2], sys.argv[3]
+master, slave = pty.openpty()
+p = subprocess.Popen(
+    [bin_path, "shell", "--url", url, "--username", "admin", "--password-file", pw_file],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True
+)
+os.close(slave)
+time.sleep(0.4)
+os.write(master, b"\\language sql\n\\help\n\\quit\n")
+out = b""
+while True:
+    try:
+        chunk = os.read(master, 4096)
+        if not chunk:
+            break
+        out += chunk
+    except OSError:
+        break
+os.close(master)
+rc = p.wait(timeout=10)
+sys.stdout.buffer.write(out)
+sys.exit(rc)
+"#;
+    let out = Command::new("python3")
+        .args(["-c", py_script, bin, &url, pw_file.to_str().unwrap()])
+        .output();
+    if let Ok(res) = out {
+        assert!(
+            res.status.success(),
+            "PTY session failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let combined = String::from_utf8_lossy(&res.stdout);
+        assert!(combined.contains("vartadb(default)[vql]>"));
+        assert!(combined.contains("Canonical backslash meta-commands:"));
+    }
+}
