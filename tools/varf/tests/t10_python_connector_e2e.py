@@ -125,17 +125,52 @@ def main() -> int:
             assert r["rows"] == [], r
             return "rolled back"
 
-        for n, f in [("login", auth), ("sql_crud_having", sql_crud), ("canonical_group_aggregate", canonical_vartaql),
-                     ("legacy_agg_rejected_v0.4", legacy_agg_rejected), ("error_mapping", error_code_mapping),
-                     ("information_schema", info_schema), ("txn_rollback", txn_rollback)]:
+        def capabilities_check():
+            caps = c.capabilities()
+            assert caps.get("default_vartaql_version") == "0.4", caps
+            assert "0.4" in caps.get("supported_vartaql_versions", []), caps
+            return f"versions={caps.get('supported_vartaql_versions')}"
+
+        def language_version_check():
+            r = c.query(
+                "items.where(cid == 1)",
+                language="vartaql",
+                language_version="0.4",
+            )
+            assert len(r["rows"]) == 2, r
+            return "v0.4 accepted"
+
+        def database_header_check():
+            c.set_database("default")
+            r = c.query("SELECT COUNT(*) AS cnt FROM items;", language="sql")
+            assert r["rows"][0]["cnt"] == 3, r
+            return "X-VartaDB-Database=default ok"
+
+        def sqlstate_check():
+            try:
+                c.query("SELECT * FROM missing_tbl_od59;", language="sql")
+                raise AssertionError("expected VartaError")
+            except VartaError as e:
+                assert e.code == "NOT_FOUND", e
+                assert hasattr(e, "sqlstate"), e
+                return f"code={e.code}, sqlstate={e.sqlstate!r}"
+
+        for n, f in [
+            ("login", auth),
+            ("capabilities", capabilities_check),
+            ("sql_crud_having", sql_crud),
+            ("canonical_group_aggregate", canonical_vartaql),
+            ("language_version_negotiation", language_version_check),
+            ("database_header_selection", database_header_check),
+            ("legacy_agg_rejected_v0.4", legacy_agg_rejected),
+            ("error_mapping", error_code_mapping),
+            ("error_sqlstate", sqlstate_check),
+            ("information_schema", info_schema),
+            ("txn_rollback", txn_rollback),
+        ]:
             case(n, f)
 
-        results["not_supported_by_connector"] = [
-            "language_version negotiation (no parameter in VartaClient.query)",
-            "database selection header X-VartaDB-Database",
-            "/v1/capabilities discovery",
-            "sqlstate field on VartaError",
-        ]
+        results["not_supported_by_connector"] = []
     finally:
         if proc:
             proc.terminate()
