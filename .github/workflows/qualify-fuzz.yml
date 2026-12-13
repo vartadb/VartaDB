@@ -3,6 +3,10 @@ name: Qualify Coverage-Guided Fuzzing (OD-48)
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +19,7 @@ on:
         required: false
         default: "900"
   push:
-    branches: [qualify-run-phase-2.6]
+    branches: [qualify-run-phase-2.6, qualify-run-fuzz]
 
 jobs:
   fuzz:
@@ -49,7 +53,9 @@ jobs:
           cargo fuzz --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
       - name: Run cargo-fuzz target ${{ matrix.target }}
         run: |
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+          set -euo pipefail
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+          grep -E "Done [0-9]+ runs|stat::number_of_executed_units" artifacts/fuzz/${{ matrix.target }}.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

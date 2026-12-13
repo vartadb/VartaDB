@@ -3,6 +3,10 @@ name: Qualify Multi-Language Connectors E2E (OD-51 / OD-59)
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +19,7 @@ on:
         required: false
         default: "7152558c10aa44b6bdb3a85a97c1a421beb1517a"
   push:
-    branches: [qualify-run-phase-2.6]
+    branches: [qualify-run-phase-2.6, qualify-run-connectors]
 
 jobs:
   connectors-e2e:
@@ -63,30 +67,27 @@ jobs:
         run: |
           cargo test -p varta-server --test s10_sdk_cli_interop | tee artifacts/connectors/rust_e2e.log
           python3 tools/varf/tests/t10_python_connector_e2e.py | tee artifacts/connectors/python_e2e.log
-      - name: Run SDK Unit Tests (Go, Java, PHP, TypeScript build)
+      - name: Run SDK Unit Tests (Go, Java, PHP, TypeScript typecheck)
         working-directory: VartaDB-Connector
         run: |
           (cd sdks/go && go test -v ./...) | tee ../VartaDB/artifacts/connectors/go_unit.log
           (cd sdks/java && mvn -q test) | tee ../VartaDB/artifacts/connectors/java_unit.log
           (cd sdks/php && php tests/run_tests.php) | tee ../VartaDB/artifacts/connectors/php_unit.log
-          (cd sdks/typescript && npx --yes tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
-      - name: Run Live TLS Server E2E for Go, Java, PHP & TypeScript
+          (cd sdks/typescript && npx --yes -p typescript tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
+      - name: Run Go Live TLS Server E2E
         working-directory: VartaDB
         run: |
-          set -euo pipefail
           TMP_DIR=$(mktemp -d)
           openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
           echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
           ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
           ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17443 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
           SRV_PID=$!
-          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          trap "kill $SRV_PID 2>/dev/null || true; rm -f ../VartaDB-Connector/sdks/go/live_e2e_test.go; rm -rf $TMP_DIR" EXIT
           for i in $(seq 1 60); do
             if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17443/v1/health | grep -q '"ok"'; then break; fi
             sleep 0.25
           done
-
-          # 1. Go Live E2E
           cat > "$TMP_DIR/go_e2e_test.go" << 'EOF'
           package vartadb
           import (
@@ -113,9 +114,20 @@ jobs:
           EOF
           sed "s|TLS_CRT_PATH|$TMP_DIR/tls.crt|g" "$TMP_DIR/go_e2e_test.go" > ../VartaDB-Connector/sdks/go/live_e2e_test.go
           (cd ../VartaDB-Connector/sdks/go && go test -v -run TestLiveServerE2E ./...) | tee artifacts/connectors/go_e2e.log
-          rm -f ../VartaDB-Connector/sdks/go/live_e2e_test.go
-
-          # 2. Java Live E2E
+      - name: Run Java 17 Live TLS Server E2E
+        working-directory: VartaDB
+        run: |
+          TMP_DIR=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17444 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          for i in $(seq 1 60); do
+            if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17444/v1/health | grep -q '"ok"'; then break; fi
+            sleep 0.25
+          done
           cat > "$TMP_DIR/LiveJavaE2E.java" << 'EOF'
           import io.vartadb.client.*;
           import java.nio.file.Path;
@@ -123,7 +135,7 @@ jobs:
           import java.util.*;
           public class LiveJavaE2E {
             public static void main(String[] args) {
-              VartaClient c = new VartaClient("https://127.0.0.1:17443", Path.of(args[0]), Duration.ofSeconds(10));
+              VartaClient c = new VartaClient("https://127.0.0.1:17444", Path.of(args[0]), Duration.ofSeconds(10));
               c.login("admin", "ConnE2EPass#2026!");
               c.query("CREATE TABLE java_t (_id TEXT PRIMARY KEY, n BIGINT);", null, QueryLanguage.SQL);
               c.query("INSERT INTO java_t (_id, n) VALUES ('j1', 11);", null, QueryLanguage.SQL);
@@ -137,14 +149,26 @@ jobs:
           mkdir -p "$TMP_DIR/java_classes"
           javac -d "$TMP_DIR/java_classes" $(find ../VartaDB-Connector/sdks/java/src/main/java -name "*.java") "$TMP_DIR/LiveJavaE2E.java"
           java -cp "$TMP_DIR/java_classes" LiveJavaE2E "$TMP_DIR/tls.crt" | tee artifacts/connectors/java_e2e.log
-
-          # 3. PHP Live E2E
+      - name: Run PHP 8.3 Live TLS Server E2E
+        working-directory: VartaDB
+        run: |
+          TMP_DIR=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17445 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          for i in $(seq 1 60); do
+            if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17445/v1/health | grep -q '"ok"'; then break; fi
+            sleep 0.25
+          done
           cat > "$TMP_DIR/live_php_e2e.php" << 'EOF'
           <?php
           require_once $argv[1] . '/src/VartaException.php';
           require_once $argv[1] . '/src/Transaction.php';
           require_once $argv[1] . '/src/VartaClient.php';
-          $c = new VartaDB\VartaClient('https://127.0.0.1:17443', $argv[2], 10.0);
+          $c = new VartaDB\VartaClient('https://127.0.0.1:17445', $argv[2], 10.0);
           $c->login('admin', 'ConnE2EPass#2026!');
           $c->query("CREATE TABLE php_t (_id TEXT PRIMARY KEY, n BIGINT);", [], 'sql');
           $c->query("INSERT INTO php_t (_id, n) VALUES ('p1', 13);", [], 'sql');
@@ -153,14 +177,26 @@ jobs:
           echo "PHP_LIVE_E2E: PASS\n";
           EOF
           php "$TMP_DIR/live_php_e2e.php" "../VartaDB-Connector/sdks/php" "$TMP_DIR/tls.crt" | tee artifacts/connectors/php_e2e.log
-
-          # 4. TypeScript Live E2E (compiled via tsc -> Node.js 20 fetch)
+      - name: Run TypeScript/Node 20 Live TLS Server E2E
+        working-directory: VartaDB
+        run: |
+          TMP_DIR=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17446 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          for i in $(seq 1 60); do
+            if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17446/v1/health | grep -q '"ok"'; then break; fi
+            sleep 0.25
+          done
           mkdir -p "$TMP_DIR/ts_out"
-          npx --yes tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+          npx --yes -p typescript tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
           cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
           const { VartaClient } = require(process.argv[2]);
           (async () => {
-            const c = new VartaClient("https://127.0.0.1:17443");
+            const c = new VartaClient("https://127.0.0.1:17446");
             await c.login("admin", "ConnE2EPass#2026!");
             await c.query("CREATE TABLE ts_t (_id TEXT PRIMARY KEY, n BIGINT);", {}, "sql");
             await c.query("INSERT INTO ts_t (_id, n) VALUES ('t1', 17);", {}, "sql");
