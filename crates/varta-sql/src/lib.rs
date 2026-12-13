@@ -886,6 +886,11 @@ impl<'a> SqlParser<'a> {
                             "duplicate SELECT output '{alias}'"
                         )));
                     }
+                    projections.push(IrProjection {
+                        output_name: alias.clone(),
+                        path: alias.clone(),
+                        expr: None,
+                    });
                     aggs.push(AggSpec { alias, func, field });
                 } else {
                     auto_idx += 1;
