@@ -11,8 +11,8 @@
     {
       "case_id": "STUDIO-COMPAT-001",
       "category": "legacy_vs_canonical_aggregate",
-      "legacy_v02": "orders.group(\"cid\").agg({ \"total\": sum(\"amt\"), \"cnt\": count() })",
-      "canonical_v04": "orders.group(\"cid\").agg({ \"total\": sum(\"amt\"), \"cnt\": count() })",
+      "legacy_v02": "orders.group_by(cid).agg(total = sum(amt), cnt = count())",
+      "canonical_v04": "orders.group(cid).aggregate(total = sum(amt), cnt = count())",
       "negotiated_version_legacy": "0.2-legacy",
       "negotiated_version_canonical": "0.4",
       "expected_equivalence": true
