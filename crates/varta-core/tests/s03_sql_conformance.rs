@@ -506,7 +506,7 @@ async fn vql08_vl26_019_shared_ir_null_missing_sort_group_and_error_parity() {
         assert_eq!(
             session
                 .query_with_language(
-                    "SELECT * FROM profiles UNION SELECT * FROM profiles;",
+                    "SELECT * FROM profiles WINDOW w AS (ORDER BY age);",
                     Params::new(),
                     QueryLanguage::Sql,
                 )
@@ -723,4 +723,310 @@ async fn t03_sqlc03_types_casts_case_coalesce_nullif_like_and_arithmetic() {
         .await
         .unwrap_err();
     assert_eq!(ovf_err.code, ErrorCode::NumericOverflow);
+}
+
+fn collect_rows(out: QueryOutput) -> Vec<std::collections::BTreeMap<String, Value>> {
+    match out {
+        QueryOutput::Rows { chunks, .. } => chunks.into_iter().flatten().collect(),
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn t04_sqlc04_s2_closure_setops_subqueries_ctes_joins_and_constraints() {
+    let engine = Engine::open(EngineConfig::default()).await.unwrap();
+    let pass = SecretString::new("sqlc04-pass".to_string());
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let sess = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+
+    // 1. Arbitrary PK, UNIQUE, CHECK, and FOREIGN KEY DDL + negative constraint tests
+    sess.query_with_language(
+        "CREATE TABLE depts (dept_id BIGINT PRIMARY KEY, code TEXT NOT NULL UNIQUE, budget BIGINT CHECK (budget >= 0));",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "CREATE TABLE staff (emp_id BIGINT PRIMARY KEY, name TEXT NOT NULL, dept_id BIGINT REFERENCES depts(dept_id), salary BIGINT CHECK (salary >= 100));",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    sess.query_with_language(
+        "INSERT INTO depts (dept_id, code, budget) VALUES (10, 'ENG', 5000);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO depts (dept_id, code, budget) VALUES (20, 'FIN', 3000);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO depts (dept_id, code, budget) VALUES (30, 'HR', 1000);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    // Negative: UNIQUE violation on depts.code
+    let uq_err = sess
+        .query_with_language(
+            "INSERT INTO depts (dept_id, code, budget) VALUES (40, 'ENG', 200);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        uq_err.code,
+        ErrorCode::AlreadyExists | ErrorCode::Conflict | ErrorCode::InvalidQuery
+    ));
+
+    // Negative: CHECK violation on depts.budget < 0
+    let chk_err = sess
+        .query_with_language(
+            "INSERT INTO depts (dept_id, code, budget) VALUES (40, 'OPS', -1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(chk_err.code, ErrorCode::InvalidQuery);
+
+    // Negative: FOREIGN KEY violation on staff.dept_id
+    let fk_err = sess
+        .query_with_language(
+            "INSERT INTO staff (emp_id, name, dept_id, salary) VALUES (1, 'Ayu', 999, 500);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fk_err.code, ErrorCode::InvalidQuery);
+
+    // Valid staff inserts (note: emp 4 has NULL salary for NULLS FIRST/LAST test)
+    for q in [
+        "INSERT INTO staff (emp_id, name, dept_id, salary) VALUES (1, 'Ayu', 10, 800);",
+        "INSERT INTO staff (emp_id, name, dept_id, salary) VALUES (2, 'Budi', 10, 600);",
+        "INSERT INTO staff (emp_id, name, dept_id, salary) VALUES (3, 'Citra', 20, 700);",
+        "INSERT INTO staff (emp_id, name, dept_id, salary) VALUES (4, 'Dewi', 20, NULL);",
+    ] {
+        sess.query_with_language(q, Params::new(), QueryLanguage::Sql)
+            .await
+            .unwrap();
+    }
+
+    // 2. HAVING + GROUP BY + Aggregate
+    let having_res = sess
+        .query_with_language(
+            "SELECT dept_id, COUNT(*) AS cnt FROM staff GROUP BY dept_id HAVING COUNT(*) >= 2 ORDER BY dept_id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let having_rows = collect_rows(having_res);
+    assert_eq!(having_rows.len(), 2);
+    assert_eq!(having_rows[0].get("dept_id"), Some(&Value::Int(10)));
+    assert_eq!(having_rows[1].get("dept_id"), Some(&Value::Int(20)));
+
+    // 3. DISTINCT + ORDER BY ... NULLS FIRST / NULLS LAST + OFFSET
+    let dist_res = sess
+        .query_with_language(
+            "SELECT DISTINCT dept_id FROM staff ORDER BY dept_id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let dist_rows = collect_rows(dist_res);
+    assert_eq!(dist_rows.len(), 2);
+
+    let nulls_first_res = sess
+        .query_with_language(
+            "SELECT name, salary FROM staff ORDER BY salary ASC NULLS FIRST LIMIT 2 OFFSET 0;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let nf_rows = collect_rows(nulls_first_res);
+    assert_eq!(
+        nf_rows[0].get("name"),
+        Some(&Value::String("Dewi".to_string()))
+    );
+
+    let offset_res = sess
+        .query_with_language(
+            "SELECT name FROM staff ORDER BY emp_id ASC LIMIT 2 OFFSET 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let off_rows = collect_rows(offset_res);
+    assert_eq!(off_rows.len(), 2);
+    assert_eq!(
+        off_rows[0].get("name"),
+        Some(&Value::String("Budi".to_string()))
+    );
+    assert_eq!(
+        off_rows[1].get("name"),
+        Some(&Value::String("Citra".to_string()))
+    );
+
+    // 4. Set operations: UNION, UNION ALL, INTERSECT, EXCEPT
+    let union_res = sess
+        .query_with_language(
+            "SELECT dept_id FROM staff UNION SELECT dept_id FROM depts;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(union_res).len(), 3);
+
+    let union_all_res = sess
+        .query_with_language(
+            "SELECT dept_id FROM staff UNION ALL SELECT dept_id FROM depts;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(union_all_res).len(), 7);
+
+    let inter_res = sess
+        .query_with_language(
+            "SELECT dept_id FROM depts INTERSECT SELECT dept_id FROM staff;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(inter_res).len(), 2);
+
+    let except_res = sess
+        .query_with_language(
+            "SELECT dept_id FROM depts EXCEPT SELECT dept_id FROM staff;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let except_rows = collect_rows(except_res);
+    assert_eq!(except_rows.len(), 1);
+    assert_eq!(except_rows[0].get("dept_id"), Some(&Value::Int(30)));
+
+    // 5. RIGHT JOIN, FULL OUTER JOIN, CROSS JOIN
+    let right_res = sess
+        .query_with_language(
+            "SELECT s.name, d.code FROM staff s RIGHT JOIN depts d ON s.dept_id = d.dept_id;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let right_rows = collect_rows(right_res);
+    assert_eq!(right_rows.len(), 5);
+    assert!(right_rows
+        .iter()
+        .any(|r| r.get("code") == Some(&Value::String("HR".to_string()))
+            && r.get("name") == Some(&Value::Null)));
+
+    let full_res = sess
+        .query_with_language(
+            "SELECT s.name, d.code FROM staff s FULL OUTER JOIN depts d ON s.dept_id = d.dept_id;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(full_res).len(), 5);
+
+    let cross_res = sess
+        .query_with_language(
+            "SELECT s.name, d.code FROM staff s CROSS JOIN depts d;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(cross_res).len(), 12);
+
+    // 6. Scalar, IN, EXISTS, and correlated subqueries
+    let scalar_sub = sess
+        .query_with_language(
+            "SELECT name FROM staff WHERE dept_id = (SELECT dept_id FROM depts WHERE code = 'ENG');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(scalar_sub).len(), 2);
+
+    let in_sub = sess
+        .query_with_language(
+            "SELECT code FROM depts WHERE dept_id IN (SELECT dept_id FROM staff WHERE salary >= 700);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(in_sub).len(), 2);
+
+    let corr_exists = sess
+        .query_with_language(
+            "SELECT d.code FROM depts d WHERE EXISTS (SELECT s.emp_id FROM staff s WHERE s.dept_id = d.dept_id);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(corr_exists).len(), 2);
+
+    // 7. Nonrecursive WITH CTE + negative WITH RECURSIVE
+    let cte_res = sess
+        .query_with_language(
+            "WITH high_paid AS (SELECT name, dept_id FROM staff WHERE salary >= 700) SELECT name FROM high_paid ORDER BY name ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let cte_rows = collect_rows(cte_res);
+    assert_eq!(cte_rows.len(), 2);
+    assert_eq!(
+        cte_rows[0].get("name"),
+        Some(&Value::String("Ayu".to_string()))
+    );
+    assert_eq!(
+        cte_rows[1].get("name"),
+        Some(&Value::String("Citra".to_string()))
+    );
+
+    let rec_err = sess
+        .query_with_language(
+            "WITH RECURSIVE r AS (SELECT dept_id FROM depts) SELECT * FROM r;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rec_err.code, ErrorCode::UnsupportedFeature);
 }

@@ -204,8 +204,12 @@ pub fn format_query(query: &QueryStmt) -> String {
                 out.push_str(&format_path(left_field));
                 out.push_str(" == ");
                 out.push_str(&format_path(right_field));
-                if *join_type == JoinType::Left {
-                    out.push_str(", type = \"left\"");
+                match join_type {
+                    JoinType::Inner => {}
+                    JoinType::Left => out.push_str(", type = \"left\""),
+                    JoinType::Right => out.push_str(", type = \"right\""),
+                    JoinType::Full => out.push_str(", type = \"full\""),
+                    JoinType::Cross => out.push_str(", type = \"cross\""),
                 }
                 out.push(')');
             }
@@ -365,6 +369,24 @@ pub fn format_expr(expr: &Expr) -> String {
                 format_value_expr(rhs)
             )
         }
+        Expr::ExistsSubquery {
+            subquery_idx,
+            negated,
+        } => {
+            let neg = if *negated { "not " } else { "" };
+            format!("{neg}exists(<subquery#{subquery_idx}>)")
+        }
+        Expr::InSubquery {
+            expr,
+            subquery_idx,
+            negated,
+        } => {
+            let neg = if *negated { "not " } else { "" };
+            format!(
+                "{} {neg}in (<subquery#{subquery_idx}>)",
+                format_value_expr(expr)
+            )
+        }
         Expr::IsNull(field) => format!("is_null({})", format_path(field)),
         Expr::IsMissing(field) => format!("is_missing({})", format_path(field)),
     }
@@ -476,6 +498,7 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
             let rendered: Vec<String> = args.iter().map(format_value_expr).collect();
             format!("{fname}({})", rendered.join(", "))
         }
+        ValueExpr::ScalarSubquery(idx) => format!("(<subquery#{idx}>)"),
     }
 }
 

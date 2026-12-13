@@ -9,8 +9,8 @@ pub mod parser;
 
 pub use ast::{
     AggFunc, AggSpec, BinaryOp, CastType, Comparator, EnsureTarget, Expr, JoinSpec, JoinType,
-    LimitSpec, PipelineStage, ProjectionItem, QueryStmt, ScalarFunc, SortSpec, Statement,
-    ValueExpr, VartaqlDialect,
+    LimitSpec, PipelineStage, ProjectionItem, QueryStmt, ScalarFunc, SetOpKind, SortSpec,
+    Statement, ValueExpr, VartaqlDialect,
 };
 pub use formatter::format_statement;
 pub use lexer::{tokenize, Span, Token, TokenKind, VqlLimits};

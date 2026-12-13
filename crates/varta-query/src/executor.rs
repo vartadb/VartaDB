@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use varta_ir::{JoinType, SemanticMode};
+use varta_ir::{JoinType, SemanticMode, SetOpKind};
 use varta_security::EncryptionKey;
 use varta_txn::Transaction;
 use varta_types::{
@@ -14,7 +14,10 @@ use varta_types::{
 };
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
-use crate::eval::{eval_expr, eval_row, eval_value_expr, row_get_path, BoundExpr};
+use crate::eval::{
+    eval_expr, eval_row, eval_row_with_ctx, eval_value_expr, eval_value_expr_with_ctx,
+    row_get_path, BoundExpr,
+};
 use crate::planner::{BoundEnsureTarget, PhysicalPlan, PhysicalStage};
 use crate::spill::EncryptedSpillSorter;
 
@@ -386,7 +389,11 @@ fn execute_in_txn_with_ctx(
         PhysicalPlan::HashJoin { .. }
         | PhysicalPlan::GroupAggregate { .. }
         | PhysicalPlan::Union { .. }
-        | PhysicalPlan::Pipeline { .. } => {
+        | PhysicalPlan::Pipeline { .. }
+        | PhysicalPlan::SetOp { .. }
+        | PhysicalPlan::WithCtes { .. }
+        | PhysicalPlan::CteScan { .. }
+        | PhysicalPlan::WithSubqueries { .. } => {
             let rows = execute_plan_rows(tx, plan, limits, cancel, stats)?;
             if rows.len() > limits.max_result_rows {
                 return Err(VartaError::resource_limit(format!(
@@ -597,8 +604,75 @@ fn execute_plan_rows(
     cancel: &CancelToken,
     stats: &mut ExecutionStats,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
+    let empty_ctes = BTreeMap::new();
+    execute_plan_rows_ctx(tx, plan, limits, cancel, stats, &empty_ctes, &[], None)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn execute_plan_rows_ctx(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+    ctes: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    subqueries: &[(PhysicalPlan, Option<String>)],
+    outer_row: Option<&BTreeMap<String, Value>>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
     cancel.check()?;
     match plan {
+        PhysicalPlan::CollectionScan {
+            collection,
+            filter,
+            select,
+            sort,
+            limit,
+        } if outer_row.is_some() || !subqueries.is_empty() => {
+            let docs = tx.scan(collection)?;
+            let mut rows = Vec::new();
+            for doc in docs {
+                cancel.check()?;
+                record_scanned_row(stats, limits)?;
+                let obj = doc.to_object();
+                let keep = if let Some(ref f) = filter {
+                    let mut run_sub =
+                        |sub_idx: usize, cur_outer: Option<&BTreeMap<String, Value>>| {
+                            let (sub_plan, outer_alias) =
+                                subqueries.get(sub_idx).ok_or_else(|| {
+                                    VartaError::invalid_query(format!(
+                                        "missing subquery at index {sub_idx}"
+                                    ))
+                                })?;
+                            let eff_outer = cur_outer.or(outer_row).map(|r| {
+                                let mut m = r.clone();
+                                if let Some(al) = outer_alias {
+                                    m.entry(al.clone())
+                                        .or_insert_with(|| Value::Object(r.clone()));
+                                }
+                                m
+                            });
+                            execute_plan_rows_ctx(
+                                tx,
+                                sub_plan,
+                                limits,
+                                cancel,
+                                stats,
+                                ctes,
+                                subqueries,
+                                eff_outer.as_ref(),
+                            )
+                        };
+                    eval_row_with_ctx(&obj, outer_row, f, &mut run_sub)?
+                } else {
+                    true
+                };
+                if keep {
+                    record_memory_bytes(stats, estimate_doc_bytes(&doc), limits)?;
+                    rows.push(obj);
+                }
+            }
+            finish_row_pipeline(rows, select.as_deref(), sort.as_ref(), *limit, limits)
+        }
         PhysicalPlan::HashJoin {
             left,
             right,
@@ -613,35 +687,18 @@ fn execute_plan_rows(
             sort,
             limit,
         } => {
-            let left_rows = execute_plan_rows(tx, left, limits, cancel, stats)?;
-            let right_rows = execute_plan_rows(tx, right, limits, cancel, stats)?;
+            let left_rows = execute_plan_rows_ctx(
+                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
+            let right_rows = execute_plan_rows_ctx(
+                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
 
-            let mut right_cols: BTreeSet<String> = right_schema_fields.iter().cloned().collect();
-            let mut right_map: HashMap<IndexKey, Vec<BTreeMap<String, Value>>> = HashMap::new();
-            for r in right_rows {
-                cancel.check()?;
-                for k in r.keys() {
-                    right_cols.insert(k.clone());
-                }
-                if let Some(val) = resolve_join_key(&r, right_field, right_alias) {
-                    if !matches!(val, Value::Null) {
-                        let key = val.to_index_key()?;
-                        right_map.entry(key).or_default().push(r);
-                    }
-                }
-            }
-
-            let mut joined = Vec::new();
-            for l in left_rows {
-                cancel.check()?;
-                let matched_rows = resolve_join_key(&l, left_field, left_alias)
-                    .filter(|val| !matches!(val, Value::Null))
-                    .map(|val| val.to_index_key())
-                    .transpose()?
-                    .and_then(|key| right_map.get(&key));
-
-                if let Some(matches) = matched_rows {
-                    for r in matches {
+            if *join_type == JoinType::Cross {
+                let mut joined = Vec::new();
+                for l in &left_rows {
+                    cancel.check()?;
+                    for r in &right_rows {
                         let mut merged = l.clone();
                         merged
                             .entry(left_alias.clone())
@@ -658,7 +715,62 @@ fn execute_plan_rows(
                             )));
                         }
                     }
-                } else if *join_type == JoinType::Left {
+                }
+                return Ok(joined);
+            }
+
+            let mut left_cols: BTreeSet<String> = BTreeSet::new();
+            for l in &left_rows {
+                for k in l.keys() {
+                    left_cols.insert(k.clone());
+                }
+            }
+            let mut right_cols: BTreeSet<String> = right_schema_fields.iter().cloned().collect();
+            let mut right_map: HashMap<IndexKey, Vec<(usize, BTreeMap<String, Value>)>> =
+                HashMap::new();
+            for (idx, r) in right_rows.iter().enumerate() {
+                cancel.check()?;
+                for k in r.keys() {
+                    right_cols.insert(k.clone());
+                }
+                if let Some(val) = resolve_join_key(r, right_field, right_alias) {
+                    if !matches!(val, Value::Null) {
+                        let key = val.to_index_key()?;
+                        right_map.entry(key).or_default().push((idx, r.clone()));
+                    }
+                }
+            }
+
+            let mut right_matched = vec![false; right_rows.len()];
+            let mut joined = Vec::new();
+            for l in &left_rows {
+                cancel.check()?;
+                let matched_rows = resolve_join_key(l, left_field, left_alias)
+                    .filter(|val| !matches!(val, Value::Null))
+                    .map(|val| val.to_index_key())
+                    .transpose()?
+                    .and_then(|key| right_map.get(&key));
+
+                if let Some(matches) = matched_rows {
+                    for (idx, r) in matches {
+                        right_matched[*idx] = true;
+                        let mut merged = l.clone();
+                        merged
+                            .entry(left_alias.clone())
+                            .or_insert_with(|| Value::Object(l.clone()));
+                        merged.insert(right_alias.clone(), Value::Object(r.clone()));
+                        for (k, v) in r {
+                            merged.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        joined.push(merged);
+                        if joined.len() > limits.max_result_rows {
+                            return Err(VartaError::resource_limit(format!(
+                                "join result count exceeds max_result_rows ({})",
+                                limits.max_result_rows
+                            )));
+                        }
+                    }
+                } else if matches!(*join_type, JoinType::Left | JoinType::Full) {
                     let mut merged = l.clone();
                     merged
                         .entry(left_alias.clone())
@@ -680,6 +792,29 @@ fn execute_plan_rows(
                     }
                 }
             }
+            if matches!(*join_type, JoinType::Right | JoinType::Full) {
+                for (idx, r) in right_rows.iter().enumerate() {
+                    if !right_matched[idx] {
+                        let mut merged = r.clone();
+                        if *mode == SemanticMode::Sql {
+                            let mut left_nulls = BTreeMap::new();
+                            for col in &left_cols {
+                                left_nulls.insert(col.clone(), Value::Null);
+                                merged.entry(col.clone()).or_insert(Value::Null);
+                            }
+                            merged.insert(left_alias.clone(), Value::Object(left_nulls));
+                        }
+                        merged.insert(right_alias.clone(), Value::Object(r.clone()));
+                        joined.push(merged);
+                        if joined.len() > limits.max_result_rows {
+                            return Err(VartaError::resource_limit(format!(
+                                "join result count exceeds max_result_rows ({})",
+                                limits.max_result_rows
+                            )));
+                        }
+                    }
+                }
+            }
 
             finish_row_pipeline(joined, select.as_deref(), sort.as_ref(), *limit, limits)
         }
@@ -692,7 +827,9 @@ fn execute_plan_rows(
             sort,
             limit,
         } => {
-            let rows = execute_plan_rows(tx, input, limits, cancel, stats)?;
+            let rows = execute_plan_rows_ctx(
+                tx, input, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
             let mut groups: BTreeMap<Vec<IndexKey>, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
             for row in rows {
                 cancel.check()?;
@@ -740,8 +877,12 @@ fn execute_plan_rows(
             finish_row_pipeline(out_rows, select.as_deref(), sort.as_ref(), *limit, limits)
         }
         PhysicalPlan::Union { left, right } => {
-            let mut rows = execute_plan_rows(tx, left, limits, cancel, stats)?;
-            let right_rows = execute_plan_rows(tx, right, limits, cancel, stats)?;
+            let mut rows = execute_plan_rows_ctx(
+                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
+            let right_rows = execute_plan_rows_ctx(
+                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
             rows.extend(right_rows);
             if rows.len() > limits.max_result_rows {
                 return Err(VartaError::resource_limit(format!(
@@ -751,12 +892,71 @@ fn execute_plan_rows(
             }
             Ok(rows)
         }
+        PhysicalPlan::SetOp {
+            left,
+            op,
+            all,
+            right,
+        } => {
+            let left_rows = execute_plan_rows_ctx(
+                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
+            let right_rows = execute_plan_rows_ctx(
+                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
+            let out = execute_set_op(left_rows, right_rows, *op, *all)?;
+            if out.len() > limits.max_result_rows {
+                return Err(VartaError::resource_limit(format!(
+                    "set operation result count exceeds max_result_rows ({})",
+                    limits.max_result_rows
+                )));
+            }
+            Ok(out)
+        }
+        PhysicalPlan::WithCtes {
+            ctes: cte_plans,
+            body,
+        } => {
+            let mut next_ctes = ctes.clone();
+            for (name, cte_plan) in cte_plans {
+                let rows = execute_plan_rows_ctx(
+                    tx, cte_plan, limits, cancel, stats, &next_ctes, subqueries, outer_row,
+                )?;
+                next_ctes.insert(name.clone(), rows);
+            }
+            execute_plan_rows_ctx(
+                tx, body, limits, cancel, stats, &next_ctes, subqueries, outer_row,
+            )
+        }
+        PhysicalPlan::CteScan { name, alias, .. } => {
+            let base_rows = ctes.get(name).ok_or_else(|| {
+                VartaError::invalid_query(format!("unknown CTE '{name}' during execution"))
+            })?;
+            let qual = alias.as_deref().unwrap_or(name.as_str());
+            let mut out = Vec::with_capacity(base_rows.len());
+            for row in base_rows {
+                let mut cloned = row.clone();
+                cloned
+                    .entry(qual.to_string())
+                    .or_insert_with(|| Value::Object(row.clone()));
+                out.push(cloned);
+            }
+            Ok(out)
+        }
+        PhysicalPlan::WithSubqueries {
+            subqueries: local_subs,
+            inner,
+        } => execute_plan_rows_ctx(
+            tx, inner, limits, cancel, stats, ctes, local_subs, outer_row,
+        ),
         PhysicalPlan::Pipeline {
             input,
             stages,
             mode,
         } => {
-            let base_rows = execute_plan_rows(tx, input, limits, cancel, stats)?;
+            let base_rows = execute_plan_rows_ctx(
+                tx, input, limits, cancel, stats, ctes, subqueries, outer_row,
+            )?;
             let mut items: Vec<(String, BTreeMap<String, Value>)> = base_rows
                 .into_iter()
                 .map(|r| {
@@ -774,7 +974,39 @@ fn execute_plan_rows(
                     PhysicalStage::Filter(expr) => {
                         let mut kept = Vec::with_capacity(items.len());
                         for (tie, row) in items {
-                            if eval_row(&row, expr)? {
+                            let matched = if !subqueries.is_empty() || outer_row.is_some() {
+                                let mut run_sub =
+                                    |sub_idx: usize, cur_outer: Option<&BTreeMap<String, Value>>| {
+                                        let (sub_plan, outer_alias) =
+                                            subqueries.get(sub_idx).ok_or_else(|| {
+                                                VartaError::invalid_query(format!(
+                                                    "missing subquery at index {sub_idx}"
+                                                ))
+                                            })?;
+                                        let eff_outer = cur_outer.or(outer_row).map(|r| {
+                                            let mut m = r.clone();
+                                            if let Some(al) = outer_alias {
+                                                m.entry(al.clone())
+                                                    .or_insert_with(|| Value::Object(r.clone()));
+                                            }
+                                            m
+                                        });
+                                        execute_plan_rows_ctx(
+                                            tx,
+                                            sub_plan,
+                                            limits,
+                                            cancel,
+                                            stats,
+                                            ctes,
+                                            subqueries,
+                                            eff_outer.as_ref(),
+                                        )
+                                    };
+                                eval_row_with_ctx(&row, outer_row, expr, &mut run_sub)?
+                            } else {
+                                eval_row(&row, expr)?
+                            };
+                            if matched {
                                 kept.push((tie, row));
                             }
                         }
@@ -786,8 +1018,49 @@ fn execute_plan_rows(
                             let mut out = BTreeMap::new();
                             for p in proj_items {
                                 if let Some(ref expr) = p.expr {
-                                    if let Some(val) = eval_value_expr(&row, expr)? {
+                                    let val_opt = if !subqueries.is_empty() || outer_row.is_some() {
+                                        let mut run_sub = |sub_idx: usize,
+                                                           cur_outer: Option<
+                                            &BTreeMap<String, Value>,
+                                        >| {
+                                            let (sub_plan, outer_alias) =
+                                                subqueries.get(sub_idx).ok_or_else(|| {
+                                                    VartaError::invalid_query(format!(
+                                                        "missing subquery at index {sub_idx}"
+                                                    ))
+                                                })?;
+                                            let eff_outer = cur_outer.or(outer_row).map(|r| {
+                                                let mut m = r.clone();
+                                                if let Some(al) = outer_alias {
+                                                    m.entry(al.clone())
+                                                        .or_insert_with(|| Value::Object(r.clone()));
+                                                }
+                                                m
+                                            });
+                                            execute_plan_rows_ctx(
+                                                tx,
+                                                sub_plan,
+                                                limits,
+                                                cancel,
+                                                stats,
+                                                ctes,
+                                                subqueries,
+                                                eff_outer.as_ref(),
+                                            )
+                                        };
+                                        eval_value_expr_with_ctx(
+                                            &row,
+                                            outer_row,
+                                            expr,
+                                            &mut run_sub,
+                                        )?
+                                    } else {
+                                        eval_value_expr(&row, expr)?
+                                    };
+                                    if let Some(val) = val_opt {
                                         out.insert(p.output_name.clone(), val);
+                                    } else if *mode == SemanticMode::Sql {
+                                        out.insert(p.output_name.clone(), Value::Null);
                                     }
                                 } else if let Some(v) = row_get_path(&row, &p.path) {
                                     out.insert(p.output_name.clone(), v.clone());
@@ -796,6 +1069,16 @@ fn execute_plan_rows(
                             projected.push((tie, out));
                         }
                         items = projected;
+                    }
+                    PhysicalStage::Distinct => {
+                        let mut seen = BTreeSet::new();
+                        let mut deduped = Vec::with_capacity(items.len());
+                        for (tie, row) in items {
+                            if seen.insert(row_dedup_key(&row)?) {
+                                deduped.push((tie, row));
+                            }
+                        }
+                        items = deduped;
                     }
                     PhysicalStage::Sort(keys) => {
                         let est_bytes: usize =
@@ -866,6 +1149,7 @@ fn execute_plan_rows(
                                     row_get_path(row_a, &k.field),
                                     row_get_path(row_b, &k.field),
                                     k.descending,
+                                    k.nulls_first,
                                     *mode,
                                 );
                                 if ord != std::cmp::Ordering::Equal {
@@ -874,6 +1158,13 @@ fn execute_plan_rows(
                             }
                             tie_a.cmp(tie_b)
                         });
+                    }
+                    PhysicalStage::Offset(n) => {
+                        if *n >= items.len() {
+                            items.clear();
+                        } else if *n > 0 {
+                            items.drain(..*n);
+                        }
                     }
                     PhysicalStage::Limit(n) => {
                         items.truncate(*n);
@@ -1193,13 +1484,113 @@ fn bound_as_ref(b: &Bound<IndexKey>) -> Bound<&IndexKey> {
 ///
 /// - `VartaQl`: places `Null` then `Missing` LAST in both ascending and descending directions.
 /// - `Sql`: treats `Missing` and `Null` identically (`NULLS LAST` for `ASC`, `NULLS FIRST` for `DESC`).
+fn row_dedup_key(row: &BTreeMap<String, Value>) -> Result<Vec<(String, IndexKey)>> {
+    let mut out = Vec::with_capacity(row.len());
+    for (k, v) in row {
+        out.push((k.clone(), v.to_index_key()?));
+    }
+    Ok(out)
+}
+
+fn execute_set_op(
+    left: Vec<BTreeMap<String, Value>>,
+    right: Vec<BTreeMap<String, Value>>,
+    op: SetOpKind,
+    all: bool,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    match op {
+        SetOpKind::Union => {
+            if all {
+                let mut out = left;
+                out.extend(right);
+                Ok(out)
+            } else {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(left.len() + right.len());
+                for r in left.into_iter().chain(right) {
+                    if seen.insert(row_dedup_key(&r)?) {
+                        out.push(r);
+                    }
+                }
+                Ok(out)
+            }
+        }
+        SetOpKind::Intersect => {
+            let mut right_counts: BTreeMap<Vec<(String, IndexKey)>, usize> = BTreeMap::new();
+            for r in right {
+                *right_counts.entry(row_dedup_key(&r)?).or_insert(0) += 1;
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for r in left {
+                let key = row_dedup_key(&r)?;
+                if all {
+                    if let Some(cnt) = right_counts.get_mut(&key) {
+                        if *cnt > 0 {
+                            *cnt -= 1;
+                            out.push(r);
+                        }
+                    }
+                } else if right_counts.contains_key(&key) && seen.insert(key) {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        }
+        SetOpKind::Except => {
+            let mut right_counts: BTreeMap<Vec<(String, IndexKey)>, usize> = BTreeMap::new();
+            for r in right {
+                *right_counts.entry(row_dedup_key(&r)?).or_insert(0) += 1;
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for r in left {
+                let key = row_dedup_key(&r)?;
+                if all {
+                    if let Some(cnt) = right_counts.get_mut(&key) {
+                        if *cnt > 0 {
+                            *cnt -= 1;
+                            continue;
+                        }
+                    }
+                    out.push(r);
+                } else if !right_counts.contains_key(&key) && seen.insert(key) {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
 fn cmp_sort_values(
     a: Option<&Value>,
     b: Option<&Value>,
     descending: bool,
+    nulls_first: Option<bool>,
     mode: SemanticMode,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    if let Some(nf) = nulls_first {
+        match (a, b) {
+            (None | Some(Value::Null), None | Some(Value::Null)) => return Ordering::Equal,
+            (None | Some(Value::Null), Some(_)) => {
+                return if nf {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (Some(_), None | Some(Value::Null)) => {
+                return if nf {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (Some(_), Some(_)) => {}
+        }
+    }
     match mode {
         SemanticMode::VartaQl => match (a, b) {
             (None, None) => Ordering::Equal,

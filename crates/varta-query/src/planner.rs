@@ -1,12 +1,12 @@
 //! Binder and logical/physical query planner with EXPLAIN support.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{
     lower_vql, validate_ir_scope, EnsureTarget, IrOrderKey, IrQuery, IrStage, IrStatement,
-    JoinType, LimitSpec, SemanticMode,
+    JoinType, LimitSpec, SemanticMode, SetOpKind,
 };
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
 use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
@@ -104,6 +104,7 @@ pub enum PhysicalPlan {
     CreateTable {
         collection: String,
         schema: CollectionSchema,
+        unique_indexes: Vec<(String, Vec<String>)>,
     },
     CreateIndex {
         collection: String,
@@ -186,6 +187,25 @@ pub enum PhysicalPlan {
     Commit,
     Rollback,
     Explain(Box<PhysicalPlan>),
+    SetOp {
+        left: Box<PhysicalPlan>,
+        op: SetOpKind,
+        all: bool,
+        right: Box<PhysicalPlan>,
+    },
+    WithCtes {
+        ctes: Vec<(String, PhysicalPlan)>,
+        body: Box<PhysicalPlan>,
+    },
+    CteScan {
+        name: String,
+        alias: Option<String>,
+        mode: SemanticMode,
+    },
+    WithSubqueries {
+        subqueries: Vec<(PhysicalPlan, Option<String>)>,
+        inner: Box<PhysicalPlan>,
+    },
 }
 
 /// Bound target selector for a record-local `ensure` assertion (`VQL10`).
@@ -208,7 +228,9 @@ pub struct BoundProjection {
 pub enum PhysicalStage {
     Filter(BoundExpr),
     Project(Vec<BoundProjection>),
+    Distinct,
     Sort(Vec<IrOrderKey>),
+    Offset(usize),
     Limit(usize),
 }
 
@@ -335,6 +357,26 @@ impl PhysicalPlan {
             PhysicalPlan::Commit => "Commit".to_string(),
             PhysicalPlan::Rollback => "Rollback".to_string(),
             PhysicalPlan::Explain(inner) => format!("Explain({})", inner.explain_string()),
+            PhysicalPlan::SetOp {
+                left,
+                op,
+                all,
+                right,
+            } => format!(
+                "SetOp({:?}, all={all}, {}, {})",
+                op,
+                left.explain_string(),
+                right.explain_string()
+            ),
+            PhysicalPlan::WithCtes { ctes, body } => {
+                format!("WithCtes(count={}, {})", ctes.len(), body.explain_string())
+            }
+            PhysicalPlan::CteScan { name, .. } => format!("CteScan(name={name})"),
+            PhysicalPlan::WithSubqueries { subqueries, inner } => format!(
+                "WithSubqueries(count={}, {})",
+                subqueries.len(),
+                inner.explain_string()
+            ),
         }
     }
 
@@ -457,15 +499,26 @@ pub fn plan_ir_statement(
                 if_exists: *if_exists,
             })
         }
-        IrStatement::CreateTable { collection, schema } => {
+        IrStatement::CreateTable {
+            collection,
+            schema,
+            unique_indexes,
+        } => {
             Catalog::validate_identifier(collection, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
             for col in schema.fields.keys() {
                 Catalog::validate_identifier(col, limits)?;
             }
+            for (idx_name, cols) in unique_indexes {
+                Catalog::validate_identifier(idx_name, limits)?;
+                for col in cols {
+                    Catalog::validate_identifier(col, limits)?;
+                }
+            }
             Ok(PhysicalPlan::CreateTable {
                 collection: collection.clone(),
                 schema: schema.clone(),
+                unique_indexes: unique_indexes.clone(),
             })
         }
         IrStatement::CreateIndex { collection, field } => {
@@ -531,8 +584,8 @@ pub fn plan_ir_statement(
                         "field '{k}' uses reserved '_' prefix"
                     )));
                 }
-                validate_strict_schema_field(k, coll_def)?;
-                validate_strict_value_expr(v, coll_def)?;
+                validate_strict_schema_field(k, coll_def, collection, None, &BTreeSet::new())?;
+                validate_strict_value_expr(v, coll_def, collection, None, &BTreeSet::new())?;
                 bound_patch.insert(k.clone(), bind_value_expr_to_bound(v, params, limits)?);
             }
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
@@ -565,10 +618,12 @@ pub fn plan_ir_statement(
                     stages.push(IrStage::Limit(lim.clone()));
                 }
                 let scan_q = IrQuery {
+                    ctes: Vec::new(),
                     collection: collection.clone(),
                     alias: None,
                     mode: SemanticMode::VartaQl,
                     stages,
+                    subqueries: Vec::new(),
                 };
                 (
                     plan_ir_query(&scan_q, catalog, params, limits, auth)?,
@@ -621,10 +676,12 @@ pub fn plan_ir_statement(
                     stages.push(IrStage::Limit(lim.clone()));
                 }
                 let scan_q = IrQuery {
+                    ctes: Vec::new(),
                     collection: collection.clone(),
                     alias: None,
                     mode: SemanticMode::VartaQl,
                     stages,
+                    subqueries: Vec::new(),
                 };
                 (
                     plan_ir_query(&scan_q, catalog, params, limits, auth)?,
@@ -642,7 +699,7 @@ pub fn plan_ir_statement(
                 EnsureTarget::Get { collection, id } => {
                     auth.authorize(QueryAction::Read, collection)?;
                     let coll_def = catalog.get_collection(collection)?;
-                    validate_strict_expr(predicate, coll_def)?;
+                    validate_strict_expr(predicate, coll_def, collection, None, &BTreeSet::new())?;
                     let val = bind_value_expr(id, params)?;
                     let id_str = match val {
                         Value::String(s) => s,
@@ -676,70 +733,100 @@ pub fn plan_ir_statement(
     }
 }
 
+fn strip_self_prefix<'a>(field: &'a str, collection: &str, alias: Option<&str>) -> &'a str {
+    if let Some((prefix, rest)) = field.split_once('.') {
+        if alias.is_some_and(|a| a == prefix) || prefix == collection {
+            return rest;
+        }
+    }
+    field
+}
+
 fn validate_strict_schema_field(
     field: &str,
     coll_def: &varta_catalog::CollectionDef,
+    collection: &str,
+    alias: Option<&str>,
+    outer_aliases: &BTreeSet<String>,
 ) -> Result<()> {
     let Some(ref schema) = coll_def.schema else {
         return Ok(());
     };
-    schema.validate_field_path(field)
+    if let Some((prefix, _)) = field.split_once('.') {
+        if alias != Some(prefix) && collection != prefix && outer_aliases.contains(prefix) {
+            return Ok(());
+        }
+    }
+    let normalized = strip_self_prefix(field, collection, alias);
+    schema.validate_field_path(normalized)
 }
 
 fn validate_strict_value_expr(
     val: &ValueExpr,
     coll_def: &varta_catalog::CollectionDef,
+    collection: &str,
+    alias: Option<&str>,
+    outer_aliases: &BTreeSet<String>,
 ) -> Result<()> {
     match val {
         ValueExpr::Literal(_) | ValueExpr::Param(_) => Ok(()),
-        ValueExpr::Field(field) => validate_strict_schema_field(field, coll_def),
+        ValueExpr::Field(field) => {
+            validate_strict_schema_field(field, coll_def, collection, alias, outer_aliases)
+        }
         ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
             for it in items {
-                validate_strict_value_expr(it, coll_def)?;
+                validate_strict_value_expr(it, coll_def, collection, alias, outer_aliases)?;
             }
             Ok(())
         }
         ValueExpr::Object(map) => {
             for v in map.values() {
-                validate_strict_value_expr(v, coll_def)?;
+                validate_strict_value_expr(v, coll_def, collection, alias, outer_aliases)?;
             }
             Ok(())
         }
         ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
-            validate_strict_value_expr(inner, coll_def)
+            validate_strict_value_expr(inner, coll_def, collection, alias, outer_aliases)
         }
         ValueExpr::Binary { lhs, rhs, .. } => {
-            validate_strict_value_expr(lhs, coll_def)?;
-            validate_strict_value_expr(rhs, coll_def)
+            validate_strict_value_expr(lhs, coll_def, collection, alias, outer_aliases)?;
+            validate_strict_value_expr(rhs, coll_def, collection, alias, outer_aliases)
         }
         ValueExpr::If {
             cond,
             then_expr,
             else_expr,
         } => {
-            validate_strict_expr(cond, coll_def)?;
-            validate_strict_value_expr(then_expr, coll_def)?;
-            validate_strict_value_expr(else_expr, coll_def)
+            validate_strict_expr(cond, coll_def, collection, alias, outer_aliases)?;
+            validate_strict_value_expr(then_expr, coll_def, collection, alias, outer_aliases)?;
+            validate_strict_value_expr(else_expr, coll_def, collection, alias, outer_aliases)
         }
+        ValueExpr::ScalarSubquery(_) => Ok(()),
     }
 }
 
-fn validate_strict_expr(expr: &Expr, coll_def: &varta_catalog::CollectionDef) -> Result<()> {
+fn validate_strict_expr(
+    expr: &Expr,
+    coll_def: &varta_catalog::CollectionDef,
+    collection: &str,
+    alias: Option<&str>,
+    outer_aliases: &BTreeSet<String>,
+) -> Result<()> {
     match expr {
         Expr::BoolLiteral(_) => Ok(()),
         Expr::Or(parts) | Expr::And(parts) => {
             for p in parts {
-                validate_strict_expr(p, coll_def)?;
+                validate_strict_expr(p, coll_def, collection, alias, outer_aliases)?;
             }
             Ok(())
         }
-        Expr::Not(inner) => validate_strict_expr(inner, coll_def),
+        Expr::Not(inner) => validate_strict_expr(inner, coll_def, collection, alias, outer_aliases),
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
-            validate_strict_schema_field(field, coll_def)
+            validate_strict_schema_field(field, coll_def, collection, alias, outer_aliases)
         }
         Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
-            validate_strict_value_expr(lhs, coll_def)?;
-            validate_strict_value_expr(rhs, coll_def)
+            validate_strict_value_expr(lhs, coll_def, collection, alias, outer_aliases)?;
+            validate_strict_value_expr(rhs, coll_def, collection, alias, outer_aliases)
         }
         Expr::Like {
             expr,
@@ -747,13 +834,88 @@ fn validate_strict_expr(expr: &Expr, coll_def: &varta_catalog::CollectionDef) ->
             escape,
             ..
         } => {
-            validate_strict_value_expr(expr, coll_def)?;
-            validate_strict_value_expr(pattern, coll_def)?;
+            validate_strict_value_expr(expr, coll_def, collection, alias, outer_aliases)?;
+            validate_strict_value_expr(pattern, coll_def, collection, alias, outer_aliases)?;
             if let Some(esc) = escape {
-                validate_strict_value_expr(esc, coll_def)?;
+                validate_strict_value_expr(esc, coll_def, collection, alias, outer_aliases)?;
             }
             Ok(())
         }
+        Expr::ExistsSubquery { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } => {
+            validate_strict_value_expr(expr, coll_def, collection, alias, outer_aliases)
+        }
+    }
+}
+
+fn strip_self_bound_val(val: &mut BoundValueExpr, collection: &str, alias: Option<&str>) {
+    match val {
+        BoundValueExpr::Literal(_) | BoundValueExpr::ScalarSubquery(_) => {}
+        BoundValueExpr::Field(f) => {
+            let stripped = strip_self_prefix(f, collection, alias).to_string();
+            *f = stripped;
+        }
+        BoundValueExpr::Array(items) | BoundValueExpr::Call { args: items, .. } => {
+            for it in items {
+                strip_self_bound_val(it, collection, alias);
+            }
+        }
+        BoundValueExpr::Object(map) => {
+            for v in map.values_mut() {
+                strip_self_bound_val(v, collection, alias);
+            }
+        }
+        BoundValueExpr::UnaryNeg(inner) | BoundValueExpr::Cast { expr: inner, .. } => {
+            strip_self_bound_val(inner, collection, alias);
+        }
+        BoundValueExpr::Binary { lhs, rhs, .. } => {
+            strip_self_bound_val(lhs, collection, alias);
+            strip_self_bound_val(rhs, collection, alias);
+        }
+        BoundValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            strip_self_bound_expr(cond, collection, alias);
+            strip_self_bound_val(then_expr, collection, alias);
+            strip_self_bound_val(else_expr, collection, alias);
+        }
+    }
+}
+
+fn strip_self_bound_expr(expr: &mut BoundExpr, collection: &str, alias: Option<&str>) {
+    match expr {
+        BoundExpr::BoolLiteral(_) | BoundExpr::ExistsSubquery { .. } => {}
+        BoundExpr::Or(parts) | BoundExpr::And(parts) => {
+            for p in parts {
+                strip_self_bound_expr(p, collection, alias);
+            }
+        }
+        BoundExpr::Not(inner) => strip_self_bound_expr(inner, collection, alias),
+        BoundExpr::Compare { field, .. } => {
+            *field = strip_self_prefix(field, collection, alias).to_string();
+        }
+        BoundExpr::CompareExpr { lhs, rhs, .. } | BoundExpr::IsDistinctFrom { lhs, rhs, .. } => {
+            strip_self_bound_val(lhs, collection, alias);
+            strip_self_bound_val(rhs, collection, alias);
+        }
+        BoundExpr::IsNull(field) | BoundExpr::IsMissing(field) => {
+            *field = strip_self_prefix(field, collection, alias).to_string();
+        }
+        BoundExpr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            strip_self_bound_val(expr, collection, alias);
+            strip_self_bound_val(pattern, collection, alias);
+            if let Some(esc) = escape {
+                strip_self_bound_val(esc, collection, alias);
+            }
+        }
+        BoundExpr::InSubquery { expr, .. } => strip_self_bound_val(expr, collection, alias),
     }
 }
 
@@ -764,35 +926,98 @@ fn plan_ir_query(
     limits: &Limits,
     auth: &dyn QueryAuthorizer,
 ) -> Result<PhysicalPlan> {
-    let coll_def = catalog.get_collection(&q.collection)?;
+    let cte_names = BTreeSet::new();
+    let outer_aliases = BTreeSet::new();
+    plan_ir_query_with_ctes(q, catalog, params, limits, auth, &cte_names, &outer_aliases)
+}
+
+fn plan_ir_query_with_ctes(
+    q: &IrQuery,
+    catalog: &Catalog,
+    params: &Params,
+    limits: &Limits,
+    auth: &dyn QueryAuthorizer,
+    outer_ctes: &BTreeSet<String>,
+    outer_aliases: &BTreeSet<String>,
+) -> Result<PhysicalPlan> {
+    let mut visible_ctes = outer_ctes.clone();
+    let mut planned_ctes = Vec::with_capacity(q.ctes.len());
+    for (cte_name, cte_q) in &q.ctes {
+        Catalog::validate_identifier(cte_name, limits)?;
+        let cte_plan = plan_ir_query_with_ctes(
+            cte_q,
+            catalog,
+            params,
+            limits,
+            auth,
+            &visible_ctes,
+            outer_aliases,
+        )?;
+        visible_ctes.insert(cte_name.clone());
+        planned_ctes.push((cte_name.clone(), cte_plan));
+    }
+
+    let is_cte_scan = visible_ctes.contains(&q.collection);
+    let coll_def_opt = if is_cte_scan {
+        None
+    } else {
+        Some(catalog.get_collection(&q.collection)?)
+    };
     let mut stage_idx = 0usize;
 
-    let initial_filter = match q.stages.first() {
-        Some(IrStage::Filter(expr)) => {
-            validate_strict_expr(expr, coll_def)?;
-            stage_idx = 1;
-            Some(bind_expr(expr, params, limits)?)
+    let mut plan = if is_cte_scan {
+        PhysicalPlan::CteScan {
+            name: q.collection.clone(),
+            alias: q.alias.clone(),
+            mode: q.mode,
         }
-        _ => None,
-    };
-
-    let mut plan = if let Some(ref filter) = initial_filter {
-        if let Some(id) = extract_primary_key_eq(filter, limits) {
-            PhysicalPlan::PrimaryKeyLookup {
-                collection: q.collection.clone(),
-                id,
+    } else {
+        let coll_def = coll_def_opt.ok_or_else(|| {
+            VartaError::internal("missing collection definition for non-CTE scan")
+        })?;
+        let initial_filter = match q.stages.first() {
+            Some(IrStage::Filter(expr)) => {
+                validate_strict_expr(
+                    expr,
+                    coll_def,
+                    &q.collection,
+                    q.alias.as_deref(),
+                    outer_aliases,
+                )?;
+                stage_idx = 1;
+                let mut bound = bind_expr(expr, params, limits)?;
+                strip_self_bound_expr(&mut bound, &q.collection, q.alias.as_deref());
+                Some(bound)
             }
-        } else if !bound_expr_may_error(filter) {
-            if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
-                PhysicalPlan::IndexRangeScan {
+            _ => None,
+        };
+
+        if let Some(ref filter) = initial_filter {
+            if let Some(id) = extract_primary_key_eq(filter, limits) {
+                PhysicalPlan::PrimaryKeyLookup {
                     collection: q.collection.clone(),
-                    field,
-                    lower,
-                    upper,
-                    residual_filter: initial_filter,
-                    select: None,
-                    sort: None,
-                    limit: None,
+                    id,
+                }
+            } else if !bound_expr_may_error(filter) {
+                if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
+                    PhysicalPlan::IndexRangeScan {
+                        collection: q.collection.clone(),
+                        field,
+                        lower,
+                        upper,
+                        residual_filter: initial_filter,
+                        select: None,
+                        sort: None,
+                        limit: None,
+                    }
+                } else {
+                    PhysicalPlan::CollectionScan {
+                        collection: q.collection.clone(),
+                        filter: initial_filter,
+                        select: None,
+                        sort: None,
+                        limit: None,
+                    }
                 }
             } else {
                 PhysicalPlan::CollectionScan {
@@ -806,19 +1031,11 @@ fn plan_ir_query(
         } else {
             PhysicalPlan::CollectionScan {
                 collection: q.collection.clone(),
-                filter: initial_filter,
+                filter: None,
                 select: None,
                 sort: None,
                 limit: None,
             }
-        }
-    } else {
-        PhysicalPlan::CollectionScan {
-            collection: q.collection.clone(),
-            filter: None,
-            select: None,
-            sort: None,
-            limit: None,
         }
     };
 
@@ -858,9 +1075,21 @@ fn plan_ir_query(
         match &q.stages[stage_idx] {
             IrStage::Filter(expr) => {
                 if !has_joined && !has_projected_or_grouped {
-                    validate_strict_expr(expr, coll_def)?;
+                    if let Some(coll_def) = coll_def_opt {
+                        validate_strict_expr(
+                            expr,
+                            coll_def,
+                            &q.collection,
+                            q.alias.as_deref(),
+                            outer_aliases,
+                        )?;
+                    }
                 }
-                pending_stages.push(PhysicalStage::Filter(bind_expr(expr, params, limits)?));
+                let mut bound = bind_expr(expr, params, limits)?;
+                if !has_joined && !has_projected_or_grouped {
+                    strip_self_bound_expr(&mut bound, &q.collection, q.alias.as_deref());
+                }
+                pending_stages.push(PhysicalStage::Filter(bound));
             }
             IrStage::Project(items) => {
                 let mut proj = Vec::with_capacity(items.len());
@@ -868,9 +1097,20 @@ fn plan_ir_query(
                     Catalog::validate_identifier(&item.output_name, limits)?;
                     if let Some(ref expr) = item.expr {
                         if !has_joined && !has_projected_or_grouped {
-                            validate_strict_value_expr(expr, coll_def)?;
+                            if let Some(coll_def) = coll_def_opt {
+                                validate_strict_value_expr(
+                                    expr,
+                                    coll_def,
+                                    &q.collection,
+                                    q.alias.as_deref(),
+                                    outer_aliases,
+                                )?;
+                            }
                         }
-                        let bound = bind_value_expr_to_bound(expr, params, limits)?;
+                        let mut bound = bind_value_expr_to_bound(expr, params, limits)?;
+                        if !has_joined && !has_projected_or_grouped {
+                            strip_self_bound_val(&mut bound, &q.collection, q.alias.as_deref());
+                        }
                         proj.push(BoundProjection {
                             output_name: item.output_name.clone(),
                             path: String::new(),
@@ -879,11 +1119,25 @@ fn plan_ir_query(
                     } else {
                         validate_path_segments(&item.path, limits)?;
                         if !has_joined && !has_projected_or_grouped {
-                            validate_strict_schema_field(&item.path, coll_def)?;
+                            if let Some(coll_def) = coll_def_opt {
+                                validate_strict_schema_field(
+                                    &item.path,
+                                    coll_def,
+                                    &q.collection,
+                                    q.alias.as_deref(),
+                                    outer_aliases,
+                                )?;
+                            }
                         }
+                        let path = if !has_joined && !has_projected_or_grouped {
+                            strip_self_prefix(&item.path, &q.collection, q.alias.as_deref())
+                                .to_string()
+                        } else {
+                            item.path.clone()
+                        };
                         proj.push(BoundProjection {
                             output_name: item.output_name.clone(),
-                            path: item.path.clone(),
+                            path,
                             expr: None,
                         });
                     }
@@ -891,20 +1145,63 @@ fn plan_ir_query(
                 has_projected_or_grouped = true;
                 pending_stages.push(PhysicalStage::Project(proj));
             }
+            IrStage::Distinct => {
+                pending_stages.push(PhysicalStage::Distinct);
+            }
             IrStage::Sort(keys) => {
-                for k in keys {
+                let mut norm_keys = keys.clone();
+                for k in &mut norm_keys {
                     for seg in k.field.split('.') {
                         Catalog::validate_identifier(seg, limits)?;
                     }
                     if !has_joined && !has_projected_or_grouped {
-                        validate_strict_schema_field(&k.field, coll_def)?;
+                        if let Some(coll_def) = coll_def_opt {
+                            validate_strict_schema_field(
+                                &k.field,
+                                coll_def,
+                                &q.collection,
+                                q.alias.as_deref(),
+                                outer_aliases,
+                            )?;
+                        }
+                        k.field = strip_self_prefix(&k.field, &q.collection, q.alias.as_deref())
+                            .to_string();
                     }
                 }
-                pending_stages.push(PhysicalStage::Sort(keys.clone()));
+                pending_stages.push(PhysicalStage::Sort(norm_keys));
+            }
+            IrStage::Offset(spec) => {
+                let bound_n = bind_limit_spec(spec, params)?;
+                pending_stages.push(PhysicalStage::Offset(bound_n));
             }
             IrStage::Limit(spec) => {
                 let bound_n = bind_limit_spec(spec, params)?;
                 pending_stages.push(PhysicalStage::Limit(bound_n));
+            }
+            IrStage::SetOp { op, all, right } => {
+                if !pending_stages.is_empty() {
+                    plan = PhysicalPlan::Pipeline {
+                        input: Box::new(plan),
+                        stages: std::mem::take(&mut pending_stages),
+                        mode: q.mode,
+                    };
+                }
+                let right_plan = plan_ir_query_with_ctes(
+                    right,
+                    catalog,
+                    params,
+                    limits,
+                    auth,
+                    &visible_ctes,
+                    outer_aliases,
+                )?;
+                plan = PhysicalPlan::SetOp {
+                    left: Box::new(plan),
+                    op: *op,
+                    all: *all,
+                    right: Box::new(right_plan),
+                };
+                has_projected_or_grouped = true;
             }
             IrStage::Join(join_spec) => {
                 if !pending_stages.is_empty() {
@@ -921,11 +1218,13 @@ fn plan_ir_query(
                 if let Some(ref schema) = right_def.schema {
                     right_schema_fields.extend(schema.fields.keys().cloned());
                 }
-                for seg in join_spec.left_field.split('.') {
-                    Catalog::validate_identifier(seg, limits)?;
-                }
-                for seg in join_spec.right_field.split('.') {
-                    Catalog::validate_identifier(seg, limits)?;
+                if join_spec.join_type != JoinType::Cross {
+                    for seg in join_spec.left_field.split('.') {
+                        Catalog::validate_identifier(seg, limits)?;
+                    }
+                    for seg in join_spec.right_field.split('.') {
+                        Catalog::validate_identifier(seg, limits)?;
+                    }
                 }
                 let left_alias = q.alias.clone().unwrap_or_else(|| q.collection.clone());
                 let right_alias = join_spec
@@ -967,7 +1266,15 @@ fn plan_ir_query(
                         Catalog::validate_identifier(seg, limits)?;
                     }
                     if !has_joined && !has_projected_or_grouped {
-                        validate_strict_schema_field(f, coll_def)?;
+                        if let Some(coll_def) = coll_def_opt {
+                            validate_strict_schema_field(
+                                f,
+                                coll_def,
+                                &q.collection,
+                                q.alias.as_deref(),
+                                outer_aliases,
+                            )?;
+                        }
                     }
                 }
                 let agg = if let Some(IrStage::Aggregate(specs)) = q.stages.get(stage_idx + 1) {
@@ -979,7 +1286,15 @@ fn plan_ir_query(
                                 Catalog::validate_identifier(seg, limits)?;
                             }
                             if !has_joined && !has_projected_or_grouped {
-                                validate_strict_schema_field(target, coll_def)?;
+                                if let Some(coll_def) = coll_def_opt {
+                                    validate_strict_schema_field(
+                                        target,
+                                        coll_def,
+                                        &q.collection,
+                                        q.alias.as_deref(),
+                                        outer_aliases,
+                                    )?;
+                                }
                             }
                         }
                     }
@@ -1013,7 +1328,15 @@ fn plan_ir_query(
                             Catalog::validate_identifier(seg, limits)?;
                         }
                         if !has_joined && !has_projected_or_grouped {
-                            validate_strict_schema_field(target, coll_def)?;
+                            if let Some(coll_def) = coll_def_opt {
+                                validate_strict_schema_field(
+                                    target,
+                                    coll_def,
+                                    &q.collection,
+                                    q.alias.as_deref(),
+                                    outer_aliases,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -1055,6 +1378,41 @@ fn plan_ir_query(
         };
     }
 
+    if !q.subqueries.is_empty() {
+        let mut sub_outer_aliases = outer_aliases.clone();
+        sub_outer_aliases.insert(q.collection.clone());
+        if let Some(ref al) = q.alias {
+            sub_outer_aliases.insert(al.clone());
+        }
+        let mut planned_subs = Vec::with_capacity(q.subqueries.len());
+        for sub_q in &q.subqueries {
+            let sub_plan = plan_ir_query_with_ctes(
+                sub_q,
+                catalog,
+                params,
+                limits,
+                auth,
+                &visible_ctes,
+                &sub_outer_aliases,
+            )?;
+            planned_subs.push((
+                sub_plan,
+                q.alias.clone().or_else(|| Some(q.collection.clone())),
+            ));
+        }
+        plan = PhysicalPlan::WithSubqueries {
+            subqueries: planned_subs,
+            inner: Box::new(plan),
+        };
+    }
+
+    if !planned_ctes.is_empty() {
+        plan = PhysicalPlan::WithCtes {
+            ctes: planned_ctes,
+            body: Box::new(plan),
+        };
+    }
+
     Ok(plan)
 }
 
@@ -1078,6 +1436,7 @@ fn bound_expr_may_error(expr: &BoundExpr) -> bool {
         | BoundExpr::IsDistinctFrom { .. } => true,
         BoundExpr::Not(inner) => bound_expr_may_error(inner),
         BoundExpr::Or(parts) | BoundExpr::And(parts) => parts.iter().any(bound_expr_may_error),
+        BoundExpr::ExistsSubquery { .. } | BoundExpr::InSubquery { .. } => true,
     }
 }
 
@@ -1220,6 +1579,22 @@ fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr>
             rhs: bind_value_expr_to_bound(rhs, params, limits)?,
             negated: *negated,
         }),
+        Expr::ExistsSubquery {
+            subquery_idx,
+            negated,
+        } => Ok(BoundExpr::ExistsSubquery {
+            subquery_idx: *subquery_idx,
+            negated: *negated,
+        }),
+        Expr::InSubquery {
+            expr,
+            subquery_idx,
+            negated,
+        } => Ok(BoundExpr::InSubquery {
+            expr: bind_value_expr_to_bound(expr, params, limits)?,
+            subquery_idx: *subquery_idx,
+            negated: *negated,
+        }),
     }
 }
 
@@ -1282,6 +1657,7 @@ fn bind_value_expr_to_bound(
                 .map(|a| bind_value_expr_to_bound(a, params, limits))
                 .collect::<Result<Vec<_>>>()?,
         }),
+        ValueExpr::ScalarSubquery(id) => Ok(BoundValueExpr::ScalarSubquery(*id)),
     }
 }
 
@@ -1314,7 +1690,8 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
         | ValueExpr::Binary { .. }
         | ValueExpr::Cast { .. }
         | ValueExpr::If { .. }
-        | ValueExpr::Call { .. } => Err(VartaError::invalid_query(
+        | ValueExpr::Call { .. }
+        | ValueExpr::ScalarSubquery(_) => Err(VartaError::invalid_query(
             "computed expressions are not supported in literal/parameter value position",
         )),
     }

@@ -108,12 +108,23 @@ pub struct QueryStmt {
     pub stages: Vec<PipelineStage>,
 }
 
-/// Supported join kinds (`LS09`).
+/// Supported join kinds (`LS09`, `SQLC04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JoinType {
     #[default]
     Inner,
     Left,
+    Right,
+    Full,
+    Cross,
+}
+
+/// Set operation kind for `UNION`, `INTERSECT`, and `EXCEPT` (`SQLC04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Intersect,
+    Except,
 }
 
 /// Equality join specification (`join(right [as alias], [on =] left == right[, type = "inner"|"left"])`).
@@ -178,6 +189,15 @@ pub enum Expr {
     IsDistinctFrom {
         lhs: ValueExpr,
         rhs: ValueExpr,
+        negated: bool,
+    },
+    ExistsSubquery {
+        subquery_idx: usize,
+        negated: bool,
+    },
+    InSubquery {
+        expr: ValueExpr,
+        subquery_idx: usize,
         negated: bool,
     },
     IsNull(String),
@@ -260,6 +280,7 @@ pub enum ValueExpr {
         func: ScalarFunc,
         args: Vec<ValueExpr>,
     },
+    ScalarSubquery(usize),
 }
 
 impl ValueExpr {
@@ -276,7 +297,8 @@ impl ValueExpr {
             | ValueExpr::Binary { .. }
             | ValueExpr::Cast { .. }
             | ValueExpr::If { .. }
-            | ValueExpr::Call { .. } => false,
+            | ValueExpr::Call { .. }
+            | ValueExpr::ScalarSubquery(_) => false,
         }
     }
 }

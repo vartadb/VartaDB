@@ -1100,6 +1100,7 @@ fn vql07_vl26_017_left_join_missing_vartaql_vs_null_sql_and_null_keys() {
 
     // SQL semantic mode LEFT JOIN emits explicit SQL NULL (`Value::Null`) for unmatched right fields
     let sql_ir = IrStatement::Query(IrQuery {
+        ctes: Vec::new(),
         collection: "orders".to_string(),
         alias: Some("o".to_string()),
         mode: SemanticMode::Sql,
@@ -1110,6 +1111,7 @@ fn vql07_vl26_017_left_join_missing_vartaql_vs_null_sql_and_null_keys() {
             right_field: "c._id".to_string(),
             join_type: JoinType::Left,
         })],
+        subqueries: Vec::new(),
     });
     let sql_plan = plan_ir_statement(
         &sql_ir,
@@ -1323,6 +1325,7 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
     // SemanticMode::Sql parity against the same snapshots (IndexRangeScan vs CollectionScan).
     for ir in [
         varta_ir::IrStatement::Query(varta_ir::IrQuery {
+            ctes: Vec::new(),
             collection: "items".to_string(),
             alias: None,
             mode: varta_ir::SemanticMode::Sql,
@@ -1335,6 +1338,7 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
                 varta_ir::IrStage::Sort(vec![varta_ir::IrOrderKey {
                     field: "age".to_string(),
                     descending: false,
+                    nulls_first: None,
                 }]),
                 varta_ir::IrStage::Project(vec![
                     varta_ir::IrProjection {
@@ -1350,8 +1354,10 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
                 ]),
                 varta_ir::IrStage::Limit(varta_ir::LimitSpec::Literal(2)),
             ],
+            subqueries: Vec::new(),
         }),
         varta_ir::IrStatement::Query(varta_ir::IrQuery {
+            ctes: Vec::new(),
             collection: "items".to_string(),
             alias: None,
             mode: varta_ir::SemanticMode::Sql,
@@ -1367,6 +1373,7 @@ fn vql12_vl26_027_optimizer_differential_errors_and_short_circuit_parity() {
                     value: varta_vql::ValueExpr::Literal(Value::String("active".to_string())),
                 },
             ]))],
+            subqueries: Vec::new(),
         }),
     ] {
         let idx_plan = varta_query::plan_ir_statement(

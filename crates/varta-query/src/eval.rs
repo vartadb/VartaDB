@@ -38,6 +38,15 @@ pub enum BoundExpr {
         rhs: BoundValueExpr,
         negated: bool,
     },
+    ExistsSubquery {
+        subquery_idx: usize,
+        negated: bool,
+    },
+    InSubquery {
+        expr: BoundValueExpr,
+        subquery_idx: usize,
+        negated: bool,
+    },
     IsNull(String),
     IsMissing(String),
 }
@@ -68,6 +77,22 @@ pub enum BoundValueExpr {
         func: ScalarFunc,
         args: Vec<BoundValueExpr>,
     },
+    ScalarSubquery(usize),
+}
+
+/// Callback used by `eval_*_with_ctx` to execute nested subqueries (`SQLC04`).
+pub type SubqueryRunner<'a> = &'a mut dyn FnMut(
+    usize,
+    Option<&BTreeMap<String, Value>>,
+) -> Result<Vec<BTreeMap<String, Value>>>;
+
+fn no_subqueries(
+    _idx: usize,
+    _outer: Option<&BTreeMap<String, Value>>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    Err(VartaError::internal(
+        "subquery executed outside WithSubqueries context",
+    ))
 }
 
 /// Resolves a dotted field path against a [`Document`].
@@ -80,12 +105,40 @@ pub fn doc_get_path(doc: &Document, path: &str) -> Option<Value> {
 
 /// Evaluates a [`BoundExpr`] against a [`Document`] using Kleene three-valued logic (`T/F/U`).
 pub fn eval_expr_3vl(doc: &Document, expr: &BoundExpr) -> Result<TruthValue> {
-    eval_lookup_3vl(&|field| doc_get_path(doc, field), expr)
+    let mut noop = no_subqueries;
+    eval_lookup_3vl(&|field| doc_get_path(doc, field), None, expr, &mut noop)
 }
 
 /// Evaluates a [`BoundExpr`] against a row map using Kleene three-valued logic (`T/F/U`).
 pub fn eval_row(row: &BTreeMap<String, Value>, expr: &BoundExpr) -> Result<bool> {
-    Ok(eval_lookup_3vl(&|field| row_get_path(row, field).cloned(), expr)?.is_true())
+    let mut noop = no_subqueries;
+    Ok(eval_lookup_3vl(
+        &|field| row_get_path(row, field).cloned(),
+        Some(row),
+        expr,
+        &mut noop,
+    )?
+    .is_true())
+}
+
+/// Evaluates a [`BoundExpr`] with correlated outer-row fallback and subquery execution (`SQLC04`).
+pub fn eval_row_with_ctx(
+    row: &BTreeMap<String, Value>,
+    outer_row: Option<&BTreeMap<String, Value>>,
+    expr: &BoundExpr,
+    run_subquery: SubqueryRunner<'_>,
+) -> Result<bool> {
+    Ok(eval_lookup_3vl(
+        &|field| {
+            row_get_path(row, field)
+                .cloned()
+                .or_else(|| outer_row.and_then(|o| row_get_path(o, field).cloned()))
+        },
+        Some(row),
+        expr,
+        run_subquery,
+    )?
+    .is_true())
 }
 
 /// Evaluates a [`BoundValueExpr`] against a row map, returning `None` when a referenced field is `Missing`.
@@ -93,7 +146,32 @@ pub fn eval_value_expr(
     row: &BTreeMap<String, Value>,
     expr: &BoundValueExpr,
 ) -> Result<Option<Value>> {
-    eval_value_lookup(&|field| row_get_path(row, field).cloned(), expr)
+    let mut noop = no_subqueries;
+    eval_value_lookup(
+        &|field| row_get_path(row, field).cloned(),
+        Some(row),
+        expr,
+        &mut noop,
+    )
+}
+
+/// Evaluates a [`BoundValueExpr`] with correlated outer-row fallback and subquery execution (`SQLC04`).
+pub fn eval_value_expr_with_ctx(
+    row: &BTreeMap<String, Value>,
+    outer_row: Option<&BTreeMap<String, Value>>,
+    expr: &BoundValueExpr,
+    run_subquery: SubqueryRunner<'_>,
+) -> Result<Option<Value>> {
+    eval_value_lookup(
+        &|field| {
+            row_get_path(row, field)
+                .cloned()
+                .or_else(|| outer_row.and_then(|o| row_get_path(o, field).cloned()))
+        },
+        Some(row),
+        expr,
+        run_subquery,
+    )
 }
 
 /// Resolves a dotted field path against a row map (`address.city`).
@@ -112,7 +190,12 @@ pub fn row_get_path<'a>(row: &'a BTreeMap<String, Value>, path: &str) -> Option<
     Some(cur)
 }
 
-fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> Result<TruthValue> {
+fn eval_lookup_3vl(
+    lookup: &dyn Fn(&str) -> Option<Value>,
+    cur_row: Option<&BTreeMap<String, Value>>,
+    expr: &BoundExpr,
+    run_subquery: SubqueryRunner<'_>,
+) -> Result<TruthValue> {
     match expr {
         BoundExpr::BoolLiteral(b) => Ok(if *b {
             TruthValue::True
@@ -122,7 +205,7 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
         BoundExpr::Or(parts) => {
             let mut acc = TruthValue::False;
             for p in parts {
-                let v = eval_lookup_3vl(lookup, p)?;
+                let v = eval_lookup_3vl(lookup, cur_row, p, run_subquery)?;
                 acc = acc.or(v);
                 if acc == TruthValue::True {
                     return Ok(TruthValue::True);
@@ -133,7 +216,7 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
         BoundExpr::And(parts) => {
             let mut acc = TruthValue::True;
             for p in parts {
-                let v = eval_lookup_3vl(lookup, p)?;
+                let v = eval_lookup_3vl(lookup, cur_row, p, run_subquery)?;
                 acc = acc.and(v);
                 if acc == TruthValue::False {
                     return Ok(TruthValue::False);
@@ -141,7 +224,7 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             }
             Ok(acc)
         }
-        BoundExpr::Not(inner) => Ok(eval_lookup_3vl(lookup, inner)?.not()),
+        BoundExpr::Not(inner) => Ok(eval_lookup_3vl(lookup, cur_row, inner, run_subquery)?.not()),
         BoundExpr::IsMissing(field) => Ok(if lookup(field).is_none() {
             TruthValue::True
         } else {
@@ -162,8 +245,8 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             compare_values(&doc_val, *op, value, field)
         }
         BoundExpr::CompareExpr { lhs, op, rhs } => {
-            let lhs_opt = eval_value_lookup(lookup, lhs)?;
-            let rhs_opt = eval_value_lookup(lookup, rhs)?;
+            let lhs_opt = eval_value_lookup(lookup, cur_row, lhs, run_subquery)?;
+            let rhs_opt = eval_value_lookup(lookup, cur_row, rhs, run_subquery)?;
             let (Some(lhs_val), Some(rhs_val)) = (lhs_opt, rhs_opt) else {
                 return Ok(TruthValue::Unknown);
             };
@@ -179,10 +262,10 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             case_insensitive,
             negated,
         } => {
-            let val_opt = eval_value_lookup(lookup, expr)?;
-            let pat_opt = eval_value_lookup(lookup, pattern)?;
+            let val_opt = eval_value_lookup(lookup, cur_row, expr, run_subquery)?;
+            let pat_opt = eval_value_lookup(lookup, cur_row, pattern, run_subquery)?;
             let esc_opt = match escape {
-                Some(e) => match eval_value_lookup(lookup, e)? {
+                Some(e) => match eval_value_lookup(lookup, cur_row, e, run_subquery)? {
                     None | Some(Value::Null) => return Ok(TruthValue::Unknown),
                     Some(Value::String(s)) => {
                         let mut chars = s.chars();
@@ -225,8 +308,8 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             })
         }
         BoundExpr::IsDistinctFrom { lhs, rhs, negated } => {
-            let l_opt = eval_value_lookup(lookup, lhs)?;
-            let r_opt = eval_value_lookup(lookup, rhs)?;
+            let l_opt = eval_value_lookup(lookup, cur_row, lhs, run_subquery)?;
+            let r_opt = eval_value_lookup(lookup, cur_row, rhs, run_subquery)?;
             let l_is_null = l_opt.as_ref().is_none_or(|v| matches!(v, Value::Null));
             let r_is_null = r_opt.as_ref().is_none_or(|v| matches!(v, Value::Null));
             let distinct = match (l_is_null, r_is_null) {
@@ -244,6 +327,46 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             } else {
                 TruthValue::False
             })
+        }
+        BoundExpr::ExistsSubquery {
+            subquery_idx,
+            negated,
+        } => {
+            let rows = run_subquery(*subquery_idx, cur_row)?;
+            let exists = !rows.is_empty();
+            let out = if *negated { !exists } else { exists };
+            Ok(if out {
+                TruthValue::True
+            } else {
+                TruthValue::False
+            })
+        }
+        BoundExpr::InSubquery {
+            expr,
+            subquery_idx,
+            negated,
+        } => {
+            let lhs_opt = eval_value_lookup(lookup, cur_row, expr, run_subquery)?;
+            let rows = run_subquery(*subquery_idx, cur_row)?;
+            let mut acc = TruthValue::False;
+            for r in rows {
+                if r.len() != 1 {
+                    return Err(VartaError::invalid_query(
+                        "IN subquery must return exactly 1 column",
+                    ));
+                }
+                let rhs_opt = r.values().next().cloned();
+                let item_truth = match (&lhs_opt, &rhs_opt) {
+                    (None, _) | (_, None) => TruthValue::Unknown,
+                    (Some(Value::Null), _) | (_, Some(Value::Null)) => TruthValue::Unknown,
+                    (Some(lv), Some(rv)) => compare_values(lv, Comparator::Eq, rv, "IN subquery")?,
+                };
+                acc = acc.or(item_truth);
+                if acc == TruthValue::True {
+                    break;
+                }
+            }
+            Ok(if *negated { acc.not() } else { acc })
         }
     }
 }
@@ -358,7 +481,9 @@ fn compare_values(lhs: &Value, op: Comparator, rhs: &Value, context: &str) -> Re
 
 fn eval_value_lookup(
     lookup: &dyn Fn(&str) -> Option<Value>,
+    cur_row: Option<&BTreeMap<String, Value>>,
     expr: &BoundValueExpr,
+    run_subquery: SubqueryRunner<'_>,
 ) -> Result<Option<Value>> {
     match expr {
         BoundValueExpr::Literal(v) => Ok(Some(v.clone())),
@@ -366,7 +491,8 @@ fn eval_value_lookup(
         BoundValueExpr::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let val = eval_value_lookup(lookup, item)?.unwrap_or(Value::Null);
+                let val =
+                    eval_value_lookup(lookup, cur_row, item, run_subquery)?.unwrap_or(Value::Null);
                 out.push(val);
             }
             Ok(Some(Value::Array(out)))
@@ -374,37 +500,39 @@ fn eval_value_lookup(
         BoundValueExpr::Object(map) => {
             let mut out = BTreeMap::new();
             for (k, v) in map {
-                if let Some(val) = eval_value_lookup(lookup, v)? {
+                if let Some(val) = eval_value_lookup(lookup, cur_row, v, run_subquery)? {
                     out.insert(k.clone(), val);
                 }
             }
             Ok(Some(Value::Object(out)))
         }
-        BoundValueExpr::UnaryNeg(inner) => match eval_value_lookup(lookup, inner)? {
-            None => Ok(None),
-            Some(Value::Null) => Ok(Some(Value::Null)),
-            Some(Value::Int(i)) => i
-                .checked_neg()
-                .map(|v| Some(Value::Int(v)))
-                .ok_or_else(|| VartaError::numeric_overflow("integer negation overflow")),
-            Some(Value::Float(f)) => FiniteF64::new(-f.get())
-                .map(|v| Some(Value::Float(v)))
-                .map_err(|_| VartaError::numeric_overflow("float negation overflow")),
-            Some(Value::Decimal(d)) => {
-                let neg_m = d
-                    .mantissa()
+        BoundValueExpr::UnaryNeg(inner) => {
+            match eval_value_lookup(lookup, cur_row, inner, run_subquery)? {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(Value::Null)),
+                Some(Value::Int(i)) => i
                     .checked_neg()
-                    .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?;
-                Ok(Some(Value::Decimal(Decimal::new(neg_m, d.scale())?)))
+                    .map(|v| Some(Value::Int(v)))
+                    .ok_or_else(|| VartaError::numeric_overflow("integer negation overflow")),
+                Some(Value::Float(f)) => FiniteF64::new(-f.get())
+                    .map(|v| Some(Value::Float(v)))
+                    .map_err(|_| VartaError::numeric_overflow("float negation overflow")),
+                Some(Value::Decimal(d)) => {
+                    let neg_m = d
+                        .mantissa()
+                        .checked_neg()
+                        .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?;
+                    Ok(Some(Value::Decimal(Decimal::new(neg_m, d.scale())?)))
+                }
+                Some(other) => Err(VartaError::type_error(format!(
+                    "unary '-' not supported for {:?}",
+                    other.field_type()
+                ))),
             }
-            Some(other) => Err(VartaError::type_error(format!(
-                "unary '-' not supported for {:?}",
-                other.field_type()
-            ))),
-        },
+        }
         BoundValueExpr::Binary { op, lhs, rhs } => {
-            let l_opt = eval_value_lookup(lookup, lhs)?;
-            let r_opt = eval_value_lookup(lookup, rhs)?;
+            let l_opt = eval_value_lookup(lookup, cur_row, lhs, run_subquery)?;
+            let r_opt = eval_value_lookup(lookup, cur_row, rhs, run_subquery)?;
             let (Some(lv), Some(rv)) = (l_opt, r_opt) else {
                 return Ok(None);
             };
@@ -413,23 +541,44 @@ fn eval_value_lookup(
             }
             eval_binary(*op, lv, rv).map(Some)
         }
-        BoundValueExpr::Cast { expr, target } => match eval_value_lookup(lookup, expr)? {
-            None => Ok(None),
-            Some(Value::Null) => Ok(Some(Value::Null)),
-            Some(val) => eval_cast(val, *target).map(Some),
-        },
+        BoundValueExpr::Cast { expr, target } => {
+            match eval_value_lookup(lookup, cur_row, expr, run_subquery)? {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(Value::Null)),
+                Some(val) => eval_cast(val, *target).map(Some),
+            }
+        }
         BoundValueExpr::If {
             cond,
             then_expr,
             else_expr,
         } => {
-            if eval_lookup_3vl(lookup, cond)?.is_true() {
-                eval_value_lookup(lookup, then_expr)
+            if eval_lookup_3vl(lookup, cur_row, cond, run_subquery)?.is_true() {
+                eval_value_lookup(lookup, cur_row, then_expr, run_subquery)
             } else {
-                eval_value_lookup(lookup, else_expr)
+                eval_value_lookup(lookup, cur_row, else_expr, run_subquery)
             }
         }
-        BoundValueExpr::Call { func, args } => eval_scalar_call(*func, args, lookup),
+        BoundValueExpr::Call { func, args } => {
+            eval_scalar_call(*func, args, lookup, cur_row, run_subquery)
+        }
+        BoundValueExpr::ScalarSubquery(subquery_idx) => {
+            let rows = run_subquery(*subquery_idx, cur_row)?;
+            if rows.is_empty() {
+                return Ok(Some(Value::Null));
+            }
+            if rows.len() > 1 {
+                return Err(VartaError::invalid_query(
+                    "scalar subquery returned more than one row",
+                ));
+            }
+            if rows[0].len() != 1 {
+                return Err(VartaError::invalid_query(
+                    "scalar subquery must return exactly one column",
+                ));
+            }
+            Ok(rows[0].values().next().cloned())
+        }
     }
 }
 
@@ -637,6 +786,8 @@ fn eval_scalar_call(
     func: ScalarFunc,
     args: &[BoundValueExpr],
     lookup: &dyn Fn(&str) -> Option<Value>,
+    cur_row: Option<&BTreeMap<String, Value>>,
+    run_subquery: SubqueryRunner<'_>,
 ) -> Result<Option<Value>> {
     if func == ScalarFunc::Coalesce {
         if args.is_empty() {
@@ -646,7 +797,7 @@ fn eval_scalar_call(
         }
         let mut saw_null = false;
         for a in args {
-            match eval_value_lookup(lookup, a)? {
+            match eval_value_lookup(lookup, cur_row, a, run_subquery)? {
                 None => {}
                 Some(Value::Null) => saw_null = true,
                 Some(non_null) => return Ok(Some(non_null)),
@@ -656,7 +807,7 @@ fn eval_scalar_call(
     }
     let mut evaluated = Vec::with_capacity(args.len());
     for a in args {
-        evaluated.push(eval_value_lookup(lookup, a)?);
+        evaluated.push(eval_value_lookup(lookup, cur_row, a, run_subquery)?);
     }
     match func {
         ScalarFunc::Lower | ScalarFunc::Upper => {

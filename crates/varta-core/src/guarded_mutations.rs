@@ -359,10 +359,12 @@ fn target_read_ir(ir: &IrStatement) -> Result<IrStatement> {
                 stages.push(IrStage::Limit(lim.clone()));
             }
             Ok(IrStatement::Query(IrQuery {
+                ctes: Vec::new(),
                 collection: collection.clone(),
                 alias: None,
                 mode: SemanticMode::VartaQl,
                 stages,
+                subqueries: Vec::new(),
             }))
         }
         _ => Err(VartaError::invalid_query(

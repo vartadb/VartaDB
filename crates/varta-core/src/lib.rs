@@ -1437,8 +1437,43 @@ impl Session {
                     affected: usize::from(dropped),
                 })
             }
-            PhysicalPlan::CreateTable { collection, schema } => {
+            PhysicalPlan::CreateTable {
+                collection,
+                schema,
+                unique_indexes,
+            } => {
                 Self::apply_create_collection(engine, &collection, Some(schema))?;
+                for (idx_name, cols) in unique_indexes {
+                    engine.inner.txn_mgr.build_index_online(
+                        &collection,
+                        idx_name.clone(),
+                        cols.clone(),
+                        true,
+                    )?;
+                    if cols.len() == 1 {
+                        Self::persist_ddl_ops(
+                            engine,
+                            vec![StorageOp::CreateIndex {
+                                collection: collection.clone(),
+                                field: cols[0].clone(),
+                                unique: true,
+                            }],
+                        )?;
+                    }
+                    let mut cat = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    cat.create_composite_index(
+                        &collection,
+                        idx_name.clone(),
+                        cols.clone(),
+                        true,
+                        true,
+                        &engine.inner.config.limits,
+                    )?;
+                }
                 engine.inner.security.audit(
                     &principal.username,
                     "create_table",
@@ -2457,11 +2492,36 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
 }
 
 fn collect_query_collections(q: &IrQuery, out: &mut Vec<String>) {
-    out.push(q.collection.clone());
+    let mut visible_ctes = std::collections::BTreeSet::new();
+    collect_query_collections_with_ctes(q, &mut visible_ctes, out);
+}
+
+fn collect_query_collections_with_ctes(
+    q: &IrQuery,
+    visible_ctes: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut local_ctes = visible_ctes.clone();
+    for (name, cte_q) in &q.ctes {
+        collect_query_collections_with_ctes(cte_q, &mut local_ctes, out);
+        local_ctes.insert(name.clone());
+    }
+    if !local_ctes.contains(&q.collection) {
+        out.push(q.collection.clone());
+    }
+    for sub in &q.subqueries {
+        collect_query_collections_with_ctes(sub, &mut local_ctes, out);
+    }
     for stage in &q.stages {
         match stage {
-            IrStage::Join(spec) => out.push(spec.right_collection.clone()),
-            IrStage::Union(other) => collect_query_collections(other, out),
+            IrStage::Join(spec) => {
+                if !local_ctes.contains(&spec.right_collection) {
+                    out.push(spec.right_collection.clone());
+                }
+            }
+            IrStage::Union(other) | IrStage::SetOp { right: other, .. } => {
+                collect_query_collections_with_ctes(other, &mut local_ctes, out);
+            }
             _ => {}
         }
     }
@@ -2492,6 +2552,12 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
 }
 
 fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
+    for (_, cte_q) in &q.ctes {
+        collect_query_predicate_fields(cte_q, out);
+    }
+    for sub_q in &q.subqueries {
+        collect_query_predicate_fields(sub_q, out);
+    }
     for stage in &q.stages {
         match stage {
             IrStage::Filter(expr) => collect_expr_fields(expr, out),
@@ -2512,7 +2578,9 @@ fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
                     out.push(k.field.clone());
                 }
             }
-            IrStage::Union(other) => collect_query_predicate_fields(other, out),
+            IrStage::Union(other) | IrStage::SetOp { right: other, .. } => {
+                collect_query_predicate_fields(other, out);
+            }
             IrStage::Project(items) => {
                 for item in items {
                     if let Some(ref expr) = item.expr {
@@ -2524,7 +2592,7 @@ fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
                     }
                 }
             }
-            IrStage::Limit(_) => {}
+            IrStage::Distinct | IrStage::Offset(_) | IrStage::Limit(_) => {}
         }
     }
 }
@@ -2559,6 +2627,7 @@ fn collect_value_expr_fields(val: &varta_vql::ValueExpr, out: &mut Vec<String>) 
             collect_value_expr_fields(then_expr, out);
             collect_value_expr_fields(else_expr, out);
         }
+        varta_vql::ValueExpr::ScalarSubquery(_) => {}
     }
 }
 
@@ -2590,5 +2659,7 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
                 collect_value_expr_fields(esc, out);
             }
         }
+        Expr::ExistsSubquery { .. } => {}
+        Expr::InSubquery { expr, .. } => collect_value_expr_fields(expr, out),
     }
 }

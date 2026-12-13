@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use varta_catalog::CollectionSchema;
 use varta_types::{Result, VartaError};
 use varta_vql::{AggSpec, Expr, JoinSpec, PipelineStage, QueryStmt, Statement, ValueExpr};
-pub use varta_vql::{EnsureTarget, JoinType, LimitSpec};
+pub use varta_vql::{EnsureTarget, JoinType, LimitSpec, SetOpKind};
 
 /// Typed relation state in the ordered VartaQL pipeline (`LS07`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,11 +89,12 @@ pub struct IrProjection {
     pub expr: Option<ValueExpr>,
 }
 
-/// Sort key specification (`field [asc | desc]`).
+/// Sort key specification (`field [asc | desc] [NULLS FIRST | LAST]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrOrderKey {
     pub field: String,
     pub descending: bool,
+    pub nulls_first: Option<bool>,
 }
 
 /// Ordered logical pipeline stage.
@@ -104,8 +105,15 @@ pub enum IrStage {
     GroupBy(Vec<String>),
     Aggregate(Vec<AggSpec>),
     Project(Vec<IrProjection>),
+    Distinct,
     Sort(Vec<IrOrderKey>),
+    Offset(LimitSpec),
     Limit(LimitSpec),
+    SetOp {
+        op: SetOpKind,
+        all: bool,
+        right: Box<IrQuery>,
+    },
     Union(Box<IrQuery>),
 }
 
@@ -115,6 +123,8 @@ pub struct IrQuery {
     pub collection: String,
     pub alias: Option<String>,
     pub mode: SemanticMode,
+    pub ctes: Vec<(String, IrQuery)>,
+    pub subqueries: Vec<IrQuery>,
     pub stages: Vec<IrStage>,
 }
 
@@ -131,6 +141,7 @@ pub enum IrStatement {
     CreateTable {
         collection: String,
         schema: CollectionSchema,
+        unique_indexes: Vec<(String, Vec<String>)>,
     },
     CreateIndex {
         collection: String,
@@ -214,6 +225,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 .map(|k| IrOrderKey {
                     field: k.field.clone(),
                     descending: k.desc,
+                    nulls_first: None,
                 })
                 .collect(),
             limit: limit.clone(),
@@ -234,6 +246,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 .map(|k| IrOrderKey {
                     field: k.field.clone(),
                     descending: k.desc,
+                    nulls_first: None,
                 })
                 .collect(),
             limit: limit.clone(),
@@ -276,6 +289,7 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
                     .map(|k| IrOrderKey {
                         field: k.field.clone(),
                         descending: k.desc,
+                        nulls_first: None,
                     })
                     .collect(),
             ),
@@ -288,6 +302,8 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
         collection: q.collection.clone(),
         alias: q.alias.clone(),
         mode: SemanticMode::VartaQl,
+        ctes: Vec::new(),
+        subqueries: Vec::new(),
         stages,
     }
 }
@@ -433,9 +449,13 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                 }
                 rel_kind = RelationKind::OrderedRelation;
             }
-            IrStage::Limit(_) => {}
+            IrStage::Limit(_) | IrStage::Offset(_) | IrStage::Distinct => {}
             IrStage::Union(other) => {
                 validate_query_scope(other)?;
+                rel_kind = RelationKind::Relation;
+            }
+            IrStage::SetOp { right, .. } => {
+                validate_query_scope(right)?;
                 rel_kind = RelationKind::Relation;
             }
         }
@@ -463,7 +483,7 @@ fn check_field_in_scope(path: &str, scope: &BTreeSet<String>) -> Result<()> {
 
 fn check_value_expr_scope(val: &ValueExpr, scope: &BTreeSet<String>) -> Result<()> {
     match val {
-        ValueExpr::Literal(_) | ValueExpr::Param(_) => Ok(()),
+        ValueExpr::Literal(_) | ValueExpr::Param(_) | ValueExpr::ScalarSubquery(_) => Ok(()),
         ValueExpr::Field(field) => check_field_in_scope(field, scope),
         ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
             for it in items {
@@ -498,7 +518,8 @@ fn check_value_expr_scope(val: &ValueExpr, scope: &BTreeSet<String>) -> Result<(
 
 fn check_expr_scope(expr: &Expr, scope: &BTreeSet<String>) -> Result<()> {
     match expr {
-        Expr::BoolLiteral(_) => Ok(()),
+        Expr::BoolLiteral(_) | Expr::ExistsSubquery { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } => check_value_expr_scope(expr, scope),
         Expr::Or(parts) | Expr::And(parts) => {
             for p in parts {
                 check_expr_scope(p, scope)?;

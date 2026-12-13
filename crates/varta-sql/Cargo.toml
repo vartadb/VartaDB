@@ -14,6 +14,7 @@ varta-catalog = { path = "../varta-catalog" }
 varta-ir = { path = "../varta-ir" }
 varta-types = { path = "../varta-types" }
 varta-vql = { path = "../varta-vql" }
+uuid = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
