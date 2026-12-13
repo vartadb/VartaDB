@@ -1,0 +1,59 @@
+name: Qualify Coverage-Guided Fuzzing (OD-48)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "phase-2.6-validation"
+      seconds_per_target:
+        description: "Max fuzzing seconds per target (900s = 15m)"
+        required: false
+        default: "900"
+  push:
+    branches: [qualify-run-phase-2.6]
+
+jobs:
+  fuzz:
+    name: Cargo-Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - vql_parser
+          - sql_parser
+          - expr_eval
+          - protocol_decode
+          - wal_storage_decode
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Record environment & revision
+        run: |
+          mkdir -p artifacts/fuzz
+          git rev-parse HEAD | tee artifacts/fuzz/env_${{ matrix.target }}.txt
+          rustc --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
+          cargo fuzz --version | tee -a artifacts/fuzz/env_${{ matrix.target }}.txt
+      - name: Run cargo-fuzz target ${{ matrix.target }}
+        run: |
+          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            artifacts/fuzz/
+            fuzz/artifacts/
