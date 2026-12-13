@@ -507,7 +507,31 @@ impl Engine {
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
 
                 if let Some(ckpt) = recovered.checkpoint {
-                    for (coll_name, coll_snap) in ckpt.collections {
+                    let mut ordered_colls: Vec<(String, varta_storage::CheckpointCollection)> =
+                        Vec::with_capacity(ckpt.collections.len());
+                    let mut remaining = ckpt.collections;
+                    while !remaining.is_empty() {
+                        let ready_name = remaining
+                            .iter()
+                            .find(|(name, snap)| {
+                                snap.def.schema.as_ref().is_none_or(|s| {
+                                    s.all_foreign_keys().into_iter().all(|(_, target, _)| {
+                                        target == *name || !remaining.contains_key(target)
+                                    })
+                                })
+                            })
+                            .map(|(name, _)| name.clone())
+                            .or_else(|| remaining.keys().next().cloned());
+                        let Some(name) = ready_name else {
+                            break;
+                        };
+                        if let Some(snap) = remaining.remove(&name) {
+                            ordered_colls.push((name, snap));
+                        }
+                    }
+
+                    let mut deferred_docs: Vec<(String, Vec<String>)> = Vec::new();
+                    for (coll_name, coll_snap) in ordered_colls {
                         txn_mgr.create_collection(&coll_name, coll_snap.def.schema.clone())?;
                         catalog.create_collection(
                             &coll_name,
@@ -531,13 +555,16 @@ impl Engine {
                             )?;
                         }
                         if !coll_snap.docs_canonical_json.is_empty() {
-                            let mut tx = txn_mgr.begin()?;
-                            for json_str in coll_snap.docs_canonical_json {
-                                let doc = StorageOp::decode_document(&json_str, &config.limits)?;
-                                tx.insert(&coll_name, doc)?;
-                            }
-                            tx.commit()?;
+                            deferred_docs.push((coll_name, coll_snap.docs_canonical_json));
                         }
+                    }
+                    for (coll_name, docs_json) in deferred_docs {
+                        let mut tx = txn_mgr.begin()?;
+                        for json_str in docs_json {
+                            let doc = StorageOp::decode_document(&json_str, &config.limits)?;
+                            tx.insert(&coll_name, doc)?;
+                        }
+                        tx.commit()?;
                     }
                 }
 

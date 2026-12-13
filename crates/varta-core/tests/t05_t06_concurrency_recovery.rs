@@ -605,3 +605,223 @@ async fn od45_adr0015_referential_integrity_matrix() {
         "found committed orphan rows: {orphans:?}"
     );
 }
+
+#[tokio::test]
+async fn od90_mvcc_gc_snapshot_protection_and_recovery() {
+    let root = unique_temp_dir("od90_gc");
+    let data_dir = root.join("data");
+    let key = EncryptionKey::generate();
+    let pass = SecretString::new("od90-pass".to_string());
+
+    {
+        let engine = std::sync::Arc::new(
+            Engine::open(EngineConfig {
+                durability: DurabilityMode::Disk {
+                    data_dir: data_dir.clone(),
+                    disk_config: DiskConfig {
+                        encryption_key: Some(key.clone()),
+                        ..DiskConfig::default()
+                    },
+                },
+                ..EngineConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+        engine.bootstrap_owner("owner", &pass).unwrap();
+        let sess = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+
+        sess.query_with_language(
+            "CREATE TABLE gc_parents (p1 BIGINT, p2 BIGINT, code TEXT NOT NULL UNIQUE, PRIMARY KEY (p1, p2));",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "CREATE TABLE gc_items (id BIGINT PRIMARY KEY, p1 BIGINT, p2 BIGINT, ver BIGINT, FOREIGN KEY (p1, p2) REFERENCES gc_parents(p1, p2));",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        sess.query_with_language(
+            "INSERT INTO gc_parents (p1, p2, code) VALUES (1, 10, 'P10');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO gc_items (id, p1, p2, ver) VALUES (1, 1, 10, 0);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        // 1. Long-running reader pins oldest active snapshot (ver == 0)
+        let mut tx_long_read = sess.begin().await.unwrap();
+        let snap_before = collect_rows(
+            tx_long_read
+                .query_with_language(
+                    "SELECT ver FROM gc_items WHERE id = 1;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(snap_before[0].get("ver"), Some(&Value::Int(0)));
+
+        // 2. Concurrent updates + concurrent gc_versions() while tx_long_read is active
+        for v in 1..=25_i64 {
+            sess.query_with_language(
+                &format!("UPDATE gc_items SET ver = {v} WHERE id = 1;"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+            if v % 5 == 0 {
+                let _ = engine.gc_versions().unwrap();
+            }
+        }
+
+        // Oldest active snapshot MUST still see ver == 0 (never reclaimed!)
+        let snap_during_gc = collect_rows(
+            tx_long_read
+                .query_with_language(
+                    "SELECT ver FROM gc_items WHERE id = 1;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(snap_during_gc[0].get("ver"), Some(&Value::Int(0)));
+
+        // 3. Release long-running reader; subsequent gc_versions() MUST reclaim superseded versions
+        tx_long_read.rollback();
+        let reclaimed = engine.gc_versions().unwrap();
+        assert!(
+            reclaimed >= 20,
+            "expected >= 20 superseded versions reclaimed after reader exit, got {reclaimed}"
+        );
+
+        // 4. Latest committed value, unique constraint, and FK integrity remain intact after GC
+        let latest = collect_rows(
+            sess.query_with_language(
+                "SELECT ver FROM gc_items WHERE id = 1;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(latest[0].get("ver"), Some(&Value::Int(25)));
+
+        // Rollback after GC leaves state intact
+        let mut tx_rb = sess.begin().await.unwrap();
+        tx_rb
+            .query_with_language(
+                "UPDATE gc_items SET ver = 999 WHERE id = 1;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        tx_rb.rollback();
+
+        // FK delete of referenced parent still rejected after GC
+        let fk_err = sess
+            .query_with_language(
+                "DELETE FROM gc_parents WHERE p1 = 1 AND p2 = 10;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(fk_err.code, ErrorCode::ConstraintViolation);
+
+        // Unique constraint on gc_parents.code still enforced after GC
+        let uniq_err = sess
+            .query_with_language(
+                "INSERT INTO gc_parents (p1, p2, code) VALUES (2, 20, 'P10');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(uniq_err.code, ErrorCode::AlreadyExists);
+
+        // 5. Concurrent GC + writers stress
+        let eng_bg = std::sync::Arc::clone(&engine);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let gc_task = tokio::spawn(async move {
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = eng_bg.gc_versions();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        for v in 26..=40_i64 {
+            sess.query_with_language(
+                &format!("UPDATE gc_items SET ver = {v} WHERE id = 1;"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        gc_task.await.unwrap();
+
+        // Checkpoint + shutdown
+        sess.checkpoint().await.unwrap();
+        engine.shutdown();
+    }
+
+    // 6. Restart recovery verifies WAL/checkpoint durability after GC
+    {
+        let reopened = Engine::open(EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir,
+                disk_config: DiskConfig {
+                    encryption_key: Some(key),
+                    ..DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        reopened.bootstrap_owner("owner", &pass).unwrap();
+        let sess = reopened
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass,
+            })
+            .await
+            .unwrap();
+        let rows = collect_rows(
+            sess.query_with_language(
+                "SELECT ver FROM gc_items WHERE id = 1;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rows[0].get("ver"), Some(&Value::Int(40)));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
