@@ -577,3 +577,150 @@ fn extract_ids(out: QueryOutput) -> Vec<String> {
         other => panic!("expected rows, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn t03_sqlc03_types_casts_case_coalesce_nullif_like_and_arithmetic() {
+    let engine = Engine::open(EngineConfig::default()).await.unwrap();
+    let pass = SecretString::new("sqlc03-pass".to_string());
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let sess = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+
+    sess.query_with_language(
+        "CREATE TABLE invoices (_id TEXT PRIMARY KEY, code TEXT NOT NULL, amount DECIMAL(12, 2), note TEXT, due DATE);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    for sql in [
+        "INSERT INTO invoices (_id, code, amount, note, due) VALUES ('i1', 'INV-001', DECIMAL '100.25', 'Alpha_10%', DATE '2026-12-01');",
+        "INSERT INTO invoices (_id, code, amount, note, due) VALUES ('i2', 'INV-002', DECIMAL '50.75', NULL, DATE '2026-12-15');",
+        "INSERT INTO invoices (_id, code, amount, note, due) VALUES ('i3', 'MEMO-9', DECIMAL '0.00', 'zero', TIMESTAMP '2026-12-20T00:00:00Z');",
+    ] {
+        sess.query_with_language(sql, Params::new(), QueryLanguage::Sql)
+            .await
+            .unwrap();
+    }
+
+    // 1. Computed projections: DECIMAL arithmetic, COALESCE, NULLIF, CASE, CAST, ROUND, LOWER
+    let out = sess
+        .query_with_language(
+            "SELECT _id, \
+             amount + DECIMAL '10.00' AS with_fee, \
+             COALESCE(note, 'N/A') AS safe_note, \
+             NULLIF(code, 'MEMO-9') AS non_memo, \
+             CASE WHEN amount >= DECIMAL '100.00' THEN 'high' ELSE 'low' END AS tier, \
+             ROUND(amount, 1) AS rounded, \
+             CAST(amount AS TEXT) AS amt_text \
+             FROM invoices ORDER BY _id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    match out {
+        QueryOutput::Rows { chunks, .. } => {
+            let rows: Vec<_> = chunks.into_iter().flatten().collect();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                rows[0].get("with_fee"),
+                Some(&Value::Decimal(
+                    varta_types::Decimal::parse("110.25").unwrap()
+                ))
+            );
+            assert_eq!(
+                rows[0].get("tier"),
+                Some(&Value::String("high".to_string()))
+            );
+            assert_eq!(
+                rows[0].get("rounded"),
+                Some(&Value::Decimal(
+                    varta_types::Decimal::parse("100.2").unwrap()
+                ))
+            );
+            assert_eq!(
+                rows[0].get("amt_text"),
+                Some(&Value::String("100.25".to_string()))
+            );
+
+            assert_eq!(
+                rows[1].get("safe_note"),
+                Some(&Value::String("N/A".to_string()))
+            );
+            assert_eq!(rows[1].get("tier"), Some(&Value::String("low".to_string())));
+
+            assert_eq!(rows[2].get("non_memo"), Some(&Value::Null));
+        }
+        _ => panic!("expected rows"),
+    }
+
+    // 2. LIKE / ILIKE / ESCAPE, IS [NOT] DISTINCT FROM, BETWEEN, IN
+    let like_res = sess
+        .query_with_language(
+            "SELECT _id FROM invoices WHERE note LIKE '%\\_10\\%%' ESCAPE '\\';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract_ids(like_res), vec!["i1"]);
+
+    let ilike_res = sess
+        .query_with_language(
+            "SELECT _id FROM invoices WHERE code ILIKE 'inv-%' ORDER BY _id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract_ids(ilike_res), vec!["i1", "i2"]);
+
+    let distinct_null = sess
+        .query_with_language(
+            "SELECT _id FROM invoices WHERE note IS NOT DISTINCT FROM NULL;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract_ids(distinct_null), vec!["i2"]);
+
+    let between_in = sess
+        .query_with_language(
+            "SELECT _id FROM invoices WHERE due BETWEEN DATE '2026-12-01' AND DATE '2026-12-16' AND code IN ('INV-001', 'INV-002') ORDER BY _id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract_ids(between_in), vec!["i1", "i2"]);
+
+    // 3. Negative: implicit mixed arithmetic (Int + Float) fails with TypeError (no silent coercion)
+    let mix_err = sess
+        .query_with_language(
+            "SELECT 1 + 2.5 AS bad FROM invoices;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mix_err.code, ErrorCode::TypeError);
+
+    // 4. Negative: decimal overflow fails closed with NumericOverflow
+    let ovf_err = sess
+        .query_with_language(
+            "SELECT DECIMAL '99999999999999999999999999999999999999' + DECIMAL '1' AS ovf FROM invoices;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ovf_err.code, ErrorCode::NumericOverflow);
+}

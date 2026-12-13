@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
-use varta_types::{Decimal, Document, FiniteF64, Result, RoundingMode, Value, VartaError};
+use varta_types::{
+    parse_prefixed_bytes, Date, Decimal, Document, FiniteF64, Result, RoundingMode, Timestamp,
+    Value, VartaError,
+};
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
 
 /// Filter expression with all `$param` references bound to concrete [`Value`]s.
@@ -22,6 +25,18 @@ pub enum BoundExpr {
         lhs: BoundValueExpr,
         op: Comparator,
         rhs: BoundValueExpr,
+    },
+    Like {
+        expr: BoundValueExpr,
+        pattern: BoundValueExpr,
+        escape: Option<BoundValueExpr>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    IsDistinctFrom {
+        lhs: BoundValueExpr,
+        rhs: BoundValueExpr,
+        negated: bool,
     },
     IsNull(String),
     IsMissing(String),
@@ -157,7 +172,149 @@ fn eval_lookup_3vl(lookup: &dyn Fn(&str) -> Option<Value>, expr: &BoundExpr) -> 
             }
             compare_values(&lhs_val, *op, &rhs_val, "expression")
         }
+        BoundExpr::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            negated,
+        } => {
+            let val_opt = eval_value_lookup(lookup, expr)?;
+            let pat_opt = eval_value_lookup(lookup, pattern)?;
+            let esc_opt = match escape {
+                Some(e) => match eval_value_lookup(lookup, e)? {
+                    None | Some(Value::Null) => return Ok(TruthValue::Unknown),
+                    Some(Value::String(s)) => {
+                        let mut chars = s.chars();
+                        let ch = chars.next().ok_or_else(|| {
+                            VartaError::invalid_query("LIKE ESCAPE string cannot be empty")
+                        })?;
+                        if chars.next().is_some() {
+                            return Err(VartaError::invalid_query(
+                                "LIKE ESCAPE must be a single character",
+                            ));
+                        }
+                        Some(ch)
+                    }
+                    Some(other) => {
+                        return Err(VartaError::type_error(format!(
+                            "LIKE ESCAPE expects String, got {:?}",
+                            other.field_type()
+                        )));
+                    }
+                },
+                None => None,
+            };
+            let (Some(v), Some(p)) = (val_opt, pat_opt) else {
+                return Ok(TruthValue::Unknown);
+            };
+            if matches!(v, Value::Null) || matches!(p, Value::Null) {
+                return Ok(TruthValue::Unknown);
+            }
+            let (Value::String(text), Value::String(pat)) = (v, p) else {
+                return Err(VartaError::type_error(
+                    "LIKE / ILIKE operands must be String",
+                ));
+            };
+            let matched = like_match(&text, &pat, esc_opt, *case_insensitive);
+            let out = if *negated { !matched } else { matched };
+            Ok(if out {
+                TruthValue::True
+            } else {
+                TruthValue::False
+            })
+        }
+        BoundExpr::IsDistinctFrom { lhs, rhs, negated } => {
+            let l_opt = eval_value_lookup(lookup, lhs)?;
+            let r_opt = eval_value_lookup(lookup, rhs)?;
+            let l_is_null = l_opt.as_ref().is_none_or(|v| matches!(v, Value::Null));
+            let r_is_null = r_opt.as_ref().is_none_or(|v| matches!(v, Value::Null));
+            let distinct = match (l_is_null, r_is_null) {
+                (true, true) => false,
+                (true, false) | (false, true) => true,
+                (false, false) => {
+                    let lv = l_opt.unwrap_or(Value::Null);
+                    let rv = r_opt.unwrap_or(Value::Null);
+                    compare_values(&lv, Comparator::Ne, &rv, "IS DISTINCT FROM")?.is_true()
+                }
+            };
+            let out = if *negated { !distinct } else { distinct };
+            Ok(if out {
+                TruthValue::True
+            } else {
+                TruthValue::False
+            })
+        }
     }
+}
+
+fn like_match(text: &str, pattern: &str, escape: Option<char>, case_insensitive: bool) -> bool {
+    let t: Vec<char> = if case_insensitive {
+        text.to_lowercase().chars().collect()
+    } else {
+        text.chars().collect()
+    };
+    let p_raw: Vec<char> = if case_insensitive {
+        pattern.to_lowercase().chars().collect()
+    } else {
+        pattern.chars().collect()
+    };
+
+    #[derive(Clone, Copy)]
+    enum PatTok {
+        Literal(char),
+        AnyOne,
+        AnyMany,
+    }
+    let mut toks = Vec::with_capacity(p_raw.len());
+    let mut i = 0;
+    while i < p_raw.len() {
+        let c = p_raw[i];
+        if Some(c) == escape && i + 1 < p_raw.len() {
+            toks.push(PatTok::Literal(p_raw[i + 1]));
+            i += 2;
+            continue;
+        }
+        match c {
+            '%' => {
+                if !matches!(toks.last(), Some(PatTok::AnyMany)) {
+                    toks.push(PatTok::AnyMany);
+                }
+            }
+            '_' => toks.push(PatTok::AnyOne),
+            other => toks.push(PatTok::Literal(other)),
+        }
+        i += 1;
+    }
+
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for tok in toks {
+        let mut next = vec![false; t.len() + 1];
+        match tok {
+            PatTok::AnyMany => {
+                let mut seen = false;
+                for j in 0..=t.len() {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            PatTok::AnyOne => {
+                next[1..=t.len()].copy_from_slice(&dp[..t.len()]);
+            }
+            PatTok::Literal(ch) => {
+                for j in 1..=t.len() {
+                    if dp[j - 1] && t[j - 1] == ch {
+                        next[j] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
 }
 
 fn compare_values(lhs: &Value, op: Comparator, rhs: &Value, context: &str) -> Result<TruthValue> {
@@ -422,6 +579,10 @@ fn eval_cast(val: Value, target: CastType) -> Result<Value> {
             Value::Bool(b) => Ok(Value::String(b.to_string())),
             Value::Decimal(d) => Ok(Value::String(d.to_string())),
             Value::Timestamp(t) => Ok(Value::String(t.to_string())),
+            Value::Bytes(b) => {
+                let hex: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+                Ok(Value::String(format!("hex:{hex}")))
+            }
             other => Err(VartaError::type_error(format!(
                 "cannot cast {:?} to string",
                 other.field_type()
@@ -437,6 +598,38 @@ fn eval_cast(val: Value, target: CastType) -> Result<Value> {
                 other.field_type()
             ))),
         },
+        CastType::Date => match val {
+            Value::String(s) => {
+                let d = Date::parse_iso(&s)?;
+                Timestamp::parse_rfc3339(&format!("{d}T00:00:00Z")).map(Value::Timestamp)
+            }
+            Value::Timestamp(ts) => {
+                let s = ts.to_string();
+                let date_part = s.get(..10).unwrap_or(&s);
+                let d = Date::parse_iso(date_part)?;
+                Timestamp::parse_rfc3339(&format!("{d}T00:00:00Z")).map(Value::Timestamp)
+            }
+            other => Err(VartaError::type_error(format!(
+                "cannot cast {:?} to date",
+                other.field_type()
+            ))),
+        },
+        CastType::Timestamp => match val {
+            Value::Timestamp(t) => Ok(Value::Timestamp(t)),
+            Value::String(s) => Timestamp::parse_rfc3339(&s).map(Value::Timestamp),
+            other => Err(VartaError::type_error(format!(
+                "cannot cast {:?} to timestamp",
+                other.field_type()
+            ))),
+        },
+        CastType::Bytes => match val {
+            Value::Bytes(b) => Ok(Value::Bytes(b)),
+            Value::String(s) => parse_prefixed_bytes(&s).map(Value::Bytes),
+            other => Err(VartaError::type_error(format!(
+                "cannot cast {:?} to bytes",
+                other.field_type()
+            ))),
+        },
     }
 }
 
@@ -445,6 +638,22 @@ fn eval_scalar_call(
     args: &[BoundValueExpr],
     lookup: &dyn Fn(&str) -> Option<Value>,
 ) -> Result<Option<Value>> {
+    if func == ScalarFunc::Coalesce {
+        if args.is_empty() {
+            return Err(VartaError::invalid_query(
+                "COALESCE expects at least 1 argument",
+            ));
+        }
+        let mut saw_null = false;
+        for a in args {
+            match eval_value_lookup(lookup, a)? {
+                None => {}
+                Some(Value::Null) => saw_null = true,
+                Some(non_null) => return Ok(Some(non_null)),
+            }
+        }
+        return Ok(if saw_null { Some(Value::Null) } else { None });
+    }
     let mut evaluated = Vec::with_capacity(args.len());
     for a in args {
         evaluated.push(eval_value_lookup(lookup, a)?);
@@ -535,24 +744,100 @@ fn eval_scalar_call(
             }
         }
         ScalarFunc::Round => {
-            let [val_arg, scale_arg, mode_arg] = evaluated.as_slice() else {
-                return Err(VartaError::invalid_query("round() expects 3 arguments"));
+            let (val_arg, scale_arg, mode_opt) = match evaluated.as_slice() {
+                [v] => (v, Some(Value::Int(0)), None),
+                [v, s] => (v, s.clone(), None),
+                [v, s, m] => (v, s.clone(), m.clone()),
+                _ => {
+                    return Err(VartaError::invalid_query(
+                        "round() expects 1 to 3 arguments",
+                    ))
+                }
             };
-            match (val_arg, scale_arg, mode_arg) {
-                (None, _, _) | (_, None, _) | (_, _, None) => Ok(None),
-                (Some(Value::Null), _, _)
-                | (_, Some(Value::Null), _)
-                | (_, _, Some(Value::Null)) => Ok(Some(Value::Null)),
-                (Some(Value::Decimal(d)), Some(Value::Int(scale_i64)), Some(Value::String(m))) => {
-                    let scale = u8::try_from(*scale_i64).map_err(|_| {
+            let mode = match mode_opt {
+                None => RoundingMode::HalfEven,
+                Some(Value::Null) => return Ok(Some(Value::Null)),
+                Some(Value::String(ref m)) => RoundingMode::parse(m)?,
+                Some(_) => {
+                    return Err(VartaError::type_error(
+                        "round() rounding mode must be String",
+                    ))
+                }
+            };
+            match (val_arg, scale_arg) {
+                (None, _) | (_, None) => Ok(None),
+                (Some(Value::Null), _) | (_, Some(Value::Null)) => Ok(Some(Value::Null)),
+                (Some(Value::Decimal(d)), Some(Value::Int(scale_i64))) => {
+                    let scale = u8::try_from(scale_i64).map_err(|_| {
                         VartaError::numeric_overflow("round() scale must be between 0 and 38")
                     })?;
-                    let mode = RoundingMode::parse(m)?;
                     d.round(scale, mode).map(|r| Some(Value::Decimal(r)))
                 }
+                (Some(Value::Float(f)), Some(Value::Int(scale_i64))) => {
+                    let s_u8 = u32::try_from(scale_i64).map_err(|_| {
+                        VartaError::numeric_overflow("round() scale must be non-negative")
+                    })?;
+                    let factor = 10f64.powi(s_u8.min(15) as i32);
+                    FiniteF64::new((f.get() * factor).round() / factor)
+                        .map(|v| Some(Value::Float(v)))
+                }
+                (Some(Value::Int(i)), Some(Value::Int(_))) => Ok(Some(Value::Int(*i))),
                 _ => Err(VartaError::type_error(
-                    "round() expects (Decimal, Int, String)",
+                    "round() expects numeric value and integer scale",
                 )),
+            }
+        }
+        ScalarFunc::Coalesce => unreachable!("handled above"),
+        ScalarFunc::NullIf => {
+            let [a, b] = evaluated.as_slice() else {
+                return Err(VartaError::invalid_query("nullif() expects 2 arguments"));
+            };
+            match (a, b) {
+                (None, _) => Ok(None),
+                (Some(Value::Null), _) => Ok(Some(Value::Null)),
+                (Some(av), None) | (Some(av), Some(Value::Null)) => Ok(Some(av.clone())),
+                (Some(av), Some(bv)) => {
+                    if compare_values(av, Comparator::Eq, bv, "nullif")?.is_true() {
+                        Ok(Some(Value::Null))
+                    } else {
+                        Ok(Some(av.clone()))
+                    }
+                }
+            }
+        }
+        ScalarFunc::Date => {
+            let [arg] = evaluated.as_slice() else {
+                return Err(VartaError::invalid_query("date() expects 1 argument"));
+            };
+            match arg {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(Value::Null)),
+                Some(Value::String(s)) => {
+                    let d = Date::parse_iso(s)?;
+                    Timestamp::parse_rfc3339(&format!("{d}T00:00:00Z"))
+                        .map(|t| Some(Value::Timestamp(t)))
+                }
+                Some(other) => Err(VartaError::type_error(format!(
+                    "date() expects String, got {:?}",
+                    other.field_type()
+                ))),
+            }
+        }
+        ScalarFunc::Timestamp => {
+            let [arg] = evaluated.as_slice() else {
+                return Err(VartaError::invalid_query("timestamp() expects 1 argument"));
+            };
+            match arg {
+                None => Ok(None),
+                Some(Value::Null) => Ok(Some(Value::Null)),
+                Some(Value::Timestamp(t)) => Ok(Some(Value::Timestamp(*t))),
+                Some(Value::String(s)) => {
+                    Timestamp::parse_rfc3339(s).map(|t| Some(Value::Timestamp(t)))
+                }
+                Some(other) => Err(VartaError::type_error(format!(
+                    "timestamp() expects String or Timestamp, got {:?}",
+                    other.field_type()
+                ))),
             }
         }
     }

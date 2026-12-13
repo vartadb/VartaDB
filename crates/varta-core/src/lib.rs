@@ -2574,9 +2574,21 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             out.push(field.clone());
         }
-        Expr::CompareExpr { lhs, rhs, .. } => {
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             collect_value_expr_fields(lhs, out);
             collect_value_expr_fields(rhs, out);
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_value_expr_fields(expr, out);
+            collect_value_expr_fields(pattern, out);
+            if let Some(esc) = escape {
+                collect_value_expr_fields(esc, out);
+            }
         }
     }
 }

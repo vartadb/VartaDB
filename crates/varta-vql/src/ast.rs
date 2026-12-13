@@ -168,6 +168,18 @@ pub enum Expr {
         op: Comparator,
         rhs: ValueExpr,
     },
+    Like {
+        expr: ValueExpr,
+        pattern: ValueExpr,
+        escape: Option<ValueExpr>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    IsDistinctFrom {
+        lhs: ValueExpr,
+        rhs: ValueExpr,
+        negated: bool,
+    },
     IsNull(String),
     IsMissing(String),
 }
@@ -182,7 +194,7 @@ pub enum BinaryOp {
     Rem,
 }
 
-/// Target scalar types for explicit `cast(<expr> as <type>)` (`LS10`).
+/// Target scalar types for explicit `cast(<expr> as <type>)` (`LS10`, `SQLC03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastType {
     Int,
@@ -190,9 +202,12 @@ pub enum CastType {
     Bool,
     String,
     Decimal,
+    Date,
+    Timestamp,
+    Bytes,
 }
 
-/// Built-in P2 scalar functions (`LS10`).
+/// Built-in P2/SQLC03 scalar functions (`LS10`, `SQLC03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
     Lower,
@@ -201,6 +216,10 @@ pub enum ScalarFunc {
     Abs,
     Round,
     Decimal,
+    Coalesce,
+    NullIf,
+    Date,
+    Timestamp,
 }
 
 /// Comparison operators supported in P1/P2.

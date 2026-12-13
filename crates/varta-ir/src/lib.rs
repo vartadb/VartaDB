@@ -509,9 +509,22 @@ fn check_expr_scope(expr: &Expr, scope: &BTreeSet<String>) -> Result<()> {
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             check_field_in_scope(field, scope)
         }
-        Expr::CompareExpr { lhs, rhs, .. } => {
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             check_value_expr_scope(lhs, scope)?;
             check_value_expr_scope(rhs, scope)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            check_value_expr_scope(expr, scope)?;
+            check_value_expr_scope(pattern, scope)?;
+            if let Some(esc) = escape {
+                check_value_expr_scope(esc, scope)?;
+            }
+            Ok(())
         }
     }
 }

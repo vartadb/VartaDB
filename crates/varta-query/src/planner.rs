@@ -737,9 +737,22 @@ fn validate_strict_expr(expr: &Expr, coll_def: &varta_catalog::CollectionDef) ->
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             validate_strict_schema_field(field, coll_def)
         }
-        Expr::CompareExpr { lhs, rhs, .. } => {
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
             validate_strict_value_expr(lhs, coll_def)?;
             validate_strict_value_expr(rhs, coll_def)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_strict_value_expr(expr, coll_def)?;
+            validate_strict_value_expr(pattern, coll_def)?;
+            if let Some(esc) = escape {
+                validate_strict_value_expr(esc, coll_def)?;
+            }
+            Ok(())
         }
     }
 }
@@ -1060,7 +1073,9 @@ fn bound_expr_may_error(expr: &BoundExpr) -> bool {
     match expr {
         BoundExpr::BoolLiteral(_) | BoundExpr::IsNull(_) | BoundExpr::IsMissing(_) => false,
         BoundExpr::Compare { .. } => false,
-        BoundExpr::CompareExpr { .. } => true,
+        BoundExpr::CompareExpr { .. }
+        | BoundExpr::Like { .. }
+        | BoundExpr::IsDistinctFrom { .. } => true,
         BoundExpr::Not(inner) => bound_expr_may_error(inner),
         BoundExpr::Or(parts) | BoundExpr::And(parts) => parts.iter().any(bound_expr_may_error),
     }
@@ -1183,6 +1198,27 @@ fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr>
             lhs: bind_value_expr_to_bound(lhs, params, limits)?,
             op: *op,
             rhs: bind_value_expr_to_bound(rhs, params, limits)?,
+        }),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            negated,
+        } => Ok(BoundExpr::Like {
+            expr: bind_value_expr_to_bound(expr, params, limits)?,
+            pattern: bind_value_expr_to_bound(pattern, params, limits)?,
+            escape: escape
+                .as_ref()
+                .map(|e| bind_value_expr_to_bound(e, params, limits))
+                .transpose()?,
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+        Expr::IsDistinctFrom { lhs, rhs, negated } => Ok(BoundExpr::IsDistinctFrom {
+            lhs: bind_value_expr_to_bound(lhs, params, limits)?,
+            rhs: bind_value_expr_to_bound(rhs, params, limits)?,
+            negated: *negated,
         }),
     }
 }

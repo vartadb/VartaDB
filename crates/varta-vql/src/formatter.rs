@@ -334,6 +334,37 @@ pub fn format_expr(expr: &Expr) -> String {
                 format_value_expr(rhs)
             )
         }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            case_insensitive,
+            negated,
+        } => {
+            let neg = if *negated { "not " } else { "" };
+            let kw = if *case_insensitive { "ilike" } else { "like" };
+            match escape {
+                Some(esc) => format!(
+                    "{} {neg}{kw} {} escape {}",
+                    format_value_expr(expr),
+                    format_value_expr(pattern),
+                    format_value_expr(esc)
+                ),
+                None => format!(
+                    "{} {neg}{kw} {}",
+                    format_value_expr(expr),
+                    format_value_expr(pattern)
+                ),
+            }
+        }
+        Expr::IsDistinctFrom { lhs, rhs, negated } => {
+            let neg = if *negated { "not " } else { "" };
+            format!(
+                "{} is {neg}distinct from {}",
+                format_value_expr(lhs),
+                format_value_expr(rhs)
+            )
+        }
         Expr::IsNull(field) => format!("is_null({})", format_path(field)),
         Expr::IsMissing(field) => format!("is_missing({})", format_path(field)),
     }
@@ -413,6 +444,9 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 CastType::Bool => "bool",
                 CastType::String => "string",
                 CastType::Decimal => "decimal",
+                CastType::Date => "date",
+                CastType::Timestamp => "timestamp",
+                CastType::Bytes => "bytes",
             };
             format!("cast({} as {t})", format_value_expr(expr))
         }
@@ -434,6 +468,10 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 ScalarFunc::Abs => "abs",
                 ScalarFunc::Round => "round",
                 ScalarFunc::Decimal => "decimal",
+                ScalarFunc::Coalesce => "coalesce",
+                ScalarFunc::NullIf => "nullif",
+                ScalarFunc::Date => "date",
+                ScalarFunc::Timestamp => "timestamp",
             };
             let rendered: Vec<String> = args.iter().map(format_value_expr).collect();
             format!("{fname}({})", rendered.join(", "))
