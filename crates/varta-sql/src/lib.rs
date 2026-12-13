@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use varta_catalog::{CollectionSchema, FieldConstraint, FieldDef};
+use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef};
 use varta_ir::{
     IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, SemanticMode,
     SetOpKind,
@@ -58,6 +58,7 @@ pub fn parse_sql_to_ir(input: &str, limits: &VqlLimits) -> Result<IrStatement> {
         return Err(VartaError::invalid_query("empty SQL statement"));
     }
     let mut parser = SqlParser {
+        raw_input: input,
         tokens,
         pos: 0,
         limits,
@@ -283,7 +284,86 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
     Ok(tokens)
 }
 
+/// Parses a standalone SQL `CHECK` boolean expression (`OD-34`).
+pub fn parse_sql_check_expr(input: &str, limits: &VqlLimits) -> Result<Expr> {
+    let tokens = tokenize_sql(input, limits)?;
+    if tokens.is_empty() {
+        return Err(VartaError::invalid_query("empty SQL CHECK expression"));
+    }
+    let mut parser = SqlParser {
+        raw_input: input,
+        tokens,
+        pos: 0,
+        limits,
+        subqueries: Vec::new(),
+        in_having: false,
+        having_aggs: Vec::new(),
+    };
+    let expr = parser.parse_or_expr(0)?;
+    if parser.peek().is_some() {
+        return Err(VartaError::invalid_query(
+            "unexpected trailing tokens in CHECK expression",
+        ));
+    }
+    if expr_contains_subquery(&expr) {
+        return Err(VartaError::unsupported_feature(
+            "subqueries are not supported in CHECK constraints",
+        ));
+    }
+    Ok(expr)
+}
+
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::ExistsSubquery { .. } | Expr::InSubquery { .. } => true,
+        Expr::Or(parts) | Expr::And(parts) => parts.iter().any(expr_contains_subquery),
+        Expr::Not(inner) => expr_contains_subquery(inner),
+        Expr::Compare { value, .. } => val_contains_subquery(value),
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
+            val_contains_subquery(lhs) || val_contains_subquery(rhs)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            val_contains_subquery(expr)
+                || val_contains_subquery(pattern)
+                || escape.as_ref().is_some_and(val_contains_subquery)
+        }
+        Expr::BoolLiteral(_) | Expr::IsNull(_) | Expr::IsMissing(_) => false,
+    }
+}
+
+fn val_contains_subquery(val: &ValueExpr) -> bool {
+    match val {
+        ValueExpr::ScalarSubquery(_) => true,
+        ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
+            items.iter().any(val_contains_subquery)
+        }
+        ValueExpr::Object(map) => map.values().any(val_contains_subquery),
+        ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
+            val_contains_subquery(inner)
+        }
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            val_contains_subquery(lhs) || val_contains_subquery(rhs)
+        }
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_subquery(cond)
+                || val_contains_subquery(then_expr)
+                || val_contains_subquery(else_expr)
+        }
+        ValueExpr::Literal(_) | ValueExpr::Param(_) | ValueExpr::Field(_) => false,
+    }
+}
+
 struct SqlParser<'a> {
+    raw_input: &'a str,
     tokens: Vec<SqlToken>,
     pos: usize,
     limits: &'a VqlLimits,
@@ -424,6 +504,8 @@ impl<'a> SqlParser<'a> {
             self.expect_kind(&SqlTokenKind::LParen, "'('")?;
             let mut fields: BTreeMap<String, FieldDef> = BTreeMap::new();
             let mut constraints: BTreeMap<String, Vec<FieldConstraint>> = BTreeMap::new();
+            let mut composite_foreign_keys: Vec<CompositeForeignKey> = Vec::new();
+            let mut check_expressions: Vec<String> = Vec::new();
             let mut unique_indexes: Vec<(String, Vec<String>)> = Vec::new();
             let mut has_pk = false;
             loop {
@@ -461,19 +543,31 @@ impl<'a> SqlParser<'a> {
                     self.expect_kw("REFERENCES")?;
                     let ref_table = self.expect_ident("referenced table")?;
                     let ref_cols = self.parse_paren_ident_list("referenced column")?;
-                    if fk_cols.len() != 1 || ref_cols.len() != 1 {
-                        return Err(VartaError::unsupported_feature(
-                            "composite FOREIGN KEY constraints are not yet supported",
+                    if fk_cols.is_empty() || fk_cols.len() != ref_cols.len() {
+                        return Err(VartaError::invalid_query(
+                            "FOREIGN KEY column count must match REFERENCES column count",
                         ));
                     }
-                    constraints.entry(fk_cols[0].clone()).or_default().push(
-                        FieldConstraint::ForeignKey {
+                    if fk_cols.len() == 1 {
+                        constraints.entry(fk_cols[0].clone()).or_default().push(
+                            FieldConstraint::ForeignKey {
+                                target_collection: ref_table,
+                                target_field: ref_cols[0].clone(),
+                            },
+                        );
+                    } else {
+                        composite_foreign_keys.push(CompositeForeignKey {
+                            columns: fk_cols,
                             target_collection: ref_table,
-                            target_field: ref_cols[0].clone(),
-                        },
-                    );
+                            target_fields: ref_cols,
+                        });
+                    }
                 } else if self.consume_kw("CHECK") {
-                    self.parse_table_or_col_check(&mut constraints, &fields)?;
+                    self.parse_table_or_col_check(
+                        &mut constraints,
+                        &mut check_expressions,
+                        &fields,
+                    )?;
                 } else {
                     let col = self.expect_ident("column name")?;
                     let ty_kw = self.expect_ident("column type")?;
@@ -544,7 +638,11 @@ impl<'a> SqlParser<'a> {
                                 col.clone(),
                                 FieldDef::scalar(field_type, !nullable, nullable),
                             );
-                            self.parse_table_or_col_check(&mut constraints, &tmp_fields)?;
+                            self.parse_table_or_col_check(
+                                &mut constraints,
+                                &mut check_expressions,
+                                &tmp_fields,
+                            )?;
                         } else {
                             break;
                         }
@@ -577,7 +675,8 @@ impl<'a> SqlParser<'a> {
                     fields,
                     strict: true,
                     constraints,
-                    ..CollectionSchema::default()
+                    composite_foreign_keys,
+                    check_expressions,
                 },
                 unique_indexes,
             });
@@ -929,39 +1028,44 @@ impl<'a> SqlParser<'a> {
         }
 
         self.expect_kw("FROM")?;
-        if self.peek_kind() == Some(&SqlTokenKind::LParen) {
-            return Err(VartaError::unsupported_feature(
-                "subqueries in FROM are not supported in SQL S1/S2",
-            ));
-        }
-        let mut table = self.expect_ident("table name")?;
-        if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+        let (table, derived_from, alias) = if self.peek_kind() == Some(&SqlTokenKind::LParen) {
             self.next();
-            let view = self.expect_ident("INFORMATION_SCHEMA view name")?;
-            if !table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
-                return Err(VartaError::unsupported_feature(format!(
-                    "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA"
-                )));
+            let sub_q = self.parse_subquery(depth + 1)?;
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            let al = self.parse_optional_table_alias()?;
+            let name = al.clone().unwrap_or_else(|| "_derived".to_string());
+            (name, Some(Box::new(sub_q)), al)
+        } else {
+            let mut table = self.expect_ident("table name")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                self.next();
+                let view = self.expect_ident("INFORMATION_SCHEMA view name")?;
+                if !table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+                    return Err(VartaError::unsupported_feature(format!(
+                        "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA"
+                    )));
+                }
+                let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
+                if !matches!(
+                    full_view.as_str(),
+                    "information_schema.schemata"
+                        | "information_schema.tables"
+                        | "information_schema.columns"
+                        | "information_schema.table_constraints"
+                        | "information_schema.key_column_usage"
+                        | "information_schema.referential_constraints"
+                        | "information_schema.table_privileges"
+                        | "information_schema.sql_features"
+                ) {
+                    return Err(VartaError::unsupported_feature(format!(
+                        "unsupported INFORMATION_SCHEMA view '{full_view}'"
+                    )));
+                }
+                table = full_view;
             }
-            let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
-            if !matches!(
-                full_view.as_str(),
-                "information_schema.schemata"
-                    | "information_schema.tables"
-                    | "information_schema.columns"
-                    | "information_schema.table_constraints"
-                    | "information_schema.key_column_usage"
-                    | "information_schema.referential_constraints"
-                    | "information_schema.table_privileges"
-                    | "information_schema.sql_features"
-            ) {
-                return Err(VartaError::unsupported_feature(format!(
-                    "unsupported INFORMATION_SCHEMA view '{full_view}'"
-                )));
-            }
-            table = full_view;
-        }
-        let alias = self.parse_optional_table_alias()?;
+            let al = self.parse_optional_table_alias()?;
+            (table, None, al)
+        };
 
         let mut stages = Vec::new();
 
@@ -1199,6 +1303,7 @@ impl<'a> SqlParser<'a> {
             mode: SemanticMode::Sql,
             stages,
             subqueries: Vec::new(),
+            derived_from,
         })
     }
 
@@ -1258,12 +1363,36 @@ impl<'a> SqlParser<'a> {
     fn parse_table_or_col_check(
         &mut self,
         constraints: &mut BTreeMap<String, Vec<FieldConstraint>>,
+        check_expressions: &mut Vec<String>,
         fields: &BTreeMap<String, FieldDef>,
     ) -> Result<()> {
         self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+        let start_off = self.peek().map_or(self.raw_input.len(), |t| t.offset);
         let expr = self.parse_or_expr(0)?;
+        let end_off = self.peek().map_or(self.raw_input.len(), |t| t.offset);
         self.expect_kind(&SqlTokenKind::RParen, "')'")?;
-        self.lower_simple_check(&expr, constraints, fields)
+        if expr_contains_subquery(&expr) {
+            return Err(VartaError::unsupported_feature(
+                "subqueries are not supported in CHECK constraints",
+            ));
+        }
+        match self.lower_simple_check(&expr, constraints, fields) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code == varta_types::ErrorCode::UnsupportedFeature => {
+                let raw_expr = self
+                    .raw_input
+                    .get(start_off..end_off)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if raw_expr.is_empty() {
+                    return Err(VartaError::invalid_query("empty CHECK expression"));
+                }
+                check_expressions.push(raw_expr);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn lower_simple_check(
@@ -2039,7 +2168,6 @@ mod tests {
         );
         for unsupported in [
             "WITH RECURSIVE t AS (SELECT _id FROM users) SELECT * FROM t;",
-            "SELECT * FROM (SELECT _id FROM users);",
             "SELECT * FROM users FOR UPDATE;",
             "SELECT * FROM users WINDOW w AS (ORDER BY age);",
         ] {

@@ -125,6 +125,7 @@ pub struct IrQuery {
     pub mode: SemanticMode,
     pub ctes: Vec<(String, IrQuery)>,
     pub subqueries: Vec<IrQuery>,
+    pub derived_from: Option<Box<IrQuery>>,
     pub stages: Vec<IrStage>,
 }
 
@@ -304,6 +305,7 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
         mode: SemanticMode::VartaQl,
         ctes: Vec::new(),
         subqueries: Vec::new(),
+        derived_from: None,
         stages,
     }
 }
@@ -353,6 +355,9 @@ pub fn validate_ir_scope(stmt: &IrStatement) -> Result<()> {
 }
 
 fn validate_query_scope(q: &IrQuery) -> Result<()> {
+    if let Some(ref derived) = q.derived_from {
+        validate_query_scope(derived)?;
+    }
     // `None` means open/unprojected document scope; `Some(set)` means narrowed output scope.
     let mut visible_fields: Option<BTreeSet<String>> = None;
     let mut group_keys: Option<Vec<String>> = None;

@@ -172,6 +172,7 @@ pub enum PhysicalPlan {
         scan_plan: Box<PhysicalPlan>,
         require_target: bool,
         patch: BTreeMap<String, BoundValueExpr>,
+        check_exprs: Vec<BoundExpr>,
     },
     Delete {
         collection: String,
@@ -204,6 +205,10 @@ pub enum PhysicalPlan {
     },
     InfoSchemaScan {
         view: String,
+        alias: Option<String>,
+    },
+    DerivedScan {
+        inner: Box<PhysicalPlan>,
         alias: Option<String>,
     },
     WithSubqueries {
@@ -378,6 +383,9 @@ impl PhysicalPlan {
             PhysicalPlan::CteScan { name, .. } => format!("CteScan(name={name})"),
             PhysicalPlan::InfoSchemaScan { view, .. } => {
                 format!("InfoSchemaScan(view={view})")
+            }
+            PhysicalPlan::DerivedScan { inner, .. } => {
+                format!("DerivedScan({})", inner.explain_string())
             }
             PhysicalPlan::WithSubqueries { subqueries, inner } => format!(
                 "WithSubqueries(count={}, {})",
@@ -631,6 +639,7 @@ pub fn plan_ir_statement(
                     mode: SemanticMode::VartaQl,
                     stages,
                     subqueries: Vec::new(),
+                    derived_from: None,
                 };
                 (
                     plan_ir_query(&scan_q, catalog, params, limits, auth)?,
@@ -642,6 +651,7 @@ pub fn plan_ir_statement(
                 scan_plan: Box::new(scan_plan),
                 require_target,
                 patch: bound_patch,
+                check_exprs: Vec::new(),
             })
         }
         IrStatement::Delete {
@@ -689,6 +699,7 @@ pub fn plan_ir_statement(
                     mode: SemanticMode::VartaQl,
                     stages,
                     subqueries: Vec::new(),
+                    derived_from: None,
                 };
                 (
                     plan_ir_query(&scan_q, catalog, params, limits, auth)?,
@@ -966,14 +977,29 @@ fn plan_ir_query_with_ctes(
 
     let is_cte_scan = visible_ctes.contains(&q.collection);
     let is_info_schema = !is_cte_scan && q.collection.starts_with("information_schema.");
-    let coll_def_opt = if is_cte_scan || is_info_schema {
+    let is_derived = q.derived_from.is_some();
+    let coll_def_opt = if is_cte_scan || is_info_schema || is_derived {
         None
     } else {
         Some(catalog.get_collection(&q.collection)?)
     };
     let mut stage_idx = 0usize;
 
-    let mut plan = if is_cte_scan {
+    let mut plan = if let Some(ref derived_q) = q.derived_from {
+        let inner_plan = plan_ir_query_with_ctes(
+            derived_q,
+            catalog,
+            params,
+            limits,
+            auth,
+            &visible_ctes,
+            outer_aliases,
+        )?;
+        PhysicalPlan::DerivedScan {
+            inner: Box::new(inner_plan),
+            alias: q.alias.clone(),
+        }
+    } else if is_cte_scan {
         PhysicalPlan::CteScan {
             name: q.collection.clone(),
             alias: q.alias.clone(),
@@ -1533,7 +1559,7 @@ fn validate_path_segments(path: &str, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr> {
+pub fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr> {
     match expr {
         Expr::BoolLiteral(b) => Ok(BoundExpr::BoolLiteral(*b)),
         Expr::Or(parts) => Ok(BoundExpr::Or(

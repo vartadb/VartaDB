@@ -26,8 +26,8 @@ use uuid::Uuid;
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
 use varta_query::{
-    execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, CancelToken,
-    ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
+    eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
+    CancelToken, ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
     AeadCipher, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
@@ -1103,6 +1103,66 @@ impl Engine {
         Ok(())
     }
 
+    fn attach_and_validate_check_constraints(&self, plan: &mut PhysicalPlan) -> Result<()> {
+        match plan {
+            PhysicalPlan::Insert { collection, doc } => {
+                let checks = self.bind_collection_check_exprs(collection)?;
+                if !checks.is_empty() {
+                    let row_obj = doc.to_object();
+                    for chk in &checks {
+                        if !eval_row_check(&row_obj, chk)? {
+                            return Err(VartaError::constraint_violation(
+                                "CHECK constraint violated on INSERT",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            PhysicalPlan::Update {
+                collection,
+                check_exprs,
+                ..
+            } => {
+                *check_exprs = self.bind_collection_check_exprs(collection)?;
+                Ok(())
+            }
+            PhysicalPlan::TransactionBlock(steps) => {
+                for step in steps {
+                    self.attach_and_validate_check_constraints(step)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn bind_collection_check_exprs(&self, collection: &str) -> Result<Vec<BoundExpr>> {
+        let raw_exprs = {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let coll = cat.get_collection(collection)?;
+            coll.schema
+                .as_ref()
+                .map(|s| s.check_expressions.clone())
+                .unwrap_or_default()
+        };
+        let empty_params = Params::new();
+        let mut bound = Vec::with_capacity(raw_exprs.len());
+        for raw in raw_exprs {
+            let ast = varta_sql::parse_sql_check_expr(&raw, &self.inner.config.vql_limits)?;
+            bound.push(varta_query::planner::bind_expr(
+                &ast,
+                &empty_params,
+                &self.inner.config.limits,
+            )?);
+        }
+        Ok(bound)
+    }
+
     fn authorize_ir_and_acquire_tenant(
         &self,
         principal: &Principal,
@@ -1436,7 +1496,7 @@ impl Session {
             engine.authorize_ir_and_acquire_tenant(principal, &ir, &req_id)?;
         let auth = RbacAuthorizer { principal };
 
-        let plan = {
+        let mut plan = {
             let cat_guard = engine
                 .inner
                 .catalog
@@ -1444,6 +1504,7 @@ impl Session {
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
             plan_ir_statement(&ir, &cat_guard, params, &engine.inner.config.limits, &auth)?
         };
+        engine.attach_and_validate_check_constraints(&mut plan)?;
 
         let out = match plan {
             PhysicalPlan::Begin | PhysicalPlan::Commit | PhysicalPlan::Rollback => {
@@ -1778,7 +1839,7 @@ impl Session {
             let auth = RbacAuthorizer {
                 principal: &principal,
             };
-            let plan = {
+            let mut plan = {
                 let cat = engine
                     .inner
                     .catalog
@@ -1786,6 +1847,7 @@ impl Session {
                     .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
                 plan_ir_statement(&ir, &cat, &params, &engine.inner.config.limits, &auth)?
             };
+            engine.attach_and_validate_check_constraints(&mut plan)?;
 
             let out = {
                 let mut guard = engine
@@ -2287,7 +2349,7 @@ impl SessionTransaction {
         let auth = RbacAuthorizer {
             principal: &principal,
         };
-        let plan = {
+        let mut plan = {
             let cat = self
                 .engine
                 .inner
@@ -2296,6 +2358,8 @@ impl SessionTransaction {
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
             plan_ir_statement(&ir, &cat, &params, &self.engine.inner.config.limits, &auth)?
         };
+        self.engine
+            .attach_and_validate_check_constraints(&mut plan)?;
         let tx = self
             .txn
             .as_mut()
@@ -2595,7 +2659,9 @@ fn collect_query_collections_with_ctes(
         collect_query_collections_with_ctes(cte_q, &mut local_ctes, out);
         local_ctes.insert(name.clone());
     }
-    if !local_ctes.contains(&q.collection) {
+    if let Some(ref derived_q) = q.derived_from {
+        collect_query_collections_with_ctes(derived_q, &mut local_ctes, out);
+    } else if !local_ctes.contains(&q.collection) {
         out.push(q.collection.clone());
     }
     for sub in &q.subqueries {
@@ -2641,6 +2707,9 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
 }
 
 fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
+    if let Some(ref derived_q) = q.derived_from {
+        collect_query_predicate_fields(derived_q, out);
+    }
     for (_, cte_q) in &q.ctes {
         collect_query_predicate_fields(cte_q, out);
     }

@@ -1216,3 +1216,303 @@ async fn t05_sqlc05_information_schema_and_sqlstate() {
     assert_eq!(ErrorCode::Forbidden.sqlstate(), "42501");
     assert_eq!(ErrorCode::NotFound.sqlstate(), "42P01");
 }
+
+#[tokio::test]
+async fn od34_derived_tables_composite_fk_and_general_check() {
+    let dir = temp_dir("od34_sql");
+    let key = EncryptionKey::generate();
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+    let engine = std::sync::Arc::new(Engine::open(cfg.clone()).await.unwrap());
+    let pass = SecretString::new("OwnerPass!1".to_string());
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let owner = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Composite Primary Key + Composite Foreign Key + General multi-column CHECK
+    owner
+        .query_with_language(
+            "CREATE TABLE tenants (org_id TEXT, dept_id TEXT, name TEXT, PRIMARY KEY (org_id, dept_id));",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    owner
+        .query_with_language(
+            "CREATE TABLE budgets (
+                id TEXT PRIMARY KEY,
+                org_id TEXT,
+                dept_id TEXT,
+                allocated INT,
+                spent INT,
+                status TEXT,
+                secret_note TEXT,
+                FOREIGN KEY (org_id, dept_id) REFERENCES tenants(org_id, dept_id),
+                CHECK (allocated >= spent AND status IN ('open', 'paid'))
+            );",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Insert parent composite keys
+    owner
+        .query_with_language(
+            "INSERT INTO tenants (org_id, dept_id, name) VALUES ('acme', 'eng', 'Engineering');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO tenants (org_id, dept_id, name) VALUES ('acme', 'fin', 'Finance');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Valid child insert
+    owner
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status, secret_note) VALUES ('b1', 'acme', 'eng', 1000, 400, 'open', 'confidential-1');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status, secret_note) VALUES ('b2', 'acme', 'fin', 500, 500, 'paid', 'confidential-2');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Negative: Composite FK violation (org_id exists, dept_id exists in another org, tuple does not)
+    let bad_fk = owner
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status) VALUES ('b_bad', 'acme', 'hr', 100, 0, 'open');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bad_fk.code,
+        ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+    ));
+
+    // Negative: Delete parent referenced by composite FK fails
+    let bad_del = owner
+        .query_with_language(
+            "DELETE FROM tenants WHERE org_id = 'acme' AND dept_id = 'eng';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_del.code, ErrorCode::ConstraintViolation);
+    assert_eq!(bad_del.sqlstate(), "23000");
+
+    // Negative: General CHECK violation on INSERT (allocated < spent)
+    let bad_chk_ins = owner
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status) VALUES ('b_chk', 'acme', 'eng', 100, 200, 'open');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_chk_ins.code, ErrorCode::ConstraintViolation);
+    assert_eq!(bad_chk_ins.sqlstate(), "23000");
+
+    // Negative: General CHECK violation on UPDATE (status not in ('open', 'paid'))
+    let bad_chk_upd = owner
+        .query_with_language(
+            "UPDATE budgets SET status = 'cancelled' WHERE id = 'b1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_chk_upd.code, ErrorCode::ConstraintViolation);
+    assert_eq!(bad_chk_upd.sqlstate(), "23000");
+
+    // Negative: General CHECK violation on UPDATE (allocated < spent across two columns)
+    let bad_chk_upd2 = owner
+        .query_with_language(
+            "UPDATE budgets SET spent = 1500 WHERE id = 'b1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_chk_upd2.code, ErrorCode::ConstraintViolation);
+
+    // Positive: 3VL SQL CHECK with NULL passes (UNKNOWN does not violate CHECK)
+    owner
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status) VALUES ('b3', 'acme', 'eng', NULL, 10, 'open');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // 2. INFORMATION_SCHEMA reflects composite FK and CHECK
+    let info_fk = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT constraint_name, column_name, ordinal_position FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE table_name = 'budgets' ORDER BY constraint_name ASC, ordinal_position ASC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(info_fk
+        .iter()
+        .any(|r| r.get("column_name") == Some(&Value::String("dept_id".to_string()))));
+
+    let info_chk = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT constraint_type FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE table_name = 'budgets';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(info_chk
+        .iter()
+        .any(|r| r.get("constraint_type") == Some(&Value::String("CHECK".to_string()))));
+
+    // 3. Derived tables: FROM (SELECT ...) with alias, outer WHERE, ORDER BY
+    let derived = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT d.id, d.remaining FROM (SELECT id, allocated - spent AS remaining, status FROM budgets WHERE allocated IS NOT NULL) AS d WHERE d.status = 'open' ORDER BY d.id ASC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0].get("id"), Some(&Value::String("b1".to_string())));
+    assert_eq!(derived[0].get("remaining"), Some(&Value::Int(600)));
+
+    // 4. OD-35 Security regression: derived table over masked field fails closed for non-admin
+    let mut field_masks = std::collections::BTreeMap::new();
+    field_masks.insert(
+        "secret_note".to_string(),
+        (
+            std::collections::BTreeSet::new(),
+            varta_security::MaskRule::Redact,
+        ),
+    );
+    engine
+        .set_row_field_policy(
+            "budgets",
+            varta_security::RowFieldPolicy {
+                field_masks,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let reader_pass = SecretString::new("reader-pass".to_string());
+    let mut grants = std::collections::BTreeMap::new();
+    let mut perms = std::collections::BTreeSet::new();
+    perms.insert(varta_security::Permission::Read);
+    grants.insert("budgets".to_string(), perms);
+    owner
+        .create_user("reader_od34", &reader_pass, grants)
+        .unwrap();
+    let reader = engine
+        .authenticate(Credentials {
+            username: "reader_od34".to_string(),
+            password: reader_pass,
+        })
+        .await
+        .unwrap();
+
+    let masked_derived_err = reader
+        .query_with_language(
+            "SELECT x.id FROM (SELECT id, secret_note FROM budgets) AS x WHERE x.secret_note = 'confidential-1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(masked_derived_err.code, ErrorCode::Forbidden);
+    assert_eq!(masked_derived_err.sqlstate(), "42501");
+
+    let forbidden_tbl_derived = reader
+        .query_with_language(
+            "SELECT t.org_id FROM (SELECT org_id FROM tenants) AS t;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden_tbl_derived.code, ErrorCode::Forbidden);
+
+    // 5. Persistence across restart: CHECK expression and composite FK survive reopen
+    drop(reader);
+    drop(owner);
+    drop(engine);
+
+    let engine2 = std::sync::Arc::new(Engine::open(cfg).await.unwrap());
+    engine2.bootstrap_owner("owner", &pass).unwrap();
+    let owner2 = engine2
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: SecretString::new("OwnerPass!1".to_string()),
+        })
+        .await
+        .unwrap();
+
+    let persisted_chk = owner2
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status) VALUES ('b_restart_bad', 'acme', 'eng', 10, 50, 'open');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(persisted_chk.code, ErrorCode::ConstraintViolation);
+
+    let persisted_fk = owner2
+        .query_with_language(
+            "INSERT INTO budgets (id, org_id, dept_id, allocated, spent, status) VALUES ('b_restart_fk', 'acme', 'unknown', 50, 10, 'open');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        persisted_fk.code,
+        ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+    ));
+}

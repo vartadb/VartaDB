@@ -15,8 +15,8 @@ use varta_types::{
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
 use crate::eval::{
-    eval_expr, eval_row, eval_row_with_ctx, eval_value_expr, eval_value_expr_with_ctx,
-    row_get_path, BoundExpr,
+    eval_expr, eval_row, eval_row_check, eval_row_with_ctx, eval_value_expr,
+    eval_value_expr_with_ctx, row_get_path, BoundExpr,
 };
 use crate::planner::{BoundEnsureTarget, PhysicalPlan, PhysicalStage};
 use crate::spill::EncryptedSpillSorter;
@@ -309,6 +309,7 @@ fn execute_in_txn_with_ctx(
             scan_plan,
             require_target,
             patch,
+            check_exprs,
         } => {
             let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
             if *require_target && matched.is_empty() {
@@ -335,6 +336,19 @@ fn execute_in_txn_with_ctx(
                         ))
                     })?;
                     resolved_patch.insert(k.clone(), val);
+                }
+                if !check_exprs.is_empty() {
+                    let mut candidate = row_obj.clone();
+                    for (k, v) in &resolved_patch {
+                        candidate.insert(k.clone(), v.clone());
+                    }
+                    for chk in check_exprs {
+                        if !eval_row_check(&candidate, chk)? {
+                            return Err(VartaError::constraint_violation(
+                                "CHECK constraint violated on UPDATE",
+                            ));
+                        }
+                    }
                 }
                 tx.update(collection, &doc.id, resolved_patch)?;
             }
@@ -421,6 +435,7 @@ fn execute_in_txn_with_ctx(
         | PhysicalPlan::WithCtes { .. }
         | PhysicalPlan::CteScan { .. }
         | PhysicalPlan::InfoSchemaScan { .. }
+        | PhysicalPlan::DerivedScan { .. }
         | PhysicalPlan::WithSubqueries { .. } => {
             let empty_ctes = BTreeMap::new();
             let rows = execute_plan_rows_ctx(
@@ -1085,6 +1100,32 @@ fn execute_plan_rows_ctx(
                 Ok(out)
             } else {
                 Ok(base_rows.clone())
+            }
+        }
+        PhysicalPlan::DerivedScan { inner, alias } => {
+            let base_rows = execute_plan_rows_ctx(
+                tx,
+                inner,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
+            )?;
+            if let Some(al) = alias {
+                let mut out = Vec::with_capacity(base_rows.len());
+                for row in base_rows {
+                    let mut cloned = row.clone();
+                    cloned
+                        .entry(al.clone())
+                        .or_insert_with(|| Value::Object(row.clone()));
+                    out.push(cloned);
+                }
+                Ok(out)
+            } else {
+                Ok(base_rows)
             }
         }
         PhysicalPlan::WithSubqueries {

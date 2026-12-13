@@ -121,6 +121,19 @@ pub fn eval_row(row: &BTreeMap<String, Value>, expr: &BoundExpr) -> Result<bool>
     .is_true())
 }
 
+/// Evaluates a SQL `CHECK` constraint expression under 3-valued logic (`OD-34`):
+/// returns `false` ONLY when the expression evaluates to `FALSE` (`UNKNOWN`/`NULL` passes).
+pub fn eval_row_check(row: &BTreeMap<String, Value>, expr: &BoundExpr) -> Result<bool> {
+    let mut noop = no_subqueries;
+    let tv = eval_lookup_3vl(
+        &|field| row_get_path(row, field).cloned(),
+        Some(row),
+        expr,
+        &mut noop,
+    )?;
+    Ok(!matches!(tv, TruthValue::False))
+}
+
 /// Evaluates a [`BoundExpr`] with correlated outer-row fallback and subquery execution (`SQLC04`).
 pub fn eval_row_with_ctx(
     row: &BTreeMap<String, Value>,

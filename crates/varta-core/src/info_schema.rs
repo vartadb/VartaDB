@@ -272,6 +272,75 @@ pub(crate) fn build_info_schema_map(
                     }
                 }
             }
+
+            for (cfk_idx, cfk) in schema.composite_foreign_keys.iter().enumerate() {
+                if cfk.columns.iter().any(|c| hidden_fields.contains(c)) {
+                    continue;
+                }
+                let cname = format!("fk_{}_comp_{}", coll.name, cfk_idx + 1);
+                let mut tc = BTreeMap::new();
+                tc.insert(
+                    "constraint_catalog".to_string(),
+                    Value::String("vartadb".to_string()),
+                );
+                tc.insert(
+                    "constraint_schema".to_string(),
+                    Value::String("public".to_string()),
+                );
+                tc.insert("constraint_name".to_string(), Value::String(cname.clone()));
+                tc.insert("table_name".to_string(), Value::String(coll.name.clone()));
+                tc.insert(
+                    "constraint_type".to_string(),
+                    Value::String("FOREIGN KEY".to_string()),
+                );
+                table_constraints_rows.push(tc);
+
+                for (pos, c) in cfk.columns.iter().enumerate() {
+                    let mut kcu = BTreeMap::new();
+                    kcu.insert("constraint_name".to_string(), Value::String(cname.clone()));
+                    kcu.insert("table_name".to_string(), Value::String(coll.name.clone()));
+                    kcu.insert("column_name".to_string(), Value::String(c.clone()));
+                    kcu.insert("ordinal_position".to_string(), Value::Int((pos + 1) as i64));
+                    key_column_usage_rows.push(kcu);
+                }
+
+                let mut rc = BTreeMap::new();
+                rc.insert("constraint_name".to_string(), Value::String(cname));
+                rc.insert(
+                    "unique_constraint_name".to_string(),
+                    Value::String(format!("pk_{}", cfk.target_collection)),
+                );
+                rc.insert("table_name".to_string(), Value::String(coll.name.clone()));
+                rc.insert(
+                    "referenced_table_name".to_string(),
+                    Value::String(cfk.target_collection.clone()),
+                );
+                rc.insert(
+                    "referenced_column_name".to_string(),
+                    Value::String(cfk.target_fields.join(",")),
+                );
+                referential_constraints_rows.push(rc);
+            }
+
+            for (chk_idx, _) in schema.check_expressions.iter().enumerate() {
+                let cname = format!("chk_{}_expr_{}", coll.name, chk_idx + 1);
+                let mut tc = BTreeMap::new();
+                tc.insert(
+                    "constraint_catalog".to_string(),
+                    Value::String("vartadb".to_string()),
+                );
+                tc.insert(
+                    "constraint_schema".to_string(),
+                    Value::String("public".to_string()),
+                );
+                tc.insert("constraint_name".to_string(), Value::String(cname));
+                tc.insert("table_name".to_string(), Value::String(coll.name.clone()));
+                tc.insert(
+                    "constraint_type".to_string(),
+                    Value::String("CHECK".to_string()),
+                );
+                table_constraints_rows.push(tc);
+            }
         }
 
         // Unique indexes -> UNIQUE constraints & KEY_COLUMN_USAGE
