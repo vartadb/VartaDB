@@ -116,7 +116,7 @@ async fn main() {
         let t0 = Instant::now();
         let _ = mem_sess
             .query(
-                "items.where(n >= 100 and n < 200).limit(100)",
+                "items.where(n >= 100 and n < 200).take(100)",
                 BTreeMap::new(),
             )
             .await

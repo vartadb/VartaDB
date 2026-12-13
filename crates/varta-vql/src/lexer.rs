@@ -29,22 +29,10 @@ impl Default for VqlLimits {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
-    // Keywords
+    // Reserved keywords
     Create,
     Collection,
     Index,
-    Insert,
-    Get,
-    Where,
-    Select,
-    Sort,
-    Limit,
-    Join,
-    Union,
-    GroupBy,
-    Agg,
-    Update,
-    Delete,
     Begin,
     Commit,
     Rollback,
@@ -62,6 +50,7 @@ pub enum TokenKind {
 
     // Identifiers & Parameters
     Ident(String),
+    QuotedIdent(String),
     Param(String),
 
     // Literals
@@ -70,6 +59,11 @@ pub enum TokenKind {
     Float(FiniteF64),
 
     // Operators & Punctuation
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
     Eq,
     EqEq,
     NotEq,
@@ -215,29 +209,58 @@ pub fn tokenize(input: &str, limits: &VqlLimits) -> Result<Vec<Token>> {
                 let s = read_string(input, &mut pos, start)?;
                 TokenKind::String(s)
             }
+            b'+' => {
+                pos += 1;
+                TokenKind::Plus
+            }
+            b'*' => {
+                pos += 1;
+                TokenKind::Star
+            }
+            b'/' => {
+                pos += 1;
+                TokenKind::Slash
+            }
+            b'%' => {
+                pos += 1;
+                TokenKind::Percent
+            }
             b'`' => {
                 let name = read_quoted_ident(input, &mut pos, start)?;
-                TokenKind::Ident(name)
+                TokenKind::QuotedIdent(name)
             }
-            b'-' | b'0'..=b'9' => read_number(input, &mut pos, start)?,
+            b'-' => {
+                let prev_is_value = tokens.last().is_some_and(|t: &Token| {
+                    matches!(
+                        t.kind,
+                        TokenKind::Ident(_)
+                            | TokenKind::QuotedIdent(_)
+                            | TokenKind::Param(_)
+                            | TokenKind::Int(_)
+                            | TokenKind::Float(_)
+                            | TokenKind::String(_)
+                            | TokenKind::True
+                            | TokenKind::False
+                            | TokenKind::Null
+                            | TokenKind::RParen
+                            | TokenKind::RBracket
+                            | TokenKind::RBrace
+                    )
+                });
+                if !prev_is_value && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+                    read_number(input, &mut pos, start)?
+                } else {
+                    pos += 1;
+                    TokenKind::Minus
+                }
+            }
+            b'0'..=b'9' => read_number(input, &mut pos, start)?,
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let ident = read_ident(input, &mut pos, start)?;
                 match ident.as_str() {
                     "create" => TokenKind::Create,
                     "collection" => TokenKind::Collection,
                     "index" => TokenKind::Index,
-                    "insert" => TokenKind::Insert,
-                    "get" => TokenKind::Get,
-                    "where" => TokenKind::Where,
-                    "select" => TokenKind::Select,
-                    "sort" => TokenKind::Sort,
-                    "take" | "limit" => TokenKind::Limit,
-                    "join" => TokenKind::Join,
-                    "union" => TokenKind::Union,
-                    "group" | "group_by" => TokenKind::GroupBy,
-                    "aggregate" | "agg" => TokenKind::Agg,
-                    "update" => TokenKind::Update,
-                    "delete" => TokenKind::Delete,
                     "begin" => TokenKind::Begin,
                     "commit" => TokenKind::Commit,
                     "rollback" => TokenKind::Rollback,

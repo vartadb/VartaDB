@@ -435,7 +435,7 @@ impl DiskJournal {
             .map_err(|e| VartaError::storage_error(format!("failed writing WAL frame: {e}")))?;
 
         if fp == Failpoint::AfterWalWriteBeforeSync {
-            return Err(VartaError::storage_error(
+            return Err(VartaError::unknown_commit(
                 "injected failpoint: AfterWalWriteBeforeSync",
             ));
         }

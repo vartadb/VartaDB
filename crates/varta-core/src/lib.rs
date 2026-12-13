@@ -6,8 +6,9 @@ pub mod contracts;
 pub mod guarded_mutations;
 
 pub use contracts::{
-    parse_vql_contract_def, ContractAccess, ContractExecutionResult, ContractExecutionStats,
-    ContractFieldSpec, PolicyLimits, QueryContractDef, RegisteredContractInfo,
+    parse_vql_contract_def, ContractAccess, ContractDeliveryMode, ContractExecutionResult,
+    ContractExecutionStats, ContractFieldSpec, PolicyLimits, ProvisionalStreamEvent,
+    QueryContractDef, RegisteredContractInfo,
 };
 pub use guarded_mutations::{
     parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 use varta_catalog::{Catalog, CollectionSchema};
-use varta_ir::{lower_vql, IrQuery, IrStage, IrStatement};
+use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
 use varta_query::{
     execute_in_txn, plan_ir_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
     QueryAction, QueryAuthorizer, QueryOutput,
@@ -48,7 +49,17 @@ use varta_txn::{
     TxnId, WalRecord,
 };
 use varta_types::{Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{parse_statement, Expr, VqlLimits};
+use varta_vql::{
+    format_statement, parse_statement, parse_statement_with_dialect, Expr, VartaqlDialect,
+    VqlLimits,
+};
+
+/// Canonical default VartaQL language version (`LS18`).
+pub const DEFAULT_VARTAQL_VERSION: &str = "0.4";
+/// Opt-in negotiated legacy VartaQL compatibility version (`LS03`, `LS18`).
+pub const LEGACY_VARTAQL_VERSION: &str = "0.2-legacy";
+/// Supported SQL compatibility profile (`LS16`, `LS18`).
+pub const SQL_COMPATIBILITY_PROFILE: &str = "S1/S2";
 
 /// Query language selector for [`Session`] and [`SessionTransaction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,9 +69,71 @@ pub enum QueryLanguage {
     Sql,
 }
 
-fn parse_to_ir(input: &str, language: QueryLanguage, limits: &VqlLimits) -> Result<IrStatement> {
+/// Resolves an optional negotiated `language_version` for `language`, failing closed with
+/// [`varta_types::ErrorCode::UnsupportedVersion`] on unknown versions (`LS03`, `LS18`).
+pub fn resolve_language_version(
+    language: QueryLanguage,
+    language_version: Option<&str>,
+) -> Result<VartaqlDialect> {
     match language {
-        QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement(input, limits)?)),
+        QueryLanguage::VartaQl => match language_version.map(str::trim) {
+            None | Some("0.4") | Some("v0.4") => Ok(VartaqlDialect::V0_4),
+            Some("0.2-legacy") | Some("0.2") | Some("v0.2") | Some("v0.2-legacy") => {
+                Ok(VartaqlDialect::V0_2Legacy)
+            }
+            Some(other) => Err(VartaError::unsupported(format!(
+                "unsupported VartaQL language_version '{other}' (supported: '0.4', '0.2-legacy')"
+            ))),
+        },
+        QueryLanguage::Sql => match language_version.map(|s| s.trim().to_ascii_lowercase()) {
+            None => Ok(VartaqlDialect::V0_4),
+            Some(ref v) if matches!(v.as_str(), "s1" | "s2" | "s1/s2") => Ok(VartaqlDialect::V0_4),
+            Some(other) => Err(VartaError::unsupported(format!(
+                "unsupported SQL language_version '{other}' (supported profile: 'S1/S2')"
+            ))),
+        },
+    }
+}
+
+/// Validates and canonicalizes a single VartaQL statement into VartaQL `v0.4` format (`LS03`, `LS18`).
+///
+/// When `source_version` is `Some("0.2-legacy")`, legacy `.limit`/`.group_by`/`.agg` stage aliases
+/// are migrated to canonical `.take`/`.group`/`.aggregate` **only** if stage order and post-projection
+/// visibility are semantically equivalent to VartaQL `v0.4` ordered pipelines.
+pub fn format_and_validate_vartaql(
+    input: &str,
+    source_version: Option<&str>,
+    limits: &VqlLimits,
+) -> Result<String> {
+    let dialect = resolve_language_version(QueryLanguage::VartaQl, source_version)?;
+    let stmt = parse_statement_with_dialect(input, dialect, limits)?;
+    let ir = lower_vql(&stmt);
+    validate_ir_scope(&ir)?;
+    let formatted = format_statement(&stmt);
+    let reparsed = parse_statement(&formatted, limits)?;
+    validate_ir_scope(&lower_vql(&reparsed))?;
+    Ok(formatted)
+}
+
+pub(crate) fn parse_to_ir(
+    input: &str,
+    language: QueryLanguage,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
+    parse_to_ir_versioned(input, language, None, limits)
+}
+
+fn parse_to_ir_versioned(
+    input: &str,
+    language: QueryLanguage,
+    language_version: Option<&str>,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
+    let dialect = resolve_language_version(language, language_version)?;
+    match language {
+        QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement_with_dialect(
+            input, dialect, limits,
+        )?)),
         QueryLanguage::Sql => parse_sql_to_ir(input, limits),
     }
 }
@@ -186,9 +259,13 @@ impl DurabilityHook for CoreDurabilityHook {
                     txn_id: *Uuid::new_v4().as_bytes(),
                     ops,
                 };
-                guard
-                    .append_commit(&entry)
-                    .map_err(CommitPersistenceError::UncertainOutcome)?;
+                guard.append_commit(&entry).map_err(|err| {
+                    if err.code == varta_types::ErrorCode::UnknownCommit {
+                        CommitPersistenceError::UncertainOutcome(err)
+                    } else {
+                        CommitPersistenceError::CertainFailure(err)
+                    }
+                })?;
             }
 
             if let Some(ref req_id) = record.request_id {
@@ -665,7 +742,57 @@ impl Engine {
         Ok(())
     }
 
+    /// Returns `true` if `collection` carries an admin-owned protected policy
+    /// (row/field policy or guarded-mutation requirement) (`VQL11`, `LS13`).
+    pub fn is_protected_collection(&self, collection: &str) -> Result<bool> {
+        let has_row_policy = self
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .contains_key(collection);
+        Ok(has_row_policy || self.is_guarded_mutation_required(collection)?)
+    }
+
+    /// Principal-checked variant of [`Self::set_row_field_policy`]: only global admins may
+    /// define or replace protected row/field policy (`VQL11`, `LS13`). Audited.
+    pub fn set_row_field_policy_as(
+        &self,
+        principal: &Principal,
+        collection: &str,
+        policy: RowFieldPolicy,
+    ) -> Result<()> {
+        let req_id = Uuid::new_v4().to_string();
+        let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
+        if !principal.has_permission(Permission::Admin, "*") {
+            let _ = self.inner.chained_audit.append(
+                &principal.username,
+                &actor_tenant,
+                "protected_policy_set",
+                Some(collection.to_string()),
+                "deny",
+                &req_id,
+                "forbidden:not_admin",
+            );
+            return Err(opaque_forbidden());
+        }
+        self.set_row_field_policy(collection, policy)?;
+        let _ = self.inner.chained_audit.append(
+            &principal.username,
+            &actor_tenant,
+            "protected_policy_set",
+            Some(collection.to_string()),
+            "allow",
+            &req_id,
+            "ok",
+        );
+        Ok(())
+    }
+
     /// Attaches a [`RowFieldPolicy`] to a collection (`M12-04`, `S05`).
+    ///
+    /// Trusted embedded-host API; network/principal callers must use
+    /// [`Self::set_row_field_policy_as`].
     pub fn set_row_field_policy(&self, collection: &str, policy: RowFieldPolicy) -> Result<()> {
         self.inner
             .row_policies
@@ -926,6 +1053,11 @@ impl Engine {
                     "direct mutation on '{collection}' denied: guarded mutation preview and approval required"
                 )));
             }
+            IrStatement::TransactionBlock(stmts) => {
+                for s in stmts {
+                    self.ensure_direct_mutation_allowed(s)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -944,8 +1076,8 @@ impl Engine {
 
         for coll in &collections {
             let coll_tenant = self.collection_tenant(coll)?;
-            if let Err(e) =
-                TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
+            if TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
+                .is_err()
             {
                 let _ = self.inner.chained_audit.append(
                     &principal.username,
@@ -954,9 +1086,36 @@ impl Engine {
                     Some(coll.clone()),
                     "deny",
                     req_id,
-                    "forbidden",
+                    format!("forbidden:collection_tenant={coll_tenant}"),
                 );
-                return Err(e);
+                return Err(opaque_forbidden());
+            }
+        }
+
+        // VQL11 / LS13: admin-owned protected collection policy on DDL drop paths.
+        if let IrStatement::DropCollection { collection, .. } = ir {
+            if self.is_protected_collection(collection)? {
+                if !is_global_admin {
+                    let _ = self.inner.chained_audit.append(
+                        &principal.username,
+                        &actor_tenant,
+                        "protected_drop",
+                        Some(collection.clone()),
+                        "deny",
+                        req_id,
+                        "forbidden:protected_collection",
+                    );
+                    return Err(opaque_forbidden());
+                }
+                let _ = self.inner.chained_audit.append(
+                    &principal.username,
+                    &actor_tenant,
+                    "protected_drop",
+                    Some(collection.clone()),
+                    "allow",
+                    req_id,
+                    "admin_drop_with_protected_policy",
+                );
             }
         }
 
@@ -970,7 +1129,11 @@ impl Engine {
             for coll in &collections {
                 if let Some(policy) = policies.get(coll) {
                     for field in collect_ir_predicate_fields(ir) {
-                        if let Err(e) = policy.authorize_predicate_field(&field, &actor_roles) {
+                        if policy
+                            .authorize_predicate_field(&field, &actor_roles)
+                            .is_err()
+                        {
+                            // Exact hidden field goes only to the restricted chained audit (LS06/L11).
                             let _ = self.inner.chained_audit.append(
                                 &principal.username,
                                 &actor_tenant,
@@ -978,9 +1141,9 @@ impl Engine {
                                 Some(coll.clone()),
                                 "deny",
                                 req_id,
-                                "forbidden",
+                                format!("forbidden:hidden_field={field}"),
                             );
-                            return Err(e);
+                            return Err(opaque_forbidden());
                         }
                     }
                 }
@@ -1180,11 +1343,31 @@ impl Session {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
+        self.query_with_language_version(input, params, language, None)
+            .await
+    }
+
+    /// Executes a single statement with explicit negotiated `language_version` (`LS03`, `LS18`).
+    pub async fn query_with_language_version(
+        &self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
+        let ver = language_version.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
-            Self::execute_single_blocking(&engine, &principal, &input, &params, language)
+            Self::execute_single_blocking(
+                &engine,
+                &principal,
+                &input,
+                &params,
+                language,
+                ver.as_deref(),
+            )
         })
         .await
         .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
@@ -1196,9 +1379,15 @@ impl Session {
         input: &str,
         params: &Params,
         language: QueryLanguage,
+        language_version: Option<&str>,
     ) -> Result<QueryOutput> {
         let req_id = Uuid::new_v4().to_string();
-        let ir = parse_to_ir(input, language, &engine.inner.config.vql_limits)?;
+        let ir = parse_to_ir_versioned(
+            input,
+            language,
+            language_version,
+            &engine.inner.config.vql_limits,
+        )?;
         engine.ensure_direct_mutation_allowed(&ir)?;
         let (_tenant_guard, primary_coll) =
             engine.authorize_ir_and_acquire_tenant(principal, &ir, &req_id)?;
@@ -1458,12 +1647,31 @@ impl Session {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
+        self.query_managed_with_language_version(txn_id, input, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` inside a server-managed transaction.
+    pub async fn query_managed_with_language_version(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
+        let ver = language_version.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
             let req_id = Uuid::new_v4().to_string();
-            let ir = parse_to_ir(&input, language, &engine.inner.config.vql_limits)?;
+            let ir = parse_to_ir_versioned(
+                &input,
+                language,
+                ver.as_deref(),
+                &engine.inner.config.vql_limits,
+            )?;
             engine.ensure_direct_mutation_allowed(&ir)?;
             let (_tenant_guard, primary_coll) =
                 engine.authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
@@ -1924,29 +2132,48 @@ impl SessionTransaction {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
-        let _ = self.engine.inner.security.validate_token(&self.token)?;
-        let ir = parse_to_ir(input, language, &self.engine.inner.config.vql_limits)?;
+        self.query_with_language_version(input, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` within this transaction.
+    pub async fn query_with_language_version(
+        &mut self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
+        let principal = self.engine.inner.security.validate_token(&self.token)?;
+        let ir = parse_to_ir_versioned(
+            input,
+            language,
+            language_version,
+            &self.engine.inner.config.vql_limits,
+        )?;
         if matches!(
             ir,
             IrStatement::CreateCollection { .. }
                 | IrStatement::DropCollection { .. }
                 | IrStatement::CreateTable { .. }
                 | IrStatement::CreateIndex { .. }
+                | IrStatement::TransactionBlock(_)
                 | IrStatement::Begin
                 | IrStatement::Commit
                 | IrStatement::Rollback
         ) {
             return Err(VartaError::invalid_query(
-                "DDL and transaction control cannot run inside an active SessionTransaction",
+                "DDL, transaction blocks, and transaction control cannot run inside an active SessionTransaction",
             ));
         }
 
+        self.engine.ensure_direct_mutation_allowed(&ir)?;
         let req_id = Uuid::new_v4().to_string();
-        let (_tenant_guard, primary_coll) =
-            self.engine
-                .authorize_ir_and_acquire_tenant(&self.principal, &ir, &req_id)?;
+        let (_tenant_guard, primary_coll) = self
+            .engine
+            .authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
         let auth = RbacAuthorizer {
-            principal: &self.principal,
+            principal: &principal,
         };
         let plan = {
             let cat = self
@@ -2192,6 +2419,12 @@ pub fn restore_pitr(
     Ok(state.seq)
 }
 
+/// Non-enumerating public denial diagnostic (`LS06`, `L11`): never names hidden
+/// fields, collections, tenants, or row counts. Details go to the restricted audit.
+fn opaque_forbidden() -> VartaError {
+    VartaError::forbidden("access denied")
+}
+
 fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
     let mut out = Vec::new();
     match ir {
@@ -2203,6 +2436,19 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::Get { collection, .. }
         | IrStatement::Update { collection, .. }
         | IrStatement::Delete { collection, .. } => out.push(collection.clone()),
+        IrStatement::Ensure {
+            target: EnsureTarget::Get { collection, .. },
+            ..
+        } => out.push(collection.clone()),
+        IrStatement::Ensure {
+            target: EnsureTarget::ImplicitCurrent,
+            ..
+        } => {}
+        IrStatement::TransactionBlock(stmts) => {
+            for s in stmts {
+                out.extend(collect_ir_collections(s));
+            }
+        }
         IrStatement::Query(q) => collect_query_collections(q, &mut out),
         IrStatement::Explain(inner) => return collect_ir_collections(inner),
         IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => {}
@@ -2225,8 +2471,19 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
     let mut out = Vec::new();
     match ir {
         IrStatement::Query(q) => collect_query_predicate_fields(q, &mut out),
-        IrStatement::Update { filter, .. } | IrStatement::Delete { filter, .. } => {
-            collect_expr_fields(filter, &mut out);
+        IrStatement::Update { filter, sort, .. } | IrStatement::Delete { filter, sort, .. } => {
+            if let Some(f) = filter {
+                collect_expr_fields(f, &mut out);
+            }
+            for k in sort {
+                out.push(k.field.clone());
+            }
+        }
+        IrStatement::Ensure { predicate, .. } => collect_expr_fields(predicate, &mut out),
+        IrStatement::TransactionBlock(stmts) => {
+            for s in stmts {
+                out.extend(collect_ir_predicate_fields(s));
+            }
         }
         IrStatement::Explain(inner) => return collect_ir_predicate_fields(inner),
         _ => {}
@@ -2256,13 +2513,58 @@ fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
                 }
             }
             IrStage::Union(other) => collect_query_predicate_fields(other, out),
-            IrStage::Project(_) | IrStage::Limit(_) => {}
+            IrStage::Project(items) => {
+                for item in items {
+                    if let Some(ref expr) = item.expr {
+                        collect_value_expr_fields(expr, out);
+                    } else if item.output_name != item.path {
+                        // Renamed/nested projections would bypass output masking keyed on the
+                        // source field name, so they are authorized like predicates (VQL11).
+                        out.push(item.path.clone());
+                    }
+                }
+            }
+            IrStage::Limit(_) => {}
+        }
+    }
+}
+
+fn collect_value_expr_fields(val: &varta_vql::ValueExpr, out: &mut Vec<String>) {
+    match val {
+        varta_vql::ValueExpr::Literal(_) | varta_vql::ValueExpr::Param(_) => {}
+        varta_vql::ValueExpr::Field(field) => out.push(field.clone()),
+        varta_vql::ValueExpr::Array(items) | varta_vql::ValueExpr::Call { args: items, .. } => {
+            for it in items {
+                collect_value_expr_fields(it, out);
+            }
+        }
+        varta_vql::ValueExpr::Object(map) => {
+            for v in map.values() {
+                collect_value_expr_fields(v, out);
+            }
+        }
+        varta_vql::ValueExpr::UnaryNeg(inner) | varta_vql::ValueExpr::Cast { expr: inner, .. } => {
+            collect_value_expr_fields(inner, out);
+        }
+        varta_vql::ValueExpr::Binary { lhs, rhs, .. } => {
+            collect_value_expr_fields(lhs, out);
+            collect_value_expr_fields(rhs, out);
+        }
+        varta_vql::ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_fields(cond, out);
+            collect_value_expr_fields(then_expr, out);
+            collect_value_expr_fields(else_expr, out);
         }
     }
 }
 
 fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
     match expr {
+        Expr::BoolLiteral(_) => {}
         Expr::Or(parts) | Expr::And(parts) => {
             for p in parts {
                 collect_expr_fields(p, out);
@@ -2271,6 +2573,10 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         Expr::Not(inner) => collect_expr_fields(inner, out),
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             out.push(field.clone());
+        }
+        Expr::CompareExpr { lhs, rhs, .. } => {
+            collect_value_expr_fields(lhs, out);
+            collect_value_expr_fields(rhs, out);
         }
     }
 }

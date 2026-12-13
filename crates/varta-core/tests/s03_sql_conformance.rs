@@ -304,5 +304,276 @@ async fn sql_mixed_transaction_disk_recovery_and_s2_join_group() {
         _ => panic!("expected rows"),
     }
 
+    // VQL07: S2 LEFT JOIN emits SQL NULL for unmatched right columns
+    session2
+        .query_with_language(
+            "INSERT INTO customers (_id, name) VALUES ('c_no_order', 'Dewi');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let left_join_res = session2
+        .query_with_language(
+            "SELECT c._id, o.amount FROM customers c LEFT JOIN orders o ON c._id = o.cust_id ORDER BY _id ASC;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    match left_join_res {
+        QueryOutput::Rows { chunks, total_rows } => {
+            assert_eq!(total_rows, 3);
+            let flat: Vec<_> = chunks.into_iter().flatten().collect();
+            let dewi = flat
+                .iter()
+                .find(|r| r.get("_id") == Some(&Value::String("c_no_order".to_string())))
+                .expect("unmatched left row present");
+            assert_eq!(dewi.get("amount"), Some(&Value::Null));
+        }
+        _ => panic!("expected rows"),
+    }
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn vql08_vl26_019_shared_ir_null_missing_sort_group_and_error_parity() {
+    let dir = temp_dir("vql08");
+    let config = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(EncryptionKey::generate()),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+
+    let pass = SecretString::new("owner-vql08-pass".to_string());
+    {
+        let engine = Engine::open(config.clone()).await.unwrap();
+        engine.bootstrap_owner("owner", &pass).unwrap();
+        let session = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Flexible collection holds present ints, explicit null, and missing `age`
+        session
+            .query("create collection profiles", Params::new())
+            .await
+            .unwrap();
+        for q in [
+            r#"profiles.insert({"_id": "p1", "name": "Ayu", "age": 30})"#,
+            r#"profiles.insert({"_id": "p2", "name": "Budi", "age": 10})"#,
+            r#"profiles.insert({"_id": "p3", "name": "Citra", "age": null})"#,
+            r#"profiles.insert({"_id": "p4", "name": "Dewi"})"#,
+        ] {
+            session.query(q, Params::new()).await.unwrap();
+        }
+
+        // 1. Sort parity & documented NULL/MISSING order:
+        //    VartaQL places Null then Missing LAST in both `asc` and `desc`.
+        let vql_asc = session
+            .query("profiles.sort(age asc).select(_id)", Params::new())
+            .await
+            .unwrap();
+        assert_eq!(extract_ids(vql_asc), vec!["p2", "p1", "p3", "p4"]);
+
+        let vql_desc = session
+            .query("profiles.sort(age desc).select(_id)", Params::new())
+            .await
+            .unwrap();
+        assert_eq!(extract_ids(vql_desc), vec!["p1", "p2", "p3", "p4"]);
+
+        //    SQL places NULL/Missing LAST on `ASC`, and FIRST on `DESC` (`_id` tie-break between p3/p4).
+        let sql_asc = session
+            .query_with_language(
+                "SELECT _id FROM profiles ORDER BY age ASC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        assert_eq!(extract_ids(sql_asc), vec!["p2", "p1", "p3", "p4"]);
+
+        let sql_desc = session
+            .query_with_language(
+                "SELECT _id FROM profiles ORDER BY age DESC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        assert_eq!(extract_ids(sql_desc), vec!["p3", "p4", "p1", "p2"]);
+
+        // 2. Group-by parity:
+        //    VartaQL keeps Null and Missing in distinct groups (4 groups),
+        //    while SQL merges Null and Missing into a single NULL group (3 groups, count = 2).
+        let vql_grp = session
+            .query("profiles.group(age).aggregate(n = count())", Params::new())
+            .await
+            .unwrap();
+        match vql_grp {
+            QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(total_rows, 4);
+                let flat: Vec<_> = chunks.into_iter().flatten().collect();
+                assert_eq!(flat.len(), 4);
+            }
+            _ => panic!("expected rows"),
+        }
+
+        let sql_grp = session
+            .query_with_language(
+                "SELECT COUNT(*) AS n FROM profiles GROUP BY age;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        match sql_grp {
+            QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(total_rows, 3);
+                let mut counts: Vec<i64> = chunks
+                    .into_iter()
+                    .flatten()
+                    .map(|r| match r.get("n") {
+                        Some(Value::Int(i)) => *i,
+                        other => panic!("expected int count, got {other:?}"),
+                    })
+                    .collect();
+                counts.sort();
+                assert_eq!(counts, vec![1, 1, 2]);
+            }
+            _ => panic!("expected rows"),
+        }
+
+        // 3. Mixed VartaQL + SQL transaction atomicity & WAL persistence across reopen
+        let mut tx = session.begin().await.unwrap();
+        tx.query(
+            r#"profiles.insert({"_id": "p5", "name": "Eko", "age": 25})"#,
+            Params::new(),
+        )
+        .await
+        .unwrap();
+        tx.query_with_language(
+            "UPDATE profiles SET age = 26 WHERE _id = 'p5';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // 4. LS17 ErrorCode parity across SQL & VartaQL frontends
+        session
+            .query_with_language(
+                "CREATE TABLE strict_items (_id TEXT PRIMARY KEY, qty BIGINT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .query_with_language(
+                    "SELECT nonexistent FROM strict_items;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::UnknownField
+        );
+        assert_eq!(
+            session
+                .query_with_language(
+                    "SELECT _id FROM strict_items INNER JOIN strict_items ON strict_items._id = strict_items._id;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::AmbiguousReference
+        );
+        assert_eq!(
+            session
+                .query_with_language(
+                    "SELECT * FROM profiles UNION SELECT * FROM profiles;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedFeature
+        );
+        assert_eq!(
+            session
+                .query_with_language(
+                    "SELECT * FROM profiles; DROP TABLE profiles;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidQuery
+        );
+    }
+
+    // Reopen from disk and confirm identical state via SQL and VartaQL
+    {
+        let reopened = Engine::open(config).await.unwrap();
+        reopened.bootstrap_owner("owner", &pass).unwrap();
+        let session = reopened
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass,
+            })
+            .await
+            .unwrap();
+        let vql_p5 = session
+            .query("profiles.get(\"p5\")", Params::new())
+            .await
+            .unwrap();
+        let sql_p5 = session
+            .query_with_language(
+                "SELECT _id, name, age FROM profiles WHERE _id = 'p5';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        match (vql_p5, sql_p5) {
+            (QueryOutput::Rows { chunks: vc, .. }, QueryOutput::Rows { chunks: sc, .. }) => {
+                assert_eq!(vc[0][0].get("age"), Some(&Value::Int(26)));
+                assert_eq!(sc[0][0].get("age"), Some(&Value::Int(26)));
+            }
+            _ => panic!("expected rows"),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn extract_ids(out: QueryOutput) -> Vec<String> {
+    match out {
+        QueryOutput::Rows { chunks, .. } => chunks
+            .into_iter()
+            .flatten()
+            .map(|r| match r.get("_id") {
+                Some(Value::String(s)) => s.clone(),
+                other => panic!("expected _id string, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("expected rows, got {other:?}"),
+    }
 }

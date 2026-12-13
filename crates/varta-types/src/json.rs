@@ -24,8 +24,50 @@ pub const JS_MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
 
 const TAG_I64: &str = "$varta_i64";
 const TAG_BYTES_B64: &str = "$varta_bytes_b64";
+const TAG_BYTES: &str = "$bytes";
 const TAG_DECIMAL: &str = "$varta_decimal";
 const TAG_TS_NANOS: &str = "$varta_ts_nanos";
+
+/// Decodes an explicit prefixed bytes literal (`"hex:<even_hex>"` or `"base64:<std>"`).
+/// Rejects unprefixed strings or malformed payloads (`LS04`).
+pub fn parse_prefixed_bytes(input: &str) -> Result<Vec<u8>> {
+    if let Some(hex_str) = input.strip_prefix("hex:") {
+        if hex_str.len() % 2 != 0 {
+            return Err(VartaError::invalid_query(
+                "hex bytes literal must have an even number of hex digits",
+            ));
+        }
+        let mut out = Vec::with_capacity(hex_str.len() / 2);
+        let bytes = hex_str.as_bytes();
+        let (pairs, _) = bytes.as_chunks::<2>();
+        for &pair in pairs {
+            let hi = decode_hex_nibble(pair[0])?;
+            let lo = decode_hex_nibble(pair[1])?;
+            out.push((hi << 4) | lo);
+        }
+        Ok(out)
+    } else if let Some(b64_str) = input.strip_prefix("base64:") {
+        BASE64
+            .decode(b64_str.as_bytes())
+            .map_err(|_| VartaError::invalid_query("invalid base64 bytes literal"))
+    } else {
+        Err(VartaError::invalid_query(
+            "bytes literal must use explicit 'hex:' or 'base64:' prefix",
+        ))
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(VartaError::invalid_query(format!(
+            "invalid hex character '{}' in bytes literal",
+            b as char
+        ))),
+    }
+}
 
 /// Converts a [`Value`] into a canonical [`serde_json::Value`].
 pub fn to_canonical_json(value: &Value) -> JsonValue {
@@ -261,6 +303,39 @@ impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
                 return Err(de::Error::custom(
                     "$varta_bytes_b64 value must be a base64 string",
                 ));
+            }
+
+            if let Some(bytes_val) = obj.get(TAG_BYTES) {
+                match bytes_val {
+                    Value::String(s) => {
+                        let decoded =
+                            parse_prefixed_bytes(s).map_err(|e| de::Error::custom(e.message))?;
+                        return Ok(Value::Bytes(decoded));
+                    }
+                    Value::Object(inner) if inner.len() == 2 => {
+                        let Some(Value::String(enc)) = inner.get("encoding") else {
+                            return Err(de::Error::custom(
+                                "$bytes object requires string 'encoding' ('hex' or 'base64')",
+                            ));
+                        };
+                        let Some(Value::String(data)) = inner.get("data") else {
+                            return Err(de::Error::custom("$bytes object requires string 'data'"));
+                        };
+                        if enc != "hex" && enc != "base64" {
+                            return Err(de::Error::custom(
+                                "$bytes encoding must be 'hex' or 'base64'",
+                            ));
+                        }
+                        let decoded = parse_prefixed_bytes(&format!("{enc}:{data}"))
+                            .map_err(|e| de::Error::custom(e.message))?;
+                        return Ok(Value::Bytes(decoded));
+                    }
+                    _ => {
+                        return Err(de::Error::custom(
+                            "$bytes must be 'hex:...'/'base64:...' or {encoding, data}",
+                        ));
+                    }
+                }
             }
 
             if let Some(Value::String(s)) = obj.get(TAG_DECIMAL) {

@@ -1,18 +1,21 @@
 //! Bounded query executor with deterministic sorting, streaming chunks, and cancellation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use varta_ir::{JoinType, SemanticMode};
 use varta_security::EncryptionKey;
 use varta_txn::Transaction;
-use varta_types::{Decimal, Document, FiniteF64, IndexKey, Limits, Result, Value, VartaError};
+use varta_types::{
+    Decimal, Document, FiniteF64, IndexKey, Limits, RecordId, Result, Value, VartaError,
+};
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
-use crate::eval::{eval_expr, eval_row, row_get_path, BoundExpr};
-use crate::planner::{PhysicalPlan, PhysicalStage};
+use crate::eval::{eval_expr, eval_row, eval_value_expr, row_get_path, BoundExpr};
+use crate::planner::{BoundEnsureTarget, PhysicalPlan, PhysicalStage};
 use crate::spill::EncryptedSpillSorter;
 
 /// Execution bounds enforced during query evaluation.
@@ -154,12 +157,53 @@ fn record_memory_bytes(
     Ok(())
 }
 
+#[derive(Default)]
+struct MutationContext {
+    last_target: Option<(String, RecordId)>,
+    distinct_count: usize,
+    multi_record: bool,
+}
+
+impl MutationContext {
+    fn record_single(&mut self, collection: &str, id: &RecordId) {
+        if let Some((ref prev_coll, ref prev_id)) = self.last_target {
+            if prev_coll != collection || prev_id != id {
+                self.distinct_count = self.distinct_count.saturating_add(1);
+            }
+        } else {
+            self.distinct_count = 1;
+        }
+        self.last_target = Some((collection.to_string(), id.clone()));
+    }
+
+    fn record_docs(&mut self, collection: &str, docs: &[Document]) {
+        if docs.len() > 1 {
+            self.multi_record = true;
+            self.distinct_count = self.distinct_count.saturating_add(docs.len());
+        } else if let [only] = docs {
+            self.record_single(collection, &only.id);
+        }
+    }
+}
+
 fn execute_in_txn_inner(
     tx: &mut Transaction,
     plan: &PhysicalPlan,
     limits: &ExecutionLimits,
     cancel: &CancelToken,
     stats: &mut ExecutionStats,
+) -> Result<QueryOutput> {
+    let mut ctx = MutationContext::default();
+    execute_in_txn_with_ctx(tx, plan, limits, cancel, stats, &mut ctx)
+}
+
+fn execute_in_txn_with_ctx(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+    mctx: &mut MutationContext,
 ) -> Result<QueryOutput> {
     cancel.check()?;
     match plan {
@@ -168,6 +212,7 @@ fn execute_in_txn_inner(
         }),
         PhysicalPlan::Insert { collection, doc } => {
             tx.insert(collection, doc.clone())?;
+            mctx.record_single(collection, &doc.id);
             Ok(QueryOutput::Mutated { affected: 1 })
         }
         PhysicalPlan::PrimaryKeyLookup { collection, id } => {
@@ -232,9 +277,15 @@ fn execute_in_txn_inner(
         PhysicalPlan::Update {
             collection,
             scan_plan,
+            require_target,
             patch,
         } => {
-            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel, stats)?;
+            let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
+            if *require_target && matched.is_empty() {
+                return Err(VartaError::not_found(format!(
+                    "target record not found in '{collection}'"
+                )));
+            }
             if matched.len() > limits.max_affected_rows {
                 return Err(VartaError::resource_limit(format!(
                     "update affected row count {} exceeds max_affected_rows ({})",
@@ -242,9 +293,20 @@ fn execute_in_txn_inner(
                     limits.max_affected_rows
                 )));
             }
+            mctx.record_docs(collection, &matched);
             for doc in &matched {
                 cancel.check()?;
-                tx.update(collection, &doc.id, patch.clone())?;
+                let row_obj = doc.to_object();
+                let mut resolved_patch = BTreeMap::new();
+                for (k, vexpr) in patch {
+                    let val = eval_value_expr(&row_obj, vexpr)?.ok_or_else(|| {
+                        VartaError::type_error(format!(
+                            "update expression for field '{k}' evaluated to missing"
+                        ))
+                    })?;
+                    resolved_patch.insert(k.clone(), val);
+                }
+                tx.update(collection, &doc.id, resolved_patch)?;
             }
             Ok(QueryOutput::Mutated {
                 affected: matched.len(),
@@ -253,8 +315,14 @@ fn execute_in_txn_inner(
         PhysicalPlan::Delete {
             collection,
             scan_plan,
+            require_target,
         } => {
-            let matched = collect_docs_for_mutation(tx, scan_plan, limits, cancel, stats)?;
+            let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
+            if *require_target && matched.is_empty() {
+                return Err(VartaError::not_found(format!(
+                    "target record not found in '{collection}'"
+                )));
+            }
             if matched.len() > limits.max_affected_rows {
                 return Err(VartaError::resource_limit(format!(
                     "delete affected row count {} exceeds max_affected_rows ({})",
@@ -262,12 +330,57 @@ fn execute_in_txn_inner(
                     limits.max_affected_rows
                 )));
             }
+            mctx.record_docs(collection, &matched);
             for doc in &matched {
                 cancel.check()?;
                 tx.delete(collection, &doc.id)?;
             }
             Ok(QueryOutput::Mutated {
                 affected: matched.len(),
+            })
+        }
+        PhysicalPlan::Ensure { target, predicate } => {
+            let (coll, rec_id) = match target {
+                BoundEnsureTarget::Get { collection, id } => (collection.as_str(), id.clone()),
+                BoundEnsureTarget::ImplicitCurrent => {
+                    if mctx.multi_record || mctx.distinct_count > 1 {
+                        return Err(VartaError::unsupported_feature(
+                            "cross-record ensure assertions are not supported under Snapshot Isolation (requires P3 serializability M15)",
+                        ));
+                    }
+                    let (coll, id) = mctx.last_target.as_ref().ok_or_else(|| {
+                        VartaError::invalid_query(
+                            "unqualified ensure requires a preceding single-record mutation or collection.get(id)",
+                        )
+                    })?;
+                    (coll.as_str(), id.clone())
+                }
+            };
+            let doc = tx.get(coll, &rec_id)?.ok_or_else(|| {
+                VartaError::assertion_failed(format!(
+                    "record '{coll}/{}' not found during ensure assertion",
+                    rec_id.as_str()
+                ))
+            })?;
+            if !eval_expr(&doc, predicate)? {
+                return Err(VartaError::assertion_failed(format!(
+                    "record-local ensure assertion failed on '{coll}/{}'",
+                    rec_id.as_str()
+                )));
+            }
+            Ok(QueryOutput::Mutated { affected: 0 })
+        }
+        PhysicalPlan::TransactionBlock(plans) => {
+            let mut total_affected = 0usize;
+            for step in plans {
+                if let QueryOutput::Mutated { affected } =
+                    execute_in_txn_with_ctx(tx, step, limits, cancel, stats, mctx)?
+                {
+                    total_affected = total_affected.saturating_add(affected);
+                }
+            }
+            Ok(QueryOutput::Mutated {
+                affected: total_affected,
             })
         }
         PhysicalPlan::HashJoin { .. }
@@ -296,7 +409,8 @@ fn execute_in_txn_inner(
 }
 
 fn collect_docs_for_mutation(
-    tx: &Transaction,
+    tx: &mut Transaction,
+    collection: &str,
     scan_plan: &PhysicalPlan,
     limits: &ExecutionLimits,
     cancel: &CancelToken,
@@ -325,6 +439,26 @@ fn collect_docs_for_mutation(
             tx.index_range_scan(collection, field, bound_as_ref(lower), bound_as_ref(upper))?,
             residual_filter.as_ref(),
         ),
+        PhysicalPlan::Pipeline { .. } => {
+            let rows = execute_plan_rows(tx, scan_plan, limits, cancel, stats)?;
+            let mut docs = Vec::with_capacity(rows.len());
+            for row in rows {
+                cancel.check()?;
+                if let Some(Value::String(id_str)) = row.get("_id") {
+                    let rec_id = RecordId::new(id_str.clone(), &Limits::default())?;
+                    if let Some(doc) = tx.get(collection, &rec_id)? {
+                        if docs.len() >= limits.max_affected_rows {
+                            return Err(VartaError::resource_limit(format!(
+                                "mutation exceeds max_affected_rows ({})",
+                                limits.max_affected_rows
+                            )));
+                        }
+                        docs.push(doc);
+                    }
+                }
+            }
+            return Ok(docs);
+        }
         _ => {
             return Err(VartaError::internal("invalid mutation input plan"));
         }
@@ -468,8 +602,13 @@ fn execute_plan_rows(
         PhysicalPlan::HashJoin {
             left,
             right,
+            left_alias,
+            right_alias,
             left_field,
             right_field,
+            join_type,
+            mode,
+            right_schema_fields,
             select,
             sort,
             limit,
@@ -477,10 +616,14 @@ fn execute_plan_rows(
             let left_rows = execute_plan_rows(tx, left, limits, cancel, stats)?;
             let right_rows = execute_plan_rows(tx, right, limits, cancel, stats)?;
 
+            let mut right_cols: BTreeSet<String> = right_schema_fields.iter().cloned().collect();
             let mut right_map: HashMap<IndexKey, Vec<BTreeMap<String, Value>>> = HashMap::new();
             for r in right_rows {
                 cancel.check()?;
-                if let Some(val) = r.get(right_field) {
+                for k in r.keys() {
+                    right_cols.insert(k.clone());
+                }
+                if let Some(val) = resolve_join_key(&r, right_field, right_alias) {
                     if !matches!(val, Value::Null) {
                         let key = val.to_index_key()?;
                         right_map.entry(key).or_default().push(r);
@@ -491,16 +634,19 @@ fn execute_plan_rows(
             let mut joined = Vec::new();
             for l in left_rows {
                 cancel.check()?;
-                let Some(val) = l.get(left_field) else {
-                    continue;
-                };
-                if matches!(val, Value::Null) {
-                    continue;
-                }
-                let key = val.to_index_key()?;
-                if let Some(matches) = right_map.get(&key) {
+                let matched_rows = resolve_join_key(&l, left_field, left_alias)
+                    .filter(|val| !matches!(val, Value::Null))
+                    .map(|val| val.to_index_key())
+                    .transpose()?
+                    .and_then(|key| right_map.get(&key));
+
+                if let Some(matches) = matched_rows {
                     for r in matches {
                         let mut merged = l.clone();
+                        merged
+                            .entry(left_alias.clone())
+                            .or_insert_with(|| Value::Object(l.clone()));
+                        merged.insert(right_alias.clone(), Value::Object(r.clone()));
                         for (k, v) in r {
                             merged.entry(k.clone()).or_insert_with(|| v.clone());
                         }
@@ -512,6 +658,26 @@ fn execute_plan_rows(
                             )));
                         }
                     }
+                } else if *join_type == JoinType::Left {
+                    let mut merged = l.clone();
+                    merged
+                        .entry(left_alias.clone())
+                        .or_insert_with(|| Value::Object(l.clone()));
+                    if *mode == SemanticMode::Sql {
+                        let mut right_nulls = BTreeMap::new();
+                        for col in &right_cols {
+                            right_nulls.insert(col.clone(), Value::Null);
+                            merged.entry(col.clone()).or_insert(Value::Null);
+                        }
+                        merged.insert(right_alias.clone(), Value::Object(right_nulls));
+                    }
+                    joined.push(merged);
+                    if joined.len() > limits.max_result_rows {
+                        return Err(VartaError::resource_limit(format!(
+                            "join result count exceeds max_result_rows ({})",
+                            limits.max_result_rows
+                        )));
+                    }
                 }
             }
 
@@ -521,6 +687,7 @@ fn execute_plan_rows(
             input,
             group_by,
             agg,
+            mode,
             select,
             sort,
             limit,
@@ -531,13 +698,19 @@ fn execute_plan_rows(
                 cancel.check()?;
                 let mut key_tuple = Vec::with_capacity(group_by.len());
                 for f in group_by {
-                    let k = match row.get(f) {
-                        None => IndexKey::Missing,
+                    let k = match row_get_path(&row, f) {
+                        None => match mode {
+                            SemanticMode::VartaQl => IndexKey::Missing,
+                            SemanticMode::Sql => IndexKey::Null,
+                        },
                         Some(v) => v.to_index_key()?,
                     };
                     key_tuple.push(k);
                 }
                 groups.entry(key_tuple).or_default().push(row);
+            }
+            if groups.is_empty() && group_by.is_empty() {
+                groups.insert(Vec::new(), Vec::new());
             }
 
             let mut out_rows = Vec::with_capacity(groups.len());
@@ -546,8 +719,14 @@ fn execute_plan_rows(
                 let mut out = BTreeMap::new();
                 if let Some(first) = group_rows.first() {
                     for f in group_by {
-                        if let Some(v) = first.get(f) {
-                            out.insert(f.clone(), v.clone());
+                        match row_get_path(first, f) {
+                            Some(v) => {
+                                out.insert(f.clone(), v.clone());
+                            }
+                            None if *mode == SemanticMode::Sql => {
+                                out.insert(f.clone(), Value::Null);
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -572,7 +751,11 @@ fn execute_plan_rows(
             }
             Ok(rows)
         }
-        PhysicalPlan::Pipeline { input, stages } => {
+        PhysicalPlan::Pipeline {
+            input,
+            stages,
+            mode,
+        } => {
             let base_rows = execute_plan_rows(tx, input, limits, cancel, stats)?;
             let mut items: Vec<(String, BTreeMap<String, Value>)> = base_rows
                 .into_iter()
@@ -598,18 +781,21 @@ fn execute_plan_rows(
                         items = kept;
                     }
                     PhysicalStage::Project(proj_items) => {
-                        items = items
-                            .into_iter()
-                            .map(|(tie, row)| {
-                                let mut out = BTreeMap::new();
-                                for p in proj_items {
-                                    if let Some(v) = row_get_path(&row, &p.path) {
-                                        out.insert(p.output_name.clone(), v.clone());
+                        let mut projected = Vec::with_capacity(items.len());
+                        for (tie, row) in items {
+                            let mut out = BTreeMap::new();
+                            for p in proj_items {
+                                if let Some(ref expr) = p.expr {
+                                    if let Some(val) = eval_value_expr(&row, expr)? {
+                                        out.insert(p.output_name.clone(), val);
                                     }
+                                } else if let Some(v) = row_get_path(&row, &p.path) {
+                                    out.insert(p.output_name.clone(), v.clone());
                                 }
-                                (tie, out)
-                            })
-                            .collect();
+                            }
+                            projected.push((tie, out));
+                        }
+                        items = projected;
                     }
                     PhysicalStage::Sort(keys) => {
                         let est_bytes: usize =
@@ -680,6 +866,7 @@ fn execute_plan_rows(
                                     row_get_path(row_a, &k.field),
                                     row_get_path(row_b, &k.field),
                                     k.descending,
+                                    *mode,
                                 );
                                 if ord != std::cmp::Ordering::Equal {
                                     return ord;
@@ -792,13 +979,26 @@ fn project_row(row: BTreeMap<String, Value>, select: Option<&[String]>) -> BTree
     }
 }
 
+fn resolve_join_key<'a>(
+    row: &'a BTreeMap<String, Value>,
+    field: &str,
+    alias: &str,
+) -> Option<&'a Value> {
+    if let Some(rest) = field.strip_prefix(alias).and_then(|s| s.strip_prefix('.')) {
+        if let Some(v) = row_get_path(row, rest) {
+            return Some(v);
+        }
+    }
+    row_get_path(row, field)
+}
+
 fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value> {
     if spec.func == AggFunc::Count {
         let count = match &spec.field {
             None => rows.len(),
             Some(f) => rows
                 .iter()
-                .filter(|r| r.get(f).is_some_and(|v| !matches!(v, Value::Null)))
+                .filter(|r| row_get_path(r, f).is_some_and(|v| !matches!(v, Value::Null)))
                 .count(),
         };
         return Ok(Value::Int(i64::try_from(count).unwrap_or(i64::MAX)));
@@ -810,7 +1010,7 @@ fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value
 
     let mut vals = Vec::new();
     for r in rows {
-        if let Some(v) = r.get(field) {
+        if let Some(v) = row_get_path(r, field) {
             if !matches!(v, Value::Null) {
                 vals.push(v);
             }
@@ -850,28 +1050,24 @@ fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value
             let mut sum_int: i128 = 0;
             let mut sum_float: f64 = 0.0;
             let mut has_float = false;
-            let mut sum_dec: Option<(i128, u8)> = None;
-            let mut has_dec = false;
+            let mut sum_dec: Option<Decimal> = None;
 
             for v in &vals {
                 match v {
                     Value::Int(i) => {
-                        sum_int += i128::from(*i);
+                        sum_int = sum_int
+                            .checked_add(i128::from(*i))
+                            .ok_or_else(|| VartaError::numeric_overflow("integer sum overflow"))?;
                     }
                     Value::Float(f) => {
                         has_float = true;
                         sum_float += f.get();
                     }
                     Value::Decimal(d) => {
-                        has_dec = true;
-                        let (acc_m, acc_s) = sum_dec.unwrap_or((0, d.scale()));
-                        let max_s = acc_s.max(d.scale());
-                        let a_pow = 10i128.pow(u32::from(max_s - acc_s));
-                        let b_pow = 10i128.pow(u32::from(max_s - d.scale()));
-                        let new_m = acc_m
-                            .saturating_mul(a_pow)
-                            .saturating_add(d.mantissa().saturating_mul(b_pow));
-                        sum_dec = Some((new_m, max_s));
+                        sum_dec = Some(match sum_dec {
+                            None => *d,
+                            Some(acc) => acc.checked_add(*d)?,
+                        });
                     }
                     _ => {
                         return Err(VartaError::type_error(format!(
@@ -888,24 +1084,31 @@ fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value
                 } else {
                     total
                 };
-                return Ok(Value::Float(FiniteF64::new(out)?));
+                return FiniteF64::new(out)
+                    .map(Value::Float)
+                    .map_err(|_| VartaError::numeric_overflow("float sum/avg overflow"));
             }
-            if has_dec {
-                let (m, s) = sum_dec.unwrap_or((0, 0));
-                let int_scaled = sum_int.saturating_mul(10i128.pow(u32::from(s)));
-                let total_m = m.saturating_add(int_scaled);
+            if let Some(dec) = sum_dec {
+                let int_dec = Decimal::new(sum_int, 0)?;
+                let total_dec = dec.checked_add(int_dec)?;
                 if spec.func == AggFunc::Avg {
-                    let avg = (total_m as f64) / 10f64.powi(i32::from(s)) / (vals.len() as f64);
-                    return Ok(Value::Float(FiniteF64::new(avg)?));
+                    let avg = (total_dec.mantissa() as f64)
+                        / 10f64.powi(i32::from(total_dec.scale()))
+                        / (vals.len() as f64);
+                    return FiniteF64::new(avg)
+                        .map(Value::Float)
+                        .map_err(|_| VartaError::numeric_overflow("decimal avg overflow"));
                 }
-                return Ok(Value::Decimal(Decimal::new(total_m, s)?));
+                return Ok(Value::Decimal(total_dec));
             }
             if spec.func == AggFunc::Avg {
                 let avg = (sum_int as f64) / (vals.len() as f64);
-                return Ok(Value::Float(FiniteF64::new(avg)?));
+                return FiniteF64::new(avg)
+                    .map(Value::Float)
+                    .map_err(|_| VartaError::numeric_overflow("integer avg overflow"));
             }
             let total_i64 = i64::try_from(sum_int)
-                .map_err(|_| VartaError::resource_limit("integer sum overflows i64"))?;
+                .map_err(|_| VartaError::numeric_overflow("integer sum overflows i64"))?;
             Ok(Value::Int(total_i64))
         }
     }
@@ -986,26 +1189,64 @@ fn bound_as_ref(b: &Bound<IndexKey>) -> Bound<&IndexKey> {
     }
 }
 
-/// Compares two optional values for `sort`, placing `Null` then `Missing` last in both directions.
-fn cmp_sort_values(a: Option<&Value>, b: Option<&Value>, descending: bool) -> std::cmp::Ordering {
+/// Compares two optional values for sorting under the active `SemanticMode`.
+///
+/// - `VartaQl`: places `Null` then `Missing` LAST in both ascending and descending directions.
+/// - `Sql`: treats `Missing` and `Null` identically (`NULLS LAST` for `ASC`, `NULLS FIRST` for `DESC`).
+fn cmp_sort_values(
+    a: Option<&Value>,
+    b: Option<&Value>,
+    descending: bool,
+    mode: SemanticMode,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(Value::Null)) => Ordering::Greater,
-        (Some(Value::Null), None) => Ordering::Less,
-        (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
-        (None | Some(Value::Null), Some(_)) => Ordering::Greater,
-        (Some(_), None | Some(Value::Null)) => Ordering::Less,
-        (Some(va), Some(vb)) => {
-            let ord = match (va.to_index_key(), vb.to_index_key()) {
-                (Ok(ka), Ok(kb)) => ka.cmp(&kb),
-                _ => Ordering::Equal,
-            };
-            if descending {
-                ord.reverse()
-            } else {
-                ord
+    match mode {
+        SemanticMode::VartaQl => match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(Value::Null)) => Ordering::Greater,
+            (Some(Value::Null), None) => Ordering::Less,
+            (Some(Value::Null), Some(Value::Null)) => Ordering::Equal,
+            (None | Some(Value::Null), Some(_)) => Ordering::Greater,
+            (Some(_), None | Some(Value::Null)) => Ordering::Less,
+            (Some(va), Some(vb)) => {
+                let ord = match (va.to_index_key(), vb.to_index_key()) {
+                    (Ok(ka), Ok(kb)) => ka.cmp(&kb),
+                    _ => Ordering::Equal,
+                };
+                if descending {
+                    ord.reverse()
+                } else {
+                    ord
+                }
             }
-        }
+        },
+        SemanticMode::Sql => match (a, b) {
+            (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
+            (None | Some(Value::Null), Some(_)) => {
+                if descending {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                }
+            }
+            (Some(_), None | Some(Value::Null)) => {
+                if descending {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                }
+            }
+            (Some(va), Some(vb)) => {
+                let ord = match (va.to_index_key(), vb.to_index_key()) {
+                    (Ok(ka), Ok(kb)) => ka.cmp(&kb),
+                    _ => Ordering::Equal,
+                };
+                if descending {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+        },
     }
 }

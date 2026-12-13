@@ -649,11 +649,26 @@ impl Transaction {
                 .contains_key(&(collection.to_string(), doc.id.clone()))
         });
 
+        let target_key: Option<&IndexKey> = match (lower, upper) {
+            (Bound::Included(k) | Bound::Excluded(k), _) => Some(k),
+            (_, Bound::Included(k) | Bound::Excluded(k)) => Some(k),
+            _ => None,
+        };
         let mut staged_matches: Vec<(IndexKey, Document)> = Vec::new();
         for ((c, _id), staged) in &self.write_set {
             if c == collection {
                 if let Some(doc) = staged {
                     if let Ok(key) = index_key_for_doc(doc, field) {
+                        if let Some(tk) = target_key {
+                            if !matches!(tk, IndexKey::Null | IndexKey::Missing)
+                                && !matches!(key, IndexKey::Null | IndexKey::Missing)
+                                && std::mem::discriminant(&key) != std::mem::discriminant(tk)
+                            {
+                                return Err(VartaError::type_error(format!(
+                                    "cannot compare indexed field '{field}' against incompatible key type"
+                                )));
+                            }
+                        }
                         let in_lower = match lower {
                             Bound::Unbounded => true,
                             Bound::Included(k) => &key >= k,

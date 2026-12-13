@@ -8,6 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use varta_catalog::CollectionSchema;
 use varta_types::{Result, VartaError};
 use varta_vql::{AggSpec, Expr, JoinSpec, PipelineStage, QueryStmt, Statement, ValueExpr};
+pub use varta_vql::{EnsureTarget, JoinType, LimitSpec};
+
+/// Typed relation state in the ordered VartaQL pipeline (`LS07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationKind {
+    Relation,
+    OrderedRelation,
+    GroupedRelation,
+}
 
 /// Language semantic profile governing null/missing and ordering edge cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +81,12 @@ pub enum IrEffect {
     Explain,
 }
 
-/// Output projection item (`output_name = path`).
+/// Output projection item (`output_name = path` or `output_name = expr`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrProjection {
     pub output_name: String,
     pub path: String,
+    pub expr: Option<ValueExpr>,
 }
 
 /// Sort key specification (`field [asc | desc]`).
@@ -95,7 +105,7 @@ pub enum IrStage {
     Aggregate(Vec<AggSpec>),
     Project(Vec<IrProjection>),
     Sort(Vec<IrOrderKey>),
-    Limit(usize),
+    Limit(LimitSpec),
     Union(Box<IrQuery>),
 }
 
@@ -103,6 +113,7 @@ pub enum IrStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrQuery {
     pub collection: String,
+    pub alias: Option<String>,
     pub mode: SemanticMode,
     pub stages: Vec<IrStage>,
 }
@@ -136,13 +147,24 @@ pub enum IrStatement {
     Query(IrQuery),
     Update {
         collection: String,
-        filter: Expr,
+        target_id: Option<ValueExpr>,
+        filter: Option<Expr>,
+        sort: Vec<IrOrderKey>,
+        limit: Option<LimitSpec>,
         patch: BTreeMap<String, ValueExpr>,
     },
     Delete {
         collection: String,
-        filter: Expr,
+        target_id: Option<ValueExpr>,
+        filter: Option<Expr>,
+        sort: Vec<IrOrderKey>,
+        limit: Option<LimitSpec>,
     },
+    Ensure {
+        target: EnsureTarget,
+        predicate: Expr,
+    },
+    TransactionBlock(Vec<IrStatement>),
     Begin,
     Commit,
     Rollback,
@@ -178,17 +200,51 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
         Statement::Query(q) => IrStatement::Query(lower_vql_query(q)),
         Statement::Update {
             collection,
+            target_id,
             filter,
+            sort,
+            limit,
             patch,
         } => IrStatement::Update {
             collection: collection.clone(),
+            target_id: target_id.clone(),
             filter: filter.clone(),
+            sort: sort
+                .iter()
+                .map(|k| IrOrderKey {
+                    field: k.field.clone(),
+                    descending: k.desc,
+                })
+                .collect(),
+            limit: limit.clone(),
             patch: patch.clone(),
         },
-        Statement::Delete { collection, filter } => IrStatement::Delete {
+        Statement::Delete {
+            collection,
+            target_id,
+            filter,
+            sort,
+            limit,
+        } => IrStatement::Delete {
             collection: collection.clone(),
+            target_id: target_id.clone(),
             filter: filter.clone(),
+            sort: sort
+                .iter()
+                .map(|k| IrOrderKey {
+                    field: k.field.clone(),
+                    descending: k.desc,
+                })
+                .collect(),
+            limit: limit.clone(),
         },
+        Statement::Ensure { target, predicate } => IrStatement::Ensure {
+            target: target.clone(),
+            predicate: predicate.clone(),
+        },
+        Statement::TransactionBlock(stmts) => {
+            IrStatement::TransactionBlock(stmts.iter().map(lower_vql).collect())
+        }
         Statement::Begin => IrStatement::Begin,
         Statement::Commit => IrStatement::Commit,
         Statement::Rollback => IrStatement::Rollback,
@@ -211,6 +267,7 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
                     .map(|it| IrProjection {
                         output_name: it.output_name.clone(),
                         path: it.path.clone(),
+                        expr: it.expr.clone(),
                     })
                     .collect(),
             ),
@@ -222,13 +279,14 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
                     })
                     .collect(),
             ),
-            PipelineStage::Limit(n) => IrStage::Limit(*n),
+            PipelineStage::Limit(spec) => IrStage::Limit(spec.clone()),
             PipelineStage::Union(other) => IrStage::Union(Box::new(lower_vql_query(other))),
         })
         .collect();
 
     IrQuery {
         collection: q.collection.clone(),
+        alias: q.alias.clone(),
         mode: SemanticMode::VartaQl,
         stages,
     }
@@ -245,7 +303,16 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {
             IrEffect::Write
         }
-        IrStatement::Get { .. } | IrStatement::Query(_) => IrEffect::Read,
+        IrStatement::Get { .. } | IrStatement::Query(_) | IrStatement::Ensure { .. } => {
+            IrEffect::Read
+        }
+        IrStatement::TransactionBlock(stmts) => {
+            if stmts.iter().any(|s| statement_effect(s) == IrEffect::Write) {
+                IrEffect::Write
+            } else {
+                IrEffect::Read
+            }
+        }
         IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => IrEffect::Transaction,
         IrStatement::Explain(_) => IrEffect::Explain,
     }
@@ -259,6 +326,12 @@ pub fn validate_ir_scope(stmt: &IrStatement) -> Result<()> {
     match stmt {
         IrStatement::Query(q) => validate_query_scope(q),
         IrStatement::Explain(inner) => validate_ir_scope(inner),
+        IrStatement::TransactionBlock(stmts) => {
+            for s in stmts {
+                validate_ir_scope(s)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -267,8 +340,16 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
     // `None` means open/unprojected document scope; `Some(set)` means narrowed output scope.
     let mut visible_fields: Option<BTreeSet<String>> = None;
     let mut group_keys: Option<Vec<String>> = None;
+    let mut rel_kind = RelationKind::Relation;
+    let left_name = q.alias.as_deref().unwrap_or(q.collection.as_str());
 
     for stage in &q.stages {
+        if rel_kind == RelationKind::GroupedRelation && !matches!(stage, IrStage::Aggregate(_)) {
+            return Err(VartaError::invalid_query(
+                "grouped relation from .group(...) must be immediately followed by .aggregate(...)",
+            ));
+        }
+
         match stage {
             IrStage::Filter(expr) => {
                 if let Some(scope) = &visible_fields {
@@ -276,6 +357,16 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                 }
             }
             IrStage::Join(spec) => {
+                let right_name = spec
+                    .right_alias
+                    .as_deref()
+                    .unwrap_or(spec.right_collection.as_str());
+                if left_name == right_name {
+                    return Err(VartaError::ambiguous_reference(format!(
+                        "self-join on '{}' requires distinct aliases",
+                        spec.right_collection
+                    )));
+                }
                 if let Some(scope) = &visible_fields {
                     let root = spec.left_field.split('.').next().unwrap_or("");
                     if !scope.contains(root) && !scope.contains(&spec.left_field) {
@@ -287,6 +378,7 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                 }
                 // After join, right collection fields become visible (open scope).
                 visible_fields = None;
+                rel_kind = RelationKind::Relation;
             }
             IrStage::GroupBy(fields) => {
                 if let Some(scope) = &visible_fields {
@@ -295,6 +387,7 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                     }
                 }
                 group_keys = Some(fields.clone());
+                rel_kind = RelationKind::GroupedRelation;
             }
             IrStage::Aggregate(specs) => {
                 let mut next_scope = BTreeSet::new();
@@ -310,12 +403,18 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                     next_scope.insert(spec.alias.clone());
                 }
                 visible_fields = Some(next_scope);
+                group_keys = None;
+                rel_kind = RelationKind::Relation;
             }
             IrStage::Project(items) => {
                 let mut next_scope = BTreeSet::new();
                 for item in items {
                     if let Some(scope) = &visible_fields {
-                        check_field_in_scope(&item.path, scope)?;
+                        if let Some(ref expr) = item.expr {
+                            check_value_expr_scope(expr, scope)?;
+                        } else {
+                            check_field_in_scope(&item.path, scope)?;
+                        }
                     }
                     if !next_scope.insert(item.output_name.clone()) {
                         return Err(VartaError::invalid_query(format!(
@@ -332,13 +431,22 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                         check_field_in_scope(&k.field, scope)?;
                     }
                 }
+                rel_kind = RelationKind::OrderedRelation;
             }
             IrStage::Limit(_) => {}
             IrStage::Union(other) => {
                 validate_query_scope(other)?;
+                rel_kind = RelationKind::Relation;
             }
         }
     }
+
+    if rel_kind == RelationKind::GroupedRelation {
+        return Err(VartaError::invalid_query(
+            "bare .group(...) without .aggregate(...) is not allowed",
+        ));
+    }
+
     Ok(())
 }
 
@@ -353,8 +461,44 @@ fn check_field_in_scope(path: &str, scope: &BTreeSet<String>) -> Result<()> {
     }
 }
 
+fn check_value_expr_scope(val: &ValueExpr, scope: &BTreeSet<String>) -> Result<()> {
+    match val {
+        ValueExpr::Literal(_) | ValueExpr::Param(_) => Ok(()),
+        ValueExpr::Field(field) => check_field_in_scope(field, scope),
+        ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
+            for it in items {
+                check_value_expr_scope(it, scope)?;
+            }
+            Ok(())
+        }
+        ValueExpr::Object(map) => {
+            for v in map.values() {
+                check_value_expr_scope(v, scope)?;
+            }
+            Ok(())
+        }
+        ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
+            check_value_expr_scope(inner, scope)
+        }
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            check_value_expr_scope(lhs, scope)?;
+            check_value_expr_scope(rhs, scope)
+        }
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            check_expr_scope(cond, scope)?;
+            check_value_expr_scope(then_expr, scope)?;
+            check_value_expr_scope(else_expr, scope)
+        }
+    }
+}
+
 fn check_expr_scope(expr: &Expr, scope: &BTreeSet<String>) -> Result<()> {
     match expr {
+        Expr::BoolLiteral(_) => Ok(()),
         Expr::Or(parts) | Expr::And(parts) => {
             for p in parts {
                 check_expr_scope(p, scope)?;
@@ -364,6 +508,10 @@ fn check_expr_scope(expr: &Expr, scope: &BTreeSet<String>) -> Result<()> {
         Expr::Not(inner) => check_expr_scope(inner, scope),
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             check_field_in_scope(field, scope)
+        }
+        Expr::CompareExpr { lhs, rhs, .. } => {
+            check_value_expr_scope(lhs, scope)?;
+            check_value_expr_scope(rhs, scope)
         }
     }
 }
@@ -412,6 +560,34 @@ mod tests {
             &VqlLimits::default(),
         )?;
         validate_ir_scope(&lower_vql(&valid))?;
+        Ok(())
+    }
+
+    #[test]
+    fn vql06_typed_relation_transitions_reject_bare_group_and_invalid_followups(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let limits = VqlLimits::default();
+        for invalid in [
+            "users.group(age)",
+            "users.group(age).sort(age asc)",
+            "users.group(age).take(5)",
+            "users.group(age).select(age)",
+        ] {
+            let stmt = parse_statement(invalid, &limits)?;
+            let ir = lower_vql(&stmt);
+            match validate_ir_scope(&ir) {
+                Err(err) => assert_eq!(err.code, ErrorCode::InvalidQuery, "query: {invalid}"),
+                Ok(()) => return Err(format!("expected InvalidQuery for: {invalid}").into()),
+            }
+        }
+
+        for valid in [
+            "users.group(age).aggregate(c = count()).sort(age asc)",
+            "users.take(3).where(age >= 28)",
+        ] {
+            let stmt = parse_statement(valid, &limits)?;
+            validate_ir_scope(&lower_vql(&stmt))?;
+        }
         Ok(())
     }
 }

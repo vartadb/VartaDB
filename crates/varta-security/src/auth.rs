@@ -310,6 +310,47 @@ impl SecurityManager {
         Ok(guard.users.values().map(|u| u.principal.clone()).collect())
     }
 
+    /// Updates an existing user's RBAC grants in-place (requires `Admin` on `*`).
+    ///
+    /// Takes effect immediately for all active sessions and open transactions because
+    /// [`Self::validate_token`] refreshes local user grants on every check (`VL26-022`).
+    pub fn update_user_grants(
+        &self,
+        actor: &Principal,
+        username: &str,
+        grants: BTreeMap<String, BTreeSet<Permission>>,
+        request_id: &str,
+    ) -> Result<()> {
+        if let Err(e) = actor.require(Permission::Admin, "*") {
+            self.audit(
+                &actor.username,
+                "update_grants",
+                Some(username),
+                "deny",
+                request_id,
+                "forbidden",
+            );
+            return Err(e);
+        }
+        let mut guard = self.lock_inner()?;
+        let Some(user) = guard.users.get_mut(username) else {
+            return Err(VartaError::not_found(format!(
+                "user '{username}' not found"
+            )));
+        };
+        user.principal.grants = grants;
+        record_audit_locked(
+            &mut guard,
+            &actor.username,
+            "update_grants",
+            Some(username),
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(())
+    }
+
     /// Authenticates credentials with Argon2id and login throttling, issuing a CSPRNG [`AuthToken`].
     pub fn authenticate(
         &self,
@@ -415,7 +456,11 @@ impl SecurityManager {
             guard.tokens.remove(token.expose());
             return Err(VartaError::unauthenticated("authentication token expired"));
         }
-        Ok(entry.principal)
+        let mut principal = entry.principal;
+        if let Some(user) = guard.users.get(&principal.username) {
+            principal.grants = user.principal.grants.clone();
+        }
+        Ok(principal)
     }
 
     /// Revokes a bearer token (logout).

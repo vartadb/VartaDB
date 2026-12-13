@@ -9,11 +9,14 @@ pub mod value;
 
 pub use error::{ErrorCode, Result, VartaError};
 pub use json::{
-    from_canonical_json_str, to_canonical_json, to_canonical_json_string, JS_MAX_SAFE_INT,
-    JS_MIN_SAFE_INT,
+    from_canonical_json_str, parse_prefixed_bytes, to_canonical_json, to_canonical_json_string,
+    JS_MAX_SAFE_INT, JS_MIN_SAFE_INT,
 };
 pub use limits::Limits;
-pub use value::{Decimal, Document, FieldType, FiniteF64, IndexKey, RecordId, Timestamp, Value};
+pub use value::{
+    check_type_gate, cmp_i64_f64, cmp_numeric, Date, Decimal, Document, FieldType, FiniteF64,
+    IndexKey, RecordId, RoundingMode, Timestamp, TypeFeatureGates, Value,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -141,7 +144,229 @@ mod tests {
         assert_eq!(decoded, obj);
     }
 
+    #[test]
+    fn vql04_vl26_007_explicit_bytes_encoding() {
+        let limits = Limits::default();
+        assert_eq!(parse_prefixed_bytes("hex:00ff").unwrap(), vec![0x00, 0xFF]);
+        assert_eq!(parse_prefixed_bytes("hex:").unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            parse_prefixed_bytes("base64:AQID").unwrap(),
+            vec![0x01, 0x02, 0x03]
+        );
+
+        let j1 = from_canonical_json_str(r#"{"$bytes": "hex:00ff"}"#, &limits).unwrap();
+        assert_eq!(j1, Value::Bytes(vec![0x00, 0xFF]));
+        let j2 = from_canonical_json_str(
+            r#"{"$bytes": {"encoding": "base64", "data": "AQID"}}"#,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(j2, Value::Bytes(vec![0x01, 0x02, 0x03]));
+
+        for bad in [
+            "not_prefixed_raw",
+            "hex:0",
+            "hex:zzzz",
+            "base64:!!!",
+            "utf8:hello",
+        ] {
+            assert_eq!(
+                parse_prefixed_bytes(bad).unwrap_err().code,
+                ErrorCode::InvalidQuery
+            );
+        }
+        assert_eq!(
+            from_canonical_json_str(r#"{"$bytes": "not_prefixed_raw"}"#, &limits)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidQuery
+        );
+    }
+
+    #[test]
+    fn vql04_vl26_008_exact_i64_f64_numeric_ordering() {
+        use std::cmp::Ordering;
+        // Precision beyond 2^53: i64 9007199254740993 != f64 9007199254740992.0
+        let f_2p53 = FiniteF64::new(9_007_199_254_740_992.0).unwrap();
+        assert_eq!(
+            cmp_i64_f64(9_007_199_254_740_993, f_2p53),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_i64_f64(9_007_199_254_740_992, f_2p53), Ordering::Equal);
+
+        // Signed zero & integer negative equality (-1.0 has -0.0 fract() in IEEE 754)
+        assert_eq!(
+            cmp_i64_f64(0, FiniteF64::new(-0.0).unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_i64_f64(-1, FiniteF64::new(-1.0).unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_i64_f64(-1, FiniteF64::new(-1.5).unwrap()),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_i64_f64(0, FiniteF64::new(-0.5).unwrap()),
+            Ordering::Greater
+        );
+
+        // Extreme i64 bounds
+        assert_eq!(
+            cmp_i64_f64(i64::MIN, FiniteF64::new(i64::MIN as f64).unwrap()),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_i64_f64(i64::MAX, FiniteF64::new(i64::MAX as f64).unwrap()),
+            Ordering::Less
+        );
+
+        // Subnormal f64 > 0
+        assert_eq!(
+            cmp_i64_f64(0, FiniteF64::new(5e-324).unwrap()),
+            Ordering::Less
+        );
+
+        // Exact cross-type Decimal vs Float vs Int comparison
+        assert_eq!(
+            cmp_numeric(
+                &Value::Decimal(Decimal::parse("0.5").unwrap()),
+                &Value::Float(FiniteF64::new(0.5).unwrap())
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_numeric(
+                &Value::Decimal(Decimal::parse("0.1").unwrap()),
+                &Value::Float(FiniteF64::new(0.1).unwrap())
+            )
+            .unwrap(),
+            // Binary 0.1f64 == 0.10000000000000000555... > exact Decimal 0.1
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_numeric(
+                &Value::Decimal(Decimal::parse("9007199254740993").unwrap()),
+                &Value::Int(9_007_199_254_740_993)
+            )
+            .unwrap(),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn vql04_vl26_009_decimal_precision_rounding_overflow() {
+        let max_38 = Decimal::parse(&"9".repeat(38)).unwrap();
+        let one = Decimal::parse("1").unwrap();
+        assert_eq!(
+            max_38.checked_add(one).unwrap_err().code,
+            ErrorCode::NumericOverflow
+        );
+        assert_eq!(
+            Decimal::parse(&"9".repeat(39)).unwrap_err().code,
+            ErrorCode::NumericOverflow
+        );
+
+        let d1 = Decimal::parse("1.005").unwrap();
+        let d2 = Decimal::parse("1.015").unwrap();
+        assert_eq!(
+            d1.round(2, RoundingMode::HalfEven).unwrap(),
+            Decimal::parse("1.00").unwrap()
+        );
+        assert_eq!(
+            d2.round(2, RoundingMode::HalfEven).unwrap(),
+            Decimal::parse("1.02").unwrap()
+        );
+        assert_eq!(
+            d1.round(2, RoundingMode::HalfUp).unwrap(),
+            Decimal::parse("1.01").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("-1.001")
+                .unwrap()
+                .round(2, RoundingMode::Floor)
+                .unwrap(),
+            Decimal::parse("-1.01").unwrap()
+        );
+
+        let ten = Decimal::parse("10").unwrap();
+        let three = Decimal::parse("3").unwrap();
+        let zero = Decimal::parse("0").unwrap();
+        assert_eq!(
+            ten.checked_div(three, 4, RoundingMode::HalfEven).unwrap(),
+            Decimal::parse("3.3333").unwrap()
+        );
+        assert_eq!(
+            ten.checked_div(zero, 2, RoundingMode::HalfEven)
+                .unwrap_err()
+                .code,
+            ErrorCode::NumericOverflow
+        );
+        assert_eq!(
+            Decimal::parse("12.34")
+                .unwrap()
+                .checked_mul(Decimal::parse("10").unwrap())
+                .unwrap(),
+            Decimal::parse("123.4").unwrap()
+        );
+    }
+
+    #[test]
+    fn vql04_vl26_010_date_timestamp_and_feature_gates() {
+        assert_eq!(
+            Date::parse_iso("2025-02-29").unwrap_err().code,
+            ErrorCode::TypeError
+        );
+        let leap = Date::parse_iso("2024-02-29").unwrap();
+        assert_eq!(leap.to_string(), "2024-02-29");
+        assert_eq!(Date::parse_iso("1970-01-01").unwrap().days_since_epoch(), 0);
+
+        let tz = Timestamp::parse_rfc3339("2026-12-10T10:00:00+07:00").unwrap();
+        let utc = Timestamp::parse_rfc3339("2026-12-10T03:00:00Z").unwrap();
+        assert_eq!(tz, utc);
+        assert_eq!(
+            Timestamp::parse_rfc3339("2025-02-29T00:00:00Z")
+                .unwrap_err()
+                .code,
+            ErrorCode::TypeError
+        );
+
+        let p1_gates = TypeFeatureGates::p1_only();
+        assert_eq!(
+            check_type_gate(FieldType::Decimal, p1_gates)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedFeature
+        );
+        assert_eq!(
+            check_type_gate(FieldType::Timestamp, p1_gates)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedFeature
+        );
+        check_type_gate(FieldType::Int, p1_gates).unwrap();
+        check_type_gate(FieldType::Decimal, TypeFeatureGates::default()).unwrap();
+        check_type_gate(FieldType::Timestamp, TypeFeatureGates::default()).unwrap();
+    }
+
     proptest! {
+        #[test]
+        fn prop_cmp_i64_f64_consistent_and_never_panics(i in any::<i64>(), raw_f in any::<f64>()) {
+            if let Ok(f) = FiniteF64::new(raw_f) {
+                let ord = cmp_i64_f64(i, f);
+                if let Ok(d_i) = Decimal::new(i128::from(i), 0) {
+                    prop_assert_eq!(
+                        cmp_numeric(&Value::Decimal(d_i), &Value::Float(f)).unwrap(),
+                        ord
+                    );
+                }
+                if i.abs() <= JS_MAX_SAFE_INT {
+                    prop_assert_eq!(cmp_i64_f64(i, FiniteF64::new(i as f64).unwrap()), std::cmp::Ordering::Equal);
+                }
+            }
+        }
         #[test]
         fn prop_canonical_json_i64_roundtrip(x in any::<i64>()) {
             let limits = Limits::default();

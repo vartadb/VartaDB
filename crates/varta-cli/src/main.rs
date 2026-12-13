@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use varta_client::VartaClient;
-use varta_core::{DurabilityMode, Engine, EngineConfig};
+use varta_core::{
+    format_and_validate_vartaql, resolve_language_version, DurabilityMode, Engine, EngineConfig,
+};
 use varta_security::{EncryptionKey, SecretString};
 use varta_storage::{DiskConfig, DiskJournal};
 
@@ -76,8 +78,11 @@ enum Commands {
         /// Query language: `vartaql` (default) or `sql`.
         #[arg(long, default_value = "vartaql")]
         language: String,
+        /// Optional negotiated language version (`0.4` default, `0.2-legacy`, or `S1/S2` for SQL).
+        #[arg(long)]
+        language_version: Option<String>,
     },
-    /// Start an interactive VQL/SQL REPL shell against a running VartaDB server.
+    /// Start an interactive VartaQL/SQL REPL shell against a running VartaDB server.
     Shell {
         #[arg(long)]
         url: String,
@@ -91,6 +96,20 @@ enum Commands {
         /// Query language: `vartaql` (default) or `sql`.
         #[arg(long, default_value = "vartaql")]
         language: String,
+        /// Optional negotiated language version (`0.4` default, `0.2-legacy`, or `S1/S2` for SQL).
+        #[arg(long)]
+        language_version: Option<String>,
+    },
+    /// Offline VartaQL v0.4 canonical formatter, scope validator, and `0.2-legacy` migration tool.
+    Format {
+        #[arg(long)]
+        vql: Option<String>,
+        /// Path to a `.vql` file containing one statement per non-empty, non-comment line.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Source dialect version (`0.4` default or `0.2-legacy` for semantically equivalent migration).
+        #[arg(long, default_value = "0.4")]
+        source_version: String,
     },
     /// Create a consistent encrypted backup from a data directory.
     Backup {
@@ -243,6 +262,7 @@ async fn main() {
             vql,
             file,
             language,
+            language_version,
         } => {
             async {
                 let statements: Vec<String> = match (vql, file) {
@@ -264,6 +284,7 @@ async fn main() {
                         );
                     }
                 };
+                let lang = parse_cli_language(&language)?;
                 let ca_pem = ca_cert
                     .as_ref()
                     .map(|p| fs::read(p).map_err(|e| format!("read ca_cert: {e}")))
@@ -275,18 +296,14 @@ async fn main() {
                     .login(&username, pw.expose())
                     .await
                     .map_err(|e| e.to_string())?;
-                let lang = match language.to_ascii_lowercase().as_str() {
-                    "vartaql" | "vql" => varta_protocol::QueryLanguage::VartaQl,
-                    "sql" => varta_protocol::QueryLanguage::Sql,
-                    other => {
-                        return Err(format!(
-                            "unsupported --language '{other}' (expected vartaql or sql)"
-                        ));
-                    }
-                };
                 for stmt in statements {
                     let resp = client
-                        .query_with_language(&stmt, BTreeMap::new(), lang)
+                        .query_with_version(
+                            &stmt,
+                            BTreeMap::new(),
+                            lang,
+                            language_version.as_deref(),
+                        )
                         .await
                         .map_err(|e| e.to_string())?;
                     let out = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
@@ -302,9 +319,11 @@ async fn main() {
             username,
             password_file,
             language,
+            language_version,
         } => {
             async {
                 let mut current_lang = parse_cli_language(&language)?;
+                let mut current_version = language_version;
                 let ca_pem = ca_cert
                     .as_ref()
                     .map(|p| fs::read(p).map_err(|e| format!("read ca_cert: {e}")))
@@ -316,7 +335,7 @@ async fn main() {
                     .login(&username, pw.expose())
                     .await
                     .map_err(|e| e.to_string())?;
-                println!("Connected to VartaDB. Type statements, '.language vartaql|sql', 'begin'/'commit'/'rollback', or '.exit'.");
+                println!("Connected to VartaDB. Type statements, '.language vartaql|sql', '.version 0.4|0.2-legacy|default', '.format <vql>', 'begin'/'commit'/'rollback', or '.exit'.");
 
                 let stdin = io::stdin();
                 let mut active_txn: Option<String> = None;
@@ -354,9 +373,39 @@ async fn main() {
                         match parse_cli_language(new_lang) {
                             Ok(l) => {
                                 current_lang = l;
+                                current_version = None;
                                 println!("Switched shell language to {:?}", current_lang);
                             }
                             Err(e) => eprintln!("error: {e}"),
+                        }
+                        continue;
+                    }
+                    if let Some(ver_arg) = stmt.strip_prefix(".version ") {
+                        let trimmed = ver_arg.trim();
+                        if trimmed.eq_ignore_ascii_case("default") {
+                            current_version = None;
+                            println!("Reset language_version to server default");
+                        } else {
+                            let core_lang = to_core_language(current_lang);
+                            match resolve_language_version(core_lang, Some(trimmed)) {
+                                Ok(_) => {
+                                    current_version = Some(trimmed.to_string());
+                                    println!("Switched language_version to '{trimmed}'");
+                                }
+                                Err(e) => eprintln!("error: {e}"),
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(raw_vql) = stmt.strip_prefix(".format ") {
+                        let limits = EngineConfig::default().vql_limits;
+                        match format_and_validate_vartaql(
+                            raw_vql,
+                            current_version.as_deref(),
+                            &limits,
+                        ) {
+                            Ok(formatted) => println!("{formatted}"),
+                            Err(e) => eprintln!("error [{}]: {}", e.code.as_str(), e.message),
                         }
                         continue;
                     }
@@ -398,17 +447,23 @@ async fn main() {
                             let res = match &active_txn {
                                 Some(id) => {
                                     client
-                                        .txn_query_with_language(
+                                        .txn_query_with_version(
                                             id,
                                             stmt,
                                             BTreeMap::new(),
                                             current_lang,
+                                            current_version.as_deref(),
                                         )
                                         .await
                                 }
                                 None => {
                                     client
-                                        .query_with_language(stmt, BTreeMap::new(), current_lang)
+                                        .query_with_version(
+                                            stmt,
+                                            BTreeMap::new(),
+                                            current_lang,
+                                            current_version.as_deref(),
+                                        )
                                         .await
                                 }
                             };
@@ -428,6 +483,17 @@ async fn main() {
             }
             .await
         }
+        Commands::Format {
+            vql,
+            file,
+            source_version,
+        } => (|| {
+            let formatted = run_cli_format(vql, file, &source_version)?;
+            for line in formatted {
+                println!("{line}");
+            }
+            Ok(())
+        })(),
         Commands::Backup {
             data_dir,
             key_file,
@@ -526,7 +592,44 @@ fn parse_cli_language(raw: &str) -> Result<varta_protocol::QueryLanguage, String
     }
 }
 
+fn to_core_language(lang: varta_protocol::QueryLanguage) -> varta_core::QueryLanguage {
+    match lang {
+        varta_protocol::QueryLanguage::VartaQl => varta_core::QueryLanguage::VartaQl,
+        varta_protocol::QueryLanguage::Sql => varta_core::QueryLanguage::Sql,
+    }
+}
+
+fn run_cli_format(
+    vql: Option<String>,
+    file: Option<PathBuf>,
+    source_version: &str,
+) -> Result<Vec<String>, String> {
+    let statements: Vec<String> = match (vql, file) {
+        (Some(q), None) => vec![q],
+        (None, Some(path)) => {
+            let content = fs::read_to_string(&path)
+                .map_err(|e| format!("failed reading VartaQL file '{}': {e}", path.display()))?;
+            content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .map(ToString::to_string)
+                .collect()
+        }
+        _ => return Err("specify exactly one of --vql or --file".to_string()),
+    };
+    let limits = EngineConfig::default().vql_limits;
+    let mut out = Vec::with_capacity(statements.len());
+    for (idx, stmt) in statements.iter().enumerate() {
+        let formatted = format_and_validate_vartaql(stmt, Some(source_version), &limits)
+            .map_err(|e| format!("statement {} [{}]: {}", idx + 1, e.code.as_str(), e.message))?;
+        out.push(formatted);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -553,5 +656,111 @@ mod tests {
             "sql",
         ]);
         assert!(parsed.is_ok());
+    }
+
+    #[test]
+    fn vql13_vl26_028_cli_format_roundtrip_legacy_migration_and_rejections() {
+        let parsed_query = Cli::try_parse_from([
+            "vartadb",
+            "query",
+            "--url",
+            "https://127.0.0.1:7443",
+            "--username",
+            "admin",
+            "--vql",
+            "users.limit(5)",
+            "--language-version",
+            "0.2-legacy",
+        ]);
+        assert!(parsed_query.is_ok());
+
+        let parsed_fmt = Cli::try_parse_from([
+            "vartadb",
+            "format",
+            "--vql",
+            "users.limit(5)",
+            "--source-version",
+            "0.2-legacy",
+        ]);
+        assert!(parsed_fmt.is_ok());
+
+        // 1. Canonical 0.4 roundtrip
+        let out_04 = run_cli_format(
+            Some(
+                r#"orders.where(status == "paid").group(cid).aggregate(c = count()).take(5)"#
+                    .to_string(),
+            ),
+            None,
+            "0.4",
+        )
+        .expect("canonical 0.4 format");
+        assert_eq!(
+            out_04,
+            vec![r#"orders.where(status == "paid").group(cid).aggregate(c = count()).take(5)"#]
+        );
+
+        // 2. Semantically equivalent 0.2-legacy -> canonical 0.4 migration
+        let migrated = run_cli_format(
+            Some(
+                r#"orders.where(status == "paid").group_by(cid).agg(c = count()).limit(5)"#
+                    .to_string(),
+            ),
+            None,
+            "0.2-legacy",
+        )
+        .expect("0.2-legacy migration");
+        assert_eq!(
+            migrated,
+            vec![r#"orders.where(status == "paid").group(cid).aggregate(c = count()).take(5)"#]
+        );
+
+        // 3. Batch file formatting in isolated temporary directory
+        let tmp_path =
+            std::env::temp_dir().join(format!("vartadb_vql13_fmt_{}.vql", std::process::id()));
+        fs::write(
+            &tmp_path,
+            "// comment ignored\nusers.where(active == true).sort(_id asc).limit(3)\n",
+        )
+        .expect("write temp vql");
+        let file_migrated = run_cli_format(None, Some(tmp_path.clone()), "0.2-legacy")
+            .expect("batch file migration");
+        let _ = fs::remove_file(&tmp_path);
+        assert_eq!(
+            file_migrated,
+            vec!["users.where(active == true).sort(_id asc).take(3)"]
+        );
+
+        // 4. Negative: 0.4 rejects legacy aliases; formatter rejects inequivalent stage orders & bad versions
+        let err_04 = run_cli_format(Some("users.limit(5)".to_string()), None, "0.4")
+            .expect_err("0.4 must reject .limit");
+        assert!(err_04.contains("INVALID_QUERY"));
+
+        let err_limit_sort = run_cli_format(
+            Some("users.limit(2).sort(age desc)".to_string()),
+            None,
+            "0.2-legacy",
+        )
+        .expect_err("inequivalent limit-before-sort must fail");
+        assert!(err_limit_sort.contains("INVALID_QUERY"));
+
+        let err_dropped_col = run_cli_format(
+            Some("users.select(name).sort(age desc)".to_string()),
+            None,
+            "0.2-legacy",
+        )
+        .expect_err("post-projection dropped field must fail");
+        assert!(err_dropped_col.contains("UNKNOWN_FIELD"));
+
+        let err_dangling_group = run_cli_format(
+            Some("users.group_by(dept).limit(2)".to_string()),
+            None,
+            "0.2-legacy",
+        )
+        .expect_err("dangling group_by without agg must fail");
+        assert!(err_dangling_group.contains("INVALID_QUERY"));
+
+        let err_unsup_ver = run_cli_format(Some("users.take(2)".to_string()), None, "9.9")
+            .expect_err("unknown version must fail");
+        assert!(err_unsup_ver.contains("UNSUPPORTED_VERSION"));
     }
 }

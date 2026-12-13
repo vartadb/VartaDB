@@ -211,7 +211,7 @@ fn flatten_rows(
 }
 
 async fn count_collection_rows(session: &Session, name: &str) -> Result<usize, ApiError> {
-    let vql = format!("{name}.agg(cnt = count())");
+    let vql = format!("{name}.aggregate(cnt = count())");
     let out = session
         .query(&vql, Params::new())
         .await
@@ -716,7 +716,7 @@ mod tests {
         let vql_res: JsonValue = client
             .post(format!("{base}/api/query"))
             .json(&json!({
-                "vql": "orders.group_by(status).agg(cnt = count(), revenue = sum(amount))",
+                "vql": "orders.group(status).aggregate(cnt = count(), revenue = sum(amount))",
                 "params": {}
             }))
             .send()

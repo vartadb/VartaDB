@@ -9,8 +9,9 @@ use reqwest::Certificate;
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use varta_protocol::{
-    BeginTxnResponse, CdcResponse, CommitResponse, ErrorResponse, LoginRequest, LoginResponse,
-    OidcLoginRequest, QueryLanguage, QueryRequest, QueryResponse, StatusResponse,
+    BeginTxnResponse, CapabilitiesResponse, CdcResponse, CommitResponse, ErrorResponse,
+    LoginRequest, LoginResponse, OidcLoginRequest, QueryLanguage, QueryRequest, QueryResponse,
+    StatusResponse,
 };
 use varta_types::{Result, VartaError};
 
@@ -76,6 +77,17 @@ impl VartaClient {
         let resp = self
             .http
             .get(format!("{}/v1/ready", self.base_url))
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        decode_response(resp).await
+    }
+
+    /// Queries `GET /v1/capabilities` for language/version and feature negotiation (`LS18`).
+    pub async fn capabilities(&self) -> Result<CapabilitiesResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/capabilities", self.base_url))
             .send()
             .await
             .map_err(map_reqwest_err)?;
@@ -165,6 +177,17 @@ impl VartaClient {
         params: BTreeMap<String, JsonValue>,
         language: QueryLanguage,
     ) -> Result<QueryResponse> {
+        self.query_with_version(query, params, language, None).await
+    }
+
+    /// Executes a single statement with explicit negotiated `language_version` via `POST /v1/query`.
+    pub async fn query_with_version(
+        &self,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryResponse> {
         let token = self.require_token()?;
         let resp = self
             .http
@@ -174,6 +197,7 @@ impl VartaClient {
                 vql: query.to_string(),
                 params,
                 language,
+                language_version: language_version.map(ToString::to_string),
             })
             .send()
             .await
@@ -214,6 +238,19 @@ impl VartaClient {
         params: BTreeMap<String, JsonValue>,
         language: QueryLanguage,
     ) -> Result<QueryResponse> {
+        self.txn_query_with_version(txn_id, query, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` inside an open transaction.
+    pub async fn txn_query_with_version(
+        &self,
+        txn_id: &str,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryResponse> {
         let token = self.require_token()?;
         let resp = self
             .http
@@ -223,6 +260,7 @@ impl VartaClient {
                 vql: query.to_string(),
                 params,
                 language,
+                language_version: language_version.map(ToString::to_string),
             })
             .send()
             .await

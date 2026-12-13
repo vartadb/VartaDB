@@ -40,6 +40,21 @@ pub struct FieldDef {
     pub field_type: FieldType,
     pub required: bool,
     pub nullable: bool,
+    /// Optional nested schema when `field_type == FieldType::Object` (`LS05`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_fields: Option<BTreeMap<String, FieldDef>>,
+}
+
+impl FieldDef {
+    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`.
+    pub fn scalar(field_type: FieldType, required: bool, nullable: bool) -> Self {
+        Self {
+            field_type,
+            required,
+            nullable,
+            nested_fields: None,
+        }
+    }
 }
 
 /// Optional schema attached to a collection.
@@ -70,43 +85,7 @@ impl CollectionSchema {
     /// Validates a [`Document`] against this schema and its scalar constraints
     /// without any silent type coercion.
     pub fn validate_document(&self, doc: &Document) -> Result<()> {
-        for (name, def) in &self.fields {
-            match doc.fields.get(name) {
-                None => {
-                    if def.required {
-                        return Err(VartaError::invalid_query(format!(
-                            "missing required field '{name}'"
-                        )));
-                    }
-                }
-                Some(Value::Null) => {
-                    if !def.nullable {
-                        return Err(VartaError::type_error(format!(
-                            "field '{name}' is not nullable"
-                        )));
-                    }
-                }
-                Some(val) => {
-                    if val.field_type() != def.field_type {
-                        return Err(VartaError::type_error(format!(
-                            "field '{name}' expects {:?}, got {:?}",
-                            def.field_type,
-                            val.field_type()
-                        )));
-                    }
-                }
-            }
-        }
-
-        if self.strict {
-            for key in doc.fields.keys() {
-                if !self.fields.contains_key(key) {
-                    return Err(VartaError::invalid_query(format!(
-                        "unknown field '{key}' rejected in strict schema mode"
-                    )));
-                }
-            }
-        }
+        validate_object_fields(&self.fields, &doc.fields, self.strict, "")?;
 
         for (field, list) in &self.constraints {
             let Some(val) = doc.fields.get(field) else {
@@ -154,6 +133,54 @@ impl CollectionSchema {
         Ok(())
     }
 
+    /// Validates that a potentially nested dotted field path (`a.b.c`) is declared when
+    /// `self.strict` is enabled (`LS05`, `L22`). Flexible schemas allow any valid identifier path.
+    pub fn validate_field_path(&self, path: &str) -> Result<()> {
+        if !self.strict {
+            return Ok(());
+        }
+        let mut segments = path.split('.');
+        let Some(first) = segments.next() else {
+            return Err(VartaError::unknown_field("empty field path"));
+        };
+        if first == "_id" {
+            return if segments.next().is_none() {
+                Ok(())
+            } else {
+                Err(VartaError::unknown_field(format!(
+                    "unknown field path '{path}' under '_id'"
+                )))
+            };
+        }
+        let mut cur_fields = &self.fields;
+        let mut cur_name = first;
+        loop {
+            let Some(def) = cur_fields.get(cur_name) else {
+                return Err(VartaError::unknown_field(format!(
+                    "unknown field '{path}' on strict collection schema"
+                )));
+            };
+            let Some(next_seg) = segments.next() else {
+                return Ok(());
+            };
+            if def.field_type != FieldType::Object {
+                return Err(VartaError::unknown_field(format!(
+                    "field '{path}' traverses non-object field '{cur_name}'"
+                )));
+            }
+            match &def.nested_fields {
+                Some(nested) => {
+                    cur_fields = nested;
+                    cur_name = next_seg;
+                }
+                None => {
+                    // Object declared without nested field schema allows flexible sub-paths.
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     /// Returns all foreign-key constraints declared on this schema as `(field, target_collection, target_field)`.
     pub fn foreign_keys(&self) -> Vec<(&str, &str, &str)> {
         let mut out = Vec::new();
@@ -174,6 +201,68 @@ impl CollectionSchema {
         }
         out
     }
+}
+
+fn validate_object_fields(
+    schema_fields: &BTreeMap<String, FieldDef>,
+    obj: &BTreeMap<String, Value>,
+    strict: bool,
+    prefix: &str,
+) -> Result<()> {
+    for (name, def) in schema_fields {
+        let qualified = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        match obj.get(name) {
+            None => {
+                if def.required {
+                    return Err(VartaError::constraint_violation(format!(
+                        "missing required field '{qualified}'"
+                    )));
+                }
+            }
+            Some(Value::Null) => {
+                if !def.nullable {
+                    return Err(VartaError::type_error(format!(
+                        "field '{qualified}' is not nullable"
+                    )));
+                }
+            }
+            Some(val) => {
+                if val.field_type() != def.field_type {
+                    return Err(VartaError::type_error(format!(
+                        "field '{qualified}' expects {:?}, got {:?}",
+                        def.field_type,
+                        val.field_type()
+                    )));
+                }
+                if let (Value::Object(nested_obj), Some(nested_schema)) =
+                    (val, def.nested_fields.as_ref())
+                {
+                    validate_object_fields(nested_schema, nested_obj, strict, &qualified)?;
+                }
+            }
+        }
+    }
+
+    if strict {
+        for key in obj.keys() {
+            if !schema_fields.contains_key(key) {
+                let qualified = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                return Err(VartaError::unknown_field(format!(
+                    "unknown field '{qualified}' rejected in strict schema mode"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Online schema migration specification (`M9-03`).
@@ -552,11 +641,7 @@ mod tests {
         let mut fields = BTreeMap::new();
         fields.insert(
             "age".to_string(),
-            FieldDef {
-                field_type: FieldType::Int,
-                required: true,
-                nullable: false,
-            },
+            FieldDef::scalar(FieldType::Int, true, false),
         );
         let schema = CollectionSchema {
             fields,
@@ -580,7 +665,125 @@ mod tests {
         let extra_doc = Document::from_object(raw_extra, &limits).expect("valid doc");
         assert_eq!(
             schema.validate_document(&extra_doc).unwrap_err().code,
-            ErrorCode::InvalidQuery
+            ErrorCode::UnknownField
+        );
+    }
+
+    #[test]
+    fn vql04_vl26_011_optional_nullable_matrix_and_strict_nested_paths() {
+        let limits = Limits::default();
+        let nested_address = BTreeMap::from([(
+            "city".to_string(),
+            FieldDef::scalar(FieldType::String, true, false),
+        )]);
+        let fields = BTreeMap::from([
+            (
+                "req_non_null".to_string(),
+                FieldDef::scalar(FieldType::Int, true, false),
+            ),
+            (
+                "opt_non_null".to_string(),
+                FieldDef::scalar(FieldType::Int, false, false),
+            ),
+            (
+                "req_nullable".to_string(),
+                FieldDef::scalar(FieldType::Int, true, true),
+            ),
+            (
+                "opt_nullable".to_string(),
+                FieldDef::scalar(FieldType::Int, false, true),
+            ),
+            (
+                "address".to_string(),
+                FieldDef {
+                    field_type: FieldType::Object,
+                    required: false,
+                    nullable: false,
+                    nested_fields: Some(nested_address),
+                },
+            ),
+        ]);
+        let schema = CollectionSchema {
+            fields,
+            strict: true,
+            ..CollectionSchema::default()
+        };
+
+        // Required missing -> ConstraintViolation
+        let missing_req = Document::from_object(
+            BTreeMap::from([
+                ("_id".to_string(), Value::String("d1".to_string())),
+                ("req_nullable".to_string(), Value::Null),
+            ]),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.validate_document(&missing_req).unwrap_err().code,
+            ErrorCode::ConstraintViolation
+        );
+
+        // Optional<Int> (not nullable) with explicit null -> TypeError
+        let opt_with_null = Document::from_object(
+            BTreeMap::from([
+                ("_id".to_string(), Value::String("d2".to_string())),
+                ("req_non_null".to_string(), Value::Int(1)),
+                ("req_nullable".to_string(), Value::Null),
+                ("opt_non_null".to_string(), Value::Null),
+            ]),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.validate_document(&opt_with_null).unwrap_err().code,
+            ErrorCode::TypeError
+        );
+
+        // Strict undeclared nested field address.zip -> UnknownField
+        let bad_nested = Document::from_object(
+            BTreeMap::from([
+                ("_id".to_string(), Value::String("d3".to_string())),
+                ("req_non_null".to_string(), Value::Int(1)),
+                ("req_nullable".to_string(), Value::Null),
+                (
+                    "address".to_string(),
+                    Value::Object(BTreeMap::from([
+                        ("city".to_string(), Value::String("Jakarta".to_string())),
+                        ("zip".to_string(), Value::String("10110".to_string())),
+                    ])),
+                ),
+            ]),
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.validate_document(&bad_nested).unwrap_err().code,
+            ErrorCode::UnknownField
+        );
+
+        // Valid doc & nested path checks + schema JSON persistence roundtrip
+        let valid_doc = Document::from_object(
+            BTreeMap::from([
+                ("_id".to_string(), Value::String("d4".to_string())),
+                ("req_non_null".to_string(), Value::Int(10)),
+                ("req_nullable".to_string(), Value::Null),
+                ("opt_nullable".to_string(), Value::Null),
+                (
+                    "address".to_string(),
+                    Value::Object(BTreeMap::from([(
+                        "city".to_string(),
+                        Value::String("Jakarta".to_string()),
+                    )])),
+                ),
+            ]),
+            &limits,
+        )
+        .unwrap();
+        assert!(schema.validate_document(&valid_doc).is_ok());
+        assert!(schema.validate_field_path("address.city").is_ok());
+        assert_eq!(
+            schema.validate_field_path("address.zip").unwrap_err().code,
+            ErrorCode::UnknownField
         );
     }
 }

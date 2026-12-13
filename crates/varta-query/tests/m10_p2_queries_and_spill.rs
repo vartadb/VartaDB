@@ -83,7 +83,7 @@ fn hash_join_group_by_agg_and_sort() {
     tx.commit().unwrap();
 
     let stmt = parse_statement(
-        "orders.where(status == \"paid\").join(users, customer_id == _id).group_by(name).agg(total = sum(amount), cnt = count()).sort(total desc)",
+        "orders.where(status == \"paid\").join(users, customer_id == _id).group(name).aggregate(total = sum(amount), cnt = count()).sort(total desc)",
         &VqlLimits::default(),
     )
     .unwrap();
@@ -234,7 +234,7 @@ fn encrypted_spill_to_disk_sorts_beyond_memory_budget_and_cleans_up() {
     }
     tx.commit().unwrap();
 
-    let stmt = parse_statement("items.sort(rank asc).limit(10)", &VqlLimits::default()).unwrap();
+    let stmt = parse_statement("items.sort(rank asc).take(10)", &VqlLimits::default()).unwrap();
     let plan = plan_statement(
         &stmt,
         &cat,

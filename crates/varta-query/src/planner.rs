@@ -5,13 +5,52 @@ use std::ops::Bound;
 
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{
-    lower_vql, validate_ir_scope, IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement,
-    SemanticMode,
+    lower_vql, validate_ir_scope, EnsureTarget, IrOrderKey, IrQuery, IrStage, IrStatement,
+    JoinType, LimitSpec, SemanticMode,
 };
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
 use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
 
-use crate::eval::BoundExpr;
+use crate::eval::{BoundExpr, BoundValueExpr};
+
+/// Bound keyset pagination cursor (`LS08`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysetCursor {
+    pub snapshot_seq: u64,
+    pub query_fingerprint: String,
+    pub policy_epoch: u64,
+    pub sort_keys: Vec<IndexKey>,
+    pub last_row_identity: String,
+    pub expires_at_unix_ms: u64,
+}
+
+impl KeysetCursor {
+    /// Validates cursor binding against snapshot sequence, query fingerprint,
+    /// security policy epoch, non-empty logical identity, and expiration (`LS08`).
+    pub fn validate(
+        &self,
+        snapshot_seq: u64,
+        query_fingerprint: &str,
+        policy_epoch: u64,
+        now_unix_ms: u64,
+    ) -> Result<()> {
+        if now_unix_ms > self.expires_at_unix_ms {
+            return Err(VartaError::snapshot_expired(
+                "keyset cursor expired; restart query on a fresh snapshot",
+            ));
+        }
+        if self.last_row_identity.is_empty()
+            || self.snapshot_seq != snapshot_seq
+            || self.query_fingerprint != query_fingerprint
+            || self.policy_epoch != policy_epoch
+        {
+            return Err(VartaError::invalid_cursor(
+                "keyset cursor does not match snapshot, query fingerprint, or policy epoch",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Lightweight collection statistics for cost-based query planning (`M10-02`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,8 +137,13 @@ pub enum PhysicalPlan {
     HashJoin {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,
+        left_alias: String,
+        right_alias: String,
         left_field: String,
         right_field: String,
+        join_type: JoinType,
+        mode: SemanticMode,
+        right_schema_fields: Vec<String>,
         select: Option<Vec<String>>,
         sort: Option<SortSpec>,
         limit: Option<usize>,
@@ -108,6 +152,7 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         group_by: Vec<String>,
         agg: Vec<AggSpec>,
+        mode: SemanticMode,
         select: Option<Vec<String>>,
         sort: Option<SortSpec>,
         limit: Option<usize>,
@@ -119,27 +164,50 @@ pub enum PhysicalPlan {
     Pipeline {
         input: Box<PhysicalPlan>,
         stages: Vec<PhysicalStage>,
+        mode: SemanticMode,
     },
     Update {
         collection: String,
         scan_plan: Box<PhysicalPlan>,
-        patch: BTreeMap<String, Value>,
+        require_target: bool,
+        patch: BTreeMap<String, BoundValueExpr>,
     },
     Delete {
         collection: String,
         scan_plan: Box<PhysicalPlan>,
+        require_target: bool,
     },
+    Ensure {
+        target: BoundEnsureTarget,
+        predicate: BoundExpr,
+    },
+    TransactionBlock(Vec<PhysicalPlan>),
     Begin,
     Commit,
     Rollback,
     Explain(Box<PhysicalPlan>),
 }
 
+/// Bound target selector for a record-local `ensure` assertion (`VQL10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundEnsureTarget {
+    Get { collection: String, id: RecordId },
+    ImplicitCurrent,
+}
+
+/// Bound projection item for `PhysicalStage::Project`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundProjection {
+    pub output_name: String,
+    pub path: String,
+    pub expr: Option<BoundValueExpr>,
+}
+
 /// Ordered post-scan physical pipeline stage (`S04`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhysicalStage {
     Filter(BoundExpr),
-    Project(Vec<IrProjection>),
+    Project(Vec<BoundProjection>),
     Sort(Vec<IrOrderKey>),
     Limit(usize),
 }
@@ -200,12 +268,15 @@ impl PhysicalPlan {
             PhysicalPlan::HashJoin {
                 left,
                 right,
+                left_alias,
+                right_alias,
                 left_field,
                 right_field,
+                join_type,
                 ..
             } => {
                 format!(
-                    "HashJoin(left={}, right={}, on={left_field}=={right_field})",
+                    "HashJoin(left={}, right={}, aliases={left_alias}/{right_alias}, type={join_type:?}, on={left_field}=={right_field})",
                     left.explain_string(),
                     right.explain_string()
                 )
@@ -229,7 +300,7 @@ impl PhysicalPlan {
                     right.explain_string()
                 )
             }
-            PhysicalPlan::Pipeline { input, stages } => {
+            PhysicalPlan::Pipeline { input, stages, .. } => {
                 format!(
                     "Pipeline(input={}, stages={})",
                     input.explain_string(),
@@ -249,11 +320,16 @@ impl PhysicalPlan {
             PhysicalPlan::Delete {
                 collection,
                 scan_plan,
+                ..
             } => {
                 format!(
                     "Delete(collection={collection}, input={})",
                     scan_plan.explain_string()
                 )
+            }
+            PhysicalPlan::Ensure { .. } => "Ensure(record_local)".to_string(),
+            PhysicalPlan::TransactionBlock(steps) => {
+                format!("TransactionBlock(steps={})", steps.len())
             }
             PhysicalPlan::Begin => "Begin".to_string(),
             PhysicalPlan::Commit => "Commit".to_string(),
@@ -437,73 +513,234 @@ pub fn plan_ir_statement(
         }
         IrStatement::Update {
             collection,
+            target_id,
             filter,
+            sort,
+            limit,
             patch,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
-            let _ = catalog.get_collection(collection)?;
-            let bound_patch = bind_object(patch, params)?;
-            if bound_patch.contains_key("_id") {
-                return Err(VartaError::invalid_query("_id is immutable"));
-            }
-            for k in bound_patch.keys() {
+            let coll_def = catalog.get_collection(collection)?;
+            let mut bound_patch = BTreeMap::new();
+            for (k, v) in patch {
+                if k == "_id" {
+                    return Err(VartaError::invalid_query("_id is immutable"));
+                }
                 if k.starts_with('_') {
                     return Err(VartaError::invalid_query(format!(
                         "field '{k}' uses reserved '_' prefix"
                     )));
                 }
+                validate_strict_schema_field(k, coll_def)?;
+                validate_strict_value_expr(v, coll_def)?;
+                bound_patch.insert(k.clone(), bind_value_expr_to_bound(v, params, limits)?);
             }
-            let scan_q = IrQuery {
-                collection: collection.clone(),
-                mode: SemanticMode::VartaQl,
-                stages: vec![IrStage::Filter(filter.clone())],
+            let (scan_plan, require_target) = if let Some(id_expr) = target_id {
+                let val = bind_value_expr(id_expr, params)?;
+                let id_str = match val {
+                    Value::String(s) => s,
+                    _ => {
+                        return Err(VartaError::type_error(
+                            "get() _id argument must be a string",
+                        ))
+                    }
+                };
+                let record_id = RecordId::new(id_str, limits)?;
+                (
+                    PhysicalPlan::PrimaryKeyLookup {
+                        collection: collection.clone(),
+                        id: record_id,
+                    },
+                    true,
+                )
+            } else {
+                let mut stages = Vec::new();
+                if let Some(f) = filter {
+                    stages.push(IrStage::Filter(f.clone()));
+                }
+                if !sort.is_empty() {
+                    stages.push(IrStage::Sort(sort.clone()));
+                }
+                if let Some(lim) = limit {
+                    stages.push(IrStage::Limit(lim.clone()));
+                }
+                let scan_q = IrQuery {
+                    collection: collection.clone(),
+                    alias: None,
+                    mode: SemanticMode::VartaQl,
+                    stages,
+                };
+                (
+                    plan_ir_query(&scan_q, catalog, params, limits, auth)?,
+                    false,
+                )
             };
-            let scan_plan = plan_ir_query(&scan_q, catalog, params, limits, auth)?;
             Ok(PhysicalPlan::Update {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
+                require_target,
                 patch: bound_patch,
             })
         }
-        IrStatement::Delete { collection, filter } => {
+        IrStatement::Delete {
+            collection,
+            target_id,
+            filter,
+            sort,
+            limit,
+        } => {
             auth.authorize(QueryAction::Write, collection)?;
             let _ = catalog.get_collection(collection)?;
-            let scan_q = IrQuery {
-                collection: collection.clone(),
-                mode: SemanticMode::VartaQl,
-                stages: vec![IrStage::Filter(filter.clone())],
+            let (scan_plan, require_target) = if let Some(id_expr) = target_id {
+                let val = bind_value_expr(id_expr, params)?;
+                let id_str = match val {
+                    Value::String(s) => s,
+                    _ => {
+                        return Err(VartaError::type_error(
+                            "get() _id argument must be a string",
+                        ))
+                    }
+                };
+                let record_id = RecordId::new(id_str, limits)?;
+                (
+                    PhysicalPlan::PrimaryKeyLookup {
+                        collection: collection.clone(),
+                        id: record_id,
+                    },
+                    true,
+                )
+            } else {
+                let mut stages = Vec::new();
+                if let Some(f) = filter {
+                    stages.push(IrStage::Filter(f.clone()));
+                }
+                if !sort.is_empty() {
+                    stages.push(IrStage::Sort(sort.clone()));
+                }
+                if let Some(lim) = limit {
+                    stages.push(IrStage::Limit(lim.clone()));
+                }
+                let scan_q = IrQuery {
+                    collection: collection.clone(),
+                    alias: None,
+                    mode: SemanticMode::VartaQl,
+                    stages,
+                };
+                (
+                    plan_ir_query(&scan_q, catalog, params, limits, auth)?,
+                    false,
+                )
             };
-            let scan_plan = plan_ir_query(&scan_q, catalog, params, limits, auth)?;
             Ok(PhysicalPlan::Delete {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
+                require_target,
             })
+        }
+        IrStatement::Ensure { target, predicate } => {
+            let bound_target = match target {
+                EnsureTarget::Get { collection, id } => {
+                    auth.authorize(QueryAction::Read, collection)?;
+                    let coll_def = catalog.get_collection(collection)?;
+                    validate_strict_expr(predicate, coll_def)?;
+                    let val = bind_value_expr(id, params)?;
+                    let id_str = match val {
+                        Value::String(s) => s,
+                        _ => {
+                            return Err(VartaError::type_error(
+                                "get() _id argument must be a string",
+                            ))
+                        }
+                    };
+                    let record_id = RecordId::new(id_str, limits)?;
+                    BoundEnsureTarget::Get {
+                        collection: collection.clone(),
+                        id: record_id,
+                    }
+                }
+                EnsureTarget::ImplicitCurrent => BoundEnsureTarget::ImplicitCurrent,
+            };
+            let bound_pred = bind_expr(predicate, params, limits)?;
+            Ok(PhysicalPlan::Ensure {
+                target: bound_target,
+                predicate: bound_pred,
+            })
+        }
+        IrStatement::TransactionBlock(stmts) => {
+            let mut planned = Vec::with_capacity(stmts.len());
+            for s in stmts {
+                planned.push(plan_ir_statement(s, catalog, params, limits, auth)?);
+            }
+            Ok(PhysicalPlan::TransactionBlock(planned))
         }
     }
 }
 
-fn validate_strict_sql_field(
+fn validate_strict_schema_field(
     field: &str,
     coll_def: &varta_catalog::CollectionDef,
-    mode: SemanticMode,
 ) -> Result<()> {
-    if mode != SemanticMode::Sql {
-        return Ok(());
-    }
     let Some(ref schema) = coll_def.schema else {
         return Ok(());
     };
-    if !schema.strict {
-        return Ok(());
+    schema.validate_field_path(field)
+}
+
+fn validate_strict_value_expr(
+    val: &ValueExpr,
+    coll_def: &varta_catalog::CollectionDef,
+) -> Result<()> {
+    match val {
+        ValueExpr::Literal(_) | ValueExpr::Param(_) => Ok(()),
+        ValueExpr::Field(field) => validate_strict_schema_field(field, coll_def),
+        ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
+            for it in items {
+                validate_strict_value_expr(it, coll_def)?;
+            }
+            Ok(())
+        }
+        ValueExpr::Object(map) => {
+            for v in map.values() {
+                validate_strict_value_expr(v, coll_def)?;
+            }
+            Ok(())
+        }
+        ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
+            validate_strict_value_expr(inner, coll_def)
+        }
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            validate_strict_value_expr(lhs, coll_def)?;
+            validate_strict_value_expr(rhs, coll_def)
+        }
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            validate_strict_expr(cond, coll_def)?;
+            validate_strict_value_expr(then_expr, coll_def)?;
+            validate_strict_value_expr(else_expr, coll_def)
+        }
     }
-    let root = field.split('.').next().unwrap_or(field);
-    if root == "_id" || schema.fields.contains_key(root) {
-        Ok(())
-    } else {
-        Err(VartaError::unknown_field(format!(
-            "unknown column '{field}' on strict table '{}'",
-            coll_def.name
-        )))
+}
+
+fn validate_strict_expr(expr: &Expr, coll_def: &varta_catalog::CollectionDef) -> Result<()> {
+    match expr {
+        Expr::BoolLiteral(_) => Ok(()),
+        Expr::Or(parts) | Expr::And(parts) => {
+            for p in parts {
+                validate_strict_expr(p, coll_def)?;
+            }
+            Ok(())
+        }
+        Expr::Not(inner) => validate_strict_expr(inner, coll_def),
+        Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
+            validate_strict_schema_field(field, coll_def)
+        }
+        Expr::CompareExpr { lhs, rhs, .. } => {
+            validate_strict_value_expr(lhs, coll_def)?;
+            validate_strict_value_expr(rhs, coll_def)
+        }
     }
 }
 
@@ -519,6 +756,7 @@ fn plan_ir_query(
 
     let initial_filter = match q.stages.first() {
         Some(IrStage::Filter(expr)) => {
+            validate_strict_expr(expr, coll_def)?;
             stage_idx = 1;
             Some(bind_expr(expr, params, limits)?)
         }
@@ -531,16 +769,26 @@ fn plan_ir_query(
                 collection: q.collection.clone(),
                 id,
             }
-        } else if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
-            PhysicalPlan::IndexRangeScan {
-                collection: q.collection.clone(),
-                field,
-                lower,
-                upper,
-                residual_filter: initial_filter,
-                select: None,
-                sort: None,
-                limit: None,
+        } else if !bound_expr_may_error(filter) {
+            if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
+                PhysicalPlan::IndexRangeScan {
+                    collection: q.collection.clone(),
+                    field,
+                    lower,
+                    upper,
+                    residual_filter: initial_filter,
+                    select: None,
+                    sort: None,
+                    limit: None,
+                }
+            } else {
+                PhysicalPlan::CollectionScan {
+                    collection: q.collection.clone(),
+                    filter: initial_filter,
+                    select: None,
+                    sort: None,
+                    limit: None,
+                }
             }
         } else {
             PhysicalPlan::CollectionScan {
@@ -577,12 +825,13 @@ fn plan_ir_query(
             .as_ref()
             .is_some_and(|expr| is_exact_index_bound_expr(expr, field));
         if lower_excludes_null && exact_single_range_cmp {
-            if let (Some(IrStage::Sort(keys)), Some(IrStage::Limit(n))) =
+            if let (Some(IrStage::Sort(keys)), Some(IrStage::Limit(spec))) =
                 (q.stages.get(stage_idx), q.stages.get(stage_idx + 1))
             {
                 if is_matching_index_asc_sort(keys, field) {
+                    let bound_n = bind_limit_spec(spec, params)?;
                     *residual_filter = None;
-                    *limit = Some(*n);
+                    *limit = Some(bound_n);
                     stage_idx += 2;
                 }
             }
@@ -591,23 +840,42 @@ fn plan_ir_query(
 
     let mut pending_stages: Vec<PhysicalStage> = Vec::new();
     let mut has_joined = false;
+    let mut has_projected_or_grouped = false;
     while stage_idx < q.stages.len() {
         match &q.stages[stage_idx] {
             IrStage::Filter(expr) => {
+                if !has_joined && !has_projected_or_grouped {
+                    validate_strict_expr(expr, coll_def)?;
+                }
                 pending_stages.push(PhysicalStage::Filter(bind_expr(expr, params, limits)?));
             }
             IrStage::Project(items) => {
                 let mut proj = Vec::with_capacity(items.len());
                 for item in items {
                     Catalog::validate_identifier(&item.output_name, limits)?;
-                    for seg in item.path.split('.') {
-                        Catalog::validate_identifier(seg, limits)?;
+                    if let Some(ref expr) = item.expr {
+                        if !has_joined && !has_projected_or_grouped {
+                            validate_strict_value_expr(expr, coll_def)?;
+                        }
+                        let bound = bind_value_expr_to_bound(expr, params, limits)?;
+                        proj.push(BoundProjection {
+                            output_name: item.output_name.clone(),
+                            path: String::new(),
+                            expr: Some(bound),
+                        });
+                    } else {
+                        validate_path_segments(&item.path, limits)?;
+                        if !has_joined && !has_projected_or_grouped {
+                            validate_strict_schema_field(&item.path, coll_def)?;
+                        }
+                        proj.push(BoundProjection {
+                            output_name: item.output_name.clone(),
+                            path: item.path.clone(),
+                            expr: None,
+                        });
                     }
-                    if !has_joined {
-                        validate_strict_sql_field(&item.path, coll_def, q.mode)?;
-                    }
-                    proj.push(item.clone());
                 }
+                has_projected_or_grouped = true;
                 pending_stages.push(PhysicalStage::Project(proj));
             }
             IrStage::Sort(keys) => {
@@ -615,28 +883,42 @@ fn plan_ir_query(
                     for seg in k.field.split('.') {
                         Catalog::validate_identifier(seg, limits)?;
                     }
+                    if !has_joined && !has_projected_or_grouped {
+                        validate_strict_schema_field(&k.field, coll_def)?;
+                    }
                 }
                 pending_stages.push(PhysicalStage::Sort(keys.clone()));
             }
-            IrStage::Limit(n) => {
-                pending_stages.push(PhysicalStage::Limit(*n));
+            IrStage::Limit(spec) => {
+                let bound_n = bind_limit_spec(spec, params)?;
+                pending_stages.push(PhysicalStage::Limit(bound_n));
             }
             IrStage::Join(join_spec) => {
                 if !pending_stages.is_empty() {
                     plan = PhysicalPlan::Pipeline {
                         input: Box::new(plan),
                         stages: std::mem::take(&mut pending_stages),
+                        mode: q.mode,
                     };
                 }
                 has_joined = true;
                 auth.authorize(QueryAction::Read, &join_spec.right_collection)?;
-                let _ = catalog.get_collection(&join_spec.right_collection)?;
+                let right_def = catalog.get_collection(&join_spec.right_collection)?;
+                let mut right_schema_fields = Vec::new();
+                if let Some(ref schema) = right_def.schema {
+                    right_schema_fields.extend(schema.fields.keys().cloned());
+                }
                 for seg in join_spec.left_field.split('.') {
                     Catalog::validate_identifier(seg, limits)?;
                 }
                 for seg in join_spec.right_field.split('.') {
                     Catalog::validate_identifier(seg, limits)?;
                 }
+                let left_alias = q.alias.clone().unwrap_or_else(|| q.collection.clone());
+                let right_alias = join_spec
+                    .right_alias
+                    .clone()
+                    .unwrap_or_else(|| join_spec.right_collection.clone());
                 let right_plan = PhysicalPlan::CollectionScan {
                     collection: join_spec.right_collection.clone(),
                     filter: None,
@@ -647,8 +929,13 @@ fn plan_ir_query(
                 plan = PhysicalPlan::HashJoin {
                     left: Box::new(plan),
                     right: Box::new(right_plan),
+                    left_alias,
+                    right_alias,
                     left_field: join_spec.left_field.clone(),
                     right_field: join_spec.right_field.clone(),
+                    join_type: join_spec.join_type,
+                    mode: q.mode,
+                    right_schema_fields,
                     select: None,
                     sort: None,
                     limit: None,
@@ -659,11 +946,15 @@ fn plan_ir_query(
                     plan = PhysicalPlan::Pipeline {
                         input: Box::new(plan),
                         stages: std::mem::take(&mut pending_stages),
+                        mode: q.mode,
                     };
                 }
                 for f in group_by {
                     for seg in f.split('.') {
                         Catalog::validate_identifier(seg, limits)?;
+                    }
+                    if !has_joined && !has_projected_or_grouped {
+                        validate_strict_schema_field(f, coll_def)?;
                     }
                 }
                 let agg = if let Some(IrStage::Aggregate(specs)) = q.stages.get(stage_idx + 1) {
@@ -674,16 +965,21 @@ fn plan_ir_query(
                             for seg in target.split('.') {
                                 Catalog::validate_identifier(seg, limits)?;
                             }
+                            if !has_joined && !has_projected_or_grouped {
+                                validate_strict_schema_field(target, coll_def)?;
+                            }
                         }
                     }
                     specs.clone()
                 } else {
                     Vec::new()
                 };
+                has_projected_or_grouped = true;
                 plan = PhysicalPlan::GroupAggregate {
                     input: Box::new(plan),
                     group_by: group_by.clone(),
                     agg,
+                    mode: q.mode,
                     select: None,
                     sort: None,
                     limit: None,
@@ -694,6 +990,7 @@ fn plan_ir_query(
                     plan = PhysicalPlan::Pipeline {
                         input: Box::new(plan),
                         stages: std::mem::take(&mut pending_stages),
+                        mode: q.mode,
                     };
                 }
                 for a in specs {
@@ -702,12 +999,17 @@ fn plan_ir_query(
                         for seg in target.split('.') {
                             Catalog::validate_identifier(seg, limits)?;
                         }
+                        if !has_joined && !has_projected_or_grouped {
+                            validate_strict_schema_field(target, coll_def)?;
+                        }
                     }
                 }
+                has_projected_or_grouped = true;
                 plan = PhysicalPlan::GroupAggregate {
                     input: Box::new(plan),
                     group_by: Vec::new(),
                     agg: specs.clone(),
+                    mode: q.mode,
                     select: None,
                     sort: None,
                     limit: None,
@@ -718,6 +1020,7 @@ fn plan_ir_query(
                     plan = PhysicalPlan::Pipeline {
                         input: Box::new(plan),
                         stages: std::mem::take(&mut pending_stages),
+                        mode: q.mode,
                     };
                 }
                 auth.authorize(QueryAction::Read, &union_q.collection)?;
@@ -735,6 +1038,7 @@ fn plan_ir_query(
         plan = PhysicalPlan::Pipeline {
             input: Box::new(plan),
             stages: pending_stages,
+            mode: q.mode,
         };
     }
 
@@ -749,6 +1053,16 @@ fn extract_primary_key_eq(expr: &BoundExpr, limits: &Limits) -> Option<RecordId>
             value: Value::String(s),
         } if field == "_id" => RecordId::new(s.clone(), limits).ok(),
         _ => None,
+    }
+}
+
+fn bound_expr_may_error(expr: &BoundExpr) -> bool {
+    match expr {
+        BoundExpr::BoolLiteral(_) | BoundExpr::IsNull(_) | BoundExpr::IsMissing(_) => false,
+        BoundExpr::Compare { .. } => false,
+        BoundExpr::CompareExpr { .. } => true,
+        BoundExpr::Not(inner) => bound_expr_may_error(inner),
+        BoundExpr::Or(parts) | BoundExpr::And(parts) => parts.iter().any(bound_expr_may_error),
     }
 }
 
@@ -793,20 +1107,48 @@ fn extract_index_range(
             };
             Some((field.clone(), lower, upper))
         }
-        BoundExpr::And(parts) => {
-            for p in parts {
-                if let Some(found) = extract_index_range(p, coll_def) {
-                    return Some(found);
-                }
-            }
-            None
-        }
+        BoundExpr::And(parts) => parts.first().and_then(|p| extract_index_range(p, coll_def)),
         _ => None,
     }
 }
 
+fn bind_limit_spec(spec: &LimitSpec, params: &Params) -> Result<usize> {
+    match spec {
+        LimitSpec::Literal(n) => Ok(*n),
+        LimitSpec::Param(name) => {
+            let val = params.get(name).ok_or_else(|| {
+                VartaError::invalid_query(format!(
+                    "missing required parameter '${name}' for .take()"
+                ))
+            })?;
+            let Value::Int(n) = val else {
+                return Err(VartaError::type_error(format!(
+                    ".take(${name}) requires Int parameter, got {:?}",
+                    val.field_type()
+                )));
+            };
+            if *n < 0 {
+                return Err(VartaError::invalid_query(format!(
+                    ".take(${name}) must be non-negative, got {n}"
+                )));
+            }
+            usize::try_from(*n).map_err(|_| {
+                VartaError::resource_limit(format!(".take(${name}) exceeds platform usize"))
+            })
+        }
+    }
+}
+
+fn validate_path_segments(path: &str, limits: &Limits) -> Result<()> {
+    for seg in path.split('.') {
+        Catalog::validate_identifier(seg, limits)?;
+    }
+    Ok(())
+}
+
 fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr> {
     match expr {
+        Expr::BoolLiteral(b) => Ok(BoundExpr::BoolLiteral(*b)),
         Expr::Or(parts) => Ok(BoundExpr::Or(
             parts
                 .iter()
@@ -821,15 +1163,15 @@ fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr>
         )),
         Expr::Not(inner) => Ok(BoundExpr::Not(Box::new(bind_expr(inner, params, limits)?))),
         Expr::IsNull(field) => {
-            Catalog::validate_identifier(field, limits)?;
+            validate_path_segments(field, limits)?;
             Ok(BoundExpr::IsNull(field.clone()))
         }
         Expr::IsMissing(field) => {
-            Catalog::validate_identifier(field, limits)?;
+            validate_path_segments(field, limits)?;
             Ok(BoundExpr::IsMissing(field.clone()))
         }
         Expr::Compare { field, op, value } => {
-            Catalog::validate_identifier(field, limits)?;
+            validate_path_segments(field, limits)?;
             let bound_val = bind_value_expr(value, params)?;
             Ok(BoundExpr::Compare {
                 field: field.clone(),
@@ -837,6 +1179,73 @@ fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundExpr>
                 value: bound_val,
             })
         }
+        Expr::CompareExpr { lhs, op, rhs } => Ok(BoundExpr::CompareExpr {
+            lhs: bind_value_expr_to_bound(lhs, params, limits)?,
+            op: *op,
+            rhs: bind_value_expr_to_bound(rhs, params, limits)?,
+        }),
+    }
+}
+
+fn bind_value_expr_to_bound(
+    expr: &ValueExpr,
+    params: &Params,
+    limits: &Limits,
+) -> Result<BoundValueExpr> {
+    match expr {
+        ValueExpr::Literal(v) => Ok(BoundValueExpr::Literal(v.clone())),
+        ValueExpr::Param(name) => params
+            .get(name)
+            .cloned()
+            .map(BoundValueExpr::Literal)
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!("missing required query parameter '${name}'"))
+            }),
+        ValueExpr::Field(path) => {
+            validate_path_segments(path, limits)?;
+            Ok(BoundValueExpr::Field(path.clone()))
+        }
+        ValueExpr::Array(items) => Ok(BoundValueExpr::Array(
+            items
+                .iter()
+                .map(|i| bind_value_expr_to_bound(i, params, limits))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        ValueExpr::Object(map) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k.clone(), bind_value_expr_to_bound(v, params, limits)?);
+            }
+            Ok(BoundValueExpr::Object(out))
+        }
+        ValueExpr::UnaryNeg(inner) => Ok(BoundValueExpr::UnaryNeg(Box::new(
+            bind_value_expr_to_bound(inner, params, limits)?,
+        ))),
+        ValueExpr::Binary { op, lhs, rhs } => Ok(BoundValueExpr::Binary {
+            op: *op,
+            lhs: Box::new(bind_value_expr_to_bound(lhs, params, limits)?),
+            rhs: Box::new(bind_value_expr_to_bound(rhs, params, limits)?),
+        }),
+        ValueExpr::Cast { expr, target } => Ok(BoundValueExpr::Cast {
+            expr: Box::new(bind_value_expr_to_bound(expr, params, limits)?),
+            target: *target,
+        }),
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => Ok(BoundValueExpr::If {
+            cond: Box::new(bind_expr(cond, params, limits)?),
+            then_expr: Box::new(bind_value_expr_to_bound(then_expr, params, limits)?),
+            else_expr: Box::new(bind_value_expr_to_bound(else_expr, params, limits)?),
+        }),
+        ValueExpr::Call { func, args } => Ok(BoundValueExpr::Call {
+            func: *func,
+            args: args
+                .iter()
+                .map(|a| bind_value_expr_to_bound(a, params, limits))
+                .collect::<Result<Vec<_>>>()?,
+        }),
     }
 }
 
@@ -864,5 +1273,13 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?,
         )),
         ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params)?)),
+        ValueExpr::Field(_)
+        | ValueExpr::UnaryNeg(_)
+        | ValueExpr::Binary { .. }
+        | ValueExpr::Cast { .. }
+        | ValueExpr::If { .. }
+        | ValueExpr::Call { .. } => Err(VartaError::invalid_query(
+            "computed expressions are not supported in literal/parameter value position",
+        )),
     }
 }

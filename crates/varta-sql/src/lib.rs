@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use varta_catalog::{CollectionSchema, FieldDef};
-use varta_ir::{IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, SemanticMode};
+use varta_ir::{
+    IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, SemanticMode,
+};
 use varta_types::{FieldType, FiniteF64, Result, Value, VartaError};
 use varta_vql::{AggFunc, AggSpec, Comparator, Expr, JoinSpec, ValueExpr, VqlLimits};
 
@@ -432,14 +434,7 @@ impl<'a> SqlParser<'a> {
                             "duplicate column '{col}' in CREATE TABLE"
                         )));
                     }
-                    fields.insert(
-                        col,
-                        FieldDef {
-                            field_type,
-                            required: !nullable,
-                            nullable,
-                        },
-                    );
+                    fields.insert(col, FieldDef::scalar(field_type, !nullable, nullable));
                 }
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                     self.next();
@@ -578,7 +573,10 @@ impl<'a> SqlParser<'a> {
         let filter = self.parse_or_expr(depth + 1)?;
         Ok(IrStatement::Update {
             collection: table,
-            filter,
+            target_id: None,
+            filter: Some(filter),
+            sort: Vec::new(),
+            limit: None,
             patch,
         })
     }
@@ -594,7 +592,10 @@ impl<'a> SqlParser<'a> {
         let filter = self.parse_or_expr(depth + 1)?;
         Ok(IrStatement::Delete {
             collection: table,
-            filter,
+            target_id: None,
+            filter: Some(filter),
+            sort: Vec::new(),
+            limit: None,
         })
     }
 
@@ -669,7 +670,11 @@ impl<'a> SqlParser<'a> {
                             "duplicate SELECT output '{output_name}'"
                         )));
                     }
-                    projections.push(IrProjection { output_name, path });
+                    projections.push(IrProjection {
+                        output_name,
+                        path,
+                        expr: None,
+                    });
                 }
 
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
@@ -681,41 +686,52 @@ impl<'a> SqlParser<'a> {
         }
 
         self.expect_kw("FROM")?;
+        if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+            return Err(VartaError::unsupported_feature(
+                "subqueries in FROM are not supported in SQL S1/S2",
+            ));
+        }
         let table = self.expect_ident("table name")?;
+        let alias = self.parse_optional_table_alias()?;
 
         let mut stages = Vec::new();
 
-        // Optional S2 INNER JOIN
-        if self.consume_kw("LEFT") || self.consume_kw("RIGHT") || self.consume_kw("FULL") {
+        // Optional S2 INNER JOIN / LEFT [OUTER] JOIN
+        if self.consume_kw("CROSS") {
             return Err(VartaError::unsupported_feature(
-                "OUTER JOIN is not yet supported in SQL S2",
+                "CROSS JOIN is not supported in SQL S2",
             ));
         }
-        if self.consume_kw("INNER") || self.peek_kw("JOIN") {
-            if !self.peek_kw("JOIN") {
-                self.expect_kw("JOIN")?;
-            } else {
-                self.next();
-            }
+        if self.consume_kw("RIGHT") || self.consume_kw("FULL") {
+            return Err(VartaError::unsupported_feature(
+                "RIGHT/FULL OUTER JOIN is not yet supported in SQL S2",
+            ));
+        }
+        let join_kind = if self.consume_kw("LEFT") {
+            let _ = self.consume_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Left)
+        } else if self.consume_kw("INNER") {
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Inner)
+        } else if self.consume_kw("JOIN") {
+            Some(JoinType::Inner)
+        } else {
+            None
+        };
+        if let Some(join_type) = join_kind {
             let right_collection = self.expect_ident("joined table")?;
+            let right_alias = self.parse_optional_table_alias()?;
             self.expect_kw("ON")?;
             let left_field = self.parse_dotted_name("left join column")?;
             self.expect_kind(&SqlTokenKind::Eq, "'='")?;
             let right_field = self.parse_dotted_name("right join column")?;
-            let lf = left_field
-                .rsplit('.')
-                .next()
-                .unwrap_or(&left_field)
-                .to_string();
-            let rf = right_field
-                .rsplit('.')
-                .next()
-                .unwrap_or(&right_field)
-                .to_string();
             stages.push(IrStage::Join(JoinSpec {
                 right_collection,
-                left_field: lf,
-                right_field: rf,
+                right_alias,
+                left_field,
+                right_field,
+                join_type,
             }));
         }
 
@@ -744,12 +760,7 @@ impl<'a> SqlParser<'a> {
             ));
         }
 
-        if !aggs.is_empty() {
-            stages.push(IrStage::Aggregate(aggs));
-        } else if !select_all && !projections.is_empty() {
-            stages.push(IrStage::Project(projections));
-        }
-
+        let mut order_keys = None;
         if self.consume_kw("ORDER") {
             self.expect_kw("BY")?;
             let mut keys = Vec::new();
@@ -761,6 +772,11 @@ impl<'a> SqlParser<'a> {
                     let _ = self.consume_kw("ASC");
                     false
                 };
+                if self.consume_kw("NULLS") {
+                    return Err(VartaError::unsupported_feature(
+                        "explicit NULLS FIRST/LAST is not yet supported in SQL",
+                    ));
+                }
                 keys.push(IrOrderKey { field, descending });
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                     self.next();
@@ -768,23 +784,30 @@ impl<'a> SqlParser<'a> {
                     break;
                 }
             }
-            stages.push(IrStage::Sort(keys));
+            order_keys = Some(keys);
         }
 
+        let mut limit_spec = None;
         if self.consume_kw("LIMIT") {
-            let count = match self.next().cloned() {
+            let spec = match self.next().cloned() {
                 Some(SqlToken {
                     kind: SqlTokenKind::Int(n),
                     ..
-                }) if n >= 0 => usize::try_from(n)
-                    .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
+                }) if n >= 0 => LimitSpec::Literal(
+                    usize::try_from(n)
+                        .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
+                ),
+                Some(SqlToken {
+                    kind: SqlTokenKind::Param(p),
+                    ..
+                }) => LimitSpec::Param(p),
                 _ => {
                     return Err(VartaError::invalid_query(
                         "expected non-negative integer LIMIT",
                     ))
                 }
             };
-            stages.push(IrStage::Limit(count));
+            limit_spec = Some(spec);
         }
 
         if self.consume_kw("OFFSET") {
@@ -793,11 +816,94 @@ impl<'a> SqlParser<'a> {
             ));
         }
 
+        if self.consume_kw("UNION")
+            || self.consume_kw("INTERSECT")
+            || self.consume_kw("EXCEPT")
+            || self.consume_kw("FOR")
+            || self.consume_kw("WINDOW")
+            || self.consume_kw("RETURNING")
+        {
+            return Err(VartaError::unsupported_feature(
+                "set operations, WINDOW, FOR UPDATE, and RETURNING clauses are not supported in SQL S1/S2",
+            ));
+        }
+
+        // Standard SQL evaluation order:
+        //   Aggregate -> (Sort -> Project | Project -> Sort) -> Limit
+        // For non-aggregate queries, placing Sort before Project lets `ORDER BY col`
+        // sort on unprojected base/join columns (resolving any SELECT aliases cleanly).
+        if !aggs.is_empty() {
+            stages.push(IrStage::Aggregate(aggs));
+            if let Some(keys) = order_keys {
+                stages.push(IrStage::Sort(keys));
+            }
+        } else if !select_all && !projections.is_empty() {
+            if let Some(mut keys) = order_keys {
+                for key in &mut keys {
+                    if !key.field.contains('.') {
+                        if let Some(proj) = projections
+                            .iter()
+                            .find(|p| p.output_name == key.field && !p.path.is_empty())
+                        {
+                            key.field = proj.path.clone();
+                        }
+                    }
+                }
+                stages.push(IrStage::Sort(keys));
+            }
+            stages.push(IrStage::Project(projections));
+        } else if let Some(keys) = order_keys {
+            stages.push(IrStage::Sort(keys));
+        }
+
+        if let Some(spec) = limit_spec {
+            stages.push(IrStage::Limit(spec));
+        }
+
         Ok(IrQuery {
             collection: table,
+            alias,
             mode: SemanticMode::Sql,
             stages,
         })
+    }
+
+    fn parse_optional_table_alias(&mut self) -> Result<Option<String>> {
+        if self.consume_kw("AS") {
+            return Ok(Some(self.expect_ident("table alias")?));
+        }
+        if let Some(SqlToken {
+            kind: SqlTokenKind::Ident(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            const CLAUSE_KWS: &[&str] = &[
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "FULL",
+                "CROSS",
+                "JOIN",
+                "ON",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "FOR",
+                "WINDOW",
+                "RETURNING",
+            ];
+            if !CLAUSE_KWS.iter().any(|kw| s.eq_ignore_ascii_case(kw)) {
+                self.next();
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
     }
 
     fn parse_dotted_name(&mut self, ctx: &str) -> Result<String> {
@@ -1045,9 +1151,92 @@ mod tests {
                 .code,
             ErrorCode::UnsupportedFeature
         );
+        for unsupported in [
+            "SELECT * FROM users a CROSS JOIN orders b;",
+            "SELECT * FROM users UNION SELECT * FROM users;",
+            "SELECT * FROM users INTERSECT SELECT * FROM users;",
+            "SELECT * FROM users EXCEPT SELECT * FROM users;",
+            "SELECT * FROM (SELECT _id FROM users);",
+            "SELECT * FROM users ORDER BY age DESC NULLS LAST;",
+            "SELECT * FROM users FOR UPDATE;",
+            "SELECT * FROM users WINDOW w AS (ORDER BY age);",
+            "SELECT age FROM users GROUP BY age HAVING COUNT(*) > 1;",
+        ] {
+            assert_eq!(
+                parse_sql_to_ir(unsupported, &limits).unwrap_err().code,
+                ErrorCode::UnsupportedFeature,
+                "expected UnsupportedFeature for `{unsupported}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vql14_vl26_029_sql_parser_lexer_fuzz_and_exhaustion() {
+        let small_bytes = VqlLimits {
+            max_query_bytes: 32,
+            ..VqlLimits::default()
+        };
+        assert_eq!(
+            parse_sql_to_ir(
+                "SELECT _id, name, age FROM users WHERE age >= 10",
+                &small_bytes
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let small_tokens = VqlLimits {
+            max_tokens: 6,
+            ..VqlLimits::default()
+        };
+        assert_eq!(
+            parse_sql_to_ir("SELECT _id, name, age FROM users", &small_tokens)
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let shallow = VqlLimits {
+            max_expr_depth: 4,
+            ..VqlLimits::default()
+        };
+        let deep_parens = format!(
+            "SELECT _id FROM users WHERE {}a = 1{}",
+            "(".repeat(20),
+            ")".repeat(20)
+        );
+        let deep_not = format!("SELECT _id FROM users WHERE {}a = 1", "NOT ".repeat(20));
+        for q in [deep_parens, deep_not] {
+            let err = parse_sql_to_ir(&q, &shallow).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::ResourceLimit,
+                "expected ResourceLimit for `{q}`, got {err:?}"
+            );
+        }
+
+        for raw in [
+            "",
+            "\0\0",
+            "SELECT 'unclosed",
+            "SELECT /* unterminated",
+            "SELECT * FROM t WHERE 999999999999999999999999999999999 > 0",
+            "SELECT _id FROM users WHERE (((((",
+        ] {
+            if let Err(err) = parse_sql_to_ir(raw, &VqlLimits::default()) {
+                assert!(matches!(
+                    err.code,
+                    ErrorCode::InvalidQuery
+                        | ErrorCode::ResourceLimit
+                        | ErrorCode::UnsupportedFeature
+                ));
+            }
+        }
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn prop_sql_parser_never_panics_on_arbitrary_input(s in ".*") {
             let _ = parse_sql_to_ir(&s, &VqlLimits::default());
