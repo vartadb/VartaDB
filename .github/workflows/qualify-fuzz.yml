@@ -59,7 +59,8 @@ jobs:
       - name: Build fuzz target ${{ matrix.target }}
         run: |
           set -euo pipefail
-          cargo fuzz build --fuzz-dir fuzz ${{ matrix.target }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_build.log
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then { echo "### Fuzz Build Failed (${{ matrix.target }}, exit $rc)"; echo "\`\`\`"; tail -n 80 "artifacts/fuzz/${{ matrix.target }}_build.log" 2>/dev/null || true; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          cargo fuzz build --fuzz-dir fuzz -v ${{ matrix.target }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_build.log
       - name: Run 5-second isolated fuzz smoke
         run: |
           set -euo pipefail

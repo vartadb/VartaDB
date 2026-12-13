@@ -60,7 +60,13 @@ jobs:
         env:
           PGPASSWORD: postgres_test_pw
           REQUIRE_POSTGRES: "1"
-        run: python3 tools/varf/tests/vf029_postgres_and_sqllogictest.py | tee artifacts/sql_diff/vf029_postgres_slt.log
+        run: |
+          set -euo pipefail
+          python3 tools/varf/tests/vf029_postgres_and_sqllogictest.py | tee artifacts/sql_diff/vf029_postgres_slt.log
+      - name: Run scoped external SQLLogicTest suite (OD-92)
+        run: |
+          set -euo pipefail
+          python3 tools/varf/tests/vf029_external_sqllogictest.py | tee artifacts/sql_diff/vf029_external_slt.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
