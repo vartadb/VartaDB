@@ -93,3 +93,20 @@
 | `FMC08` | `M6`/`M11` PITR & encrypted backup | `FMC03–07`, `M14`, `RD01` *(where qualified)* | Isolated credential/failure-domain immutable vault, integrity scrubber, guarded rolling upgrade | Restore to isolated clean cluster, silent corruption scrubbing, incompatible rollback, failback ledger reconciliation | `PLANNED / NOT_RUN` |
 | `FMC09` | `S08` scale harness, `TD05` SLA | `FMC01–08`, `TD05` | Synthetic payment loadgen, `2/2/1` fault injector, independent ledger reconciler | 72h continuous soak (`5k` PoC budget), `15k` peak/`30k` stress, hot accounts, duplicate storms, `N-1`, `> RAM`, independent reconciliation | `PLANNED / NOT_RUN` |
 | `FMC10` | `S12` release gate, `L3`/`L4` protocol | `FMC01–09` | Staged pilot harness, 24/7 operational SLO runbooks, independent external audit | Staged pilot parity, rollback rehearsal, independent security/correctness sign-off, institutional & owner `GO/NO-GO` gate | `PLANNED / NOT_RUN` |
+
+---
+
+## 6. PRD v1.6 Phase 2.6 (`VQL01–VQL15` & `LS01–LS18`) Conformance Traceability (`VQL01–14 VERIFIED`, `VQL15 PLANNED`)
+
+> Governed by [VartaDB_PRD_V5.md §7B](plan/VartaDB_PRD_V5.md), [VartaQL_Conformance_Test_Suite.md](spec/vartaql-v0.4/VartaQL_Conformance_Test_Suite.md), and [ADR-0013](adr/0013-vartaql-v0.4-ls01-ls18-resolutions.md).
+
+| Req ID | Target Spec Section | Preserved Legacy IDs | New Phase 2.6 Test IDs | Status |
+|---|---|---|---|---|
+| `LS01–LS03` | Framing, Booleans, Canonical Stages, Contextual Keywords | `L01, L07, L09, L13` | `VL26-001..006, VL26-028` | `VERIFIED (VQL03 & VQL13 — VL26-001..006 & VL26-028 HTTP/CLI negotiation & safe migration formatter PASS)` |
+| `LS04–LS05` | Bytes Encoding, `Decimal`/Temporal, Exact `i64`/`f64`, Strict `Optional`≠`Nullable` | `L06, L22` | `VL26-007..011` | `VERIFIED (VQL04 — L06, L22, VL26-007..011 PASS)` |
+| `LS06` | 3VL Short-Circuit Error Preservation, Opaque `FORBIDDEN` (No Masking to Missing) | `L02–04, L11` | `VL26-012, VL26-021..022` | `VERIFIED (VQL05: VL26-012 PASS; VQL11: L11, VL26-021..022 PASS)` |
+| `LS07–LS08` | Typed Pipeline Relations, Row Identity, Tie-Break, Cursors | `L01, L05, L10, L12` | `VL26-014..015` | `VERIFIED (VQL06 — L01, L05, L10, L12, VL26-014..015 PASS)` |
+| `LS09–LS10` | Join Aliases, Self/Left Join, Aggregates, Computed Projections & Casts | — | `VL26-012..013, VL26-016..018` | `VERIFIED (VQL05: LS10 VL26-012..013 PASS; VQL07: LS09 VL26-016..018 PASS)` |
+| `LS11, LS15` | Bounded Snapshot / Ordered / `.get()` Writes, `ensure` Assertions | `L08–09, L23` | `VL26-003..004, VL26-023..025` | `VERIFIED (VQL03: L08–09, L23, VL26-003..004 PASS; VQL10: VL26-023..025 PASS)` |
+| `LS12–LS14` | Versioned Contracts, Admin Protected Policy, Atomic Guarded Preview/Consume | `L18, L19, L20a–d, L21` | `VL26-020..022, VL26-026` | `VERIFIED (VQL09: L18, L21, VL26-020 PASS; VQL11: VL26-021..022 PASS; VQL10: L19, L20a–d, VL26-026 PASS)` |
+| `LS16–LS18` | Shared SQL IR, Optimizer Equivalence, `ErrorCode`s, Negotiation & Tooling | `L14, L15, L16, L17, L24` | `VL26-019, VL26-027..030` | `VERIFIED (VQL08: VL26-019 & LS17 PASS; VQL12: L14–16, VL26-027 PASS; VQL13: LS18 VL26-028 PASS; VQL14: VL26-029..030 PASS)` |
