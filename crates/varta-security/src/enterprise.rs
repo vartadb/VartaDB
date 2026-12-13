@@ -489,17 +489,20 @@ impl RowFieldPolicy {
         field: &str,
         actor_roles: &BTreeSet<String>,
     ) -> Result<()> {
-        let root = field.split('.').next().unwrap_or(field);
-        if let Some((exempt_roles, _rule)) = self
-            .field_masks
-            .get(field)
-            .or_else(|| self.field_masks.get(root))
-        {
-            let exempt = actor_roles.iter().any(|r| exempt_roles.contains(r));
-            if !exempt {
-                return Err(VartaError::forbidden(format!(
-                    "predicate or sort on masked field '{field}' is forbidden"
-                )));
+        let mut candidates = vec![field];
+        for seg in field.split('.') {
+            if !seg.is_empty() && !candidates.contains(&seg) {
+                candidates.push(seg);
+            }
+        }
+        for cand in candidates {
+            if let Some((exempt_roles, _rule)) = self.field_masks.get(cand) {
+                let exempt = actor_roles.iter().any(|r| exempt_roles.contains(r));
+                if !exempt {
+                    return Err(VartaError::forbidden(format!(
+                        "predicate or sort on masked field '{field}' is forbidden"
+                    )));
+                }
             }
         }
         Ok(())
