@@ -17,6 +17,7 @@ import os
 import pathlib
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -131,8 +132,16 @@ CASES: tuple[VarfCase, ...] = (
         test_id="VF-005",
         suite="correctness",
         requirements=["S03", "VQL08", "SQLC01-04", "SQL-01-07"],
-        command=["cargo", "test", "-p", "varta-sql", "-p", "varta-core", "--test", "s03_sql_conformance"],
-        expected="SQL frontend unit and conformance integration suites pass with 0 failures",
+        command=["cargo", "test", "-p", "varta-core", "--test", "s03_sql_conformance"],
+        expected="SQL conformance integration suite passes with 0 failures",
+    ),
+    VarfCase(
+        case_id="VARF-CORR-SQL-UNIT",
+        test_id="VF-029",
+        suite="correctness",
+        requirements=["SQLC01-04", "VF-029", "DEFECT-STUDIO-001"],
+        command=["cargo", "test", "-p", "varta-sql", "--lib"],
+        expected="SQL parser/lexer unit and property suites pass with 0 failures",
     ),
     VarfCase(
         case_id="VARF-CORR-IR-QUERY",
@@ -349,25 +358,37 @@ def run_single_case(
         env["TMPDIR"] = case_tmp
 
         def _apply_limits() -> None:
+            if os.name == "posix":
+                try:
+                    os.setsid()
+                except Exception:
+                    pass
             if resource is not None:
                 try:
                     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
                 except Exception:
                     pass
+                try:
+                    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+                    cap = min(hard, max(soft, 4096)) if hard != resource.RLIM_INFINITY else 4096
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+                except Exception:
+                    pass
 
+        proc = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=_apply_limits if os.name == "posix" else None,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_secs,
-                check=False,
-                preexec_fn=_apply_limits if os.name == "posix" else None,
-            )
+            stdout_txt, stderr_txt = proc.communicate(timeout=timeout_secs)
             exit_code = proc.returncode
-            combined = proc.stdout + ("\n--- STDERR ---\n" + proc.stderr if proc.stderr else "")
+            combined = stdout_txt + ("\n--- STDERR ---\n" + stderr_txt if stderr_txt else "")
             log_path.write_text(combined, encoding="utf-8")
             if exit_code == 0:
                 status = "PASS"
@@ -375,13 +396,22 @@ def run_single_case(
             else:
                 status = "FAIL"
                 actual = f"command exited {exit_code}"
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except Exception:
+                    proc.kill()
+            else:
+                proc.kill()
+            stdout_txt, stderr_txt = proc.communicate()
             exit_code = -1
             status = "FAIL"
-            actual = f"timed out after {timeout_secs}s"
-            out_txt = (exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-            err_txt = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
-            log_path.write_text(f"[TIMEOUT {timeout_secs}s]\n{out_txt}\n{err_txt}\n", encoding="utf-8")
+            actual = f"timed out after {timeout_secs}s (process tree terminated)"
+            log_path.write_text(
+                f"[TIMEOUT {timeout_secs}s]\n{stdout_txt or ''}\n{stderr_txt or ''}\n",
+                encoding="utf-8",
+            )
 
     duration_ms = int((time.monotonic() - t0) * 1000)
     return {
@@ -389,6 +419,13 @@ def run_single_case(
         "requirements": case.requirements,
         "test_id": case.test_id,
         "case_id": case.case_id,
+        "resource_isolation": {
+            "platform": platform.system(),
+            "rlimit_core_zero": os.name == "posix" and resource is not None,
+            "rlimit_nofile_bounded": os.name == "posix" and resource is not None,
+            "process_group_kill_on_timeout": True,
+            "limitations": "POSIX rlimits do not provide cgroup CPU/memory/disk isolation on macOS or standard runners",
+        },
         "git_commit": git_commit,
         "git_dirty": git_dirty,
         "source_tree_sha256": source_tree_sha256,
