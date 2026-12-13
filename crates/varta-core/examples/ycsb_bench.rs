@@ -96,6 +96,8 @@ struct BenchConfig {
     seed: u64,
     field_count: usize,
     field_length: usize,
+    warmup_secs: u64,
+    duration_secs: u64,
     json_out: Option<PathBuf>,
 }
 
@@ -729,6 +731,10 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
     let total_op_budget = cfg.operation_count;
 
     let run_start = Instant::now();
+    let warmup_end = (cfg.duration_secs > 0 && cfg.warmup_secs > 0)
+        .then(|| run_start + std::time::Duration::from_secs(cfg.warmup_secs));
+    let measure_end = (cfg.duration_secs > 0)
+        .then(|| run_start + std::time::Duration::from_secs(cfg.warmup_secs + cfg.duration_secs));
     let mut handles = Vec::with_capacity(cfg.threads);
     for worker_id in 0..cfg.threads {
         let sess = Arc::clone(&session);
@@ -747,9 +753,16 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
             let mut wm = WorkerMetrics::default();
 
             loop {
-                if op_cursor.fetch_add(1, Ordering::Relaxed) >= total_op_budget {
+                if let Some(end_at) = measure_end {
+                    if Instant::now() >= end_at {
+                        break;
+                    }
+                } else if op_cursor.fetch_add(1, Ordering::Relaxed) >= total_op_budget {
                     break;
                 }
+                let in_window = warmup_end.is_none_or(|w| Instant::now() >= w);
+                let mut sink = WorkerMetrics::default();
+                let target_wm = if in_window { &mut wm } else { &mut sink };
 
                 let choice = rng.next_usize(100);
                 match workload {
@@ -768,19 +781,19 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
                                 .query_with_language(&tmpl.read, params, tmpl.language)
                                 .await
                             {
-                                Ok(_) => wm.reads.record(t0.elapsed().as_micros() as u64),
-                                Err(_) => wm.errors += 1,
+                                Ok(_) => target_wm.reads.record(t0.elapsed().as_micros() as u64),
+                                Err(_) => target_wm.errors += 1,
                             }
                         } else {
                             let new_val = rng.next_ascii(field_length);
                             let t0 = Instant::now();
                             let (ok, retries) =
                                 execute_update_retry(&sess, &tmpl, key_num, new_val).await;
-                            wm.conflict_retries += retries;
+                            target_wm.conflict_retries += retries;
                             if ok {
-                                wm.updates.record(t0.elapsed().as_micros() as u64);
+                                target_wm.updates.record(t0.elapsed().as_micros() as u64);
                             } else {
-                                wm.errors += 1;
+                                target_wm.errors += 1;
                             }
                         }
                     }
@@ -890,7 +903,10 @@ async fn run_workload_once(workload: WorkloadId, cfg: &BenchConfig) -> serde_jso
     for h in handles {
         total.merge(h.await.expect("run worker join"));
     }
-    let run_secs = run_start.elapsed().as_secs_f64();
+    let run_secs = match warmup_end {
+        Some(w) => Instant::now().saturating_duration_since(w).as_secs_f64(),
+        None => run_start.elapsed().as_secs_f64(),
+    };
     let total_ops = total.total_ops();
     let throughput = (total_ops as f64) / run_secs.max(1e-6);
     let (rss_kib, cpu_info) = sample_rss_and_cpu();
@@ -980,6 +996,8 @@ fn parse_args() -> BenchConfig {
         seed: 42,
         field_count: 10,
         field_length: 100,
+        warmup_secs: 0,
+        duration_secs: 0,
         json_out: None,
     };
 
@@ -1030,6 +1048,12 @@ fn parse_args() -> BenchConfig {
             }
             "--fieldlength" => {
                 cfg.field_length = next_val("--fieldlength", &mut args).parse().unwrap();
+            }
+            "--warmup-secs" => {
+                cfg.warmup_secs = next_val("--warmup-secs", &mut args).parse().unwrap();
+            }
+            "--duration-secs" => {
+                cfg.duration_secs = next_val("--duration-secs", &mut args).parse().unwrap();
             }
             "--json-out" => cfg.json_out = Some(PathBuf::from(next_val("--json-out", &mut args))),
             "--help" | "-h" => {

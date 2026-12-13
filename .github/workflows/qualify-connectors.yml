@@ -1,5 +1,8 @@
 name: Qualify Multi-Language Connectors E2E (OD-51 / OD-59)
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -10,7 +13,9 @@ on:
       connector_ref:
         description: "VartaDB-Connector git ref or SHA"
         required: false
-        default: "319a271a7b6e230e06ccb10e863cb12772a01c84"
+        default: "7152558c10aa44b6bdb3a85a97c1a421beb1517a"
+  push:
+    branches: [qualify-run-phase-2.6]
 
 jobs:
   connectors-e2e:
@@ -20,12 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
+          ref: ${{ github.event.inputs.ref || github.sha }}
           path: VartaDB
       - uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB-Connector
-          ref: ${{ github.event.inputs.connector_ref || '319a271a7b6e230e06ccb10e863cb12772a01c84' }}
+          ref: ${{ github.event.inputs.connector_ref || '7152558c10aa44b6bdb3a85a97c1a421beb1517a' }}
           path: VartaDB-Connector
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -46,21 +51,125 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.3"
-      - name: Build vartadb server
-        working-directory: VartaDB
-        run: cargo build --release -p varta-cli
-      - name: Run Python Connector E2E
+      - name: Record pinned revisions & build vartadb server
         working-directory: VartaDB
         run: |
           mkdir -p artifacts/connectors
+          git rev-parse HEAD | tee artifacts/connectors/revisions.txt
+          git -C ../VartaDB-Connector rev-parse HEAD | tee -a artifacts/connectors/revisions.txt
+          cargo build --release -p varta-cli
+      - name: Run Rust & Python Live-Server E2E
+        working-directory: VartaDB
+        run: |
+          cargo test -p varta-server --test s10_sdk_cli_interop | tee artifacts/connectors/rust_e2e.log
           python3 tools/varf/tests/t10_python_connector_e2e.py | tee artifacts/connectors/python_e2e.log
-      - name: Verify Go, Java, PHP, TypeScript SDK builds & unit tests
+      - name: Run SDK Unit Tests (Go, Java, PHP, TypeScript build)
         working-directory: VartaDB-Connector
         run: |
-          (cd sdks/go && go test ./...)
-          (cd sdks/java && mvn -q test-compile)
-          (cd sdks/php && php -l src/*.php 2>/dev/null || find . -name "*.php" -exec php -l {} +)
-          (cd sdks/typescript && npm ci && npm run build) || true
+          (cd sdks/go && go test -v ./...) | tee ../VartaDB/artifacts/connectors/go_unit.log
+          (cd sdks/java && mvn -q test) | tee ../VartaDB/artifacts/connectors/java_unit.log
+          (cd sdks/php && php tests/run_tests.php) | tee ../VartaDB/artifacts/connectors/php_unit.log
+          (cd sdks/typescript && npx --yes tsc --noEmit) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
+      - name: Run Live TLS Server E2E for Go, Java, PHP & TypeScript
+        working-directory: VartaDB
+        run: |
+          set -euo pipefail
+          TMP_DIR=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" -days 1 -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+          echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data" --key-file "$TMP_DIR/db.key" --bind 127.0.0.1:17443 --tls-cert "$TMP_DIR/tls.crt" --tls-key "$TMP_DIR/tls.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server.log" 2>&1 &
+          SRV_PID=$!
+          trap "kill $SRV_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          for i in $(seq 1 60); do
+            if curl -sk --cacert "$TMP_DIR/tls.crt" https://127.0.0.1:17443/v1/health | grep -q '"ok"'; then break; fi
+            sleep 0.25
+          done
+
+          # 1. Go Live E2E
+          cat > "$TMP_DIR/go_e2e_test.go" << 'EOF'
+          package vartadb
+          import (
+            "context"
+            "errors"
+            "testing"
+          )
+          func TestLiveServerE2E(t *testing.T) {
+            ctx := context.Background()
+            c, err := NewClient("https://127.0.0.1:17443", WithCACertFile("TLS_CRT_PATH"))
+            if err != nil { t.Fatal(err) }
+            if _, err := c.Login(ctx, "admin", "ConnE2EPass#2026!"); err != nil { t.Fatal(err) }
+            if _, err := c.Query(ctx, "CREATE TABLE go_t (_id TEXT PRIMARY KEY, n BIGINT);", nil, LanguageSQL); err != nil { t.Fatal(err) }
+            if _, err := c.Query(ctx, "INSERT INTO go_t (_id, n) VALUES ('g1', 7);", nil, LanguageSQL); err != nil { t.Fatal(err) }
+            res, err := c.Query(ctx, "go_t.where(_id == \"g1\")", nil, LanguageVartaQL)
+            if err != nil || len(res.Rows) != 1 { t.Fatalf("unexpected res=%+v err=%v", res, err) }
+            if _, err := c.Query(ctx, "SELECT * FROM missing_go_t;", nil, LanguageSQL); err == nil {
+              t.Fatal("expected NOT_FOUND")
+            } else {
+              var ve *VartaError
+              if !errors.As(err, &ve) || ve.Code != "NOT_FOUND" { t.Fatalf("unexpected err: %v", err) }
+            }
+          }
+          EOF
+          sed "s|TLS_CRT_PATH|$TMP_DIR/tls.crt|g" "$TMP_DIR/go_e2e_test.go" > ../VartaDB-Connector/sdks/go/live_e2e_test.go
+          (cd ../VartaDB-Connector/sdks/go && go test -v -run TestLiveServerE2E ./...) | tee artifacts/connectors/go_e2e.log
+          rm -f ../VartaDB-Connector/sdks/go/live_e2e_test.go
+
+          # 2. Java Live E2E
+          cat > "$TMP_DIR/LiveJavaE2E.java" << 'EOF'
+          import io.vartadb.client.*;
+          import java.nio.file.Path;
+          import java.time.Duration;
+          import java.util.*;
+          public class LiveJavaE2E {
+            public static void main(String[] args) {
+              VartaClient c = new VartaClient("https://127.0.0.1:17443", Path.of(args[0]), Duration.ofSeconds(10));
+              c.login("admin", "ConnE2EPass#2026!");
+              c.query("CREATE TABLE java_t (_id TEXT PRIMARY KEY, n BIGINT);", null, QueryLanguage.SQL);
+              c.query("INSERT INTO java_t (_id, n) VALUES ('j1', 11);", null, QueryLanguage.SQL);
+              Map<String, Object> r = c.query("java_t.where(_id == \"j1\")", null, QueryLanguage.VARTAQL);
+              List<?> rows = (List<?>) r.get("rows");
+              if (rows == null || rows.size() != 1) throw new RuntimeException("unexpected rows: " + r);
+              System.out.println("JAVA_LIVE_E2E: PASS");
+            }
+          }
+          EOF
+          mkdir -p "$TMP_DIR/java_classes"
+          javac -d "$TMP_DIR/java_classes" $(find ../VartaDB-Connector/sdks/java/src/main/java -name "*.java") "$TMP_DIR/LiveJavaE2E.java"
+          java -cp "$TMP_DIR/java_classes" LiveJavaE2E "$TMP_DIR/tls.crt" | tee artifacts/connectors/java_e2e.log
+
+          # 3. PHP Live E2E
+          cat > "$TMP_DIR/live_php_e2e.php" << 'EOF'
+          <?php
+          require_once $argv[1] . '/src/VartaException.php';
+          require_once $argv[1] . '/src/Transaction.php';
+          require_once $argv[1] . '/src/VartaClient.php';
+          $c = new VartaDB\VartaClient('https://127.0.0.1:17443', $argv[2], 10.0);
+          $c->login('admin', 'ConnE2EPass#2026!');
+          $c->query("CREATE TABLE php_t (_id TEXT PRIMARY KEY, n BIGINT);", [], 'sql');
+          $c->query("INSERT INTO php_t (_id, n) VALUES ('p1', 13);", [], 'sql');
+          $r = $c->query('php_t.where(_id == "p1")', [], 'vartaql');
+          if (count($r['rows']) !== 1) { throw new RuntimeException('PHP E2E failed'); }
+          echo "PHP_LIVE_E2E: PASS\n";
+          EOF
+          php "$TMP_DIR/live_php_e2e.php" "../VartaDB-Connector/sdks/php" "$TMP_DIR/tls.crt" | tee artifacts/connectors/php_e2e.log
+
+          # 4. TypeScript Live E2E (compiled via tsc -> Node.js 20 fetch)
+          mkdir -p "$TMP_DIR/ts_out"
+          npx --yes tsc --target ES2022 --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+          cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
+          const { VartaClient } = require(process.argv[2]);
+          (async () => {
+            const c = new VartaClient("https://127.0.0.1:17443");
+            await c.login("admin", "ConnE2EPass#2026!");
+            await c.query("CREATE TABLE ts_t (_id TEXT PRIMARY KEY, n BIGINT);", {}, "sql");
+            await c.query("INSERT INTO ts_t (_id, n) VALUES ('t1', 17);", {}, "sql");
+            const r = await c.query('ts_t.where(_id == "t1")', {}, "vartaql");
+            if (!r.rows || r.rows.length !== 1) throw new Error("TS E2E failed");
+            console.log("TS_LIVE_E2E: PASS");
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+          NODE_EXTRA_CA_CERTS="$TMP_DIR/tls.crt" node "$TMP_DIR/live_ts_e2e.js" "$TMP_DIR/ts_out/index.js" | tee artifacts/connectors/ts_e2e.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

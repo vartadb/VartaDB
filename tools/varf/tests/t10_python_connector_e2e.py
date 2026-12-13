@@ -141,10 +141,21 @@ def main() -> int:
             return "v0.4 accepted"
 
         def database_header_check():
+            c._request("POST", "/v1/databases", body={"name": "analytics"})
+            c.set_database("analytics")
+            c.query("CREATE TABLE sec_t (_id TEXT PRIMARY KEY, v BIGINT);", language="sql")
+            c.query("INSERT INTO sec_t (_id, v) VALUES ('s1', 99);", language="sql")
+            r_sec = c.query("SELECT COUNT(*) AS cnt FROM sec_t;", language="sql")
+            assert r_sec["rows"][0]["cnt"] == 1, r_sec
             c.set_database("default")
+            try:
+                c.query("SELECT COUNT(*) AS cnt FROM sec_t;", language="sql")
+                raise AssertionError("sec_t should not exist in default database")
+            except VartaError as e:
+                assert e.code == "NOT_FOUND", e
             r = c.query("SELECT COUNT(*) AS cnt FROM items;", language="sql")
             assert r["rows"][0]["cnt"] == 3, r
-            return "X-VartaDB-Database=default ok"
+            return "X-VartaDB-Database=analytics isolation + default ok"
 
         def sqlstate_check():
             try:

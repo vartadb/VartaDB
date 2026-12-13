@@ -1,5 +1,8 @@
 name: Qualify Performance & Sustained Soak (OD-47 / OD-58)
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -10,44 +13,77 @@ on:
       run_full_soak:
         description: "Run full 1M-doc / 60-min soak (true/false)"
         required: false
-        default: "false"
+        default: "true"
+  push:
+    branches: [qualify-run-phase-2.6]
 
 jobs:
-  perf-and-soak:
-    name: Controlled YCSB & S08 Scale/Soak (ubuntu-latest)
+  ycsb-steady-state:
+    name: Controlled YCSB-B 3x Steady-State (60s warmup + 300s)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
+          ref: ${{ github.event.inputs.ref || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - name: Record hardware, OS, and disk headroom
+      - name: Record hardware, OS, disk headroom & revision
         run: |
           mkdir -p artifacts/perf
-          uname -a | tee artifacts/perf/env.txt
-          nproc | tee -a artifacts/perf/env.txt
-          free -h | tee -a artifacts/perf/env.txt
-          df -h . | tee -a artifacts/perf/env.txt
-      - name: Build release benchmarks
-        run: cargo build --release -p varta-core --example ycsb_bench --example p2_scale_bench
-      - name: Run 3x controlled YCSB-B (memory 100k + disk 10k)
+          git rev-parse HEAD | tee artifacts/perf/ycsb_env.txt
+          uname -a | tee -a artifacts/perf/ycsb_env.txt
+          nproc | tee -a artifacts/perf/ycsb_env.txt
+          free -h | tee -a artifacts/perf/ycsb_env.txt
+          df -h . | tee -a artifacts/perf/ycsb_env.txt
+      - name: Build ycsb_bench release
+        run: cargo build --release -p varta-core --example ycsb_bench
+      - name: Run 3x controlled YCSB-B memory & disk (60s warmup + 300s steady-state)
         run: |
           for i in 1 2 3; do
-            echo "=== YCSB-B MEM RUN $i ===" | tee -a artifacts/perf/ycsb_b.log
-            target/release/examples/ycsb_bench --workload B --profile memory --recordcount 100000 --operationcount 100000 --threads 4 --seed 42 | tee -a artifacts/perf/ycsb_b.log
+            echo "=== YCSB-B MEM RUN $i ===" | tee -a artifacts/perf/ycsb_b_steady.log
+            target/release/examples/ycsb_bench --workload B --profile memory --recordcount 100000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_mem_${i}.json | tee -a artifacts/perf/ycsb_b_steady.log
           done
-          echo "=== YCSB-B DISK ===" | tee -a artifacts/perf/ycsb_b.log
-          target/release/examples/ycsb_bench --workload B --profile disk --recordcount 10000 --operationcount 10000 --threads 4 --seed 42 | tee -a artifacts/perf/ycsb_b.log
-      - name: Run p2_scale_bench (smoke or full 1M/60m soak)
+          for i in 1 2 3; do
+            echo "=== YCSB-B DISK RUN $i ===" | tee -a artifacts/perf/ycsb_b_steady.log
+            target/release/examples/ycsb_bench --workload B --profile disk --recordcount 10000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_disk_${i}.json | tee -a artifacts/perf/ycsb_b_steady.log
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-ycsb-steady-evidence
+          path: artifacts/perf/
+
+  s08-full-soak:
+    name: Full 1M-Doc & 60-Min Soak (S08 / OD-75)
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Record hardware, OS, disk headroom & revision
         run: |
-          if [ "${{ github.event.inputs.run_full_soak }}" = "true" ]; then
-            VARTA_BENCH_DOCS=1000000 VARTA_SOAK_SECS=3600 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale.log
+          mkdir -p artifacts/perf
+          git rev-parse HEAD | tee artifacts/perf/soak_env.txt
+          uname -a | tee -a artifacts/perf/soak_env.txt
+          nproc | tee -a artifacts/perf/soak_env.txt
+          free -h | tee -a artifacts/perf/soak_env.txt
+          df -h . | tee -a artifacts/perf/soak_env.txt
+      - name: Build p2_scale_bench release
+        run: cargo build --release -p varta-core --example p2_scale_bench
+      - name: Run p2_scale_bench (1M-doc / 60-min soak)
+        run: |
+          if [ "${{ github.ref_name }}" = "qualify-run-phase-2.6" ] || [ "${{ github.event.inputs.run_full_soak }}" != "false" ]; then
+            VARTA_BENCH_DOCS=1000000 VARTA_SOAK_SECS=3600 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale_full.log
           else
-            VARTA_BENCH_DOCS=10000 VARTA_SOAK_SECS=10 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale.log
+            VARTA_BENCH_DOCS=10000 VARTA_SOAK_SECS=10 target/release/examples/p2_scale_bench | tee artifacts/perf/p2_scale_smoke.log
           fi
       - uses: actions/upload-artifact@v4
         if: always()

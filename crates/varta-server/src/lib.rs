@@ -88,7 +88,10 @@ impl AppState {
         &self,
         headers: &HeaderMap,
     ) -> std::result::Result<(String, Engine), ApiError> {
-        let Some(raw) = headers.get("x-varta-database") else {
+        let Some(raw) = headers
+            .get("x-vartadb-database")
+            .or_else(|| headers.get("x-varta-database"))
+        else {
             return Ok(("default".to_string(), self.engine.clone()));
         };
         let db_name = raw

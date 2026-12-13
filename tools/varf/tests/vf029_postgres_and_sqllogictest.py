@@ -191,6 +191,10 @@ def main() -> int:
 
         # 1. SQLLogicTest corpus
         slt_res = run_sqllogictest_file(SLT_PATH, varta_sql)
+        slt_res["corpus_provenance"] = (
+            "locally_curated_sqllogictest_format (tools/varf/fixtures/sqllogictest_s2.test); "
+            "external upstream SQLite SQLLogicTest corpus excluded/not bundled"
+        )
         print("SQLLOGICTEST:", json.dumps(slt_res))
         assert slt_res["failed"] == 0, slt_res
 
@@ -233,6 +237,16 @@ def main() -> int:
                 ("SELECT pid, SUM(qty) AS tot FROM pg_children GROUP BY pid HAVING SUM(qty) >= 5 ORDER BY pid ASC NULLS FIRST;", ["pid", "tot"]),
                 ("SELECT d.cid, d.qty FROM (SELECT cid, qty FROM pg_children WHERE qty >= 4) AS d ORDER BY d.cid ASC;", ["cid", "qty"]),
                 ("SELECT p.code, c.cid FROM pg_parents p LEFT JOIN pg_children c ON p.pid = c.pid ORDER BY p.pid ASC, c.cid ASC NULLS FIRST;", ["code", "cid"]),
+                ("SELECT DISTINCT pid FROM pg_children ORDER BY pid ASC NULLS FIRST;", ["pid"]),
+                ("SELECT cid FROM pg_children ORDER BY cid ASC LIMIT 2 OFFSET 1;", ["cid"]),
+                ("WITH big AS (SELECT cid, qty FROM pg_children WHERE qty >= 5) SELECT cid, qty FROM big ORDER BY cid ASC;", ["cid", "qty"]),
+                ("SELECT cid FROM pg_children WHERE pid IN (SELECT pid FROM pg_parents WHERE code = 'P1') ORDER BY cid ASC;", ["cid"]),
+                ("SELECT cid FROM pg_children WHERE EXISTS (SELECT 1 FROM pg_parents WHERE pg_parents.pid = pg_children.pid) ORDER BY cid ASC;", ["cid"]),
+                ("SELECT cid, CASE WHEN qty >= 8 THEN 'high' ELSE 'low' END AS tier FROM pg_children ORDER BY cid ASC;", ["cid", "tier"]),
+                ("SELECT cid, COALESCE(pid, -1) AS p_eff FROM pg_children ORDER BY cid ASC;", ["cid", "p_eff"]),
+                ("SELECT pid FROM pg_parents UNION ALL SELECT pid FROM pg_children WHERE pid IS NOT NULL;", ["pid"]),
+                ("SELECT pid FROM pg_parents INTERSECT SELECT pid FROM pg_children;", ["pid"]),
+                ("SELECT pid FROM pg_parents EXCEPT SELECT pid FROM pg_children WHERE pid IS NOT NULL;", ["pid"]),
             ]
             pg_passed = 0
             for sql, cols in diff_queries:
@@ -241,6 +255,9 @@ def main() -> int:
                 v_rows = [[normalize_val(row.get(c)) for c in cols] for row in r_v["rows"]]
                 cur.execute(sql)
                 p_rows = [[normalize_val(cell) for cell in row] for row in cur.fetchall()]
+                if "ORDER BY" not in sql:
+                    v_rows.sort(key=lambda row: [("" if x is None else str(x)) for x in row])
+                    p_rows.sort(key=lambda row: [("" if x is None else str(x)) for x in row])
                 assert v_rows == p_rows, f"PG diff mismatch for {sql}: varta={v_rows} pg={p_rows}"
                 pg_passed += 1
 

@@ -467,6 +467,22 @@ fn vf028_cli_windows_conpty_interactive_session() {
     let mut reader = pair.master.try_clone_reader().expect("clone ConPTY reader");
     let mut writer = pair.master.take_writer().expect("take ConPTY writer");
 
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let captured_bg = std::sync::Arc::clone(&captured);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0_u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = captured_bg.lock() {
+                        guard.extend_from_slice(&buf[..n]);
+                    }
+                }
+            }
+        }
+    });
+
     std::thread::sleep(std::time::Duration::from_millis(500));
     writer
         .write_all(
@@ -474,11 +490,27 @@ fn vf028_cli_windows_conpty_interactive_session() {
         )
         .expect("write commands to ConPTY");
     writer.flush().unwrap();
-    drop(writer);
 
-    let mut output = Vec::new();
-    let _ = reader.read_to_end(&mut output);
-    let status = child.wait().expect("wait ConPTY child");
+    // Bounded 20-second wait on child exit (`OD-76`), preventing HPCON EOF deadlock
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll ConPTY child") {
+            Some(st) => break st,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let partial = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+                panic!("Windows ConPTY session timed out after 20s; partial output:\n{partial}");
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    };
+
+    // Closing writer + pair.master closes HPCON so reader thread reaches EOF
+    drop(writer);
+    drop(pair.master);
+    let _ = reader_handle.join();
+
+    let output = captured.lock().unwrap().clone();
     let text = String::from_utf8_lossy(&output);
     assert!(
         status.success(),
