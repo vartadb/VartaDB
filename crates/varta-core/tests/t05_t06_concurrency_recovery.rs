@@ -367,3 +367,241 @@ async fn t06_disk_restart_composite_keys_checkpoint_and_backup_restore() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn od45_adr0015_referential_integrity_matrix() {
+    let engine = std::sync::Arc::new(Engine::open(EngineConfig::default()).await.unwrap());
+    let pass = SecretString::new("od45-pass".to_string());
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let sess = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
+    // 1. Self-referencing FK: employees(emp_id PK, mgr_id REFERENCES employees(emp_id))
+    sess.query_with_language(
+        "CREATE TABLE employees (emp_id BIGINT PRIMARY KEY, mgr_id BIGINT REFERENCES employees(emp_id), name TEXT);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    // Root employee with NULL mgr_id passes
+    sess.query_with_language(
+        "INSERT INTO employees (emp_id, mgr_id, name) VALUES (1, NULL, 'CEO');",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    // Subordinate referencing CEO passes
+    sess.query_with_language(
+        "INSERT INTO employees (emp_id, mgr_id, name) VALUES (2, 1, 'VP');",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    // Negative: Deleting CEO while VP references CEO fails
+    let del_ceo = sess
+        .query_with_language(
+            "DELETE FROM employees WHERE emp_id = 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(del_ceo.code, ErrorCode::ConstraintViolation);
+
+    // Concurrent manager delete vs subordinate insert (both commit orders -> zero orphans)
+    sess.query_with_language(
+        "INSERT INTO employees (emp_id, mgr_id, name) VALUES (10, 1, 'MgrA');",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let mut tx_del_mgr = sess.begin().await.unwrap();
+    let mut tx_ins_sub = sess.begin().await.unwrap();
+    tx_del_mgr
+        .query_with_language(
+            "DELETE FROM employees WHERE emp_id = 10;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_ins_sub
+        .query_with_language(
+            "INSERT INTO employees (emp_id, mgr_id, name) VALUES (11, 10, 'SubA');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_ins_sub.commit().await.unwrap();
+    let mgr_del_err = tx_del_mgr.commit().await.unwrap_err();
+    assert_eq!(mgr_del_err.code, ErrorCode::ConstraintViolation);
+
+    // 2. Composite FK with NULL-containing composite keys (MATCH SIMPLE)
+    sess.query_with_language(
+        "CREATE TABLE c_parents (k1 BIGINT, k2 BIGINT, PRIMARY KEY (k1, k2));",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "CREATE TABLE c_children (id BIGINT PRIMARY KEY, k1 BIGINT, k2 BIGINT, FOREIGN KEY (k1, k2) REFERENCES c_parents(k1, k2));",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO c_parents (k1, k2) VALUES (1, 10);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    // NULL-containing composite key passes without matching parent
+    sess.query_with_language(
+        "INSERT INTO c_children (id, k1, k2) VALUES (100, 1, NULL);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    // Deleting parent (1, 10) succeeds when only (1, NULL) child exists
+    sess.query_with_language(
+        "DELETE FROM c_parents WHERE k1 = 1 AND k2 = 10;",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    // 3. Parent-child creation in same transaction + parent-key UPDATE vs child INSERT race
+    let mut tx_same = sess.begin().await.unwrap();
+    tx_same
+        .query_with_language(
+            "INSERT INTO c_parents (k1, k2) VALUES (2, 20);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_same
+        .query_with_language(
+            "INSERT INTO c_children (id, k1, k2) VALUES (200, 2, 20);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_same.commit().await.unwrap();
+
+    // Concurrent parent-key UPDATE vs child INSERT
+    sess.query_with_language(
+        "INSERT INTO c_parents (k1, k2) VALUES (3, 30);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let mut tx_upd_p = sess.begin().await.unwrap();
+    let mut tx_ins_c = sess.begin().await.unwrap();
+    tx_upd_p
+        .query_with_language(
+            "UPDATE c_parents SET k2 = 31 WHERE k1 = 3 AND k2 = 30;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_ins_c
+        .query_with_language(
+            "INSERT INTO c_children (id, k1, k2) VALUES (300, 3, 30);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_upd_p.commit().await.unwrap();
+    let ins_c_err = tx_ins_c.commit().await.unwrap_err();
+    assert!(matches!(
+        ins_c_err.code,
+        ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+    ));
+
+    // 4. High-contention concurrent tasks: 8 tasks racing parent delete vs child insert -> ZERO orphans
+    for round in 0..8_i64 {
+        let pkey = 1000 + round;
+        sess.query_with_language(
+            &format!("INSERT INTO c_parents (k1, k2) VALUES ({pkey}, 1);"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for tid in 0..8_i64 {
+            let eng = std::sync::Arc::clone(&engine);
+            let pw = pass.clone();
+            handles.push(tokio::spawn(async move {
+                let s = eng
+                    .authenticate(Credentials {
+                        username: "owner".to_string(),
+                        password: pw,
+                    })
+                    .await
+                    .unwrap();
+                let mut tx = s.begin().await.unwrap();
+                if tid % 2 == 0 {
+                    let _ = tx
+                        .query_with_language(
+                            &format!("DELETE FROM c_parents WHERE k1 = {pkey} AND k2 = 1;"),
+                            Params::new(),
+                            QueryLanguage::Sql,
+                        )
+                        .await;
+                } else {
+                    let cid = pkey * 100 + tid;
+                    let _ = tx
+                        .query_with_language(
+                            &format!(
+                                "INSERT INTO c_children (id, k1, k2) VALUES ({cid}, {pkey}, 1);"
+                            ),
+                            Params::new(),
+                            QueryLanguage::Sql,
+                        )
+                        .await;
+                }
+                let _ = tx.commit().await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
+
+    // Verify zero committed orphans across all rounds
+    let orphans = collect_rows(
+        sess.query_with_language(
+            "SELECT c.id FROM c_children c LEFT JOIN c_parents p ON c.k1 = p.k1 WHERE c.k1 >= 1000 AND p.k1 IS NULL;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        orphans.is_empty(),
+        "found committed orphan rows: {orphans:?}"
+    );
+}
