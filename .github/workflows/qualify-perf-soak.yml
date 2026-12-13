@@ -3,6 +3,10 @@ name: Qualify Performance & Sustained Soak (OD-47 / OD-58)
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,13 +19,13 @@ on:
         required: false
         default: "true"
   push:
-    branches: [qualify-run-phase-2.6]
+    branches: [qualify-run-phase-2.6, qualify-run-ycsb]
 
 jobs:
-  ycsb-steady-state:
-    name: Controlled YCSB-B 3x Steady-State (60s warmup + 300s)
+  ycsb-steady-memory:
+    name: Controlled YCSB-B 3x Memory (60s warmup + 300s)
     runs-on: ubuntu-latest
-    timeout-minutes: 95
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -33,31 +37,62 @@ jobs:
       - name: Record hardware, OS, disk headroom & revision
         run: |
           mkdir -p artifacts/perf
-          git rev-parse HEAD | tee artifacts/perf/ycsb_env.txt
-          uname -a | tee -a artifacts/perf/ycsb_env.txt
-          nproc | tee -a artifacts/perf/ycsb_env.txt
-          free -h | tee -a artifacts/perf/ycsb_env.txt
-          df -h . | tee -a artifacts/perf/ycsb_env.txt
+          git rev-parse HEAD | tee artifacts/perf/ycsb_mem_env.txt
+          uname -a | tee -a artifacts/perf/ycsb_mem_env.txt
+          nproc | tee -a artifacts/perf/ycsb_mem_env.txt
+          free -h | tee -a artifacts/perf/ycsb_mem_env.txt
+          df -h . | tee -a artifacts/perf/ycsb_mem_env.txt
       - name: Build ycsb_bench release
         run: cargo build --release -p varta-core --example ycsb_bench
-      - name: Run 3x controlled YCSB-B memory & disk (60s warmup + 300s steady-state)
+      - name: Run 3x controlled YCSB-B memory (60s warmup + 300s steady-state)
         run: |
           for i in 1 2 3; do
-            echo "=== YCSB-B MEM RUN $i ===" | tee -a artifacts/perf/ycsb_b_steady.log
-            target/release/examples/ycsb_bench --workload B --profile memory --recordcount 100000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_mem_${i}.json | tee -a artifacts/perf/ycsb_b_steady.log
-          done
-          for i in 1 2 3; do
-            echo "=== YCSB-B DISK RUN $i ===" | tee -a artifacts/perf/ycsb_b_steady.log
-            target/release/examples/ycsb_bench --workload B --profile disk --recordcount 10000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_disk_${i}.json | tee -a artifacts/perf/ycsb_b_steady.log
+            echo "=== YCSB-B MEM RUN $i ===" | tee -a artifacts/perf/ycsb_b_mem_steady.log
+            target/release/examples/ycsb_bench --workload B --profile memory --recordcount 100000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_mem_${i}.json | tee -a artifacts/perf/ycsb_b_mem_steady.log
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: perf-ycsb-steady-evidence
+          name: perf-ycsb-mem-evidence
+          path: artifacts/perf/
+
+  ycsb-steady-disk:
+    name: Controlled YCSB-B 3x Disk (60s warmup + 300s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Record hardware, OS, disk headroom & revision
+        run: |
+          mkdir -p artifacts/perf
+          git rev-parse HEAD | tee artifacts/perf/ycsb_disk_env.txt
+          uname -a | tee -a artifacts/perf/ycsb_disk_env.txt
+          nproc | tee -a artifacts/perf/ycsb_disk_env.txt
+          free -h | tee -a artifacts/perf/ycsb_disk_env.txt
+          df -h . | tee -a artifacts/perf/ycsb_disk_env.txt
+      - name: Build ycsb_bench release
+        run: cargo build --release -p varta-core --example ycsb_bench
+      - name: Run 3x controlled YCSB-B disk (60s warmup + 300s steady-state)
+        run: |
+          for i in 1 2 3; do
+            echo "=== YCSB-B DISK RUN $i ===" | tee -a artifacts/perf/ycsb_b_disk_steady.log
+            target/release/examples/ycsb_bench --workload B --profile disk --recordcount 10000 --warmup-secs 60 --duration-secs 300 --threads 4 --seed 42 --json-out artifacts/perf/ycsb_disk_${i}.json | tee -a artifacts/perf/ycsb_b_disk_steady.log
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: perf-ycsb-disk-evidence
           path: artifacts/perf/
 
   s08-full-soak:
     name: Full 1M-Doc & 60-Min Soak (S08 / OD-75)
+    if: github.ref_name != 'qualify-run-ycsb'
     runs-on: ubuntu-latest
     timeout-minutes: 95
     steps:
