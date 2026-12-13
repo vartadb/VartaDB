@@ -102,6 +102,12 @@ pub enum StorageOp {
         request_id: String,
         commit_seq: u64,
     },
+    CreateCompositeIndex {
+        collection: String,
+        name: String,
+        fields: Vec<String>,
+        unique: bool,
+    },
 }
 
 impl StorageOp {

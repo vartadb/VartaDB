@@ -514,9 +514,21 @@ impl Engine {
                             coll_snap.def.schema,
                             &config.limits,
                         )?;
-                        for field in coll_snap.def.indexes.keys() {
-                            txn_mgr.create_index(&coll_name, field, false)?;
-                            catalog.create_index(&coll_name, field, false, &config.limits)?;
+                        for (idx_name, idx_def) in coll_snap.def.indexes {
+                            txn_mgr.build_index_online(
+                                &coll_name,
+                                idx_name.clone(),
+                                idx_def.fields.clone(),
+                                idx_def.unique,
+                            )?;
+                            catalog.create_composite_index(
+                                &coll_name,
+                                idx_name,
+                                idx_def.fields,
+                                idx_def.unique,
+                                true,
+                                &config.limits,
+                            )?;
                         }
                         if !coll_snap.docs_canonical_json.is_empty() {
                             let mut tx = txn_mgr.begin()?;
@@ -560,6 +572,30 @@ impl Engine {
                                     &collection,
                                     &field,
                                     unique,
+                                    &config.limits,
+                                )?;
+                            }
+                            StorageOp::CreateCompositeIndex {
+                                collection,
+                                name,
+                                fields,
+                                unique,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                txn_mgr.build_index_online(
+                                    &collection,
+                                    name.clone(),
+                                    fields.clone(),
+                                    unique,
+                                )?;
+                                catalog.create_composite_index(
+                                    &collection,
+                                    name,
+                                    fields,
+                                    unique,
+                                    true,
                                     &config.limits,
                                 )?;
                             }
@@ -1463,6 +1499,16 @@ impl Session {
                             vec![StorageOp::CreateIndex {
                                 collection: collection.clone(),
                                 field: cols[0].clone(),
+                                unique: true,
+                            }],
+                        )?;
+                    } else {
+                        Self::persist_ddl_ops(
+                            engine,
+                            vec![StorageOp::CreateCompositeIndex {
+                                collection: collection.clone(),
+                                name: idx_name.clone(),
+                                fields: cols.clone(),
                                 unique: true,
                             }],
                         )?;
