@@ -928,7 +928,33 @@ impl<'a> SqlParser<'a> {
                 "subqueries in FROM are not supported in SQL S1/S2",
             ));
         }
-        let table = self.expect_ident("table name")?;
+        let mut table = self.expect_ident("table name")?;
+        if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+            self.next();
+            let view = self.expect_ident("INFORMATION_SCHEMA view name")?;
+            if !table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+                return Err(VartaError::unsupported_feature(format!(
+                    "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA"
+                )));
+            }
+            let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
+            if !matches!(
+                full_view.as_str(),
+                "information_schema.schemata"
+                    | "information_schema.tables"
+                    | "information_schema.columns"
+                    | "information_schema.table_constraints"
+                    | "information_schema.key_column_usage"
+                    | "information_schema.referential_constraints"
+                    | "information_schema.table_privileges"
+                    | "information_schema.sql_features"
+            ) {
+                return Err(VartaError::unsupported_feature(format!(
+                    "unsupported INFORMATION_SCHEMA view '{full_view}'"
+                )));
+            }
+            table = full_view;
+        }
         let alias = self.parse_optional_table_alias()?;
 
         let mut stages = Vec::new();

@@ -1030,3 +1030,189 @@ async fn t04_sqlc04_s2_closure_setops_subqueries_ctes_joins_and_constraints() {
         .unwrap_err();
     assert_eq!(rec_err.code, ErrorCode::UnsupportedFeature);
 }
+
+#[tokio::test]
+async fn t05_sqlc05_information_schema_and_sqlstate() {
+    let engine = Engine::open(EngineConfig::default()).await.unwrap();
+    let pass = SecretString::new("sqlc05-pass".to_string());
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let owner = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Create parent + child tables with PK, UNIQUE, CHECK, and FK
+    owner
+        .query_with_language(
+            "CREATE TABLE orgs (org_id BIGINT PRIMARY KEY, code TEXT NOT NULL UNIQUE);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "CREATE TABLE members (mem_id BIGINT PRIMARY KEY, email TEXT NOT NULL, org_id BIGINT REFERENCES orgs(org_id), secret_note TEXT, age BIGINT CHECK (age >= 18));",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Mask `secret_note` via RowFieldPolicy and assign `orgs` to `tenant_b`
+    let mut field_masks = std::collections::BTreeMap::new();
+    field_masks.insert(
+        "secret_note".to_string(),
+        (
+            std::collections::BTreeSet::new(),
+            varta_security::MaskRule::Redact,
+        ),
+    );
+    engine
+        .set_row_field_policy(
+            "members",
+            varta_security::RowFieldPolicy {
+                field_masks,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    engine.set_collection_tenant("orgs", "tenant_b").unwrap();
+    engine.set_collection_tenant("members", "tenant_a").unwrap();
+
+    // Create a non-admin reader in `tenant_a` with Read on `members` only
+    let reader_pass = SecretString::new("reader-pass".to_string());
+    let mut grants = std::collections::BTreeMap::new();
+    let mut perms = std::collections::BTreeSet::new();
+    perms.insert(varta_security::Permission::Read);
+    grants.insert("members".to_string(), perms);
+    owner.create_user("reader_a", &reader_pass, grants).unwrap();
+    engine
+        .assign_user_tenant_and_roles("reader_a", "tenant_a", std::collections::BTreeSet::new())
+        .unwrap();
+    let reader = engine
+        .authenticate(Credentials {
+            username: "reader_a".to_string(),
+            password: reader_pass,
+        })
+        .await
+        .unwrap();
+
+    // 1. Admin sees all tables, columns (including hidden), constraints, and SQL_FEATURES
+    let adm_tables = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT table_name FROM INFORMATION_SCHEMA.TABLES ORDER BY table_name ASC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(adm_tables.len(), 2);
+
+    let adm_fk = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT table_name, referenced_table_name, referenced_column_name FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(adm_fk.len(), 1);
+    assert_eq!(
+        adm_fk[0].get("referenced_table_name"),
+        Some(&Value::String("orgs".to_string()))
+    );
+
+    let sql_feat = collect_rows(
+        owner
+            .query_with_language(
+                "SELECT feature_id, is_supported FROM INFORMATION_SCHEMA.SQL_FEATURES WHERE feature_id = 'VSQL-META-01';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(sql_feat.len(), 1);
+    assert_eq!(
+        sql_feat[0].get("is_supported"),
+        Some(&Value::String("YES".to_string()))
+    );
+
+    // 2. Non-admin `reader_a` sees ONLY `members` (not `orgs` in tenant_b), and `secret_note` is omitted!
+    let r_tables = collect_rows(
+        reader
+            .query_with_language(
+                "SELECT table_name FROM INFORMATION_SCHEMA.TABLES;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(r_tables.len(), 1);
+    assert_eq!(
+        r_tables[0].get("table_name"),
+        Some(&Value::String("members".to_string()))
+    );
+
+    let r_cols = collect_rows(
+        reader
+            .query_with_language(
+                "SELECT column_name FROM INFORMATION_SCHEMA.COLUMNS WHERE table_name = 'members' ORDER BY ordinal_position ASC;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(!r_cols
+        .iter()
+        .any(|c| c.get("column_name") == Some(&Value::String("secret_note".to_string()))));
+    assert!(r_cols
+        .iter()
+        .any(|c| c.get("column_name") == Some(&Value::String("email".to_string()))));
+
+    // Check SCHEMATA, TABLE_CONSTRAINTS, KEY_COLUMN_USAGE, TABLE_PRIVILEGES
+    for view_sql in [
+        "SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY schema_name ASC;",
+        "SELECT constraint_type FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS;",
+        "SELECT column_name FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE;",
+        "SELECT privilege_type FROM INFORMATION_SCHEMA.TABLE_PRIVILEGES;",
+    ] {
+        let rows = collect_rows(
+            reader
+                .query_with_language(view_sql, Params::new(), QueryLanguage::Sql)
+                .await
+                .unwrap(),
+        );
+        assert!(!rows.is_empty());
+    }
+
+    // 3. Unsupported INFORMATION_SCHEMA view fails closed with 0A000
+    let bad_view = owner
+        .query_with_language(
+            "SELECT * FROM INFORMATION_SCHEMA.NONEXISTENT;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_view.code, ErrorCode::UnsupportedFeature);
+    assert_eq!(bad_view.sqlstate(), "0A000");
+
+    // 4. SQLSTATE diagnostic mapping verification
+    assert_eq!(ErrorCode::InvalidQuery.sqlstate(), "42000");
+    assert_eq!(ErrorCode::TypeError.sqlstate(), "42804");
+    assert_eq!(ErrorCode::UnknownField.sqlstate(), "42703");
+    assert_eq!(ErrorCode::AlreadyExists.sqlstate(), "23505");
+    assert_eq!(ErrorCode::Forbidden.sqlstate(), "42501");
+    assert_eq!(ErrorCode::NotFound.sqlstate(), "42P01");
+}

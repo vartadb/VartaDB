@@ -454,6 +454,7 @@ impl IntoResponse for ApiError {
             status,
             Json(ErrorResponse {
                 code: self.err.code,
+                sqlstate: Some(self.err.code.sqlstate().to_string()),
                 message,
                 request_id: self.request_id,
             }),

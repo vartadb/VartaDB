@@ -63,6 +63,33 @@ impl ErrorCode {
             Self::Internal => "INTERNAL",
         }
     }
+
+    /// Returns the standard 5-character ISO/IEC 9075 SQLSTATE diagnostic code (`SQLC05`).
+    pub const fn sqlstate(self) -> &'static str {
+        match self {
+            Self::InvalidQuery => "42000",
+            Self::TypeError => "42804",
+            Self::UnknownField => "42703",
+            Self::AmbiguousReference => "42702",
+            Self::ConstraintViolation => "23000",
+            Self::AssertionFailed => "23514",
+            Self::ContractViolation => "22000",
+            Self::SnapshotExpired | Self::Conflict => "40001",
+            Self::NumericOverflow => "22003",
+            Self::InvalidCursor => "34000",
+            Self::Cancelled | Self::DeadlineExceeded => "57014",
+            Self::NotFound => "42P01",
+            Self::AlreadyExists => "23505",
+            Self::Unauthenticated => "28000",
+            Self::Forbidden => "42501",
+            Self::ResourceLimit => "53000",
+            Self::StorageError => "58030",
+            Self::Corruption => "XX001",
+            Self::UnknownCommit => "40003",
+            Self::UnsupportedVersion | Self::UnsupportedFeature => "0A000",
+            Self::Internal => "XX000",
+        }
+    }
 }
 
 /// Transport-independent error type used across all VartaDB crates.
@@ -82,6 +109,11 @@ impl VartaError {
             code,
             message: message.into(),
         }
+    }
+
+    /// Returns the standard 5-character SQLSTATE code for this error (`SQLC05`).
+    pub const fn sqlstate(&self) -> &'static str {
+        self.code.sqlstate()
     }
 
     pub fn invalid_query(msg: impl Into<String>) -> Self {

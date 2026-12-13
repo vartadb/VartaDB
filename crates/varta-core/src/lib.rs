@@ -4,6 +4,7 @@
 
 pub mod contracts;
 pub mod guarded_mutations;
+mod info_schema;
 
 pub use contracts::{
     parse_vql_contract_def, ContractAccess, ContractDeliveryMode, ContractExecutionResult,
@@ -25,8 +26,8 @@ use uuid::Uuid;
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
 use varta_query::{
-    execute_in_txn, plan_ir_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
-    QueryAction, QueryAuthorizer, QueryOutput,
+    execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, CancelToken,
+    ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
     AeadCipher, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
@@ -299,6 +300,9 @@ struct RbacAuthorizer<'a> {
 
 impl QueryAuthorizer for RbacAuthorizer<'_> {
     fn authorize(&self, action: QueryAction, collection: &str) -> Result<()> {
+        if action == QueryAction::Read && collection.starts_with("information_schema.") {
+            return Ok(());
+        }
         let perm = match action {
             QueryAction::Read => Permission::Read,
             QueryAction::Write => Permission::Write,
@@ -1075,6 +1079,9 @@ impl Engine {
         let is_global_admin = principal.has_permission(Permission::Admin, "*");
 
         for coll in &collections {
+            if coll.starts_with("information_schema.") {
+                continue;
+            }
             let coll_tenant = self.collection_tenant(coll)?;
             if TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
                 .is_err()
@@ -1498,12 +1505,24 @@ impl Session {
             }
             _ => {
                 let mut tx = engine.inner.txn_mgr.begin()?;
-                let out = execute_in_txn(
-                    &mut tx,
-                    &plan,
-                    &engine.inner.config.exec_limits,
-                    &CancelToken::new(),
-                )?;
+                let out = if info_schema::plan_uses_info_schema(&plan) {
+                    let info_map = info_schema::build_info_schema_map(engine, principal)?;
+                    let (o, _) = execute_in_txn_with_info_schema(
+                        &mut tx,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                        &info_map,
+                    )?;
+                    o
+                } else {
+                    execute_in_txn(
+                        &mut tx,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                    )?
+                };
                 if matches!(out, QueryOutput::Mutated { .. }) {
                     tx.commit()?;
                 } else {
@@ -1736,12 +1755,24 @@ impl Session {
                         "transaction belongs to a different principal",
                     ));
                 }
-                execute_in_txn(
-                    &mut managed.txn,
-                    &plan,
-                    &engine.inner.config.exec_limits,
-                    &CancelToken::new(),
-                )?
+                if info_schema::plan_uses_info_schema(&plan) {
+                    let info_map = info_schema::build_info_schema_map(&engine, &principal)?;
+                    let (o, _) = execute_in_txn_with_info_schema(
+                        &mut managed.txn,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                        &info_map,
+                    )?;
+                    o
+                } else {
+                    execute_in_txn(
+                        &mut managed.txn,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                    )?
+                }
             };
             engine.apply_row_field_policy_to_output(&principal, primary_coll.as_deref(), out)
         })
@@ -2223,12 +2254,24 @@ impl SessionTransaction {
             .txn
             .as_mut()
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
-        let out = execute_in_txn(
-            tx,
-            &plan,
-            &self.engine.inner.config.exec_limits,
-            &CancelToken::new(),
-        )?;
+        let out = if info_schema::plan_uses_info_schema(&plan) {
+            let info_map = info_schema::build_info_schema_map(&self.engine, &self.principal)?;
+            let (o, _) = execute_in_txn_with_info_schema(
+                tx,
+                &plan,
+                &self.engine.inner.config.exec_limits,
+                &CancelToken::new(),
+                &info_map,
+            )?;
+            o
+        } else {
+            execute_in_txn(
+                tx,
+                &plan,
+                &self.engine.inner.config.exec_limits,
+                &CancelToken::new(),
+            )?
+        };
         self.engine
             .apply_row_field_policy_to_output(&self.principal, primary_coll.as_deref(), out)
     }

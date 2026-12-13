@@ -107,6 +107,31 @@ pub fn execute_in_txn(
     Ok(out)
 }
 
+/// Executes a [`PhysicalPlan`] with pre-built `INFORMATION_SCHEMA` row sets (`SQLC05`).
+pub fn execute_in_txn_with_info_schema(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) -> Result<(QueryOutput, ExecutionStats)> {
+    let mut stats = ExecutionStats::default();
+    let mut ctx = MutationContext::default();
+    let out = execute_in_txn_with_ctx(tx, plan, limits, cancel, &mut stats, &mut ctx, info_schema)?;
+    if let QueryOutput::Rows { total_rows, .. } = &out {
+        stats.returned_rows = *total_rows;
+        if let Some(max_mem) = limits.max_memory_bytes {
+            if stats.estimated_memory_bytes > max_mem {
+                return Err(VartaError::resource_limit(format!(
+                    "query memory {} exceeds max_memory_bytes ({max_mem})",
+                    stats.estimated_memory_bytes
+                )));
+            }
+        }
+    }
+    Ok((out, stats))
+}
+
 /// Executes a [`PhysicalPlan`] inside an active [`Transaction`] and returns [`ExecutionStats`] (`S06`).
 pub fn execute_in_txn_with_stats(
     tx: &mut Transaction,
@@ -197,7 +222,8 @@ fn execute_in_txn_inner(
     stats: &mut ExecutionStats,
 ) -> Result<QueryOutput> {
     let mut ctx = MutationContext::default();
-    execute_in_txn_with_ctx(tx, plan, limits, cancel, stats, &mut ctx)
+    let empty_info = BTreeMap::new();
+    execute_in_txn_with_ctx(tx, plan, limits, cancel, stats, &mut ctx, &empty_info)
 }
 
 fn execute_in_txn_with_ctx(
@@ -207,6 +233,7 @@ fn execute_in_txn_with_ctx(
     cancel: &CancelToken,
     stats: &mut ExecutionStats,
     mctx: &mut MutationContext,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
 ) -> Result<QueryOutput> {
     cancel.check()?;
     match plan {
@@ -377,7 +404,7 @@ fn execute_in_txn_with_ctx(
             let mut total_affected = 0usize;
             for step in plans {
                 if let QueryOutput::Mutated { affected } =
-                    execute_in_txn_with_ctx(tx, step, limits, cancel, stats, mctx)?
+                    execute_in_txn_with_ctx(tx, step, limits, cancel, stats, mctx, info_schema)?
                 {
                     total_affected = total_affected.saturating_add(affected);
                 }
@@ -393,8 +420,20 @@ fn execute_in_txn_with_ctx(
         | PhysicalPlan::SetOp { .. }
         | PhysicalPlan::WithCtes { .. }
         | PhysicalPlan::CteScan { .. }
+        | PhysicalPlan::InfoSchemaScan { .. }
         | PhysicalPlan::WithSubqueries { .. } => {
-            let rows = execute_plan_rows(tx, plan, limits, cancel, stats)?;
+            let empty_ctes = BTreeMap::new();
+            let rows = execute_plan_rows_ctx(
+                tx,
+                plan,
+                limits,
+                cancel,
+                stats,
+                &empty_ctes,
+                &[],
+                None,
+                info_schema,
+            )?;
             if rows.len() > limits.max_result_rows {
                 return Err(VartaError::resource_limit(format!(
                     "result row count exceeds max_result_rows ({})",
@@ -605,7 +644,18 @@ fn execute_plan_rows(
     stats: &mut ExecutionStats,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
     let empty_ctes = BTreeMap::new();
-    execute_plan_rows_ctx(tx, plan, limits, cancel, stats, &empty_ctes, &[], None)
+    let empty_info = BTreeMap::new();
+    execute_plan_rows_ctx(
+        tx,
+        plan,
+        limits,
+        cancel,
+        stats,
+        &empty_ctes,
+        &[],
+        None,
+        &empty_info,
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -618,6 +668,7 @@ fn execute_plan_rows_ctx(
     ctes: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     subqueries: &[(PhysicalPlan, Option<String>)],
     outer_row: Option<&BTreeMap<String, Value>>,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
     cancel.check()?;
     match plan {
@@ -660,6 +711,7 @@ fn execute_plan_rows_ctx(
                                 ctes,
                                 subqueries,
                                 eff_outer.as_ref(),
+                                info_schema,
                             )
                         };
                     eval_row_with_ctx(&obj, outer_row, f, &mut run_sub)?
@@ -688,10 +740,26 @@ fn execute_plan_rows_ctx(
             limit,
         } => {
             let left_rows = execute_plan_rows_ctx(
-                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                left,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let right_rows = execute_plan_rows_ctx(
-                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                right,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
 
             if *join_type == JoinType::Cross {
@@ -828,7 +896,15 @@ fn execute_plan_rows_ctx(
             limit,
         } => {
             let rows = execute_plan_rows_ctx(
-                tx, input, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                input,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let mut groups: BTreeMap<Vec<IndexKey>, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
             for row in rows {
@@ -878,10 +954,26 @@ fn execute_plan_rows_ctx(
         }
         PhysicalPlan::Union { left, right } => {
             let mut rows = execute_plan_rows_ctx(
-                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                left,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let right_rows = execute_plan_rows_ctx(
-                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                right,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             rows.extend(right_rows);
             if rows.len() > limits.max_result_rows {
@@ -899,10 +991,26 @@ fn execute_plan_rows_ctx(
             right,
         } => {
             let left_rows = execute_plan_rows_ctx(
-                tx, left, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                left,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let right_rows = execute_plan_rows_ctx(
-                tx, right, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                right,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let out = execute_set_op(left_rows, right_rows, *op, *all)?;
             if out.len() > limits.max_result_rows {
@@ -920,12 +1028,28 @@ fn execute_plan_rows_ctx(
             let mut next_ctes = ctes.clone();
             for (name, cte_plan) in cte_plans {
                 let rows = execute_plan_rows_ctx(
-                    tx, cte_plan, limits, cancel, stats, &next_ctes, subqueries, outer_row,
+                    tx,
+                    cte_plan,
+                    limits,
+                    cancel,
+                    stats,
+                    &next_ctes,
+                    subqueries,
+                    outer_row,
+                    info_schema,
                 )?;
                 next_ctes.insert(name.clone(), rows);
             }
             execute_plan_rows_ctx(
-                tx, body, limits, cancel, stats, &next_ctes, subqueries, outer_row,
+                tx,
+                body,
+                limits,
+                cancel,
+                stats,
+                &next_ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )
         }
         PhysicalPlan::CteScan { name, alias, .. } => {
@@ -943,11 +1067,39 @@ fn execute_plan_rows_ctx(
             }
             Ok(out)
         }
+        PhysicalPlan::InfoSchemaScan { view, alias } => {
+            let base_rows = info_schema.get(view).ok_or_else(|| {
+                VartaError::unsupported_feature(format!(
+                    "INFORMATION_SCHEMA view '{view}' is not populated in this context"
+                ))
+            })?;
+            if let Some(al) = alias {
+                let mut out = Vec::with_capacity(base_rows.len());
+                for row in base_rows {
+                    let mut cloned = row.clone();
+                    cloned
+                        .entry(al.clone())
+                        .or_insert_with(|| Value::Object(row.clone()));
+                    out.push(cloned);
+                }
+                Ok(out)
+            } else {
+                Ok(base_rows.clone())
+            }
+        }
         PhysicalPlan::WithSubqueries {
             subqueries: local_subs,
             inner,
         } => execute_plan_rows_ctx(
-            tx, inner, limits, cancel, stats, ctes, local_subs, outer_row,
+            tx,
+            inner,
+            limits,
+            cancel,
+            stats,
+            ctes,
+            local_subs,
+            outer_row,
+            info_schema,
         ),
         PhysicalPlan::Pipeline {
             input,
@@ -955,7 +1107,15 @@ fn execute_plan_rows_ctx(
             mode,
         } => {
             let base_rows = execute_plan_rows_ctx(
-                tx, input, limits, cancel, stats, ctes, subqueries, outer_row,
+                tx,
+                input,
+                limits,
+                cancel,
+                stats,
+                ctes,
+                subqueries,
+                outer_row,
+                info_schema,
             )?;
             let mut items: Vec<(String, BTreeMap<String, Value>)> = base_rows
                 .into_iter()
@@ -1000,6 +1160,7 @@ fn execute_plan_rows_ctx(
                                             ctes,
                                             subqueries,
                                             eff_outer.as_ref(),
+                                            info_schema,
                                         )
                                     };
                                 eval_row_with_ctx(&row, outer_row, expr, &mut run_sub)?
@@ -1046,6 +1207,7 @@ fn execute_plan_rows_ctx(
                                                 ctes,
                                                 subqueries,
                                                 eff_outer.as_ref(),
+                                                info_schema,
                                             )
                                         };
                                         eval_value_expr_with_ctx(

@@ -202,6 +202,10 @@ pub enum PhysicalPlan {
         alias: Option<String>,
         mode: SemanticMode,
     },
+    InfoSchemaScan {
+        view: String,
+        alias: Option<String>,
+    },
     WithSubqueries {
         subqueries: Vec<(PhysicalPlan, Option<String>)>,
         inner: Box<PhysicalPlan>,
@@ -372,6 +376,9 @@ impl PhysicalPlan {
                 format!("WithCtes(count={}, {})", ctes.len(), body.explain_string())
             }
             PhysicalPlan::CteScan { name, .. } => format!("CteScan(name={name})"),
+            PhysicalPlan::InfoSchemaScan { view, .. } => {
+                format!("InfoSchemaScan(view={view})")
+            }
             PhysicalPlan::WithSubqueries { subqueries, inner } => format!(
                 "WithSubqueries(count={}, {})",
                 subqueries.len(),
@@ -958,7 +965,8 @@ fn plan_ir_query_with_ctes(
     }
 
     let is_cte_scan = visible_ctes.contains(&q.collection);
-    let coll_def_opt = if is_cte_scan {
+    let is_info_schema = !is_cte_scan && q.collection.starts_with("information_schema.");
+    let coll_def_opt = if is_cte_scan || is_info_schema {
         None
     } else {
         Some(catalog.get_collection(&q.collection)?)
@@ -970,6 +978,11 @@ fn plan_ir_query_with_ctes(
             name: q.collection.clone(),
             alias: q.alias.clone(),
             mode: q.mode,
+        }
+    } else if is_info_schema {
+        PhysicalPlan::InfoSchemaScan {
+            view: q.collection.clone(),
+            alias: q.alias.clone(),
         }
     } else {
         let coll_def = coll_def_opt.ok_or_else(|| {

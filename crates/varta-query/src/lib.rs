@@ -9,8 +9,8 @@ pub mod spill;
 
 pub use eval::{eval_expr, BoundExpr};
 pub use executor::{
-    execute_in_txn, execute_in_txn_with_stats, CancelToken, ExecutionLimits, ExecutionStats,
-    QueryOutput,
+    execute_in_txn, execute_in_txn_with_info_schema, execute_in_txn_with_stats, CancelToken,
+    ExecutionLimits, ExecutionStats, QueryOutput,
 };
 pub use planner::{
     plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, KeysetCursor, Params,
