@@ -2,10 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cdc;
 pub mod contracts;
 pub mod guarded_mutations;
 mod info_schema;
 
+pub use cdc::{
+    CdcBackpressurePolicy, CdcConfig, CdcConsumerOffset, CdcDurabilityMode, CdcEvent, CdcGap,
+    CdcOp, CdcPollResult, CdcStats, CdcStore,
+};
 pub use contracts::{
     parse_vql_contract_def, ContractAccess, ContractDeliveryMode, ContractExecutionResult,
     ContractExecutionStats, ContractFieldSpec, PolicyLimits, ProvisionalStreamEvent,
@@ -30,9 +35,10 @@ use varta_query::{
     CancelToken, ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
-    AeadCipher, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
-    OidcVerifier, Permission, Principal, RowFieldPolicy, SecretString, SecurityConfig,
-    SecurityManager, TenantManager, TenantQueryGuard, TenantQuota,
+    AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
+    ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey, OidcVerifier, Permission,
+    Principal, RowFieldPolicy, SecretString, SecurityConfig, SecurityManager, TenantManager,
+    TenantQueryGuard, TenantQuota,
 };
 use varta_sql::parse_sql_to_ir;
 use varta_storage::format::{
@@ -159,6 +165,8 @@ pub struct EngineConfig {
     pub vql_limits: VqlLimits,
     pub security_config: SecurityConfig,
     pub max_managed_txns: usize,
+    pub audit_config: Option<AuditConfig>,
+    pub cdc_config: Option<CdcConfig>,
 }
 
 impl Default for EngineConfig {
@@ -171,25 +179,10 @@ impl Default for EngineConfig {
             vql_limits: VqlLimits::default(),
             security_config: SecurityConfig::default(),
             max_managed_txns: 256,
+            audit_config: None,
+            cdc_config: None,
         }
     }
-}
-
-/// Type of committed mutation emitted on the CDC stream (`M11-03`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CdcOp {
-    Put,
-    Delete,
-}
-
-/// Single committed Change Data Capture event (`M11-03`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CdcEvent {
-    pub seq: CommitSeq,
-    pub collection: String,
-    pub id: String,
-    pub op: CdcOp,
-    pub doc: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Debug)]
@@ -198,7 +191,7 @@ struct CoreDurabilityHook {
     journal: Option<Arc<Mutex<DiskJournal>>>,
     group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
-    cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
+    cdc_store: Arc<CdcStore>,
 }
 
 impl DurabilityHook for CoreDurabilityHook {
@@ -274,21 +267,24 @@ impl DurabilityHook for CoreDurabilityHook {
                     guard.insert(req_id.clone(), record.seq);
                 }
             }
-            if let Ok(mut cdc) = self.cdc_log.lock() {
-                for m in &record.mutations {
-                    cdc.push(CdcEvent {
-                        seq: record.seq,
-                        collection: m.collection.clone(),
-                        id: m.id.as_str().to_string(),
-                        op: if m.doc.is_some() {
-                            CdcOp::Put
-                        } else {
-                            CdcOp::Delete
-                        },
-                        doc: m.doc.as_ref().map(varta_types::Document::to_object),
-                    });
-                }
-            }
+            let batch: Vec<CdcEvent> = record
+                .mutations
+                .iter()
+                .map(|m| CdcEvent {
+                    seq: record.seq,
+                    collection: m.collection.clone(),
+                    id: m.id.as_str().to_string(),
+                    op: if m.doc.is_some() {
+                        CdcOp::Put
+                    } else {
+                        CdcOp::Delete
+                    },
+                    doc: m.doc.as_ref().map(varta_types::Document::to_object),
+                })
+                .collect();
+            self.cdc_store
+                .publish_batch(batch)
+                .map_err(CommitPersistenceError::CertainFailure)?;
         }
         Ok(())
     }
@@ -330,7 +326,7 @@ struct EngineInner {
     data_dir: Option<PathBuf>,
     managed_txns: Mutex<HashMap<TxnId, ManagedTxn>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
-    cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
+    cdc_store: Arc<CdcStore>,
     tenant_mgr: TenantManager,
     tenant_by_user: Mutex<HashMap<String, String>>,
     roles_by_user: Mutex<HashMap<String, BTreeSet<String>>>,
@@ -425,11 +421,50 @@ impl Engine {
     ) -> Result<Self> {
         let security = shared_security
             .unwrap_or_else(|| Arc::new(SecurityManager::new(config.security_config.clone())));
-        let chained_audit = shared_audit.unwrap_or_else(|| Arc::new(ChainedAuditLog::new()));
+        let chained_audit = match shared_audit {
+            Some(a) => a,
+            None => {
+                let audit_cfg = match (&config.audit_config, &config.durability) {
+                    (Some(c), _) => c.clone(),
+                    (None, DurabilityMode::Memory) => AuditConfig::default(),
+                    (
+                        None,
+                        DurabilityMode::Disk {
+                            data_dir,
+                            disk_config,
+                        },
+                    ) => AuditConfig {
+                        durability: AuditDurabilityMode::DurableSegments,
+                        segment_dir: Some(data_dir.join("audit")),
+                        encryption_key: disk_config.encryption_key.clone(),
+                        sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
+                        ..AuditConfig::default()
+                    },
+                };
+                Arc::new(ChainedAuditLog::open(audit_cfg)?)
+            }
+        };
         let mut catalog = Catalog::new();
 
         let idempotency = Arc::new(Mutex::new(BTreeMap::new()));
-        let cdc_log = Arc::new(Mutex::new(Vec::new()));
+        let cdc_cfg = match (&config.cdc_config, &config.durability) {
+            (Some(c), _) => c.clone(),
+            (None, DurabilityMode::Memory) => CdcConfig::default(),
+            (
+                None,
+                DurabilityMode::Disk {
+                    data_dir,
+                    disk_config,
+                },
+            ) => CdcConfig {
+                durability: CdcDurabilityMode::DurableSegments,
+                segment_dir: Some(data_dir.join("cdc")),
+                encryption_key: disk_config.encryption_key.clone(),
+                ..CdcConfig::default()
+            },
+        };
+        let cdc_store = Arc::new(CdcStore::open(cdc_cfg)?);
+        let cdc_preloaded = cdc_store.stats().map(|s| s.latest_seq > 0).unwrap_or(false);
         let replaying = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         match &config.durability {
@@ -439,7 +474,7 @@ impl Engine {
                     journal: None,
                     group_committer: None,
                     idempotency: Arc::clone(&idempotency),
-                    cdc_log: Arc::clone(&cdc_log),
+                    cdc_store: Arc::clone(&cdc_store),
                 });
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
                 Ok(Self {
@@ -454,7 +489,7 @@ impl Engine {
                         data_dir: None,
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
-                        cdc_log,
+                        cdc_store,
                         tenant_mgr: TenantManager::new(),
                         tenant_by_user: Mutex::new(HashMap::new()),
                         roles_by_user: Mutex::new(HashMap::new()),
@@ -502,7 +537,7 @@ impl Engine {
                     journal: Some(Arc::clone(&journal_arc)),
                     group_committer: group_committer.clone(),
                     idempotency: Arc::clone(&idempotency),
-                    cdc_log: Arc::clone(&cdc_log),
+                    cdc_store: Arc::clone(&cdc_store),
                 });
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
 
@@ -651,14 +686,14 @@ impl Engine {
                                     &doc_canonical_json,
                                     &config.limits,
                                 )?;
-                                if let Ok(mut cdc) = cdc_log.lock() {
-                                    cdc.push(CdcEvent {
+                                if !cdc_preloaded {
+                                    let _ = cdc_store.publish_batch(vec![CdcEvent {
                                         seq: entry.seq,
                                         collection: collection.clone(),
                                         id: doc.id.as_str().to_string(),
                                         op: CdcOp::Put,
                                         doc: Some(doc.to_object()),
-                                    });
+                                    }]);
                                 }
                                 if t.get(&collection, &doc.id)?.is_some() {
                                     let patch = doc.fields.clone();
@@ -677,14 +712,14 @@ impl Engine {
                                         })?
                                     }
                                 };
-                                if let Ok(mut cdc) = cdc_log.lock() {
-                                    cdc.push(CdcEvent {
+                                if !cdc_preloaded {
+                                    let _ = cdc_store.publish_batch(vec![CdcEvent {
                                         seq: entry.seq,
                                         collection: collection.clone(),
                                         id: id.clone(),
                                         op: CdcOp::Delete,
                                         doc: None,
-                                    });
+                                    }]);
                                 }
                                 let rid = RecordId::new(id, &config.limits)?;
                                 t.delete(&collection, &rid)?;
@@ -710,7 +745,7 @@ impl Engine {
                         data_dir: Some(data_dir_buf),
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
-                        cdc_log,
+                        cdc_store,
                         tenant_mgr: TenantManager::new(),
                         tenant_by_user: Mutex::new(HashMap::new()),
                         roles_by_user: Mutex::new(HashMap::new()),
@@ -970,9 +1005,42 @@ impl Engine {
         self.inner.chained_audit.entries()
     }
 
-    /// Verifies the cryptographic SHA-256 hash chain across all audit entries (`M12-04`, `S05`).
+    /// Retrieves historical audit entries strictly after `after_seq` (`OD-118`).
+    pub fn historical_audit_entries(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ChainedAuditEntry>> {
+        self.inner
+            .chained_audit
+            .historical_entries(after_seq, limit)
+    }
+
+    /// Returns observable audit queue, retention, and durability telemetry (`OD-118`).
+    pub fn audit_stats(&self) -> Result<AuditStats> {
+        self.inner.chained_audit.stats()
+    }
+
+    /// Returns observable CDC queue, retention, and consumer telemetry (`OD-119`).
+    pub fn cdc_stats(&self) -> Result<CdcStats> {
+        self.inner.cdc_store.stats()
+    }
+
+    /// Verifies the cryptographic SHA-256 hash chain across retained in-memory audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
+    }
+
+    /// Verifies the cryptographic SHA-256 hash chain across all retained durable audit segments (`OD-118`).
+    pub fn verify_durable_audit_chain(&self) -> Result<()> {
+        self.inner.chained_audit.verify_durable_chain()
+    }
+
+    /// Flushes durable audit and CDC buffers (`OD-118`, `OD-119`).
+    pub fn flush_streams(&self) -> Result<()> {
+        self.inner.chained_audit.flush()?;
+        self.inner.cdc_store.flush()?;
+        Ok(())
     }
 
     /// Appends a chained audit entry for server-level administrative operations (`GAP-09`).
@@ -1994,16 +2062,20 @@ impl Session {
     }
 
     /// Streams Change Data Capture (CDC) events strictly after `after_seq`,
-    /// filtered by RBAC, tenant isolation, and [`RowFieldPolicy`] (`M11-03`, `S05`).
+    /// filtered by RBAC, tenant isolation, and [`RowFieldPolicy`] (`M11-03`, `S05`, `OD-119`).
     pub fn cdc_since(&self, after_seq: CommitSeq, limit: usize) -> Result<Vec<CdcEvent>> {
+        Ok(self.cdc_poll(after_seq, limit)?.events)
+    }
+
+    /// Polls committed CDC events strictly after `after_seq` with explicit gap detection (`OD-119`).
+    pub fn cdc_poll(&self, after_seq: CommitSeq, limit: usize) -> Result<CdcPollResult> {
         let principal = self.ensure_valid()?;
         let (actor_tenant, actor_roles) = self.engine.user_tenant_and_roles(&principal)?;
-        let guard = self
+        let raw = self
             .engine
             .inner
-            .cdc_log
-            .lock()
-            .map_err(|_| VartaError::internal("cdc_log lock poisoned"))?;
+            .cdc_store
+            .poll_since(after_seq, usize::MAX)?;
         let policies = self
             .engine
             .inner
@@ -2011,10 +2083,7 @@ impl Session {
             .lock()
             .map_err(|_| VartaError::internal("row_policies lock poisoned"))?;
         let mut out = Vec::new();
-        for ev in guard.iter() {
-            if ev.seq <= after_seq {
-                continue;
-            }
+        for ev in raw.events {
             let coll_tenant = self.engine.collection_tenant(&ev.collection)?;
             if TenantManager::authorize_tenant_access(
                 &actor_tenant,
@@ -2026,8 +2095,8 @@ impl Session {
                 continue;
             }
             if principal.require(Permission::Read, &ev.collection).is_ok() {
-                let mut cloned = ev.clone();
-                if let Some(policy) = policies.get(&ev.collection) {
+                let mut cloned = ev;
+                if let Some(policy) = policies.get(&cloned.collection) {
                     if let Some(ref mut doc) = cloned.doc {
                         if !policy.apply_to_row(doc, &principal.username, &actor_roles) {
                             continue;
@@ -2040,7 +2109,30 @@ impl Session {
                 }
             }
         }
-        Ok(out)
+        Ok(CdcPollResult {
+            events: out,
+            gap_detected: raw.gap_detected,
+            earliest_available_seq: raw.earliest_available_seq,
+            latest_seq: raw.latest_seq,
+        })
+    }
+
+    /// Commits a persistent CDC consumer offset scoped to the authenticated principal (`OD-119`).
+    pub fn cdc_commit_offset(&self, consumer_id: &str, seq: CommitSeq) -> Result<()> {
+        let principal = self.ensure_valid()?;
+        self.engine
+            .inner
+            .cdc_store
+            .commit_offset(consumer_id, &principal.username, seq)
+    }
+
+    /// Retrieves a persistent CDC consumer offset scoped to the authenticated principal (`OD-119`).
+    pub fn cdc_get_offset(&self, consumer_id: &str) -> Result<Option<CommitSeq>> {
+        let principal = self.ensure_valid()?;
+        self.engine
+            .inner
+            .cdc_store
+            .get_offset(consumer_id, &principal.username)
     }
 
     /// Rolls back a server-managed transaction, enforcing principal ownership.
