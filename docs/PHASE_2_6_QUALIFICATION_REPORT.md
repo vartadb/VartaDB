@@ -1,7 +1,7 @@
 # VartaDB Phase 2.6 — Final T11 Evidence Closure Gate Report
 
-**Mode:** `FINAL_EVIDENCE_CLOSURE_ONLY`  
-**T11 Decision:** **`NO_GO_FOR_RELEASE`** (Pending: (1) Independent Human Reviewer sign-off per `OD-03`/`OD-123`, and (2) explicit Owner acceptance of Memory YCSB-B throughput `43,569.0 ops/s` vs proposed `48,000 ops/s` target. No production merge, release tags, package publication, or Phase 3 execution is authorized.)
+**Mode:** `FINAL_RELEASE_PREPARATION_ONLY`  
+**T11 Decision:** **`NO_GO_FOR_RELEASE`** *(Pending only: Independent Human Reviewer sign-off per `OD-03`/`OD-123` and final owner release authorization. Owner performance acceptance of `43,569.0 ops/sec` is recorded below. No production merge, release tags, package publication, or Phase 3 execution is authorized.)*
 
 ---
 
@@ -62,7 +62,12 @@ Executed on `de0c7c5ba3c3e2daed95f210f68d04f314340538` (equivalent engine/benchm
 | Run 2 | `6,972.6` | `213,896` | `439,169` | `00:02:13 (34.5%)` | `59 / 2,455 / 3,119 / 12,164` | `2,450 / 4,881 / 7,332 / 17,702` | `61` |
 | Run 3 | `7,014.5` | `227,776` | `448,414` | `00:02:11 (34.1%)` | `59 / 2,452 / 3,037 / 11,620` | `2,448 / 4,882 / 7,306 / 17,723` | `67` |
 
-- **Performance Acceptance Decision Required:** Mean Memory YCSB-B throughput is **`43,569.0 ops/s`**, which is **`-9.2%` below** the previously proposed **`48,000 ops/s`** target (in exchange for bounding RSS from `~13.33 GiB` to `~1.00 GiB` and reducing Memory UPDATE `p99.9` from `~23.84 ms` to `388–417 µs` with bounded audit + CDC). **Explicit owner acceptance of this trade-off is requested before release.**
+- **Performance Acceptance Decision (`ACCEPTED_BY_OWNER`):**
+  - Mean Memory YCSB-B throughput **`43,569.0 ops/sec`** (`-9.2%` below the proposed `48,000 ops/sec` target) is **accepted by Project Owner Daniel Hendrawan** as the **Phase 2.6 developer-alpha performance baseline**, based on RSS reduction (`~13.33 GiB` → `~1.00 GiB`), improved Memory UPDATE `p99.9` (`~23.84 ms` → `388–417 µs`), bounded audit/CDC architecture, durable recovery, zero benchmark errors, and 60-minute full-engine qualification.
+  - The original **`48,000 ops/sec`** target is **preserved in historical records as `NOT PASS` / future optimization target** (not retroactively marked `PASS`).
+- **Audit & CDC Policies Enabled per Benchmark Configuration:**
+  - **`ycsb_bench` (`49202161917`, Memory & Disk):** Uses `EngineConfig::default()` — `ChainedAuditLog` in `AuditDurabilityMode::MemoryBounded` (`max_in_memory_entries: 16,384`, `max_in_memory_bytes: 16 MiB`) and `CdcStore` in `CdcDurabilityMode::MemoryBounded` (`max_memory_events: 16,384`, `max_memory_bytes: 16 MiB`, `CdcBackpressurePolicy::EvictWithGap`).
+  - **`od122_full_engine_soak` (60-minute Disk soak):** Uses `AuditDurabilityMode::DurableSegments` (`4,096` entries / `8 MiB` in-memory, `SyncWritesAndSecurity`, AEAD encrypted, `32 × 4 MiB` rotated segments) and `CdcDurabilityMode::DurableSegments` (`4,096` events / `8 MiB` in-memory, AEAD encrypted, `32 × 4 MiB` rotated segments, `EvictWithGap`, persistent `offsets.json`).
 
 ---
 
@@ -71,7 +76,8 @@ Executed on `de0c7c5ba3c3e2daed95f210f68d04f314340538` (equivalent engine/benchm
 - **Audit & CDC Contracts ([ADR-0016](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md), [ADR-0017](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md)):** Dual entry/byte bounds enforced; `DurableSegments` writes AEAD-encrypted rotated segments with fail-closed I/O propagation (`ErrorCode::Internal` on disk-full/write error, `ErrorCode::Corruption` on tamper or `InvalidData`); hash-chain verified across rotated segments; CDC publishes committed transactions only in commit order with atomic `offsets.json` persistence, explicit `CdcGap` on expired history, slow-consumer backpressure (`EvictWithGap` / `ReturnError`), and preserved RBAC/tenant/masking isolation.
 - **Fuzz Coverage Review:** `49202153019` (`de0c7c5`, 5 targets × 900s = `280,540,942` units, `0` crashes) covered `vql_parser`, `sql_parser`, `expr_eval`, `protocol_decode`, and `wal_storage_decode` (`VWAL` frames only). It did **not** cover `audit_<seq>.seg`, `cdc_<seq>.seg`, or `offsets.json` decoders; those paths are covered by `od120_malformed_audit_cdc_segment_and_offset_decoder_fault_injection` (which caught and fixed `InvalidData -> Corruption` and non-object `offsets.json -> Corruption`).
 - **Integration Evidence (`285088c`):** `VartaDB CI` (`49226849989`: `PASS`), `Qualify Multi-Language Connectors E2E` (`49226854601`: `PASS`), `Qualify SQL Differential & SQLLogicTest` (`49226859042`: `PASS`), `VARF` (`self-test`, `smoke`, `correctness`, `verify-manifest`: `PASS`), `validate_governance.py --ci`: `PASS`.
-- **Independent Human Reviewer (`OD-03` / `OD-123`):** `PENDING` — review package prepared in [T11_INDEPENDENT_REVIEW_PACKAGE.md](file:///Users/daniel/DEV/VARTADB/docs/T11_INDEPENDENT_REVIEW_PACKAGE.md).
+- **Evidence Consistency (`de0c7c5` → `285088c` → `2c2e27b`):** `2c2e27b` is 100% documentation-only over `285088c`; `de0c7c5..285088c` modified only `cdc.rs`, `enterprise.rs`, `od120_audit_cdc_qualification.rs`, `od122_full_engine_soak.rs`, and docs, leaving `varta-vql`, `varta-sql`, `varta-query`, `varta-protocol`, and `varta-storage::format::decode_frame` unchanged (`49202153019` fuzzing and `49202161917` YCSB-B evidence remain applicable). `VartaDB-Studio` (`992fc7af`) compatibility remains valid under unchanged server protocol/VartaQL endpoints. SQLLogicTest preserves original, adapted, unsupported, excluded, and setup-failed classifications; `SQLC01` remains `UNRESOLVED_NORMATIVE_ACCESS`.
+- **Release Preparation Package:** Drafted (not executed) in [PHASE_2_6_RELEASE_PREPARATION.md](file:///Users/daniel/DEV/VARTADB/docs/PHASE_2_6_RELEASE_PREPARATION.md).
 
 ---
 
