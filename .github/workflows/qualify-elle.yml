@@ -1,0 +1,59 @@
+name: Qualify Official Elle (M15 Track 5)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [phase-3-dev]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "VartaDB git ref or SHA"
+        required: false
+        default: "phase-3-dev"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  official-elle:
+    name: Official Elle list-append (:serializable)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: DeLaGuardo/setup-clojure@12.5
+        with:
+          cli: "1.11.1.1435"
+      - name: Export VartaDB Serializable list-append EDN history
+        run: |
+          mkdir -p artifacts/elle
+          cargo run --release -p varta-core --example m15_elle_history_export -- artifacts/elle/history.edn
+      - name: Run Official Elle checker (elle/elle 0.2.8)
+        run: |
+          clojure -Sdeps '{:deps {elle/elle {:mvn/version "0.2.8"}}}' -M -e '
+            (require '\''[clojure.edn :as edn] '\''[elle.list-append :as la])
+            (let [history (edn/read-string (slurp "artifacts/elle/history.edn"))
+                  res (la/check {:consistency-models [:serializable]} history)]
+              (spit "artifacts/elle/elle_result.edn" (pr-str res))
+              (println "ELLE_RESULT:" (pr-str res))
+              (when-not (:valid? res)
+                (System/exit 1)))
+          '
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: official-elle-evidence
+          path: artifacts/elle/

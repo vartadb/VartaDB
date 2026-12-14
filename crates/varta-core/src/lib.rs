@@ -776,6 +776,12 @@ impl Engine {
         self.inner.security.bootstrap_owner(username, password)
     }
 
+    /// Deterministically advances the authentication clock (for testing token expiry).
+    #[doc(hidden)]
+    pub fn advance_auth_clock(&self, delta: std::time::Duration) -> Result<()> {
+        self.inner.security.advance_clock(delta)
+    }
+
     /// Authenticates credentials and returns an authenticated [`Session`].
     pub async fn authenticate(&self, creds: Credentials) -> Result<Session> {
         if self

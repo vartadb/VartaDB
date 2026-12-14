@@ -424,7 +424,7 @@ async fn od120_session_expiry_reauth_checkpoint_and_encrypted_reopen_recovery() 
             },
         },
         security_config: SecurityConfig {
-            token_ttl: Duration::from_millis(500),
+            token_ttl: Duration::from_secs(60),
             ..SecurityConfig::default()
         },
         audit_config: Some(AuditConfig {
@@ -482,8 +482,8 @@ async fn od120_session_expiry_reauth_checkpoint_and_encrypted_reopen_recovery() 
         expected_latest_cdc = eng.cdc_stats().unwrap().latest_seq;
         assert!(expected_latest_cdc >= 10);
 
-        // Wait deterministically past token_ttl=500ms
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Advance deterministic auth clock past token_ttl=60s (avoids wall-clock flakiness on CI)
+        eng.advance_auth_clock(Duration::from_secs(61)).unwrap();
         let expired_err = sess.checkpoint().await.unwrap_err();
         assert_eq!(expired_err.code, ErrorCode::Unauthenticated);
 
