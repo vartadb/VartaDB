@@ -12,7 +12,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
+varta-core = { path = "../crates/varta-core" }
 varta-protocol = { path = "../crates/varta-protocol" }
+varta-security = { path = "../crates/varta-security" }
 varta-sql = { path = "../crates/varta-sql" }
 varta-storage = { path = "../crates/varta-storage" }
 varta-types = { path = "../crates/varta-types" }
@@ -49,6 +51,27 @@ bench = false
 [[bin]]
 name = "wal_storage_decode"
 path = "fuzz_targets/wal_storage_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_segment_decode"
+path = "fuzz_targets/audit_segment_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cdc_segment_decode"
+path = "fuzz_targets/cdc_segment_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cdc_offsets_decode"
+path = "fuzz_targets/cdc_offsets_decode.rs"
 test = false
 doc = false
 bench = false

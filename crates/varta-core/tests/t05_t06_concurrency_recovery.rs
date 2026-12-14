@@ -1089,6 +1089,28 @@ async fn od108_sustained_full_engine_mvcc_gc_workload() {
         .unwrap();
     }
 
+    // Pre-authenticate sessions before starting the 5-second workload clock so debug-mode
+    // Argon2id password verification on slower CI runners does not consume the workload window.
+    let mut writer_sessions = Vec::with_capacity(4);
+    for _ in 0..4 {
+        writer_sessions.push(
+            engine
+                .authenticate(Credentials {
+                    username: "owner".to_string(),
+                    password: pass.clone(),
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    let reader_sess = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
     let started = std::time::Instant::now();
     let duration = std::time::Duration::from_secs(5);
     let ops = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1097,19 +1119,11 @@ async fn od108_sustained_full_engine_mvcc_gc_workload() {
 
     // 4 concurrent writers updating disjoint accounts + 1 reader cycling snapshots + 1 GC task
     let mut handles = Vec::new();
-    for w in 0..4i64 {
-        let eng = std::sync::Arc::clone(&engine);
-        let p = pass.clone();
+    for (w, s) in writer_sessions.into_iter().enumerate() {
+        let w = w as i64;
         let ops_c = std::sync::Arc::clone(&ops);
         let conf_c = std::sync::Arc::clone(&conflicts);
         handles.push(tokio::spawn(async move {
-            let s = eng
-                .authenticate(Credentials {
-                    username: "owner".to_string(),
-                    password: p,
-                })
-                .await
-                .unwrap();
             let mut val = 0i64;
             while started.elapsed() < duration {
                 val += 1;
@@ -1133,16 +1147,9 @@ async fn od108_sustained_full_engine_mvcc_gc_workload() {
         }));
     }
 
-    let eng_r = std::sync::Arc::clone(&engine);
-    let p_r = pass.clone();
+    let rec_c_reader = reader_sess;
     handles.push(tokio::spawn(async move {
-        let s = eng_r
-            .authenticate(Credentials {
-                username: "owner".to_string(),
-                password: p_r,
-            })
-            .await
-            .unwrap();
+        let s = rec_c_reader;
         while started.elapsed() < duration {
             let mut tx = s.begin().await.unwrap();
             let _ = tx

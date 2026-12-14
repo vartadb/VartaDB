@@ -2187,7 +2187,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "varta-admin"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "axum",
  "clap",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "varta-catalog"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2217,7 +2217,7 @@ dependencies = [
 
 [[package]]
 name = "varta-cli"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "clap",
  "portable-pty",
@@ -2236,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "varta-client"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "reqwest",
  "serde",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "varta-cms"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "axum",
  "clap",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "varta-core"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "varta-ir"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "varta-catalog",
  "varta-types",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "varta-protocol"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -2309,7 +2309,7 @@ dependencies = [
 
 [[package]]
 name = "varta-query"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "serde",
@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "varta-security"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "varta-server"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "axum",
  "hyper",
@@ -2372,7 +2372,7 @@ dependencies = [
 
 [[package]]
 name = "varta-sql"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "uuid",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "varta-storage"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "serde",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "varta-txn"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "serde",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "varta-types"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "varta-vql"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "proptest",
  "serde",
