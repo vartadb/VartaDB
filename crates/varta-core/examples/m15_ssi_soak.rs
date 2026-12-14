@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use serde_json::json;
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -379,9 +380,22 @@ async fn main() {
         let target = Duration::from_secs(soak_secs);
         let mut rss_series = vec![(0u64, sample_rss_kib())];
         let mut next_sample = Duration::from_secs(60);
+        let mut next_ckpt = Duration::from_secs(600);
         while started.elapsed() < target {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let e = started.elapsed();
+            if e >= next_ckpt {
+                if let Ok(ck_s) = engine
+                    .authenticate(Credentials {
+                        username: "owner".to_string(),
+                        password: pass.clone(),
+                    })
+                    .await
+                {
+                    let _ = ck_s.checkpoint().await;
+                }
+                next_ckpt += Duration::from_secs(600);
+            }
             if e >= next_sample {
                 let r = sample_rss_kib();
                 rss_series.push((e.as_secs(), r));
@@ -394,6 +408,7 @@ async fn main() {
                     c,
                     ab
                 );
+                let _ = std::io::stdout().flush();
                 next_sample += Duration::from_secs(60);
             }
         }
@@ -420,6 +435,10 @@ async fn main() {
         let a_stats = engine.audit_stats().unwrap();
         let c_stats = engine.cdc_stats().unwrap();
         let ssi_stats = engine.ssi_stats().unwrap();
+        assert_eq!(
+            ssi_stats.active_serializable, 0,
+            "leaked active_serializable txns"
+        );
         let c1_off = post_sess
             .cdc_get_offset("m15_c1_fast")
             .unwrap()

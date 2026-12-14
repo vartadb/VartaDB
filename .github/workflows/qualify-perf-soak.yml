@@ -134,7 +134,7 @@ jobs:
     name: M15-H 60-Min SSI Full-Engine Soak & Recovery
     if: ${{ github.event.inputs.run_m15_soak == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:

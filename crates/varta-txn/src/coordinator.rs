@@ -813,7 +813,21 @@ impl Transaction {
             .lock()
             .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
         guard.active_snapshots.remove(&self.id);
+        let res = self.commit_locked(&mut guard);
+        if res.is_err() {
+            guard.ssi.release_unfinished(self.id);
+            let safe_seq = guard
+                .active_snapshots
+                .values()
+                .copied()
+                .min()
+                .unwrap_or(guard.latest_seq);
+            guard.ssi.prune(safe_seq);
+        }
+        res
+    }
 
+    fn commit_locked(&mut self, guard: &mut CoordinatorInner) -> Result<CommitSeq> {
         if guard.write_disabled {
             return Err(VartaError::storage_error(
                 "engine is write-disabled pending recovery",
