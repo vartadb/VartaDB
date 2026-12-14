@@ -1,104 +1,86 @@
-# VartaDB Phase 2.6 — T11 Requalification Gate Report (`OD-117`–`OD-124`)
+# VartaDB Phase 2.6 — Final T11 Evidence Closure Gate Report
 
-**Qualification Mode:** `IMPLEMENT_APPROVED_T11_RELEASE_BLOCKERS_ONLY`  
-**Owner Baseline:** `a4516764c2c0149fe4b655d90a63627389ba05dd` (`phase-2.6-validation`)  
-**Remediated Candidate (`VartaDB`):** `de0c7c5ba3c3e2daed95f210f68d04f314340538` (+ `od122_full_engine_soak.rs` & docs closure)  
-**Pinned `VartaDB-Connector`:** `d6948db58cf7d1607230ebad9708588d50bed5f7` (`phase-2.6-validation`)  
-**Pinned `VartaDB-Studio`:** `992fc7afc1f47d1b71c2dafa55a8049c128e1372` (`phase-2.6-validation`)  
-**Independent Human Reviewer (`OD-03` / `OD-123`):** `PENDING` (to be designated by owner before enterprise release)  
-**T11 Recommendation:** `READY_FOR_OWNER_REVIEW` (Both `T11` release blockers remediated and verified; awaiting owner sign-off. No merge to `main`, no release tags, no package publication, and no Phase 3 work performed.)
+**Mode:** `FINAL_EVIDENCE_CLOSURE_ONLY`  
+**T11 Decision:** **`NO_GO_FOR_RELEASE`** (Pending: (1) Independent Human Reviewer sign-off per `OD-03`/`OD-123`, and (2) explicit Owner acceptance of Memory YCSB-B throughput `43,569.0 ops/s` vs proposed `48,000 ops/s` target. No production merge, release tags, package publication, or Phase 3 execution is authorized.)
 
 ---
 
-## 1. Executive Summary (`OD-117`–`OD-124`)
+## 1. Frozen Final Candidate Revisions
 
-The two confirmed `T11` release blockers from the prior `NO_GO_FOR_RELEASE` review have been remediated within the approved scope without introducing unrelated database features:
-
-1. **Blocker 1 — Silent Audit-History Eviction (`OD-118`, [ADR-0016](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md)):**
-   `ChainedAuditLog` now enforces dual memory bounds (`max_in_memory_entries`, `max_in_memory_bytes`) while spilling/writing to rotated AEAD-encrypted disk segments (`audit_<seq>.seg`) under `AuditDurabilityMode::DurableSegments` with configurable sync (`SyncEveryEvent`, `SyncWritesAndSecurity`, `Buffered`), full-history verification (`verify_durable_audit_chain()`), historical retrieval (`historical_audit_entries()`), queue/lag observability (`AuditStats`), and explicit fail-closed I/O error propagation.
-2. **Blocker 2 — Unbounded CDC Event Retention (`OD-119`, [ADR-0017](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md)):**
-   `Engine::cdc_log` (`Vec<CdcEvent>`) has been replaced by `CdcStore`, enforcing dual memory bounds (`max_memory_events`, `max_memory_bytes`), committed-only publishing, commit-ordered sequences, rotated AEAD-encrypted durable segments (`cdc_<seq>.seg`), atomic persistent consumer offsets (`offsets.json`), explicit `CdcGap` detection on expired history, slow-consumer backpressure (`EvictWithGap` or `ReturnError`), and preserved RBAC/tenant/masking isolation across `cdc_since` and `cdc_poll`.
-
----
-
-## 2. Architecture Decisions & Contracts (`OD-117`)
-
-- [ADR-0016: Durable Bounded Chained Audit Log](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md) — `ACCEPTED`
-- [ADR-0017: Bounded Durable CDC Architecture](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md) — `ACCEPTED`
-
-Both ADRs explicitly define `MemoryBounded` vs `DurableSegments` semantics, disk exhaustion / writer failure handling, cryptographic hash-chain continuity across segment rotation, and at-least-once consumer-offset CDC replay contracts (without claiming unverified exactly-once external delivery).
+| Repository | Branch | Local `HEAD` == Remote `origin/phase-2.6-validation` | Working Tree | Lockfile |
+| --- | --- | --- | --- | --- |
+| `VartaDB` (Code Candidate) | `phase-2.6-validation` | `285088cd33ad9545219a23c637724caa86b252cd` | Clean (prior to docs commit) | `Cargo.lock` committed |
+| `VartaDB-Connector` | `phase-2.6-validation` | `d6948db58cf7d1607230ebad9708588d50bed5f7` | Clean | Committed |
+| `VartaDB-Studio` | `phase-2.6-validation` | `992fc7afc1f47d1b71c2dafa55a8049c128e1372` | Clean | Committed |
 
 ---
 
-## 3. Reliability & Security Qualification (`OD-120`)
+## 2. Requirement Traceability Summary
 
-All permanent regression suites executed on `phase-2.6-validation` passed:
-
-| Suite | Scope | Result |
-| --- | --- | --- |
-| `varta-security` (unit + `m12_enterprise_security`) | AEAD, key-file permissions, RBAC/token expiry, tenant isolation, mTLS/OIDC, KEK rotation, chained audit | `7/7 PASS` |
-| `od120_audit_cdc_qualification` | >65,536 audit entries (70,000 encrypted), segment rotation, tamper `Corruption`, disk-full fail-closed, 4-thread concurrent writers, CDC bounded memory, persistent offsets, replay, `CdcGap`, rollback exclusion, backpressure, tenant isolation | `3/3 PASS` |
-| `t07_security_validation` | CTE/subquery/metadata auth, guarded mutations, oversized requests | `1/1 PASS` |
-| `vql11_protected_policy` | Hidden fields, tenant isolation, mid-session privilege revocation | `3/3 PASS` |
-| `s03_sql_conformance` | SQL S1/S2 conformance, constraints, derived tables, `INFORMATION_SCHEMA` / `SQLSTATE` | `7/7 PASS` |
-| `s05_enterprise_security_e2e` | Server OIDC, tenant isolation, masking, CDC | `1/1 PASS` |
-| `s09_durability_fault_injection` | Group commit, checkpoint, WAL rotation, failpoint recovery | `3/3 PASS` |
-| `t05_t06_concurrency_recovery` | Concurrent unique/FK, ADR-0015 RI matrix, MVCC GC snapshot protection, backup/restore | `6/6 PASS` |
-| `s10_sdk_cli_interop` | Rust SDK VartaQL/SQL interop, HTTP version negotiation, capabilities | `2/2 PASS` |
+- **Phase 2.5 (`S01–S12`):** Re-verified across `s03_sql_conformance` (`7/7`), `s05_enterprise_security_e2e` (`1/1`), `s09_durability_fault_injection` (`3/3`), `s10_sdk_cli_interop` (`2/2`), `t05_t06_concurrency_recovery` (`6/6`), `varta-security` (`7/7`), and 60-minute `OD-122` soak.
+- **VartaQL v0.4 (`VQL01–VQL15`):** Verified via `vql11_protected_policy` (`3/3`), `s03_sql_conformance`, `s10_sdk_cli_interop`, and `VartaDB CI` (`49226849989`).
+- **SQL Alignment (`SQLC01–SQLC07`):** `SQLC02–SQLC07` verified via `s03_sql_conformance` and `Qualify SQL Differential & SQLLogicTest` (`49226859042`). **`SQLC01` remains `UNRESOLVED_NORMATIVE_ACCESS`** (ISO/IEC 9075:2023 normative text not purchased; no full ISO Core SQL:2023 claim made).
+- **Unified CLI (`CLI01–CLI10`):** Verified cross-platform in `VartaDB CI` (`49226849989`, including Windows ConPTY/terminal and POSIX PTY suites).
+- **T11 Blockers (`OD-117`–`OD-123`):** Remediated and verified (`ADR-0016`, `ADR-0017`, `od120_audit_cdc_qualification` `5/5`, 60-minute `OD-122` soak + encrypted recovery).
 
 ---
 
-## 4. Controlled Performance Requalification (`OD-121`)
+## 3. Final `OD-122` 60-Minute Soak & Recovery Evidence
 
-Executed via GitHub Actions `Qualify Performance & Sustained Soak` run [`49202161917`](https://github.com/vartadb/VartaDB/actions/runs/49202161917) on `de0c7c5ba3c3e2daed95f210f68d04f314340538` (100,000 records, 4 threads, 60s warmup + 300s steady-state, 3 repetitions per profile, `Errors=0` across all 6 runs):
+### 3.1 Deterministic Session-Expiry & Encrypted Reopen Regression
+- `od120_session_expiry_reauth_checkpoint_and_encrypted_reopen_recovery` ([od120_audit_cdc_qualification.rs](file:///Users/daniel/DEV/VARTADB/crates/varta-core/tests/od120_audit_cdc_qualification.rs)): `PASS`.
+  - Verifies deterministic `token_ttl` expiry (`ErrorCode::Unauthenticated` on stale `sess.checkpoint()`), fresh re-authentication (`fresh.checkpoint()`), encrypted reopen with `DiskConfig` + `AuditConfig` + `CdcConfig` keys, logical row count (`10`), `verify_durable_audit_chain()`, and CDC consumer offset/replay recovery (`exp_consumer == 5`).
 
-### 4.1 Memory Profile (3× 300s Steady-State)
+### 3.2 Full 60-Minute Full-Engine Soak (`285088cd33ad9545219a23c637724caa86b252cd`)
+Executed `VARTA_OD122_SOAK_SECS=3600 CARGO_INCREMENTAL=0 cargo run --release -p varta-core --example od122_full_engine_soak` with corrected post-soak re-authentication and `encryption_key` reopen config:
+- **Duration:** `3602.71s` (`60m 02.71s`) | **Status:** `PASS` | **Workload Errors:** `0`
+- **Throughput & MVCC GC:** `609,848` committed updates (`169.3 ops/s` alongside fsynced audit/CDC + concurrent snapshot reader), `609,848` reclaimed versions (`reclamation_ratio: 1.0`, `0` version backlog), `22,078` snapshot reader txns.
+- **Process RSS Time-Series:** `23,952 KiB` (`t=0s`) → `140,528 KiB` (`t=600s`) → `191,520 KiB` (`t=1200s`) → `238,064 KiB` (`t=1800s`) → `234,752 KiB` (`t=2400s`) → `282,432 KiB` (`t=3000s`) → `257,040 KiB` (`t=3600s`) → `296,720 KiB` (`t=3603s`, peak `403,712 KiB` / `394.3 MiB` at `t=3121s`).
+- **Audit Retention & Recovery:** `durable_written_seq: 609,881`, `earliest_durable_seq: 403,761`, `earliest_retained_seq: 605,786`, `evicted_in_memory_entries: 605,785`, `queue_entries: 4,096` (bounded), `queue_bytes: 1,269,760` (`1.21 MiB`), `retained_segments: 32`, `durable_bytes_on_disk: 130,674,553` (`124.62 MiB`). `verify_durable_audit_chain()` passed after encrypted reopen.
+- **CDC Retention & Consumer Offsets:** `cdc_queue_events: 4,096` (bounded), `cdc_queue_bytes: 1,449,984` (`1.38 MiB`), `cdc_durable_bytes: 132,417,322` (`126.28 MiB`), `cdc_c1_offset: 609,833` (lag `15` events), `cdc_c2_offset: 294,400` (lag `315,448` events, exercised reconnect/gap).
+- **Post-Soak Encrypted Reopen Recovery:** `recovery_ms: 3,140 ms`, logical `SELECT COUNT(*)` verified (`32` rows), durable audit chain verified, and CDC consumer offsets recovered.
 
-| Run | Throughput (ops/s) | RSS (KiB) | READ p50 / p99 / p99.9 (µs) | UPDATE p50 / p99 / p99.9 (µs) | Conflict Retries | Errors |
+---
+
+## 4. Complete Performance Evidence (`49202161917`) & Trade-Off Decision
+
+Executed on `de0c7c5ba3c3e2daed95f210f68d04f314340538` (equivalent engine/benchmark code to `285088c`; 4 threads, 60s warmup + 300s steady-state, 3 repetitions per profile). *Note:* `ycsb_bench` reports end-of-run process `RSS(KiB)` from `/proc/self/status` (`VmRSS`) and does not emit separate `audit_stats`/`cdc_stats` JSON counters.
+
+### 4.1 Memory Profile (100,000 records, `Disk(KiB)=0`, `Errors=0`)
+
+| Run | Throughput (ops/s) | RSS (KiB) | CPU | READ p50 / p95 / p99 / p99.9 (µs) | UPDATE p50 / p95 / p99 / p99.9 (µs) | Conflict Retries |
 | --- | --- | --- | --- | --- | --- | --- |
-| Run 1 | `43,266.4` | `1,021,436` (~997.5 MiB) | `64 / 191 / 285` | `126 / 278 / 417` | `506` | `0` |
-| Run 2 | `43,916.7` | `1,037,872` (~1,013.5 MiB) | `63 / 186 / 274` | `124 / 270 / 393` | `470` | `0` |
-| Run 3 | `43,523.9` | `1,054,340` (~1,029.6 MiB) | `64 / 187 / 276` | `125 / 270 / 388` | `519` | `0` |
+| Run 1 | `43,266.4` | `1,021,436` | `00:15:00 (247%)` | `64 / 139 / 191 / 285` | `126 / 216 / 278 / 417` | `506` |
+| Run 2 | `43,916.7` | `1,037,872` | `00:15:03 (247%)` | `63 / 136 / 186 / 274` | `124 / 211 / 270 / 393` | `470` |
+| Run 3 | `43,523.9` | `1,054,340` | `00:15:06 (248%)` | `64 / 137 / 187 / 276` | `125 / 212 / 270 / 388` | `519` |
 
-### 4.2 Disk Profile (3× 300s Steady-State)
+### 4.2 Disk Profile (10,000 records, `XChaCha20-Poly1305 + GroupCommit fsync`, `Errors=0`)
 
-| Run | Throughput (ops/s) | RSS (KiB) | Disk (KiB) | READ p50 / p99 / p99.9 (µs) | UPDATE p50 / p99 / p99.9 (µs) | Retries | Errors |
+| Run | Throughput (ops/s) | RSS (KiB) | Disk (KiB) | CPU | READ p50 / p95 / p99 / p99.9 (µs) | UPDATE p50 / p95 / p99 / p99.9 (µs) | Retries |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Run 1 | `7,049.4` | `215,744` (~210.7 MiB) | `435,009` | `60 / 3,101 / 10,914` | `2,451 / 7,225 / 16,827` | `87` | `0` |
-| Run 2 | `6,972.6` | `213,896` (~208.9 MiB) | `439,169` | `59 / 3,119 / 12,164` | `2,450 / 7,332 / 17,702` | `61` | `0` |
-| Run 3 | `7,014.5` | `227,776` (~222.4 MiB) | `448,414` | `59 / 3,037 / 11,620` | `2,448 / 7,306 / 17,723` | `67` | `0` |
+| Run 1 | `7,049.4` | `215,744` | `435,009` | `00:02:09 (33.3%)` | `60 / 2,456 / 3,101 / 10,914` | `2,451 / 4,880 / 7,225 / 16,827` | `87` |
+| Run 2 | `6,972.6` | `213,896` | `439,169` | `00:02:13 (34.5%)` | `59 / 2,455 / 3,119 / 12,164` | `2,450 / 4,881 / 7,332 / 17,702` | `61` |
+| Run 3 | `7,014.5` | `227,776` | `448,414` | `00:02:11 (34.1%)` | `59 / 2,452 / 3,037 / 11,620` | `2,448 / 4,882 / 7,306 / 17,723` | `67` |
 
-*Comparison vs pre-remediation baseline:* Memory RSS dropped from `~13.33 GiB` (pre-ring-buffer/unbounded CDC baseline) to `~1.00 GiB`, and Memory UPDATE `p99.9` improved from `~23.84 ms` to `388–417 µs` with bounded audit + bounded CDC active.
-
----
-
-## 5. 60-Minute Full-Engine Sustained Qualification (`OD-122`)
-
-Executed `od122_full_engine_soak` (`VARTA_OD122_SOAK_SECS=3600`, 4 concurrent writers + snapshot reader + MVCC `gc_versions()` + durable encrypted `ChainedAuditLog` + 2 CDC consumers `c1_fast` & `c2_lag_reconnect`):
-
-- **60-Minute Sustained Load (`de0c7c5`, 60 windows `t=60s..3600s`):**
-  - Total committed updates: `646,120` ops; MVCC reclaimed versions: `646,090` (`99.995%` live-window reclamation); `0` workload errors.
-  - Process RSS plateaued cleanly: `51,136 KiB` (`t=60s`) → `136,928 KiB` (`t=600s`) → `193,952 KiB` (`t=1200s`) → `257,184 KiB` (`t=1800s`) → `396,192 KiB` (`t=2400s`) → `360,512 KiB` (`t=3000s`) → `398,144 KiB` (`t=3600s`, ~388.8 MiB).
-  - **Honest Post-Soak Finding:** At `t=3600.x`s, the harness's initial `t=0` session token expired (`Unauthenticated: authentication token expired`), confirming 3600s TTL enforcement. Re-authenticating `post_sess` and supplying the `encryption_key` on reopen in `od122_full_engine_soak.rs` was verified via a 15-second end-to-end soak + checkpoint + reopen recovery run (`od122_soak: "PASS"`, `recovery_ms: 49`, `reclaimed_versions: 3661`, `reclamation_ratio: 1.0`).
+- **Performance Acceptance Decision Required:** Mean Memory YCSB-B throughput is **`43,569.0 ops/s`**, which is **`-9.2%` below** the previously proposed **`48,000 ops/s`** target (in exchange for bounding RSS from `~13.33 GiB` to `~1.00 GiB` and reducing Memory UPDATE `p99.9` from `~23.84 ms` to `388–417 µs` with bounded audit + CDC). **Explicit owner acceptance of this trade-off is requested before release.**
 
 ---
 
-## 6. Final CI, Fuzzing, Connectors, SQL Differential & VARF (`OD-123`)
+## 5. Audit, CDC, Fuzzing & Integration Verification
 
-| Gate | Run / Command | Outcome | Notes |
+- **Audit & CDC Contracts ([ADR-0016](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md), [ADR-0017](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md)):** Dual entry/byte bounds enforced; `DurableSegments` writes AEAD-encrypted rotated segments with fail-closed I/O propagation (`ErrorCode::Internal` on disk-full/write error, `ErrorCode::Corruption` on tamper or `InvalidData`); hash-chain verified across rotated segments; CDC publishes committed transactions only in commit order with atomic `offsets.json` persistence, explicit `CdcGap` on expired history, slow-consumer backpressure (`EvictWithGap` / `ReturnError`), and preserved RBAC/tenant/masking isolation.
+- **Fuzz Coverage Review:** `49202153019` (`de0c7c5`, 5 targets × 900s = `280,540,942` units, `0` crashes) covered `vql_parser`, `sql_parser`, `expr_eval`, `protocol_decode`, and `wal_storage_decode` (`VWAL` frames only). It did **not** cover `audit_<seq>.seg`, `cdc_<seq>.seg`, or `offsets.json` decoders; those paths are covered by `od120_malformed_audit_cdc_segment_and_offset_decoder_fault_injection` (which caught and fixed `InvalidData -> Corruption` and non-object `offsets.json -> Corruption`).
+- **Integration Evidence (`285088c`):** `VartaDB CI` (`49226849989`: `PASS`), `Qualify Multi-Language Connectors E2E` (`49226854601`: `PASS`), `Qualify SQL Differential & SQLLogicTest` (`49226859042`: `PASS`), `VARF` (`self-test`, `smoke`, `correctness`, `verify-manifest`: `PASS`), `validate_governance.py --ci`: `PASS`.
+- **Independent Human Reviewer (`OD-03` / `OD-123`):** `PENDING` — review package prepared in [T11_INDEPENDENT_REVIEW_PACKAGE.md](file:///Users/daniel/DEV/VARTADB/docs/T11_INDEPENDENT_REVIEW_PACKAGE.md).
+
+---
+
+## 6. Known Limitations & Residual Risk Register
+
+| ID | Item | Severity | Status / Mitigation |
 | --- | --- | --- | --- |
-| Multi-OS CI (`ubuntu`, `macos`, `windows`) | [`49202144436`](https://github.com/vartadb/VartaDB/actions/runs/49202144436) | `PASS` | `de0c7c5ba3c3e2daed95f210f68d04f314340538` |
-| 6-SDK Connectors Live E2E (Rust, Python, TS/Node 20 TLS, Go, Java, PHP) | [`49202147105`](https://github.com/vartadb/VartaDB/actions/runs/49202147105) | `PASS` | Pinned `VartaDB-Connector` `d6948db` |
-| SQL Differential & SQLLogicTest | [`49202150119`](https://github.com/vartadb/VartaDB/actions/runs/49202150119) | `PASS` | Pinned `de0c7c5` |
-| Coverage-Guided Fuzzing (5 targets × 900s) | [`49202153019`](https://github.com/vartadb/VartaDB/actions/runs/49202153019) | `PASS` | `280,540,942` total units (`expr_eval` 14.61M, `protocol_decode` 33.04M, `sql_parser` 69.57M, `vql_parser` 22.03M, `wal_storage_decode` 141.29M), `0` crashes |
-| `VartaDB-Studio` (`992fc7af`) | Unchanged pin; `DEFECT-STUDIO-001` & `002` resolved | `PASS` (pinned) | No Studio-impacting protocol/VartaQL changes in `OD-118`/`OD-119` |
-| `VARF` (`self-test`, `smoke`, `correctness`, `verify-manifest`) | Local `tools/varf/varf.py` | `PASS` | Manifest integrity verified for `smoke` & `correctness` |
-| Governance CI | `python3 scripts/validate_governance.py --ci` | `PASS` | Exit 0 |
-
----
-
-## 7. T11 Owner Decision Gate (`OD-124`)
-
-- **Blockers Resolved:** Silent audit eviction (`OD-118`) and unbounded CDC retention (`OD-119`).
-- **Open Governance Item:** Independent Human Reviewer assignment (`OD-03` / `OD-123` — currently `PENDING`).
-- **Next Authorized Action:** Owner review of this report and explicit authorization before any merge to `main`, release tagging, SDK package publication, or Phase 3 start.
+| `KL-01` | `SQLC01` ISO/IEC 9075:2023 normative text access | Medium | `UNRESOLVED_NORMATIVE_ACCESS`; no full Core SQL:2023 conformance claim made. |
+| `KL-02` | Memory YCSB-B throughput `43,569.0 ops/s` vs `48,000 ops/s` target | Low–Med | Requires explicit owner acceptance of durability/memory-bound trade-off. |
+| `KL-03` | `audit_<seq>.seg` / `cdc_<seq>.seg` / `offsets.json` not in libFuzzer `wal_storage_decode` target | Low | Mitigated by `od120_malformed_audit_cdc_segment_and_offset_decoder_fault_injection`; consider adding dedicated libFuzzer target in Phase 3. |
+| `KL-04` | Independent Human Reviewer sign-off (`OD-03`) | Release Blocker | Review package ready; awaiting human reviewer designation and sign-off. |
+| `KL-05` | `Buffered` audit/CDC sync modes trade last-window durability for throughput | Documented | Default production/qualification uses `SyncWritesAndSecurity` / durable WAL + `DurableSegments`. |
