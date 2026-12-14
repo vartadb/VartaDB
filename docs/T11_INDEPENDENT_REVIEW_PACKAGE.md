@@ -1,6 +1,6 @@
 # VartaDB Phase 2.6 — T11 Independent Human Review Package (`OD-03` / `OD-123`)
 
-**Reviewer Status:** `PENDING` *(Independent human reviewer designation and sign-off mandatory before release; Antigravity self-review never substitutes for human approval.)*  
+**Reviewer Status:** `PENDING` *(Deferred for `v0.2.0-alpha.1` developer-alpha under `OD-126` exception; mandatory before enterprise production qualification or stable release. Antigravity self-review and Owner Acceptance Testing `OD-125` never substitute for independent human review.)*  
 **Frozen Candidate (`VartaDB`):** `2c2e27b88bdc4c2cce1e0f3df0847d626c8ab5d2` (`phase-2.6-validation`, docs-only over code candidate `285088cd33ad9545219a23c637724caa86b252cd`)  
 **Pinned `VartaDB-Connector`:** `d6948db58cf7d1607230ebad9708588d50bed5f7` (`phase-2.6-validation`)  
 **Pinned `VartaDB-Studio`:** `992fc7afc1f47d1b71c2dafa55a8049c128e1372` (`phase-2.6-validation`)

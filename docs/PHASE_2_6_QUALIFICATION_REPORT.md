@@ -1,7 +1,15 @@
 # VartaDB Phase 2.6 — Final T11 Evidence Closure Gate Report
 
-**Mode:** `FINAL_RELEASE_PREPARATION_ONLY`  
-**T11 Decision:** **`NO_GO_FOR_RELEASE`** *(Pending only: Independent Human Reviewer sign-off per `OD-03`/`OD-123` and final owner release authorization. Owner performance acceptance of `43,569.0 ops/sec` is recorded below. No production merge, release tags, package publication, or Phase 3 execution is authorized.)*
+**Mode:** `OWNER_APPROVED_DEVELOPER_ALPHA_RELEASE` (`OD-125`–`OD-130`)  
+**T11 Decision:** **`CONDITIONAL_DEVELOPER_ALPHA_APPROVED`** (`v0.2.0-alpha.1` authorized under `OD-126` limited governance exception; `Independent Human Reviewer` remains `PENDING` and mandatory before enterprise production / stable release. No Phase 3 execution is authorized.)
+
+---
+
+## 0. Owner Acceptance & Developer Alpha Governance Exception (`OD-125`–`OD-127`)
+
+- **Owner Acceptance Testing (`OD-125`):** Completed and passed by Project Owner **Daniel Hendrawan** on **2026-12-14** against frozen candidate `a0203a9de7448ad49a09e1ef7dccab72fffd83ed` (code `285088cd33ad9545219a23c637724caa86b252cd`) in the local macOS development environment + GitHub Actions Linux/macOS/Windows validation runners (covering VartaQL v0.4, SQL S1/S2, Unified CLI, durable encrypted Audit/CDC, 60-minute soak recovery, and 6-SDK E2E). *Explicitly NOT represented as Independent Human Reviewer approval.*
+- **Explicit Developer Alpha Governance Exception (`OD-126`):** Project Owner authorizes release of **`VartaDB v0.2.0-alpha.1`** as a **developer alpha** under a limited governance exception. `Independent Human Reviewer` (`OD-03` / `OD-123`) remains **`PENDING`** (deferred, neither `PASS` nor permanently waived) and remains mandatory prior to enterprise production qualification or any stable release.
+- **Approved Release Scope (`OD-127`):** Authorized exclusively for developer evaluation, non-production environments, PoC applications, technical demonstrations, compatibility testing, and controlled pilot projects using non-critical data. **No claim** of enterprise production readiness, full ISO/IEC 9075:2023 Core SQL conformity, or mission-critical financial suitability.
 
 ---
 
