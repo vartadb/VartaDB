@@ -133,6 +133,47 @@ fn cdc_io_err(e: std::io::Error) -> VartaError {
     }
 }
 
+/// Decodes raw CDC segment bytes (`cdc_<seq>.seg`) using the production line decoder (`KL-03`).
+pub fn decode_cdc_segment_bytes(
+    data: &[u8],
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<Vec<CdcEvent>> {
+    let cipher = encryption_key.map(AeadCipher::new);
+    DurableCdcWriter::read_segment_events_reader(std::io::Cursor::new(data), cipher.as_ref())
+}
+
+/// Decodes raw CDC consumer offsets JSON (`offsets.json`) using the production offset parser (`KL-03`).
+pub fn decode_cdc_offsets_bytes(data: &[u8]) -> Result<BTreeMap<String, CdcConsumerOffset>> {
+    let obj: JsonValue = serde_json::from_slice(data)
+        .map_err(|e| VartaError::corruption(format!("corrupt cdc offsets: {e}")))?;
+    let map = obj
+        .as_object()
+        .ok_or_else(|| VartaError::corruption("corrupt cdc offsets: expected JSON object"))?;
+    let mut loaded = BTreeMap::new();
+    for (k, val) in map {
+        let cid = val["consumer_id"]
+            .as_str()
+            .unwrap_or(k.as_str())
+            .to_string();
+        let prin = val["principal"]
+            .as_str()
+            .ok_or_else(|| VartaError::corruption("missing offset principal"))?
+            .to_string();
+        let seq = val["committed_seq"]
+            .as_u64()
+            .ok_or_else(|| VartaError::corruption("missing offset seq"))?;
+        loaded.insert(
+            k.clone(),
+            CdcConsumerOffset {
+                consumer_id: cid,
+                principal: prin,
+                committed_seq: seq,
+            },
+        );
+    }
+    Ok(loaded)
+}
+
 fn estimate_cdc_event_bytes(ev: &CdcEvent) -> usize {
     let doc_bytes = ev.doc.as_ref().map_or(0, |m| {
         m.iter()
@@ -317,9 +358,11 @@ impl DurableCdcWriter {
         }
     }
 
-    fn read_segment_events(path: &Path, cipher: Option<&AeadCipher>) -> Result<Vec<CdcEvent>> {
-        let file = File::open(path).map_err(cdc_io_err)?;
-        let reader = BufReader::new(file);
+    fn read_segment_events_reader<R: std::io::Read>(
+        reader: R,
+        cipher: Option<&AeadCipher>,
+    ) -> Result<Vec<CdcEvent>> {
+        let reader = BufReader::new(reader);
         let mut out = Vec::new();
         for line_res in reader.lines() {
             let line = line_res.map_err(cdc_io_err)?;
@@ -329,6 +372,11 @@ impl DurableCdcWriter {
             out.push(Self::decode_line(&line, cipher)?);
         }
         Ok(out)
+    }
+
+    fn read_segment_events(path: &Path, cipher: Option<&AeadCipher>) -> Result<Vec<CdcEvent>> {
+        let file = File::open(path).map_err(cdc_io_err)?;
+        Self::read_segment_events_reader(file, cipher)
     }
 
     fn encode_event(&self, ev: &CdcEvent) -> Result<String> {
@@ -502,34 +550,7 @@ impl CdcStore {
             let offsets_path = DurableCdcWriter::offsets_path(&dir);
             if offsets_path.exists() {
                 let raw = fs::read(&offsets_path).map_err(cdc_io_err)?;
-                let obj: JsonValue = serde_json::from_slice(&raw)
-                    .map_err(|e| VartaError::corruption(format!("corrupt cdc offsets: {e}")))?;
-                let map = obj.as_object().ok_or_else(|| {
-                    VartaError::corruption("corrupt cdc offsets: expected JSON object")
-                })?;
-                let mut loaded = BTreeMap::new();
-                for (k, val) in map {
-                    let cid = val["consumer_id"]
-                        .as_str()
-                        .unwrap_or(k.as_str())
-                        .to_string();
-                    let prin = val["principal"]
-                        .as_str()
-                        .ok_or_else(|| VartaError::corruption("missing offset principal"))?
-                        .to_string();
-                    let seq = val["committed_seq"]
-                        .as_u64()
-                        .ok_or_else(|| VartaError::corruption("missing offset seq"))?;
-                    loaded.insert(
-                        k.clone(),
-                        CdcConsumerOffset {
-                            consumer_id: cid,
-                            principal: prin,
-                            committed_seq: seq,
-                        },
-                    );
-                }
-                state.consumers = loaded;
+                state.consumers = decode_cdc_offsets_bytes(&raw)?;
             }
             let next_seg_idx = segments
                 .back()

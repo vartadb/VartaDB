@@ -8,8 +8,9 @@ pub mod guarded_mutations;
 mod info_schema;
 
 pub use cdc::{
-    CdcBackpressurePolicy, CdcConfig, CdcConsumerOffset, CdcDurabilityMode, CdcEvent, CdcGap,
-    CdcOp, CdcPollResult, CdcStats, CdcStore,
+    decode_cdc_offsets_bytes, decode_cdc_segment_bytes, CdcBackpressurePolicy, CdcConfig,
+    CdcConsumerOffset, CdcDurabilityMode, CdcEvent, CdcGap, CdcOp, CdcPollResult, CdcStats,
+    CdcStore,
 };
 pub use contracts::{
     parse_vql_contract_def, ContractAccess, ContractDeliveryMode, ContractExecutionResult,

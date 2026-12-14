@@ -641,6 +641,15 @@ fn audit_io_err(e: std::io::Error) -> VartaError {
     }
 }
 
+/// Decodes raw audit segment bytes (`audit_<seq>.seg`) using the production line decoder (`KL-03`).
+pub fn decode_audit_segment_bytes(
+    data: &[u8],
+    encryption_key: Option<&EncryptionKey>,
+) -> Result<Vec<ChainedAuditEntry>> {
+    let cipher = encryption_key.map(AeadCipher::new);
+    DurableAuditWriter::read_segment_entries_reader(std::io::Cursor::new(data), cipher.as_ref())
+}
+
 fn estimate_audit_entry_bytes(e: &ChainedAuditEntry) -> usize {
     std::mem::size_of::<ChainedAuditEntry>()
         + e.actor.len()
@@ -731,12 +740,11 @@ impl DurableAuditWriter {
         }
     }
 
-    fn read_segment_entries(
-        path: &Path,
+    fn read_segment_entries_reader<R: std::io::Read>(
+        reader: R,
         cipher: Option<&AeadCipher>,
     ) -> Result<Vec<ChainedAuditEntry>> {
-        let file = File::open(path).map_err(audit_io_err)?;
-        let reader = BufReader::new(file);
+        let reader = BufReader::new(reader);
         let mut out = Vec::new();
         for line_res in reader.lines() {
             let line = line_res.map_err(audit_io_err)?;
@@ -746,6 +754,14 @@ impl DurableAuditWriter {
             out.push(Self::decode_line(&line, cipher)?);
         }
         Ok(out)
+    }
+
+    fn read_segment_entries(
+        path: &Path,
+        cipher: Option<&AeadCipher>,
+    ) -> Result<Vec<ChainedAuditEntry>> {
+        let file = File::open(path).map_err(audit_io_err)?;
+        Self::read_segment_entries_reader(file, cipher)
     }
 
     fn encode_entry(&self, entry: &ChainedAuditEntry) -> Result<String> {
