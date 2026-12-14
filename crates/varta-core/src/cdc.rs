@@ -126,7 +126,11 @@ pub struct CdcStats {
 }
 
 fn cdc_io_err(e: std::io::Error) -> VartaError {
-    VartaError::internal(format!("CDC segment I/O failed: {e}"))
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        VartaError::corruption(format!("corrupt CDC segment data: {e}"))
+    } else {
+        VartaError::internal(format!("CDC segment I/O failed: {e}"))
+    }
 }
 
 fn estimate_cdc_event_bytes(ev: &CdcEvent) -> usize {
@@ -500,29 +504,30 @@ impl CdcStore {
                 let raw = fs::read(&offsets_path).map_err(cdc_io_err)?;
                 let obj: JsonValue = serde_json::from_slice(&raw)
                     .map_err(|e| VartaError::corruption(format!("corrupt cdc offsets: {e}")))?;
+                let map = obj.as_object().ok_or_else(|| {
+                    VartaError::corruption("corrupt cdc offsets: expected JSON object")
+                })?;
                 let mut loaded = BTreeMap::new();
-                if let Some(map) = obj.as_object() {
-                    for (k, val) in map {
-                        let cid = val["consumer_id"]
-                            .as_str()
-                            .unwrap_or(k.as_str())
-                            .to_string();
-                        let prin = val["principal"]
-                            .as_str()
-                            .ok_or_else(|| VartaError::corruption("missing offset principal"))?
-                            .to_string();
-                        let seq = val["committed_seq"]
-                            .as_u64()
-                            .ok_or_else(|| VartaError::corruption("missing offset seq"))?;
-                        loaded.insert(
-                            k.clone(),
-                            CdcConsumerOffset {
-                                consumer_id: cid,
-                                principal: prin,
-                                committed_seq: seq,
-                            },
-                        );
-                    }
+                for (k, val) in map {
+                    let cid = val["consumer_id"]
+                        .as_str()
+                        .unwrap_or(k.as_str())
+                        .to_string();
+                    let prin = val["principal"]
+                        .as_str()
+                        .ok_or_else(|| VartaError::corruption("missing offset principal"))?
+                        .to_string();
+                    let seq = val["committed_seq"]
+                        .as_u64()
+                        .ok_or_else(|| VartaError::corruption("missing offset seq"))?;
+                    loaded.insert(
+                        k.clone(),
+                        CdcConsumerOffset {
+                            consumer_id: cid,
+                            principal: prin,
+                            committed_seq: seq,
+                        },
+                    );
                 }
                 state.consumers = loaded;
             }

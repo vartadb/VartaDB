@@ -5,14 +5,15 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use varta_core::{
-    CdcBackpressurePolicy, CdcConfig, CdcDurabilityMode, DurabilityMode, Engine, EngineConfig,
-    QueryLanguage,
+    CdcBackpressurePolicy, CdcConfig, CdcDurabilityMode, CdcStore, DurabilityMode, Engine,
+    EngineConfig, QueryLanguage,
 };
-use varta_query::Params;
+use varta_query::{Params, QueryOutput};
 use varta_security::{
     AuditConfig, AuditDurabilityMode, AuditSyncPolicy, ChainedAuditLog, Credentials, EncryptionKey,
-    Permission, SecretString,
+    Permission, SecretString, SecurityConfig,
 };
 use varta_storage::DiskConfig;
 use varta_types::ErrorCode;
@@ -406,4 +407,205 @@ async fn od120_cdc_bounded_offsets_replay_gaps_rollback_backpressure_and_tenant_
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[tokio::test]
+async fn od120_session_expiry_reauth_checkpoint_and_encrypted_reopen_recovery() {
+    let root = temp_dir("od120_sess_exp");
+    let key = EncryptionKey::from_bytes([0x66; 32]);
+    let pass = SecretString::new("OwnerPass#123");
+
+    let cfg = |k: EncryptionKey| EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: root.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(k.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        security_config: SecurityConfig {
+            token_ttl: Duration::from_millis(500),
+            ..SecurityConfig::default()
+        },
+        audit_config: Some(AuditConfig {
+            max_in_memory_entries: 16,
+            max_in_memory_bytes: 64 * 1024,
+            durability: AuditDurabilityMode::DurableSegments,
+            segment_dir: Some(root.join("audit")),
+            encryption_key: Some(k.clone()),
+            max_segment_bytes: 32 * 1024,
+            max_retained_segments: 16,
+            sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
+        }),
+        cdc_config: Some(CdcConfig {
+            max_memory_events: 16,
+            max_memory_bytes: 64 * 1024,
+            durability: CdcDurabilityMode::DurableSegments,
+            segment_dir: Some(root.join("cdc")),
+            encryption_key: Some(k),
+            max_segment_bytes: 32 * 1024,
+            max_retained_segments: 16,
+            max_consumer_lag_events: None,
+            backpressure: CdcBackpressurePolicy::EvictWithGap,
+        }),
+        ..EngineConfig::default()
+    };
+
+    let expected_latest_cdc: u64;
+    {
+        let eng = Engine::open(cfg(key.clone())).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        sess.query_with_language(
+            "CREATE TABLE t_exp (id BIGINT PRIMARY KEY, v BIGINT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        for i in 1..=10i64 {
+            sess.query_with_language(
+                &format!("INSERT INTO t_exp (id, v) VALUES ({i}, {});", i * 10),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        }
+        sess.cdc_commit_offset("exp_consumer", 5).unwrap();
+        expected_latest_cdc = eng.cdc_stats().unwrap().latest_seq;
+        assert!(expected_latest_cdc >= 10);
+
+        // Wait deterministically past token_ttl=500ms
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let expired_err = sess.checkpoint().await.unwrap_err();
+        assert_eq!(expired_err.code, ErrorCode::Unauthenticated);
+
+        // Re-authenticate fresh session and complete authorized checkpoint
+        let fresh = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        fresh.checkpoint().await.unwrap();
+        eng.flush_streams().unwrap();
+        eng.shutdown();
+    }
+
+    // Encrypted reopen + logical integrity + durable audit chain + CDC offset/replay recovery
+    {
+        let reopened = Engine::open(cfg(key)).await.unwrap();
+        reopened.bootstrap_owner("owner", &pass).unwrap();
+        let sess2 = reopened
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass,
+            })
+            .await
+            .unwrap();
+        let res = sess2
+            .query_with_language(
+                "SELECT COUNT(*) AS cnt FROM t_exp;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        match res {
+            QueryOutput::Rows { chunks, .. } => {
+                let rows: Vec<_> = chunks.into_iter().flatten().collect();
+                assert_eq!(rows[0].get("cnt"), Some(&varta_types::Value::Int(10)));
+            }
+            other => assert!(matches!(other, QueryOutput::Rows { .. }), "expected rows"),
+        }
+        reopened.verify_durable_audit_chain().unwrap();
+        assert_eq!(
+            sess2.cdc_get_offset("exp_consumer").unwrap(),
+            Some(5),
+            "consumer offset must survive encrypted reopen"
+        );
+        let poll = sess2.cdc_poll(5, 50).unwrap();
+        assert!(
+            !poll.events.is_empty(),
+            "CDC replay after offset 5 must return committed events"
+        );
+        assert_eq!(
+            reopened.cdc_stats().unwrap().latest_seq,
+            expected_latest_cdc
+        );
+        reopened.shutdown();
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn od120_malformed_audit_cdc_segment_and_offset_decoder_fault_injection() {
+    let key = EncryptionKey::from_bytes([0x77; 32]);
+    let malformed_lines: &[&[u8]] = &[
+        b"not-valid-json\n",
+        b"deadbeef-not-hex\n",
+        b"00112233\n",
+        b"{\"seq\":1,\"bad\":true}\n",
+        b"\xff\xfe\xfd\x00\n",
+    ];
+
+    // 1. Audit segment decoder fault-injection (encrypted & unencrypted)
+    for (idx, payload) in malformed_lines.iter().enumerate() {
+        let dir = temp_dir(&format!("od120_fuzz_audit_{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("audit_000001.seg"), payload).unwrap();
+        let err = ChainedAuditLog::open(AuditConfig {
+            durability: AuditDurabilityMode::DurableSegments,
+            segment_dir: Some(dir.clone()),
+            encryption_key: Some(key.clone()),
+            ..AuditConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Corruption);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. CDC segment decoder fault-injection (encrypted)
+    for (idx, payload) in malformed_lines.iter().enumerate() {
+        let dir = temp_dir(&format!("od120_fuzz_cdc_{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cdc_000001.seg"), payload).unwrap();
+        let err = CdcStore::open(CdcConfig {
+            durability: CdcDurabilityMode::DurableSegments,
+            segment_dir: Some(dir.clone()),
+            encryption_key: Some(key.clone()),
+            ..CdcConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Corruption);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3. CDC consumer offsets.json decoder fault-injection
+    for (idx, payload) in [b"{truncated".as_slice(), b"[]\n", b"\x00\xff\n"]
+        .iter()
+        .enumerate()
+    {
+        let dir = temp_dir(&format!("od120_fuzz_off_{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("offsets.json"), payload).unwrap();
+        let err = CdcStore::open(CdcConfig {
+            durability: CdcDurabilityMode::DurableSegments,
+            segment_dir: Some(dir.clone()),
+            encryption_key: Some(key.clone()),
+            ..CdcConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Corruption);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

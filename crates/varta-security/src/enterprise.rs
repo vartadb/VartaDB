@@ -634,7 +634,11 @@ pub struct AuditStats {
 }
 
 fn audit_io_err(e: std::io::Error) -> VartaError {
-    VartaError::internal(format!("audit segment I/O failed: {e}"))
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        VartaError::corruption(format!("corrupt audit segment data: {e}"))
+    } else {
+        VartaError::internal(format!("audit segment I/O failed: {e}"))
+    }
 }
 
 fn estimate_audit_entry_bytes(e: &ChainedAuditEntry) -> usize {
