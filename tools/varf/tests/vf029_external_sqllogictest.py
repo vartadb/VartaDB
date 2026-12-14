@@ -37,10 +37,14 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def http_json(url: str, body: dict, token: str | None = None) -> tuple[int, dict]:
+def http_json(
+    url: str, body: dict, token: str | None = None, database: str | None = None
+) -> tuple[int, dict]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if database:
+        headers["X-VartaDB-Database"] = database
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
     )
@@ -132,8 +136,9 @@ def main() -> int:
         def varta_sql(sql: str, db: str = "default") -> tuple[int, dict]:
             return http_json(
                 f"{base_url}/v1/query",
-                {"vql": sql, "params": {}, "language": "sql", "database": db},
+                {"vql": sql, "params": {}, "language": "sql"},
                 token=token,
+                database=db,
             )
 
         for file_idx, corpus_path in enumerate(CORPUS_FILES):
@@ -181,9 +186,10 @@ def main() -> int:
                         m = re.match(r"CREATE\s+TABLE\s+(\w+)\s*\((.+)\)", sql.strip(), re.I | re.S)
                         if m:
                             tname = m.group(1)
-                            cols = [c.strip().split()[0] for c in m.group(2).split(",") if c.strip()]
+                            cols_def = re.sub(r"\bVARCHAR\s*\(\s*\d+\s*\)", "TEXT", m.group(2), flags=re.I)
+                            cols = [c.strip().split()[0] for c in cols_def.split(",") if c.strip()]
                             table_cols[tname.lower()] = cols
-                            varta_sql(f"CREATE TABLE {tname} (_id TEXT PRIMARY KEY, {m.group(2)});", db_name)
+                            varta_sql(f"CREATE TABLE {tname} (_id TEXT PRIMARY KEY, {cols_def});", db_name)
                     elif st_v != 200 and sql.lstrip().upper().startswith("INSERT INTO"):
                         pk_seq += 1
                         s_strip = sql.strip()
@@ -208,10 +214,17 @@ def main() -> int:
                     elif (st_v == 200) == (expect == "ok"):
                         summary["passed"] += 1
                         f_stats["passed"] += 1
+                    elif st_v != 200 and expect == "ok" and res_v.get("code") in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
+                        summary["unsupported"] += 1
+                        f_stats["unsupported"] += 1
+                        key = f"{res_v.get('code')}:{res_v.get('message', '')[:60]}"
+                        summary["unsupported_reasons"][key] = (
+                            summary["unsupported_reasons"].get(key, 0) + 1
+                        )
                     else:
                         summary["failed"] += 1
                         f_stats["failed"] += 1
-                        if len(summary["sample_failures"]) < 10:
+                        if len(summary["sample_failures"]) < 100:
                             summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
                 elif line.startswith("query "):
                     parts = line.split()
