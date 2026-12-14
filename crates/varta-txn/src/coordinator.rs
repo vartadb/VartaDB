@@ -11,7 +11,7 @@ use varta_catalog::{CollectionSchema, SchemaMigration};
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
 
 use crate::mvcc::{index_key_for_doc, index_key_tuple_for_doc, CommitSeq, MvccStore};
-use crate::ssi::{IsolationLevel, SsiStats, SsiTracker};
+use crate::ssi::{IsolationLevel, SsiStats, SsiTracker, SsiWriteSet};
 
 /// Unique identifier for a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -202,14 +202,16 @@ impl TransactionManager {
 
         let txn_id = TxnId::new();
         let snapshot_seq = guard.latest_seq;
-        let safe_seq = guard
-            .active_snapshots
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(snapshot_seq);
-        guard.ssi.prune(safe_seq);
-        guard.ssi.begin(txn_id, isolation, snapshot_seq)?;
+        if isolation == IsolationLevel::Serializable || !guard.ssi.is_empty() {
+            let safe_seq = guard
+                .active_snapshots
+                .values()
+                .copied()
+                .min()
+                .unwrap_or(snapshot_seq);
+            guard.ssi.prune(safe_seq);
+            guard.ssi.begin(txn_id, isolation, snapshot_seq)?;
+        }
         guard.active_snapshots.insert(txn_id, snapshot_seq);
         let now = Instant::now();
 
@@ -423,14 +425,16 @@ impl Transaction {
             self.finished = true;
             if let Ok(mut guard) = self.inner.lock() {
                 guard.active_snapshots.remove(&self.id);
-                guard.ssi.release_unfinished(self.id);
-                let safe_seq = guard
-                    .active_snapshots
-                    .values()
-                    .copied()
-                    .min()
-                    .unwrap_or(guard.latest_seq);
-                guard.ssi.prune(safe_seq);
+                if !guard.ssi.is_empty() {
+                    guard.ssi.release_unfinished(self.id);
+                    let safe_seq = guard
+                        .active_snapshots
+                        .values()
+                        .copied()
+                        .min()
+                        .unwrap_or(guard.latest_seq);
+                    guard.ssi.prune(safe_seq);
+                }
             }
         }
     }
@@ -690,7 +694,9 @@ impl Transaction {
             )));
         }
         if self.isolation == IsolationLevel::Serializable {
-            guard.ssi.record_read_collection(self.id, collection);
+            guard
+                .ssi
+                .record_read_index_range(self.id, collection, field, lower, upper);
         }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
@@ -770,6 +776,60 @@ impl Transaction {
         Ok(docs)
     }
 
+    /// Performs a composite index equality lookup with precise SSI tracking and RYOW merge.
+    pub fn composite_index_point_lookup(
+        &self,
+        collection: &str,
+        index_name: &str,
+        fields: &[String],
+        keys: &[IndexKey],
+    ) -> Result<Vec<Document>> {
+        self.ensure_active()?;
+        let has_staged_for_coll = self.write_set.keys().any(|(c, _)| c == collection);
+        let mut guard = self.lock_inner()?;
+        if !guard.store.collections.contains_key(collection) {
+            return Err(VartaError::not_found(format!(
+                "collection '{collection}' not found"
+            )));
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            guard
+                .ssi
+                .record_read_composite_point(self.id, collection, index_name, keys);
+        }
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        let mut base =
+            coll.composite_index_point_lookup(collection, index_name, keys, self.snapshot_seq)?;
+        drop(guard);
+
+        if !has_staged_for_coll {
+            return Ok(base);
+        }
+
+        base.retain(|doc| {
+            !self
+                .write_set
+                .contains_key(&(collection.to_string(), doc.id.clone()))
+        });
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        for ((c, _id), staged) in &self.write_set {
+            if c == collection {
+                if let Some(doc) = staged {
+                    if let Ok(tuple) = index_key_tuple_for_doc(doc, &field_refs) {
+                        if tuple.as_slice() == keys {
+                            base.push(doc.clone());
+                        }
+                    }
+                }
+            }
+        }
+        base.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(base)
+    }
+
     /// Commits the transaction atomically. Read-only transactions do not bump commit sequence.
     pub fn commit(mut self) -> Result<CommitSeq> {
         let check = self.ensure_active();
@@ -786,9 +846,15 @@ impl Transaction {
                     .lock()
                     .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
                 guard.active_snapshots.remove(&self.id);
-                let res = guard
-                    .ssi
-                    .validate_before_wal(self.id, self.isolation, seq, seq, &[]);
+                let empty_ws = SsiWriteSet {
+                    keys: &[],
+                    index_keys: &[],
+                    composite_keys: &[],
+                };
+                let res =
+                    guard
+                        .ssi
+                        .validate_before_wal(self.id, self.isolation, seq, seq, &empty_ws);
                 if let Err(err) = res {
                     self.finished = true;
                     return Err(err);
@@ -1101,13 +1167,40 @@ impl Transaction {
             }
         }
         let next_seq = guard.latest_seq.saturating_add(1);
-        guard.ssi.validate_before_wal(
-            self.id,
-            self.isolation,
-            self.snapshot_seq,
-            next_seq,
-            &write_keys,
-        )?;
+        let track_ssi = self.isolation == IsolationLevel::Serializable || !guard.ssi.is_empty();
+        let (write_index_keys, write_composite_keys) = if track_ssi {
+            let mut wik = Vec::new();
+            let mut wck = Vec::new();
+            for ((coll_name, id), staged_doc) in &self.write_set {
+                if let Some(coll) = guard.store.collections.get(coll_name) {
+                    coll.collect_ssi_write_keys(
+                        coll_name,
+                        id,
+                        guard.latest_seq,
+                        staged_doc,
+                        &mut wik,
+                        &mut wck,
+                    );
+                }
+            }
+            (wik, wck)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let ssi_writes = SsiWriteSet {
+            keys: &write_keys,
+            index_keys: &write_index_keys,
+            composite_keys: &write_composite_keys,
+        };
+        if track_ssi {
+            guard.ssi.validate_before_wal(
+                self.id,
+                self.isolation,
+                self.snapshot_seq,
+                next_seq,
+                &ssi_writes,
+            )?;
+        }
 
         // 2. Assign monotonic sequence & persist WAL frame before atomic publication.
         let mutations = self
@@ -1156,16 +1249,18 @@ impl Transaction {
             *entry = entry.saturating_add(1);
         }
         guard.latest_seq = next_seq;
-        guard
-            .ssi
-            .finalize_commit(self.id, self.isolation, next_seq, &write_keys);
-        let safe_seq = guard
-            .active_snapshots
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(guard.latest_seq);
-        guard.ssi.prune(safe_seq);
+        if track_ssi {
+            guard
+                .ssi
+                .finalize_commit(self.id, self.isolation, next_seq, &ssi_writes);
+            let safe_seq = guard
+                .active_snapshots
+                .values()
+                .copied()
+                .min()
+                .unwrap_or(guard.latest_seq);
+            guard.ssi.prune(safe_seq);
+        }
         Ok(next_seq)
     }
 

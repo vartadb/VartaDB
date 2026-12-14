@@ -128,6 +128,16 @@ pub enum PhysicalPlan {
         sort: Option<SortSpec>,
         limit: Option<usize>,
     },
+    CompositeIndexLookup {
+        collection: String,
+        index_name: String,
+        fields: Vec<String>,
+        keys: Vec<IndexKey>,
+        residual_filter: Option<BoundExpr>,
+        select: Option<Vec<String>>,
+        sort: Option<Vec<SortSpec>>,
+        limit: Option<usize>,
+    },
     CollectionScan {
         collection: String,
         filter: Option<BoundExpr>,
@@ -284,6 +294,17 @@ impl PhysicalPlan {
                     "IndexRangeScan(collection={collection}, field={field}, lower={lower:?}, upper={upper:?}, sort={sort:?}, limit={limit:?})"
                 )
             }
+            PhysicalPlan::CompositeIndexLookup {
+                collection,
+                index_name,
+                fields,
+                keys,
+                ..
+            } => {
+                format!(
+                    "CompositeIndexLookup(collection={collection}, index={index_name}, fields={fields:?}, keys={keys:?})"
+                )
+            }
             PhysicalPlan::CollectionScan {
                 collection,
                 filter,
@@ -412,6 +433,10 @@ impl PhysicalPlan {
                     estimated_cost: (rows as u64).saturating_mul(2),
                 }
             }
+            PhysicalPlan::CompositeIndexLookup { .. } => PlanCost {
+                estimated_rows: 1,
+                estimated_cost: 2,
+            },
             PhysicalPlan::CollectionScan {
                 collection,
                 filter,
@@ -1038,7 +1063,20 @@ fn plan_ir_query_with_ctes(
                     id,
                 }
             } else if !bound_expr_may_error(filter) {
-                if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
+                if let Some((index_name, fields, keys)) =
+                    extract_composite_index_eq(filter, coll_def)
+                {
+                    PhysicalPlan::CompositeIndexLookup {
+                        collection: q.collection.clone(),
+                        index_name,
+                        fields,
+                        keys,
+                        residual_filter: initial_filter,
+                        select: None,
+                        sort: None,
+                        limit: None,
+                    }
+                } else if let Some((field, lower, upper)) = extract_index_range(filter, coll_def) {
                     PhysicalPlan::IndexRangeScan {
                         collection: q.collection.clone(),
                         field,
@@ -1500,13 +1538,65 @@ fn is_matching_index_asc_sort(keys: &[IrOrderKey], index_field: &str) -> bool {
     }
 }
 
+fn has_ready_single_index(coll_def: &varta_catalog::CollectionDef, field: &str) -> bool {
+    coll_def
+        .indexes
+        .values()
+        .any(|idx| idx.online_ready && idx.fields.len() == 1 && idx.fields[0] == field)
+}
+
+fn extract_composite_index_eq(
+    expr: &BoundExpr,
+    coll_def: &varta_catalog::CollectionDef,
+) -> Option<(String, Vec<String>, Vec<IndexKey>)> {
+    let BoundExpr::And(parts) = expr else {
+        return None;
+    };
+    let mut eq_map = BTreeMap::<String, IndexKey>::new();
+    for p in parts {
+        if let BoundExpr::Compare {
+            field,
+            op: Comparator::Eq,
+            value,
+        } = p
+        {
+            if !matches!(value, Value::Null) {
+                if let Ok(k) = value.to_index_key() {
+                    eq_map.insert(field.clone(), k);
+                }
+            }
+        }
+    }
+    if parts.len() != eq_map.len() {
+        return None;
+    }
+    for (idx_name, idx) in &coll_def.indexes {
+        if idx.online_ready && idx.fields.len() > 1 {
+            let mut keys = Vec::with_capacity(idx.fields.len());
+            let mut all_present = true;
+            for f in &idx.fields {
+                if let Some(k) = eq_map.get(f) {
+                    keys.push(k.clone());
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                return Some((idx_name.clone(), idx.fields.clone(), keys));
+            }
+        }
+    }
+    None
+}
+
 fn extract_index_range(
     expr: &BoundExpr,
     coll_def: &varta_catalog::CollectionDef,
 ) -> Option<(String, Bound<IndexKey>, Bound<IndexKey>)> {
     match expr {
         BoundExpr::Compare { field, op, value } => {
-            if !coll_def.indexes.contains_key(field) || matches!(value, Value::Null) {
+            if !has_ready_single_index(coll_def, field) || matches!(value, Value::Null) {
                 return None;
             }
             let key = value.to_index_key().ok()?;

@@ -776,7 +776,8 @@ impl Engine {
         self.inner.security.bootstrap_owner(username, password)
     }
 
-    /// Deterministically advances the authentication clock (for testing token expiry).
+    /// Deterministically advances the authentication clock (test/debug only).
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn advance_auth_clock(&self, delta: std::time::Duration) -> Result<()> {
         self.inner.security.advance_clock(delta)

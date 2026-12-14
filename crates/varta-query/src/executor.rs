@@ -304,6 +304,28 @@ fn execute_in_txn_with_ctx(
                 stats,
             )
         }
+        PhysicalPlan::CompositeIndexLookup {
+            collection,
+            index_name,
+            fields,
+            keys,
+            residual_filter,
+            select,
+            limit,
+            ..
+        } => {
+            let docs = tx.composite_index_point_lookup(collection, index_name, fields, keys)?;
+            finish_read_pipeline(
+                docs,
+                residual_filter.as_ref(),
+                select.as_deref(),
+                None,
+                *limit,
+                limits,
+                cancel,
+                stats,
+            )
+        }
         PhysicalPlan::Update {
             collection,
             scan_plan,
@@ -498,6 +520,17 @@ fn collect_docs_for_mutation(
             ..
         } => (
             tx.index_range_scan(collection, field, bound_as_ref(lower), bound_as_ref(upper))?,
+            residual_filter.as_ref(),
+        ),
+        PhysicalPlan::CompositeIndexLookup {
+            collection,
+            index_name,
+            fields,
+            keys,
+            residual_filter,
+            ..
+        } => (
+            tx.composite_index_point_lookup(collection, index_name, fields, keys)?,
             residual_filter.as_ref(),
         ),
         PhysicalPlan::Pipeline { .. } => {

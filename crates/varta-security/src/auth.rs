@@ -173,8 +173,23 @@ struct AuthInner {
     users: BTreeMap<String, StoredUser>,
     tokens: HashMap<String, SessionEntry>,
     throttles: HashMap<String, ThrottleState>,
+    #[cfg(any(test, debug_assertions))]
     clock_offset: Duration,
     audit_log: Vec<AuditEvent>,
+}
+
+impl AuthInner {
+    #[inline]
+    fn now(&self) -> Instant {
+        #[cfg(any(test, debug_assertions))]
+        {
+            Instant::now() + self.clock_offset
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            Instant::now()
+        }
+    }
 }
 
 /// Thread-safe authentication, RBAC, token, and audit manager.
@@ -360,7 +375,7 @@ impl SecurityManager {
     ) -> Result<(Principal, AuthToken)> {
         let stored_hash_and_principal = {
             let mut guard = self.lock_inner()?;
-            let now = Instant::now() + guard.clock_offset;
+            let now = guard.now();
             if let Some(st) = guard.throttles.get(&creds.username) {
                 if let Some(until) = st.locked_until {
                     if now < until {
@@ -397,7 +412,7 @@ impl SecurityManager {
 
         let token = AuthToken::generate();
         let mut guard = self.lock_inner()?;
-        let issued_at = Instant::now() + guard.clock_offset;
+        let issued_at = guard.now();
         guard.throttles.remove(&creds.username);
         guard.tokens.insert(
             token.expose().to_string(),
@@ -426,7 +441,7 @@ impl SecurityManager {
     ) -> Result<AuthToken> {
         let token = AuthToken::generate();
         let mut guard = self.lock_inner()?;
-        let issued_at = Instant::now() + guard.clock_offset;
+        let issued_at = guard.now();
         guard.tokens.insert(
             token.expose().to_string(),
             SessionEntry {
@@ -449,7 +464,7 @@ impl SecurityManager {
     /// Validates a bearer token, checking expiry and revocation.
     pub fn validate_token(&self, token: &AuthToken) -> Result<Principal> {
         let mut guard = self.lock_inner()?;
-        let now = Instant::now() + guard.clock_offset;
+        let now = guard.now();
         let Some(entry) = guard.tokens.get(token.expose()).cloned() else {
             return Err(VartaError::unauthenticated("invalid or revoked token"));
         };
@@ -481,7 +496,8 @@ impl SecurityManager {
         Ok(())
     }
 
-    /// Deterministically advances the authentication token expiry clock (for testing).
+    /// Deterministically advances the authentication token expiry clock (test/debug only).
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn advance_clock(&self, delta: Duration) -> Result<()> {
         let mut guard = self.lock_inner()?;

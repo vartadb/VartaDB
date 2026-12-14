@@ -272,6 +272,74 @@ impl MvccCollection {
         Ok(out)
     }
 
+    pub fn composite_index_point_lookup(
+        &self,
+        collection: &str,
+        index_name: &str,
+        keys: &[IndexKey],
+        snapshot_seq: CommitSeq,
+    ) -> Result<Vec<Document>> {
+        let (fields, set) = self.composite_indexes.get(index_name).ok_or_else(|| {
+            VartaError::not_found(format!(
+                "composite index '{collection}.{index_name}' not found"
+            ))
+        })?;
+        let target = keys.to_vec();
+        let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        let min_id = RecordId::new("\x00", &varta_types::Limits::default())?;
+        for (tuple, id) in set.range((target.clone(), min_id)..) {
+            if tuple != &target {
+                break;
+            }
+            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                if let Ok(actual) = index_key_tuple_for_doc(doc, &field_refs) {
+                    if actual == target {
+                        out.push(doc.clone());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn collect_ssi_write_keys(
+        &self,
+        coll_name: &str,
+        id: &RecordId,
+        latest_seq: CommitSeq,
+        staged_doc: &Option<Document>,
+        wik: &mut Vec<(String, String, IndexKey)>,
+        wck: &mut Vec<(String, String, Vec<IndexKey>)>,
+    ) {
+        let old_doc = self.visible_at(id, latest_seq);
+        for field in self.indexes.keys() {
+            if let Some(od) = old_doc {
+                if let Ok(k) = index_key_for_doc(od, field) {
+                    wik.push((coll_name.to_string(), field.clone(), k));
+                }
+            }
+            if let Some(nd) = staged_doc {
+                if let Ok(k) = index_key_for_doc(nd, field) {
+                    wik.push((coll_name.to_string(), field.clone(), k));
+                }
+            }
+        }
+        for (idx_name, (fields, _)) in &self.composite_indexes {
+            let frefs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            if let Some(od) = old_doc {
+                if let Ok(t) = index_key_tuple_for_doc(od, &frefs) {
+                    wck.push((coll_name.to_string(), idx_name.clone(), t));
+                }
+            }
+            if let Some(nd) = staged_doc {
+                if let Ok(t) = index_key_tuple_for_doc(nd, &frefs) {
+                    wck.push((coll_name.to_string(), idx_name.clone(), t));
+                }
+            }
+        }
+    }
+
     /// Reclaims versions strictly superseded before `safe_gc_seq`.
     /// Returns the number of reclaimed version entries.
     pub fn gc_before(&mut self, safe_gc_seq: CommitSeq) -> usize {
@@ -413,8 +481,8 @@ impl MvccStore {
             &self.limits,
         )?;
         coll.create_composite_index(name.clone(), fields.clone())?;
-        if fields.len() == 1 && fields[0] == name {
-            coll.create_index(name.clone())?;
+        if fields.len() == 1 && !coll.indexes.contains_key(&fields[0]) {
+            coll.create_index(fields[0].clone())?;
         }
         self.catalog.mark_index_online(collection, &name)?;
         Ok(())
