@@ -17,7 +17,7 @@ on:
       connector_ref:
         description: "VartaDB-Connector git ref or SHA"
         required: false
-        default: "0a50197874752bba672efed458fd12f48032148e"
+        default: "d6948db58cf7d1607230ebad9708588d50bed5f7"
   push:
     branches: [qualify-run-phase-2.6, qualify-run-connectors]
 
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB-Connector
-          ref: ${{ github.event.inputs.connector_ref || '0a50197874752bba672efed458fd12f48032148e' }}
+          ref: ${{ github.event.inputs.connector_ref || 'd6948db58cf7d1607230ebad9708588d50bed5f7' }}
           path: VartaDB-Connector
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -73,7 +73,7 @@ jobs:
           (cd sdks/go && go test -v ./...) | tee ../VartaDB/artifacts/connectors/go_unit.log
           (cd sdks/java && mvn -q test) | tee ../VartaDB/artifacts/connectors/java_unit.log
           (cd sdks/php && php tests/run_tests.php) | tee ../VartaDB/artifacts/connectors/php_unit.log
-          (cd sdks/typescript && npx --yes -p typescript tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
+          (cd sdks/typescript && npx --yes -p typescript@5 tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
       - name: Run Go Live TLS Server E2E
         working-directory: VartaDB
         run: |
@@ -182,6 +182,28 @@ jobs:
         run: |
           set -euo pipefail
           TMP_DIR=$(mktemp -d)
+          SRV1_PID=""
+          SRV2_PID=""
+          SRV3_PID=""
+          on_exit() {
+            rc=$?
+            kill $SRV1_PID $SRV2_PID $SRV3_PID 2>/dev/null || true
+            if [ "$rc" -ne 0 ]; then
+              {
+                echo "### TypeScript Live TLS E2E Failed (exit $rc)"
+                echo "#### ts_e2e.log"
+                echo "\`\`\`"
+                tail -n 60 artifacts/connectors/ts_e2e.log 2>/dev/null || true
+                echo "\`\`\`"
+                echo "#### server1.log"
+                echo "\`\`\`"
+                tail -n 30 "$TMP_DIR/server1.log" 2>/dev/null || true
+                echo "\`\`\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+            rm -rf "$TMP_DIR"
+          }
+          trap on_exit EXIT
           # 2-tier PKI: CA:TRUE root CA -> CA:FALSE leaf server cert with SAN IP:127.0.0.1,DNS:localhost
           cat > "$TMP_DIR/ca.cnf" << 'EOF'
           [req]
@@ -216,6 +238,10 @@ jobs:
           openssl req -new -newkey rsa:2048 -nodes -keyout "$TMP_DIR/wrong.key" -out "$TMP_DIR/wrong.csr" -subj "/CN=wrong.vartadb.invalid"
           openssl x509 -req -in "$TMP_DIR/wrong.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" -CAcreateserial -out "$TMP_DIR/wrong.crt" -days 1 -extfile "$TMP_DIR/wrong_san.ext"
 
+          # Expired cert signed by trusted CA (OpenSSL 3.0+ -not_before/-not_after)
+          openssl req -new -newkey rsa:2048 -nodes -keyout "$TMP_DIR/exp.key" -out "$TMP_DIR/exp.csr" -subj "/CN=127.0.0.1"
+          openssl x509 -req -in "$TMP_DIR/exp.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" -CAcreateserial -out "$TMP_DIR/exp.crt" -not_before 20200101000000Z -not_after 20200102000000Z -extfile "$TMP_DIR/srv.ext"
+
           echo "ConnE2EPass#2026!" > "$TMP_DIR/pw"
           ./target/release/vartadb init --data-dir "$TMP_DIR/data1" --key-file "$TMP_DIR/db1.key"
           ./target/release/vartadb serve --data-dir "$TMP_DIR/data1" --key-file "$TMP_DIR/db1.key" --bind 127.0.0.1:17446 --tls-cert "$TMP_DIR/srv.crt" --tls-key "$TMP_DIR/srv.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server1.log" 2>&1 &
@@ -223,7 +249,9 @@ jobs:
           ./target/release/vartadb init --data-dir "$TMP_DIR/data2" --key-file "$TMP_DIR/db2.key"
           ./target/release/vartadb serve --data-dir "$TMP_DIR/data2" --key-file "$TMP_DIR/db2.key" --bind 127.0.0.1:17447 --tls-cert "$TMP_DIR/wrong.crt" --tls-key "$TMP_DIR/wrong.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server2.log" 2>&1 &
           SRV2_PID=$!
-          trap "kill $SRV1_PID $SRV2_PID 2>/dev/null || true; rm -rf $TMP_DIR" EXIT
+          ./target/release/vartadb init --data-dir "$TMP_DIR/data3" --key-file "$TMP_DIR/db3.key"
+          ./target/release/vartadb serve --data-dir "$TMP_DIR/data3" --key-file "$TMP_DIR/db3.key" --bind 127.0.0.1:17448 --tls-cert "$TMP_DIR/exp.crt" --tls-key "$TMP_DIR/exp.key" --owner-user admin --owner-password-file "$TMP_DIR/pw" > "$TMP_DIR/server3.log" 2>&1 &
+          SRV3_PID=$!
 
           for i in $(seq 1 60); do
             if curl -s --cacert "$TMP_DIR/ca.crt" https://127.0.0.1:17446/v1/health | grep -q '"ok"'; then break; fi
@@ -231,7 +259,7 @@ jobs:
           done
 
           mkdir -p "$TMP_DIR/ts_out"
-          npx --yes -p typescript tsc --target ES2022 --lib ES2022,DOM --module commonjs --moduleResolution node --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
+          npx --yes -p typescript@5 tsc --target ES2022 --lib ES2022,DOM --module commonjs --outDir "$TMP_DIR/ts_out" ../VartaDB-Connector/sdks/typescript/src/index.ts
 
           cat > "$TMP_DIR/live_ts_e2e.js" << 'EOF'
           const fs = require("node:fs");
@@ -276,10 +304,14 @@ jobs:
             const cWrongSan = new VartaClient("https://127.0.0.1:17447", { caCertPem: caPem });
             await assert.rejects(() => cWrongSan.health());
 
+            // 5. Negative TLS: expired cert must fail even with trusted CA
+            const cExpired = new VartaClient("https://127.0.0.1:17448", { caCertPem: caPem });
+            await assert.rejects(() => cExpired.health());
+
             console.log("TS_LIVE_E2E_POSITIVE_AND_NEGATIVE_TLS: PASS");
           })().catch((e) => { console.error(e); process.exit(1); });
           EOF
-          node "$TMP_DIR/live_ts_e2e.js" "$TMP_DIR/ts_out/index.js" "$TMP_DIR/ca.crt" "$TMP_DIR/untrusted_ca.crt" | tee artifacts/connectors/ts_e2e.log
+          node "$TMP_DIR/live_ts_e2e.js" "$TMP_DIR/ts_out/index.js" "$TMP_DIR/ca.crt" "$TMP_DIR/untrusted_ca.crt" 2>&1 | tee artifacts/connectors/ts_e2e.log
 
           # 5. Positive TLS via NODE_EXTRA_CA_CERTS + default fetch transport
           cat > "$TMP_DIR/live_ts_fetch.js" << 'EOF'
@@ -295,7 +327,7 @@ jobs:
             console.log("TS_NODE_EXTRA_CA_CERTS_FETCH: PASS");
           })().catch((e) => { console.error(e); process.exit(1); });
           EOF
-          NODE_EXTRA_CA_CERTS="$TMP_DIR/ca.crt" node "$TMP_DIR/live_ts_fetch.js" "$TMP_DIR/ts_out/index.js" | tee -a artifacts/connectors/ts_e2e.log
+          NODE_EXTRA_CA_CERTS="$TMP_DIR/ca.crt" node "$TMP_DIR/live_ts_fetch.js" "$TMP_DIR/ts_out/index.js" 2>&1 | tee -a artifacts/connectors/ts_e2e.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

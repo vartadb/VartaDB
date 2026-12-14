@@ -1,9 +1,10 @@
 # VartaDB Project Status
 
 ## Current baseline
-- **Commit/branch:** `phase-2.6-validation` (latest closure sprint commits: `OD-33` `1279cb2`, `OD-34` `b49b0cf`, `VF-029` `d8dafb6`; prior `OD-31` CI baseline `784a603` / CI run `49110103025`; `T02` CI baseline `db4b857`, CI run `49102345249`; tag `v0.1.0-alpha` at `ef3babf`; standalone connectors & SDKs in `vartadb/VartaDB-Connector` @ `319a271`)
-- **Current milestone:** **Phase 2.6 Closure Sprint (`OD-32`–`OD-42` `TESTED_LOCALLY` — `OD-33` FK race remediated via `ADR-0015`, `OD-34` SQL S2 closure complete, `SQLC05`, `CLI01–10`, `T05–T07`, `VF-028/029`, Python E2E + Java SDK compile verified; awaiting multi-OS CI on HEAD & `OD-42` Owner Review before `T11`)**
-- **Next actionable task:** Complete multi-OS CI on `phase-2.6-validation` and submit **`OD-42`** Mandatory Closure Report for owner review before **`T11`**. Phase 3 remains `PLANNED` and unauthorized.
+- **Commit/branch:** `main` (`fd8dee7e19f4cfc26cbcafb666bd9ad56adc026d` + post-release workflow/doc closure) | `phase-2.6-validation` (`47d5ff6e60d88fa2227cfb6a629714baadc5428f`) | Released tag **`v0.2.0-alpha.1`** (developer-alpha pre-release, code parity `285088cd33ad9545219a23c637724caa86b252cd`) | `VartaDB-Connector` (`main` `319a271`, qualified `phase-2.6-validation` `d6948db` — merge-ready, awaiting owner authorization) | `VartaDB-Studio` (`992fc7af`)
+- **Current milestone:** **Phase 2.6 Post-Release Closure (`OD-125`–`OD-130` & `PHASE_3_READINESS_GATE` — `v0.2.0-alpha.1` released under `OD-126`/`OD-127` developer-alpha exception; `Independent Human Reviewer` `PENDING` for enterprise/stable release; `Cargo.toml` workspace version remains `0.1.0-dev` — version alignment deferred to next release/Phase 3).**
+- **Next actionable task:** Complete final post-release CI/workflow verification on `main`, obtain owner authorization for `VartaDB-Connector` `phase-2.6-validation` → `main` merge, and await **`PHASE_3_READINESS_GATE`** owner approval before starting Phase 3 implementation (`phase-3-planning` branch).
+- **Canonical Phase 2.6 Qualification & Closure Reports:** [PHASE_2_6_QUALIFICATION_REPORT.md](PHASE_2_6_QUALIFICATION_REPORT.md), [T11_INDEPENDENT_REVIEW_PACKAGE.md](T11_INDEPENDENT_REVIEW_PACKAGE.md), [PHASE_2_6_RELEASE_PREPARATION.md](PHASE_2_6_RELEASE_PREPARATION.md).
 - **Verified tasks and evidence (`2026-12-13` on `aarch64-apple-darwin`, Rust `1.100.1`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS** (0 errors across workspace; pre-existing unused-dependency manifest warnings only in `varta-storage`/`varta-txn`)
