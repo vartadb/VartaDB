@@ -232,4 +232,30 @@ fn row_field_masking_and_tamper_evident_chained_audit() {
         audit.verify_chain().unwrap_err().code,
         ErrorCode::Corruption
     );
+
+    // Bounded ring retention preserves cryptographic chain linkage across evictions.
+    let bounded = ChainedAuditLog::with_max_entries(4);
+    for i in 1..=10u64 {
+        bounded
+            .append(
+                "alice",
+                "tenant_a",
+                "query",
+                Some("users".to_string()),
+                "allow",
+                format!("r{i}"),
+                "ok",
+            )
+            .unwrap();
+    }
+    let retained = bounded.entries().unwrap();
+    assert_eq!(retained.len(), 4);
+    assert_eq!(retained[0].seq, 7);
+    assert_eq!(retained[3].seq, 10);
+    assert!(bounded.verify_chain().is_ok());
+    bounded.tamper_for_test(1, "tampered");
+    assert_eq!(
+        bounded.verify_chain().unwrap_err().code,
+        ErrorCode::Corruption
+    );
 }

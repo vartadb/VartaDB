@@ -4,7 +4,7 @@
 //! - mTLS service identity mapping & OIDC JWT verification (`MtlsIdentityMap`, `OidcVerifier`)
 //! - Row/field-level authorization, dynamic masking, and SHA-256 hash-chained audit logs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -557,16 +557,52 @@ pub struct ChainedAuditEntry {
     pub event_hash: [u8; 32],
 }
 
-/// Append-only SHA-256 hash-chained audit log (`M12-04`).
+/// Default maximum retained in-memory audit entries per [`ChainedAuditLog`].
+pub const DEFAULT_MAX_AUDIT_ENTRIES: usize = 65_536;
+
+#[derive(Debug)]
+struct AuditLogState {
+    entries: VecDeque<ChainedAuditEntry>,
+    max_entries: usize,
+    anchor_seq: u64,
+    anchor_prev_hash: [u8; 32],
+    last_seq: u64,
+    last_hash: [u8; 32],
+}
+
+impl Default for AuditLogState {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_entries: DEFAULT_MAX_AUDIT_ENTRIES,
+            anchor_seq: 0,
+            anchor_prev_hash: [0u8; 32],
+            last_seq: 0,
+            last_hash: [0u8; 32],
+        }
+    }
+}
+
+/// Append-only SHA-256 hash-chained audit log (`M12-04`) with bounded in-memory ring retention.
 #[derive(Debug, Default)]
 pub struct ChainedAuditLog {
-    entries: Mutex<Vec<ChainedAuditEntry>>,
+    state: Mutex<AuditLogState>,
 }
 
 impl ChainedAuditLog {
-    /// Creates an empty [`ChainedAuditLog`].
+    /// Creates an empty [`ChainedAuditLog`] with default bounded capacity (`DEFAULT_MAX_AUDIT_ENTRIES`).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a [`ChainedAuditLog`] retaining at most `max_entries` recent entries in memory.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            state: Mutex::new(AuditLogState {
+                max_entries: max_entries.max(1),
+                ..AuditLogState::default()
+            }),
+        }
     }
 
     /// Appends a new audit entry linked cryptographically to the previous entry's hash.
@@ -582,11 +618,11 @@ impl ChainedAuditLog {
         outcome: impl Into<String>,
     ) -> Result<ChainedAuditEntry> {
         let mut guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
-        let seq = (guard.len() as u64).saturating_add(1);
-        let prev_hash = guard.last().map_or([0u8; 32], |e| e.event_hash);
+        let seq = guard.last_seq.saturating_add(1);
+        let prev_hash = guard.last_hash;
         let mut entry = ChainedAuditEntry {
             seq,
             actor: actor.into(),
@@ -600,28 +636,37 @@ impl ChainedAuditLog {
             event_hash: [0u8; 32],
         };
         entry.event_hash = compute_audit_hash(&entry);
-        guard.push(entry.clone());
+        if guard.entries.len() >= guard.max_entries {
+            if let Some(evicted) = guard.entries.pop_front() {
+                guard.anchor_seq = evicted.seq;
+                guard.anchor_prev_hash = evicted.event_hash;
+            }
+        }
+        guard.last_seq = seq;
+        guard.last_hash = entry.event_hash;
+        guard.entries.push_back(entry.clone());
         Ok(entry)
     }
 
-    /// Returns a snapshot of all entries.
+    /// Returns a snapshot of all retained entries.
     pub fn entries(&self) -> Result<Vec<ChainedAuditEntry>> {
         let guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
-        Ok(guard.clone())
+        Ok(guard.entries.iter().cloned().collect())
     }
 
-    /// Verifies the cryptographic hash chain across all entries (`ErrorCode::Corruption` on tamper).
+    /// Verifies the cryptographic hash chain across all retained entries (`ErrorCode::Corruption` on tamper).
     pub fn verify_chain(&self) -> Result<()> {
         let guard = self
-            .entries
+            .state
             .lock()
             .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
-        let mut expected_prev = [0u8; 32];
-        for (idx, entry) in guard.iter().enumerate() {
-            if entry.seq != (idx as u64) + 1 || entry.prev_hash != expected_prev {
+        let mut expected_prev = guard.anchor_prev_hash;
+        for (idx, entry) in guard.entries.iter().enumerate() {
+            if entry.seq != guard.anchor_seq + (idx as u64) + 1 || entry.prev_hash != expected_prev
+            {
                 return Err(VartaError::corruption(format!(
                     "audit chain linkage broken at seq {}",
                     entry.seq
@@ -642,8 +687,8 @@ impl ChainedAuditLog {
     /// Replaces an entry in tests to simulate host-level tampering.
     #[doc(hidden)]
     pub fn tamper_for_test(&self, idx: usize, new_outcome: impl Into<String>) {
-        if let Ok(mut guard) = self.entries.lock() {
-            if let Some(e) = guard.get_mut(idx) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(e) = guard.entries.get_mut(idx) {
                 e.outcome = new_outcome.into();
             }
         }
