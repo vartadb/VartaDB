@@ -41,10 +41,12 @@ jobs:
       - uses: DeLaGuardo/setup-clojure@12.5
         with:
           cli: "1.11.1.1435"
-      - name: Export VartaDB Serializable list-append EDN history
+      - name: Export VartaDB Serializable list-append EDN histories (3 seeds)
         run: |
           mkdir -p artifacts/elle
-          cargo run --release -p varta-core --example m15_elle_history_export -- artifacts/elle/history.edn
+          for seed in 1 2 3; do
+            cargo run --release -p varta-core --example m15_elle_history_export -- artifacts/elle/history_seed_${seed}.edn ${seed}
+          done
       - name: Run Official Elle checker (elle/elle 0.2.8)
         run: |
           if ! command -v xvfb-run >/dev/null 2>&1; then
@@ -52,12 +54,15 @@ jobs:
           fi
           xvfb-run -a clojure -Sdeps '{:deps {elle/elle {:mvn/version "0.2.8"} spootnik/unilog {:mvn/version "0.7.32"}}}' -M -e '
             (require '\''[clojure.edn :as edn] '\''[jepsen.history :as h] '\''[elle.list-append :as la])
-            (let [history (h/history (edn/read-string (slurp "artifacts/elle/history.edn")))
-                  res (la/check {:consistency-models [:serializable]} history)]
-              (spit "artifacts/elle/elle_result.edn" (pr-str res))
-              (println "ELLE_RESULT:" (pr-str res))
-              (when-not (:valid? res)
-                (System/exit 1)))
+            (doseq [seed [1 2 3]]
+              (let [path (str "artifacts/elle/history_seed_" seed ".edn")
+                    out-path (str "artifacts/elle/elle_result_seed_" seed ".edn")
+                    history (h/history (edn/read-string (slurp path)))
+                    res (la/check {:consistency-models [:serializable]} history)]
+                (spit out-path (pr-str res))
+                (println "ELLE_RESULT seed=" seed (pr-str res))
+                (when-not (:valid? res)
+                  (System/exit 1))))
           '
       - uses: actions/upload-artifact@v4
         if: always()

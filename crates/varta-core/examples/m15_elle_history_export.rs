@@ -60,6 +60,10 @@ async fn main() {
     let out_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "/tmp/varta_elle_history.edn".to_string());
+    let seed: usize = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
     let num_keys = 5i64;
     let txns_per_worker = 80usize;
 
@@ -109,8 +113,8 @@ async fn main() {
                 .await
                 .unwrap();
             for step in 0..txns_per_worker {
-                let k_read = ((proc_id * 3 + step) as i64) % num_keys;
-                let k_write = ((proc_id * 3 + step + 1) as i64) % num_keys;
+                let k_read = ((proc_id * 3 + step + seed) as i64) % num_keys;
+                let k_write = ((proc_id * 3 + step + seed + 1) as i64) % num_keys;
                 let append_val = nv.fetch_add(1, Ordering::SeqCst) as i64;
 
                 let invoke_edn = format!("[[:r {k_read} nil] [:append {k_write} {append_val}]]");
