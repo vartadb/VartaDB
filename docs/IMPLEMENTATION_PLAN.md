@@ -107,7 +107,7 @@ Governed by [VartaDB_PRD_V5.md](plan/VartaDB_PRD_V5.md) (**v1.6**, canonical inc
 | ID | Track | Depends on | Scope Summary | Status |
 |---|---|---|---|---|
 | `M14` | `P3C` | `S01–S12` + Owner GO | Temporal system-time snapshots, provenance (`as_of`), copy-on-write branches, bounded quota & merge conflict rules | `PLANNED` |
-| `M15` | `P3C` | `S01–S12` + Owner GO | Serializability ADR & implementation (write-skew elimination, reference histories, anomaly detection, retry policy) | `CONDITIONAL_GO` *(60m soak `49289221673`, 8-target fuzz `49289228550`, Official Elle `49316841630`, 6-SDK E2E `49315617353`, Studio E2E, Linux+Windows CI `49316841839` PASS; awaiting `macos-latest` CI job completion & owner closure sign-off)* |
+| `M15` | `P3C` | `S01–S12` + Owner GO | Serializability ADR & implementation (write-skew elimination, reference histories, anomaly detection, retry policy) | `CONDITIONAL_GO` *(Frozen `cab81fe`: Elle 3-seed `49330950234`, Fuzz `49330984275`, SQL Diff `49330992173`, 6-SDK E2E `49331000918`, Studio E2E `4d8ddcb`, Perf+60m Soak `49330977412` (`KL-02`: `57,971.7 ops/s` Mem YCSB-B `TARGET_MET_PENDING_FINAL_QUALIFICATION`), Linux+Windows CI `49330949961`, local macOS+VARF `PASS`; GitHub `macos-latest` `CANCELLED`; `Independent Human Reviewer` `PENDING`)* |
 | `M16` | `P3C` | `M14`, `S09` | Vetted consensus replication, fencing, failover, partition tolerance (`no cross-shard ACID` unless separately validated) | `PLANNED` |
 | `M17` | `P3C` | `S03`, `S10` + Owner GO | PostgreSQL wire profile & selected driver/ORM interoperability | `PLANNED` |
 | `EP01` | `P3A` | `S03`, `S04` + Owner GO | Persistent logical views (security invoker default) & transactional materialized views with acyclic dependency tracking | `PLANNED` |
