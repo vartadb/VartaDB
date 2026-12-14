@@ -1034,3 +1034,164 @@ async fn od100_checkpoint_fk_graph_self_ref_corrupt_and_gc_integrity() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn od108_sustained_full_engine_mvcc_gc_workload() {
+    let root = std::env::temp_dir().join(format!(
+        "varta_od108_mvcc_sustained_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = root.join("data");
+    let key = EncryptionKey::from_bytes([0x7c; 32]);
+    let pass = SecretString::new("OwnerPass123!".to_string());
+
+    let engine = std::sync::Arc::new(
+        Engine::open(EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: data_dir.clone(),
+                disk_config: DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    ..DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap(),
+    );
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let sess = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
+    sess.query_with_language(
+        "CREATE TABLE sus_acct (id BIGINT PRIMARY KEY, bal BIGINT NOT NULL);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    for id in 0..8i64 {
+        sess.query_with_language(
+            &format!("INSERT INTO sus_acct (id, bal) VALUES ({id}, 0);"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let duration = std::time::Duration::from_secs(5);
+    let ops = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let conflicts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let reclaimed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    // 4 concurrent writers updating disjoint accounts + 1 reader cycling snapshots + 1 GC task
+    let mut handles = Vec::new();
+    for w in 0..4i64 {
+        let eng = std::sync::Arc::clone(&engine);
+        let p = pass.clone();
+        let ops_c = std::sync::Arc::clone(&ops);
+        let conf_c = std::sync::Arc::clone(&conflicts);
+        handles.push(tokio::spawn(async move {
+            let s = eng
+                .authenticate(Credentials {
+                    username: "owner".to_string(),
+                    password: p,
+                })
+                .await
+                .unwrap();
+            let mut val = 0i64;
+            while started.elapsed() < duration {
+                val += 1;
+                let id = w * 2 + (val % 2);
+                match s
+                    .query_with_language(
+                        &format!("UPDATE sus_acct SET bal = {val} WHERE id = {id};"),
+                        Params::new(),
+                        QueryLanguage::Sql,
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        ops_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        conf_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+
+    let eng_r = std::sync::Arc::clone(&engine);
+    let p_r = pass.clone();
+    handles.push(tokio::spawn(async move {
+        let s = eng_r
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: p_r,
+            })
+            .await
+            .unwrap();
+        while started.elapsed() < duration {
+            let mut tx = s.begin().await.unwrap();
+            let _ = tx
+                .query_with_language(
+                    "SELECT COUNT(*) AS c FROM sus_acct;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tx.rollback();
+        }
+    }));
+
+    let eng_gc = std::sync::Arc::clone(&engine);
+    let rec_c = std::sync::Arc::clone(&reclaimed);
+    handles.push(tokio::spawn(async move {
+        while started.elapsed() < duration {
+            let n = eng_gc.gc_versions().unwrap() as u64;
+            rec_c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }));
+
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let final_gc = engine.gc_versions().unwrap() as u64;
+    let total_reclaimed =
+        reclaimed.fetch_add(final_gc, std::sync::atomic::Ordering::Relaxed) + final_gc;
+    let total_ops = ops.load(std::sync::atomic::Ordering::Relaxed);
+    let total_conflicts = conflicts.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        total_ops >= 20,
+        "expected sustained updates, got {total_ops}"
+    );
+    assert!(
+        total_reclaimed >= total_ops / 2,
+        "expected bounded version reclamation: reclaimed={total_reclaimed}, ops={total_ops}"
+    );
+    eprintln!(
+        "OD108_SUSTAINED_FULL_ENGINE: elapsed={elapsed:.2}s ops={total_ops} ops_per_sec={:.1} conflicts={total_conflicts} reclaimed_versions={total_reclaimed}",
+        total_ops as f64 / elapsed
+    );
+
+    sess.checkpoint().await.unwrap();
+    let _ = engine;
+    let _ = std::fs::remove_dir_all(&root);
+}
