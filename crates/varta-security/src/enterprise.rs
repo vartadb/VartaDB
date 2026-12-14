@@ -5,6 +5,9 @@
 //! - Row/field-level authorization, dynamic masking, and SHA-256 hash-chained audit logs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -558,39 +561,306 @@ pub struct ChainedAuditEntry {
 }
 
 /// Default maximum retained in-memory audit entries per [`ChainedAuditLog`].
-pub const DEFAULT_MAX_AUDIT_ENTRIES: usize = 65_536;
+pub const DEFAULT_MAX_AUDIT_ENTRIES: usize = 16_384;
+/// Default maximum retained in-memory audit bytes per [`ChainedAuditLog`] (16 MiB).
+pub const DEFAULT_MAX_AUDIT_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum bytes per rotated durable audit segment (8 MiB).
+pub const DEFAULT_MAX_AUDIT_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum number of retained durable audit segments.
+pub const DEFAULT_MAX_AUDIT_SEGMENTS: usize = 16;
+
+/// Retention durability mode for [`ChainedAuditLog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditDurabilityMode {
+    /// Ephemeral bounded in-memory ring buffer (no disk spillover).
+    #[default]
+    MemoryBounded,
+    /// Bounded in-memory ring buffer backed by rotated durable audit segments on disk.
+    DurableSegments,
+}
+
+/// Fsync policy for durable audit segment writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuditSyncPolicy {
+    /// `sync_data()` on every appended audit entry.
+    SyncEveryEvent,
+    /// `sync_data()` on admin/policy/mutation/deny events; buffered flush on high-volume reads.
+    #[default]
+    SyncWritesAndSecurity,
+    /// Buffered writes flushed on rotation, explicit flush, or drop.
+    Buffered,
+}
+
+/// Configuration for [`ChainedAuditLog`] (`OD-118`, `ADR-0016`).
+#[derive(Debug, Clone)]
+pub struct AuditConfig {
+    pub max_in_memory_entries: usize,
+    pub max_in_memory_bytes: usize,
+    pub durability: AuditDurabilityMode,
+    pub segment_dir: Option<PathBuf>,
+    pub encryption_key: Option<EncryptionKey>,
+    pub max_segment_bytes: usize,
+    pub max_retained_segments: usize,
+    pub sync_policy: AuditSyncPolicy,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            max_in_memory_entries: DEFAULT_MAX_AUDIT_ENTRIES,
+            max_in_memory_bytes: DEFAULT_MAX_AUDIT_BYTES,
+            durability: AuditDurabilityMode::MemoryBounded,
+            segment_dir: None,
+            encryption_key: None,
+            max_segment_bytes: DEFAULT_MAX_AUDIT_SEGMENT_BYTES,
+            max_retained_segments: DEFAULT_MAX_AUDIT_SEGMENTS,
+            sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
+        }
+    }
+}
+
+/// Observable queue, retention, and durability telemetry for [`ChainedAuditLog`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditStats {
+    pub queue_entries: usize,
+    pub queue_bytes: usize,
+    pub durable_written_seq: u64,
+    pub last_seq: u64,
+    pub evicted_in_memory_entries: u64,
+    pub earliest_retained_seq: u64,
+    pub earliest_durable_seq: u64,
+    pub retained_segments: usize,
+    pub durable_bytes_on_disk: u64,
+}
+
+fn audit_io_err(e: std::io::Error) -> VartaError {
+    VartaError::internal(format!("audit segment I/O failed: {e}"))
+}
+
+fn estimate_audit_entry_bytes(e: &ChainedAuditEntry) -> usize {
+    std::mem::size_of::<ChainedAuditEntry>()
+        + e.actor.len()
+        + e.tenant_id.len()
+        + e.action.len()
+        + e.target.as_ref().map_or(0, String::len)
+        + e.decision.len()
+        + e.request_id.len()
+        + e.outcome.len()
+}
+
+struct DurableAuditWriter {
+    dir: PathBuf,
+    cipher: Option<AeadCipher>,
+    max_segment_bytes: usize,
+    max_retained_segments: usize,
+    sync_policy: AuditSyncPolicy,
+    current_seg_idx: u64,
+    current_seg_bytes: usize,
+    writer: BufWriter<File>,
+    segments: VecDeque<(u64, PathBuf, u64)>, // (seg_idx, path, first_seq)
+    inject_write_failure: bool,
+}
+
+impl std::fmt::Debug for DurableAuditWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableAuditWriter")
+            .field("dir", &self.dir)
+            .field("current_seg_idx", &self.current_seg_idx)
+            .field("current_seg_bytes", &self.current_seg_bytes)
+            .field("segments_len", &self.segments.len())
+            .finish()
+    }
+}
+
+impl DurableAuditWriter {
+    fn segment_path(dir: &Path, seg_idx: u64) -> PathBuf {
+        dir.join(format!("audit_{seg_idx:06}.seg"))
+    }
+
+    fn list_segment_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).map_err(audit_io_err)? {
+            let p = entry.map_err(audit_io_err)?.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if let Some(rest) = name
+                    .strip_prefix("audit_")
+                    .and_then(|s| s.strip_suffix(".seg"))
+                {
+                    if let Ok(idx) = rest.parse::<u64>() {
+                        out.push((idx, p));
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|(idx, _)| *idx);
+        Ok(out)
+    }
+
+    fn decode_line(line: &str, cipher: Option<&AeadCipher>) -> Result<ChainedAuditEntry> {
+        let trimmed = line.trim();
+        if let Some(c) = cipher {
+            let raw = URL_SAFE_NO_PAD
+                .decode(trimmed)
+                .map_err(|e| VartaError::corruption(format!("corrupt audit cipher b64: {e}")))?;
+            if raw.len() < NONCE_LEN {
+                return Err(VartaError::corruption("truncated audit ciphertext"));
+            }
+            let nonce: &[u8; NONCE_LEN] = raw[..NONCE_LEN]
+                .try_into()
+                .map_err(|_| VartaError::corruption("invalid audit nonce"))?;
+            let pt = c
+                .open(nonce, &raw[NONCE_LEN..], b"varta-audit-v1")
+                .map_err(|e| {
+                    VartaError::corruption(format!("audit AEAD verification failed: {e}"))
+                })?;
+            serde_json::from_slice(&pt)
+                .map_err(|e| VartaError::corruption(format!("corrupt audit entry json: {e}")))
+        } else {
+            serde_json::from_str(trimmed)
+                .map_err(|e| VartaError::corruption(format!("corrupt audit entry json: {e}")))
+        }
+    }
+
+    fn read_segment_entries(
+        path: &Path,
+        cipher: Option<&AeadCipher>,
+    ) -> Result<Vec<ChainedAuditEntry>> {
+        let file = File::open(path).map_err(audit_io_err)?;
+        let reader = BufReader::new(file);
+        let mut out = Vec::new();
+        for line_res in reader.lines() {
+            let line = line_res.map_err(audit_io_err)?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            out.push(Self::decode_line(&line, cipher)?);
+        }
+        Ok(out)
+    }
+
+    fn encode_entry(&self, entry: &ChainedAuditEntry) -> Result<String> {
+        if let Some(ref c) = self.cipher {
+            let pt = serde_json::to_vec(entry)
+                .map_err(|e| VartaError::internal(format!("audit serialize failed: {e}")))?;
+            let (nonce, ct) = c.seal(&pt, b"varta-audit-v1")?;
+            let mut combined = Vec::with_capacity(NONCE_LEN + ct.len());
+            combined.extend_from_slice(&nonce);
+            combined.extend_from_slice(&ct);
+            Ok(URL_SAFE_NO_PAD.encode(combined))
+        } else {
+            serde_json::to_string(entry)
+                .map_err(|e| VartaError::internal(format!("audit serialize failed: {e}")))
+        }
+    }
+
+    fn append_entry(&mut self, entry: &ChainedAuditEntry) -> Result<()> {
+        if self.inject_write_failure {
+            return Err(VartaError::internal(
+                "simulated audit segment write failure (disk full)",
+            ));
+        }
+        let encoded = self.encode_entry(entry)?;
+        let line_bytes = encoded.len() + 1;
+        if self.current_seg_bytes > 0
+            && self.current_seg_bytes + line_bytes > self.max_segment_bytes
+        {
+            self.writer.flush().map_err(audit_io_err)?;
+            let _ = self.writer.get_ref().sync_data();
+            self.current_seg_idx = self.current_seg_idx.saturating_add(1);
+            let next_path = Self::segment_path(&self.dir, self.current_seg_idx);
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&next_path)
+                .map_err(audit_io_err)?;
+            self.writer = BufWriter::new(file);
+            self.current_seg_bytes = 0;
+            self.segments
+                .push_back((self.current_seg_idx, next_path, entry.seq));
+            while self.segments.len() > self.max_retained_segments {
+                if let Some((_, old_path, _)) = self.segments.pop_front() {
+                    let _ = fs::remove_file(old_path);
+                }
+            }
+        }
+        if let Some(last) = self.segments.back_mut() {
+            if last.2 == 0 {
+                last.2 = entry.seq;
+            }
+        }
+        writeln!(self.writer, "{encoded}").map_err(audit_io_err)?;
+        self.current_seg_bytes += line_bytes;
+        let must_sync = match self.sync_policy {
+            AuditSyncPolicy::SyncEveryEvent => true,
+            AuditSyncPolicy::SyncWritesAndSecurity => {
+                entry.decision != "allow" || entry.action != "query"
+            }
+            AuditSyncPolicy::Buffered => false,
+        };
+        if must_sync {
+            self.writer.flush().map_err(audit_io_err)?;
+            self.writer.get_ref().sync_data().map_err(audit_io_err)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.writer.flush().map_err(audit_io_err)?;
+        self.writer.get_ref().sync_data().map_err(audit_io_err)?;
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 struct AuditLogState {
     entries: VecDeque<ChainedAuditEntry>,
+    in_memory_bytes: usize,
     max_entries: usize,
+    max_bytes: usize,
     anchor_seq: u64,
     anchor_prev_hash: [u8; 32],
     last_seq: u64,
     last_hash: [u8; 32],
+    durable_written_seq: u64,
+    evicted_in_memory_entries: u64,
+    earliest_durable_seq: u64,
+    durable: Option<DurableAuditWriter>,
 }
 
 impl Default for AuditLogState {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            in_memory_bytes: 0,
             max_entries: DEFAULT_MAX_AUDIT_ENTRIES,
+            max_bytes: DEFAULT_MAX_AUDIT_BYTES,
             anchor_seq: 0,
             anchor_prev_hash: [0u8; 32],
             last_seq: 0,
             last_hash: [0u8; 32],
+            durable_written_seq: 0,
+            evicted_in_memory_entries: 0,
+            earliest_durable_seq: 0,
+            durable: None,
         }
     }
 }
 
-/// Append-only SHA-256 hash-chained audit log (`M12-04`) with bounded in-memory ring retention.
+/// Append-only SHA-256 hash-chained audit log (`M12-04`, `OD-118`) with dual entry/byte bounds
+/// and optional durable encrypted segment spillover.
 #[derive(Debug, Default)]
 pub struct ChainedAuditLog {
     state: Mutex<AuditLogState>,
 }
 
 impl ChainedAuditLog {
-    /// Creates an empty [`ChainedAuditLog`] with default bounded capacity (`DEFAULT_MAX_AUDIT_ENTRIES`).
+    /// Creates an empty ephemeral [`ChainedAuditLog`] with default dual bounds.
     pub fn new() -> Self {
         Self::default()
     }
@@ -605,7 +875,121 @@ impl ChainedAuditLog {
         }
     }
 
+    /// Opens or creates a [`ChainedAuditLog`] from [`AuditConfig`], recovering & verifying
+    /// any existing durable audit segments (`ErrorCode::Corruption` on tamper).
+    pub fn open(cfg: AuditConfig) -> Result<Self> {
+        let mut state = AuditLogState {
+            max_entries: cfg.max_in_memory_entries.max(1),
+            max_bytes: cfg.max_in_memory_bytes.max(512),
+            ..AuditLogState::default()
+        };
+        if cfg.durability == AuditDurabilityMode::DurableSegments {
+            let dir = cfg.segment_dir.ok_or_else(|| {
+                VartaError::invalid_query("DurableSegments audit mode requires segment_dir")
+            })?;
+            fs::create_dir_all(&dir).map_err(audit_io_err)?;
+            let cipher = cfg.encryption_key.as_ref().map(AeadCipher::new);
+            let files = DurableAuditWriter::list_segment_files(&dir)?;
+            let mut segments = VecDeque::new();
+            let mut expected_prev: Option<[u8; 32]> = None;
+            let mut expected_seq: Option<u64> = None;
+
+            for (seg_idx, path) in &files {
+                let seg_entries = DurableAuditWriter::read_segment_entries(path, cipher.as_ref())?;
+                let first_seq = seg_entries.first().map_or(0, |e| e.seq);
+                segments.push_back((*seg_idx, path.clone(), first_seq));
+                for entry in seg_entries {
+                    if let (Some(exp_s), Some(exp_p)) = (expected_seq, expected_prev) {
+                        if entry.seq != exp_s || entry.prev_hash != exp_p {
+                            return Err(VartaError::corruption(format!(
+                                "durable audit chain linkage broken at seq {}",
+                                entry.seq
+                            )));
+                        }
+                    } else if entry.seq == 1 && entry.prev_hash != [0u8; 32] {
+                        return Err(VartaError::corruption(
+                            "durable audit genesis prev_hash must be zero",
+                        ));
+                    }
+                    let computed = compute_audit_hash(&entry);
+                    if entry.event_hash != computed {
+                        return Err(VartaError::corruption(format!(
+                            "durable audit entry tampered at seq {}",
+                            entry.seq
+                        )));
+                    }
+                    if state.earliest_durable_seq == 0 {
+                        state.earliest_durable_seq = entry.seq;
+                    }
+                    expected_seq = Some(entry.seq.saturating_add(1));
+                    expected_prev = Some(entry.event_hash);
+                    state.last_seq = entry.seq;
+                    state.last_hash = entry.event_hash;
+                    state.durable_written_seq = entry.seq;
+                    Self::push_ring(&mut state, entry);
+                }
+            }
+
+            let next_seg_idx = segments
+                .back()
+                .map_or(1, |(idx, _, _)| idx.saturating_add(1));
+            let active_path = DurableAuditWriter::segment_path(&dir, next_seg_idx);
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&active_path)
+                .map_err(audit_io_err)?;
+            segments.push_back((next_seg_idx, active_path, 0));
+            while segments.len() > cfg.max_retained_segments.max(1) {
+                if let Some((_, old_path, _)) = segments.pop_front() {
+                    let _ = fs::remove_file(old_path);
+                }
+            }
+            if let Some((_, _, first_s)) = segments.front() {
+                if *first_s > 0 {
+                    state.earliest_durable_seq = *first_s;
+                }
+            }
+            state.durable = Some(DurableAuditWriter {
+                dir,
+                cipher,
+                max_segment_bytes: cfg.max_segment_bytes.max(512),
+                max_retained_segments: cfg.max_retained_segments.max(1),
+                sync_policy: cfg.sync_policy,
+                current_seg_idx: next_seg_idx,
+                current_seg_bytes: 0,
+                writer: BufWriter::new(file),
+                segments,
+                inject_write_failure: false,
+            });
+        }
+        Ok(Self {
+            state: Mutex::new(state),
+        })
+    }
+
+    fn push_ring(state: &mut AuditLogState, entry: ChainedAuditEntry) {
+        let entry_bytes = estimate_audit_entry_bytes(&entry);
+        while !state.entries.is_empty()
+            && (state.entries.len() >= state.max_entries
+                || state.in_memory_bytes + entry_bytes > state.max_bytes)
+        {
+            if let Some(evicted) = state.entries.pop_front() {
+                state.in_memory_bytes = state
+                    .in_memory_bytes
+                    .saturating_sub(estimate_audit_entry_bytes(&evicted));
+                state.anchor_seq = evicted.seq;
+                state.anchor_prev_hash = evicted.event_hash;
+                state.evicted_in_memory_entries = state.evicted_in_memory_entries.saturating_add(1);
+            }
+        }
+        state.in_memory_bytes = state.in_memory_bytes.saturating_add(entry_bytes);
+        state.entries.push_back(entry);
+    }
+
     /// Appends a new audit entry linked cryptographically to the previous entry's hash.
+    /// When `DurableSegments` is configured, durable segment persistence is enforced before
+    /// advancing the retained chain (returning `StorageError` on disk-full/write failure).
     #[allow(clippy::too_many_arguments)]
     pub fn append(
         &self,
@@ -636,19 +1020,39 @@ impl ChainedAuditLog {
             event_hash: [0u8; 32],
         };
         entry.event_hash = compute_audit_hash(&entry);
-        if guard.entries.len() >= guard.max_entries {
-            if let Some(evicted) = guard.entries.pop_front() {
-                guard.anchor_seq = evicted.seq;
-                guard.anchor_prev_hash = evicted.event_hash;
+        let first_s_opt = if let Some(ref mut durable) = guard.durable {
+            durable.append_entry(&entry)?;
+            Some(durable.segments.front().map_or(0, |s| s.2))
+        } else {
+            None
+        };
+        if let Some(first_s) = first_s_opt {
+            guard.durable_written_seq = entry.seq;
+            if guard.earliest_durable_seq == 0 {
+                guard.earliest_durable_seq = entry.seq;
+            } else if first_s > 0 {
+                guard.earliest_durable_seq = first_s;
             }
         }
         guard.last_seq = seq;
         guard.last_hash = entry.event_hash;
-        guard.entries.push_back(entry.clone());
+        Self::push_ring(&mut guard, entry.clone());
         Ok(entry)
     }
 
-    /// Returns a snapshot of all retained entries.
+    /// Flushes any buffered durable audit writes to disk.
+    pub fn flush(&self) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        if let Some(ref mut durable) = guard.durable {
+            durable.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Returns a snapshot of all retained in-memory entries.
     pub fn entries(&self) -> Result<Vec<ChainedAuditEntry>> {
         let guard = self
             .state
@@ -657,7 +1061,78 @@ impl ChainedAuditLog {
         Ok(guard.entries.iter().cloned().collect())
     }
 
-    /// Verifies the cryptographic hash chain across all retained entries (`ErrorCode::Corruption` on tamper).
+    /// Retrieves historical entries strictly after `after_seq` from durable segments + memory.
+    pub fn historical_entries(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ChainedAuditEntry>> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        let mut out = Vec::new();
+        if let Some(ref mut durable) = guard.durable {
+            let _ = durable.flush();
+            let seg_paths: Vec<PathBuf> =
+                durable.segments.iter().map(|(_, p, _)| p.clone()).collect();
+            let cipher = durable.cipher.as_ref();
+            for p in seg_paths {
+                for e in DurableAuditWriter::read_segment_entries(&p, cipher)? {
+                    if e.seq > after_seq {
+                        out.push(e);
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        for e in guard.entries.iter() {
+            if e.seq > after_seq {
+                out.push(e.clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns observable queue, retention, and durability telemetry.
+    pub fn stats(&self) -> Result<AuditStats> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        let earliest_retained_seq = guard.entries.front().map_or(0, |e| e.seq);
+        let (retained_segments, durable_bytes_on_disk) = match guard.durable {
+            Some(ref d) => {
+                let bytes = d
+                    .segments
+                    .iter()
+                    .filter_map(|(_, p, _)| fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                (d.segments.len(), bytes)
+            }
+            None => (0, 0),
+        };
+        Ok(AuditStats {
+            queue_entries: guard.entries.len(),
+            queue_bytes: guard.in_memory_bytes,
+            durable_written_seq: guard.durable_written_seq,
+            last_seq: guard.last_seq,
+            evicted_in_memory_entries: guard.evicted_in_memory_entries,
+            earliest_retained_seq,
+            earliest_durable_seq: guard.earliest_durable_seq,
+            retained_segments,
+            durable_bytes_on_disk,
+        })
+    }
+
+    /// Verifies the cryptographic hash chain across the retained in-memory suffix
+    /// (`ErrorCode::Corruption` on tamper). Does not claim verification of evicted history.
     pub fn verify_chain(&self) -> Result<()> {
         let guard = self
             .state
@@ -682,6 +1157,59 @@ impl ChainedAuditLog {
             expected_prev = entry.event_hash;
         }
         Ok(())
+    }
+
+    /// Verifies the cryptographic hash chain across all retained durable segments on disk.
+    pub fn verify_durable_chain(&self) -> Result<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| VartaError::internal("chained audit log lock poisoned"))?;
+        let Some(ref mut durable) = guard.durable else {
+            return Err(VartaError::invalid_query(
+                "durable audit chain verification requires DurableSegments mode",
+            ));
+        };
+        durable.flush()?;
+        let seg_paths: Vec<PathBuf> = durable.segments.iter().map(|(_, p, _)| p.clone()).collect();
+        let cipher = durable.cipher.as_ref();
+        let mut expected_seq: Option<u64> = None;
+        let mut expected_prev: Option<[u8; 32]> = None;
+        for p in seg_paths {
+            for entry in DurableAuditWriter::read_segment_entries(&p, cipher)? {
+                if let (Some(exp_s), Some(exp_p)) = (expected_seq, expected_prev) {
+                    if entry.seq != exp_s || entry.prev_hash != exp_p {
+                        return Err(VartaError::corruption(format!(
+                            "durable audit chain linkage broken at seq {}",
+                            entry.seq
+                        )));
+                    }
+                } else if entry.seq == 1 && entry.prev_hash != [0u8; 32] {
+                    return Err(VartaError::corruption(
+                        "durable audit genesis prev_hash must be zero",
+                    ));
+                }
+                if entry.event_hash != compute_audit_hash(&entry) {
+                    return Err(VartaError::corruption(format!(
+                        "durable audit entry tampered at seq {}",
+                        entry.seq
+                    )));
+                }
+                expected_seq = Some(entry.seq.saturating_add(1));
+                expected_prev = Some(entry.event_hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// Injects a disk-full / writer failure in tests.
+    #[doc(hidden)]
+    pub fn set_write_failure_for_test(&self, fail: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ref mut d) = guard.durable {
+                d.inject_write_failure = fail;
+            }
+        }
     }
 
     /// Replaces an entry in tests to simulate host-level tampering.
