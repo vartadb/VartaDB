@@ -114,11 +114,23 @@ impl SsiTracker {
         }
     }
 
-    pub fn begin(&mut self, id: TxnId, isolation: IsolationLevel, snapshot_seq: CommitSeq) {
+    pub fn begin(
+        &mut self,
+        id: TxnId,
+        isolation: IsolationLevel,
+        snapshot_seq: CommitSeq,
+    ) -> Result<()> {
         if isolation == IsolationLevel::Serializable {
+            if self.txns.len() >= self.max_history_txns {
+                return Err(VartaError::resource_limit(format!(
+                    "SSI dependency history limit ({}) exceeded; active long-running transaction pinning history",
+                    self.max_history_txns
+                )));
+            }
             self.txns
                 .insert(id, SsiTxnState::new(id, isolation, snapshot_seq));
         }
+        Ok(())
     }
 
     pub fn record_read_point(&mut self, id: TxnId, collection: &str, record_id: &RecordId) {
@@ -418,6 +430,8 @@ impl SsiTracker {
         }
     }
 
+    /// Reclaims only committed dependency summaries that are strictly older than all active snapshots.
+    /// Never silently discards an active or overlapping serialization dependency.
     pub fn prune(&mut self, min_active_snapshot: CommitSeq) {
         let to_prune: Vec<TxnId> = self
             .txns
@@ -430,26 +444,6 @@ impl SsiTracker {
             .collect();
         for id in to_prune {
             if let Some(removed) = self.txns.remove(&id) {
-                let s_entries = removed.read_points.len() + removed.read_collections.len();
-                self.total_siread_entries = self.total_siread_entries.saturating_sub(s_entries);
-                let removed_bytes = removed
-                    .approx_bytes
-                    .saturating_sub(std::mem::size_of::<SsiTxnState>());
-                self.total_siread_bytes = self.total_siread_bytes.saturating_sub(removed_bytes);
-            }
-        }
-        // Hard cap history entries if long-running snapshots pin too many committed summaries.
-        while self.txns.len() > self.max_history_txns {
-            let oldest_committed = self
-                .txns
-                .iter()
-                .filter(|(_, st)| st.commit_seq.is_some())
-                .min_by_key(|(_, st)| st.commit_seq.unwrap_or(u64::MAX))
-                .map(|(id, _)| *id);
-            let Some(evict_id) = oldest_committed else {
-                break;
-            };
-            if let Some(removed) = self.txns.remove(&evict_id) {
                 let s_entries = removed.read_points.len() + removed.read_collections.len();
                 self.total_siread_entries = self.total_siread_entries.saturating_sub(s_entries);
                 let removed_bytes = removed

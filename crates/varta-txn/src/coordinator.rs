@@ -202,8 +202,15 @@ impl TransactionManager {
 
         let txn_id = TxnId::new();
         let snapshot_seq = guard.latest_seq;
+        let safe_seq = guard
+            .active_snapshots
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(snapshot_seq);
+        guard.ssi.prune(safe_seq);
+        guard.ssi.begin(txn_id, isolation, snapshot_seq)?;
         guard.active_snapshots.insert(txn_id, snapshot_seq);
-        guard.ssi.begin(txn_id, isolation, snapshot_seq);
         let now = Instant::now();
 
         Ok(Transaction {

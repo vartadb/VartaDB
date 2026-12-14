@@ -18,6 +18,10 @@ on:
         description: "Run full 1M-doc / 60-min soak (true/false)"
         required: false
         default: "true"
+      run_m15_soak:
+        description: "Run M15-H 60-min SSI full-engine soak (true/false)"
+        required: false
+        default: "false"
   push:
     branches: [qualify-run-phase-2.6, qualify-run-ycsb]
 
@@ -125,3 +129,36 @@ jobs:
         with:
           name: perf-soak-evidence
           path: artifacts/perf/
+
+  m15-ssi-soak:
+    name: M15-H 60-Min SSI Full-Engine Soak & Recovery
+    if: ${{ github.event.inputs.run_m15_soak == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Record hardware, OS, disk headroom & revision
+        run: |
+          mkdir -p artifacts/m15
+          git rev-parse HEAD | tee artifacts/m15/m15_soak_env.txt
+          uname -a | tee -a artifacts/m15/m15_soak_env.txt
+          nproc | tee -a artifacts/m15/m15_soak_env.txt
+          free -h | tee -a artifacts/m15/m15_soak_env.txt
+          df -h . | tee -a artifacts/m15/m15_soak_env.txt
+      - name: Build m15_ssi_soak release
+        run: cargo build --release -p varta-core --example m15_ssi_soak
+      - name: Run m15_ssi_soak (3600s)
+        run: |
+          set -euo pipefail
+          VARTA_M15_SOAK_SECS=3600 target/release/examples/m15_ssi_soak | tee artifacts/m15/m15_ssi_soak_3600s.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m15-ssi-soak-evidence
+          path: artifacts/m15/
