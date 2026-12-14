@@ -4,10 +4,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use varta_catalog::{CollectionSchema, FieldDef};
-use varta_ir::{IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, SemanticMode};
-use varta_types::{FieldType, FiniteF64, Result, Value, VartaError};
-use varta_vql::{AggFunc, AggSpec, Comparator, Expr, JoinSpec, ValueExpr, VqlLimits};
+use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef};
+use varta_ir::{
+    IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, SemanticMode,
+    SetOpKind,
+};
+use varta_types::{
+    parse_prefixed_bytes, Date, Decimal, FieldType, FiniteF64, Result, Timestamp, Value, VartaError,
+};
+use varta_vql::{
+    AggFunc, AggSpec, BinaryOp, CastType, Comparator, Expr, JoinSpec, ScalarFunc, ValueExpr,
+    VqlLimits,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SqlTokenKind {
@@ -19,6 +27,10 @@ enum SqlTokenKind {
     Comma,
     Dot,
     Star,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
     LParen,
     RParen,
     Semicolon,
@@ -46,9 +58,13 @@ pub fn parse_sql_to_ir(input: &str, limits: &VqlLimits) -> Result<IrStatement> {
         return Err(VartaError::invalid_query("empty SQL statement"));
     }
     let mut parser = SqlParser {
+        raw_input: input,
         tokens,
         pos: 0,
         limits,
+        subqueries: Vec::new(),
+        in_having: false,
+        having_aggs: Vec::new(),
     };
     let stmt = parser.parse_statement(0)?;
     if parser.peek_kind() == Some(&SqlTokenKind::Semicolon) {
@@ -108,6 +124,22 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
             b'*' => {
                 pos += 1;
                 SqlTokenKind::Star
+            }
+            b'+' => {
+                pos += 1;
+                SqlTokenKind::Plus
+            }
+            b'-' => {
+                pos += 1;
+                SqlTokenKind::Minus
+            }
+            b'/' => {
+                pos += 1;
+                SqlTokenKind::Slash
+            }
+            b'%' => {
+                pos += 1;
+                SqlTokenKind::Percent
             }
             b'(' => {
                 pos += 1;
@@ -192,11 +224,8 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
                 }
                 SqlTokenKind::String(s)
             }
-            b'-' | b'0'..=b'9' => {
+            b'0'..=b'9' => {
                 let mut end = pos;
-                if bytes[end] == b'-' {
-                    end += 1;
-                }
                 let mut has_digit = false;
                 while end < bytes.len() && bytes[end].is_ascii_digit() {
                     has_digit = true;
@@ -204,7 +233,7 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
                 }
                 if !has_digit {
                     return Err(VartaError::invalid_query(format!(
-                        "unexpected '-' at byte {start}"
+                        "invalid integer literal at byte {start}"
                     )));
                 }
                 let mut is_float = false;
@@ -255,10 +284,92 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
     Ok(tokens)
 }
 
+/// Parses a standalone SQL `CHECK` boolean expression (`OD-34`).
+pub fn parse_sql_check_expr(input: &str, limits: &VqlLimits) -> Result<Expr> {
+    let tokens = tokenize_sql(input, limits)?;
+    if tokens.is_empty() {
+        return Err(VartaError::invalid_query("empty SQL CHECK expression"));
+    }
+    let mut parser = SqlParser {
+        raw_input: input,
+        tokens,
+        pos: 0,
+        limits,
+        subqueries: Vec::new(),
+        in_having: false,
+        having_aggs: Vec::new(),
+    };
+    let expr = parser.parse_or_expr(0)?;
+    if parser.peek().is_some() {
+        return Err(VartaError::invalid_query(
+            "unexpected trailing tokens in CHECK expression",
+        ));
+    }
+    if expr_contains_subquery(&expr) {
+        return Err(VartaError::unsupported_feature(
+            "subqueries are not supported in CHECK constraints",
+        ));
+    }
+    Ok(expr)
+}
+
+fn expr_contains_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::ExistsSubquery { .. } | Expr::InSubquery { .. } => true,
+        Expr::Or(parts) | Expr::And(parts) => parts.iter().any(expr_contains_subquery),
+        Expr::Not(inner) => expr_contains_subquery(inner),
+        Expr::Compare { value, .. } => val_contains_subquery(value),
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
+            val_contains_subquery(lhs) || val_contains_subquery(rhs)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            val_contains_subquery(expr)
+                || val_contains_subquery(pattern)
+                || escape.as_ref().is_some_and(val_contains_subquery)
+        }
+        Expr::BoolLiteral(_) | Expr::IsNull(_) | Expr::IsMissing(_) => false,
+    }
+}
+
+fn val_contains_subquery(val: &ValueExpr) -> bool {
+    match val {
+        ValueExpr::ScalarSubquery(_) => true,
+        ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
+            items.iter().any(val_contains_subquery)
+        }
+        ValueExpr::Object(map) => map.values().any(val_contains_subquery),
+        ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
+            val_contains_subquery(inner)
+        }
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            val_contains_subquery(lhs) || val_contains_subquery(rhs)
+        }
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_subquery(cond)
+                || val_contains_subquery(then_expr)
+                || val_contains_subquery(else_expr)
+        }
+        ValueExpr::Literal(_) | ValueExpr::Param(_) | ValueExpr::Field(_) => false,
+    }
+}
+
 struct SqlParser<'a> {
+    raw_input: &'a str,
     tokens: Vec<SqlToken>,
     pos: usize,
     limits: &'a VqlLimits,
+    subqueries: Vec<IrQuery>,
+    in_having: bool,
+    having_aggs: Vec<AggSpec>,
 }
 
 impl<'a> SqlParser<'a> {
@@ -369,8 +480,11 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("DELETE") {
             return self.parse_delete(depth);
         }
+        if self.consume_kw("WITH") {
+            return self.parse_with_query(depth).map(IrStatement::Query);
+        }
         if self.consume_kw("SELECT") {
-            return self.parse_select(depth).map(IrStatement::Query);
+            return self.parse_select_setop(depth).map(IrStatement::Query);
         }
         if let Some(SqlToken {
             kind: SqlTokenKind::Ident(kw),
@@ -388,58 +502,159 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("TABLE") {
             let table = self.expect_ident("table name")?;
             self.expect_kind(&SqlTokenKind::LParen, "'('")?;
-            let mut fields = BTreeMap::new();
+            let mut fields: BTreeMap<String, FieldDef> = BTreeMap::new();
+            let mut constraints: BTreeMap<String, Vec<FieldConstraint>> = BTreeMap::new();
+            let mut composite_foreign_keys: Vec<CompositeForeignKey> = Vec::new();
+            let mut check_expressions: Vec<String> = Vec::new();
+            let mut unique_indexes: Vec<(String, Vec<String>)> = Vec::new();
             let mut has_pk = false;
             loop {
-                let col = self.expect_ident("column name")?;
-                let ty_kw = self.expect_ident("column type")?;
-                let field_type = match ty_kw.to_ascii_uppercase().as_str() {
-                    "TEXT" | "VARCHAR" => FieldType::String,
-                    "BIGINT" | "INT" | "INTEGER" => FieldType::Int,
-                    "DOUBLE" => {
-                        let _ = self.consume_kw("PRECISION");
-                        FieldType::Float
-                    }
-                    "FLOAT" => FieldType::Float,
-                    "BOOLEAN" | "BOOL" => FieldType::Bool,
-                    "BYTEA" => FieldType::Bytes,
-                    "DECIMAL" => FieldType::Decimal,
-                    "TIMESTAMP" => FieldType::Timestamp,
-                    "JSON" => FieldType::Object,
-                    other => {
-                        return Err(VartaError::unsupported_feature(format!(
-                            "unsupported SQL column type '{other}' in CREATE TABLE"
-                        )));
-                    }
-                };
-                let mut nullable = true;
+                if self.consume_kw("CONSTRAINT") {
+                    let _cname = self.expect_ident("constraint name")?;
+                }
                 if self.consume_kw("PRIMARY") {
                     self.expect_kw("KEY")?;
-                    if col != "_id" || field_type != FieldType::String {
-                        return Err(VartaError::unsupported_feature(
-                            "CREATE TABLE requires '_id TEXT PRIMARY KEY'",
-                        ));
+                    let pk_cols = self.parse_paren_ident_list("PRIMARY KEY column")?;
+                    if pk_cols.is_empty() {
+                        return Err(VartaError::invalid_query("PRIMARY KEY requires columns"));
+                    }
+                    for c in &pk_cols {
+                        if c != "_id" {
+                            if let Some(def) = fields.get_mut(c) {
+                                def.required = true;
+                                def.nullable = false;
+                            }
+                        }
+                    }
+                    if pk_cols.as_slice() != ["_id"] {
+                        unique_indexes.push((format!("pk_{table}"), pk_cols));
                     }
                     has_pk = true;
-                    nullable = false;
-                } else if self.consume_kw("NOT") {
-                    self.expect_kw("NULL")?;
-                    nullable = false;
-                }
-                if col != "_id" {
-                    if fields.contains_key(&col) {
-                        return Err(VartaError::invalid_query(format!(
-                            "duplicate column '{col}' in CREATE TABLE"
-                        )));
+                } else if self.consume_kw("UNIQUE") {
+                    let uq_cols = self.parse_paren_ident_list("UNIQUE column")?;
+                    if uq_cols.is_empty() {
+                        return Err(VartaError::invalid_query("UNIQUE requires columns"));
                     }
-                    fields.insert(
-                        col,
-                        FieldDef {
-                            field_type,
-                            required: !nullable,
-                            nullable,
-                        },
-                    );
+                    let idx_name = format!("uq_{table}_{}", uq_cols.join("_"));
+                    unique_indexes.push((idx_name, uq_cols));
+                } else if self.consume_kw("FOREIGN") {
+                    self.expect_kw("KEY")?;
+                    let fk_cols = self.parse_paren_ident_list("FOREIGN KEY column")?;
+                    self.expect_kw("REFERENCES")?;
+                    let ref_table = self.expect_ident("referenced table")?;
+                    let ref_cols = self.parse_paren_ident_list("referenced column")?;
+                    if fk_cols.is_empty() || fk_cols.len() != ref_cols.len() {
+                        return Err(VartaError::invalid_query(
+                            "FOREIGN KEY column count must match REFERENCES column count",
+                        ));
+                    }
+                    if fk_cols.len() == 1 {
+                        constraints.entry(fk_cols[0].clone()).or_default().push(
+                            FieldConstraint::ForeignKey {
+                                target_collection: ref_table,
+                                target_field: ref_cols[0].clone(),
+                            },
+                        );
+                    } else {
+                        composite_foreign_keys.push(CompositeForeignKey {
+                            columns: fk_cols,
+                            target_collection: ref_table,
+                            target_fields: ref_cols,
+                        });
+                    }
+                } else if self.consume_kw("CHECK") {
+                    self.parse_table_or_col_check(
+                        &mut constraints,
+                        &mut check_expressions,
+                        &fields,
+                    )?;
+                } else {
+                    let col = self.expect_ident("column name")?;
+                    let ty_kw = self.expect_ident("column type")?;
+                    let field_type = match ty_kw.to_ascii_uppercase().as_str() {
+                        "TEXT" | "VARCHAR" => FieldType::String,
+                        "BIGINT" | "INT" | "INTEGER" => FieldType::Int,
+                        "DOUBLE" => {
+                            let _ = self.consume_kw("PRECISION");
+                            FieldType::Float
+                        }
+                        "FLOAT" => FieldType::Float,
+                        "BOOLEAN" | "BOOL" => FieldType::Bool,
+                        "BYTEA" => FieldType::Bytes,
+                        "DECIMAL" | "NUMERIC" => {
+                            if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                                self.next();
+                                let _p = self.next();
+                                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                                    self.next();
+                                    let _s = self.next();
+                                }
+                                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                            }
+                            FieldType::Decimal
+                        }
+                        "DATE" | "TIMESTAMP" => FieldType::Timestamp,
+                        "JSON" => FieldType::Object,
+                        other => {
+                            return Err(VartaError::unsupported_feature(format!(
+                                "unsupported SQL column type '{other}' in CREATE TABLE"
+                            )));
+                        }
+                    };
+                    let mut nullable = true;
+                    loop {
+                        if self.consume_kw("PRIMARY") {
+                            self.expect_kw("KEY")?;
+                            if col != "_id" {
+                                unique_indexes
+                                    .push((format!("pk_{table}_{col}"), vec![col.clone()]));
+                            }
+                            has_pk = true;
+                            nullable = false;
+                        } else if self.consume_kw("NOT") {
+                            self.expect_kw("NULL")?;
+                            nullable = false;
+                        } else if self.consume_kw("NULL") {
+                            nullable = true;
+                        } else if self.consume_kw("UNIQUE") {
+                            unique_indexes.push((format!("uq_{table}_{col}"), vec![col.clone()]));
+                        } else if self.consume_kw("REFERENCES") {
+                            let ref_table = self.expect_ident("referenced table")?;
+                            let ref_cols = self.parse_paren_ident_list("referenced column")?;
+                            if ref_cols.len() != 1 {
+                                return Err(VartaError::unsupported_feature(
+                                    "composite REFERENCES target is not supported",
+                                ));
+                            }
+                            constraints.entry(col.clone()).or_default().push(
+                                FieldConstraint::ForeignKey {
+                                    target_collection: ref_table,
+                                    target_field: ref_cols[0].clone(),
+                                },
+                            );
+                        } else if self.consume_kw("CHECK") {
+                            let mut tmp_fields = fields.clone();
+                            tmp_fields.insert(
+                                col.clone(),
+                                FieldDef::scalar(field_type, !nullable, nullable),
+                            );
+                            self.parse_table_or_col_check(
+                                &mut constraints,
+                                &mut check_expressions,
+                                &tmp_fields,
+                            )?;
+                        } else {
+                            break;
+                        }
+                    }
+                    if col != "_id" {
+                        if fields.contains_key(&col) {
+                            return Err(VartaError::invalid_query(format!(
+                                "duplicate column '{col}' in CREATE TABLE"
+                            )));
+                        }
+                        fields.insert(col, FieldDef::scalar(field_type, !nullable, nullable));
+                    }
                 }
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                     self.next();
@@ -450,7 +665,7 @@ impl<'a> SqlParser<'a> {
             self.expect_kind(&SqlTokenKind::RParen, "')'")?;
             if !has_pk {
                 return Err(VartaError::invalid_query(
-                    "CREATE TABLE requires '_id TEXT PRIMARY KEY'",
+                    "CREATE TABLE requires a PRIMARY KEY",
                 ));
             }
             return Ok(IrStatement::CreateTable {
@@ -459,8 +674,11 @@ impl<'a> SqlParser<'a> {
                     version: 1,
                     fields,
                     strict: true,
-                    constraints: BTreeMap::new(),
+                    constraints,
+                    composite_foreign_keys,
+                    check_expressions,
                 },
+                unique_indexes,
             });
         }
         if self.consume_kw("INDEX") {
@@ -545,6 +763,9 @@ impl<'a> SqlParser<'a> {
                 )));
             }
         }
+        object
+            .entry("_id".to_string())
+            .or_insert_with(|| ValueExpr::Literal(Value::String(uuid::Uuid::new_v4().to_string())));
         Ok(IrStatement::Insert {
             collection: table,
             object,
@@ -578,7 +799,10 @@ impl<'a> SqlParser<'a> {
         let filter = self.parse_or_expr(depth + 1)?;
         Ok(IrStatement::Update {
             collection: table,
-            filter,
+            target_id: None,
+            filter: Some(filter),
+            sort: Vec::new(),
+            limit: None,
             patch,
         })
     }
@@ -594,16 +818,120 @@ impl<'a> SqlParser<'a> {
         let filter = self.parse_or_expr(depth + 1)?;
         Ok(IrStatement::Delete {
             collection: table,
-            filter,
+            target_id: None,
+            filter: Some(filter),
+            sort: Vec::new(),
+            limit: None,
         })
     }
 
-    fn parse_select(&mut self, depth: usize) -> Result<IrQuery> {
-        if self.consume_kw("DISTINCT") {
+    fn parse_with_query(&mut self, depth: usize) -> Result<IrQuery> {
+        self.check_depth(depth)?;
+        if self.consume_kw("RECURSIVE") {
             return Err(VartaError::unsupported_feature(
-                "SELECT DISTINCT is not supported in SQL S1",
+                "WITH RECURSIVE CTEs are not supported",
             ));
         }
+        let mut ctes = Vec::new();
+        loop {
+            let cte_name = self.expect_ident("CTE name")?;
+            self.expect_kw("AS")?;
+            self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+            let cte_query = self.parse_subquery(depth + 1)?;
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            ctes.push((cte_name, cte_query));
+            if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        let mut body = if self.consume_kw("SELECT") {
+            self.parse_select_setop(depth + 1)?
+        } else {
+            return Err(VartaError::invalid_query("expected SELECT after WITH CTEs"));
+        };
+        ctes.extend(body.ctes);
+        body.ctes = ctes;
+        Ok(body)
+    }
+
+    fn parse_subquery(&mut self, depth: usize) -> Result<IrQuery> {
+        self.check_depth(depth)?;
+        if self.consume_kw("WITH") {
+            self.parse_with_query(depth + 1)
+        } else if self.consume_kw("SELECT") {
+            self.parse_select_setop(depth + 1)
+        } else {
+            Err(VartaError::invalid_query(
+                "expected SELECT or WITH in subquery",
+            ))
+        }
+    }
+
+    fn parse_select_setop(&mut self, depth: usize) -> Result<IrQuery> {
+        let mut left = self.parse_select_intersect(depth)?;
+        loop {
+            let op = if self.consume_kw("UNION") {
+                SetOpKind::Union
+            } else if self.consume_kw("EXCEPT") {
+                SetOpKind::Except
+            } else {
+                break;
+            };
+            let all = if self.consume_kw("ALL") {
+                true
+            } else {
+                let _ = self.consume_kw("DISTINCT");
+                false
+            };
+            self.expect_kw("SELECT")?;
+            let right = self.parse_select_intersect(depth + 1)?;
+            left.stages.push(IrStage::SetOp {
+                op,
+                all,
+                right: Box::new(right),
+            });
+        }
+        Ok(left)
+    }
+
+    fn parse_select_intersect(&mut self, depth: usize) -> Result<IrQuery> {
+        let mut left = self.parse_select(depth)?;
+        while self.consume_kw("INTERSECT") {
+            let all = if self.consume_kw("ALL") {
+                true
+            } else {
+                let _ = self.consume_kw("DISTINCT");
+                false
+            };
+            self.expect_kw("SELECT")?;
+            let right = self.parse_select(depth + 1)?;
+            left.stages.push(IrStage::SetOp {
+                op: SetOpKind::Intersect,
+                all,
+                right: Box::new(right),
+            });
+        }
+        Ok(left)
+    }
+
+    fn parse_select(&mut self, depth: usize) -> Result<IrQuery> {
+        let saved_subqueries = std::mem::take(&mut self.subqueries);
+        let saved_having_aggs = std::mem::take(&mut self.having_aggs);
+        let saved_in_having = self.in_having;
+        self.in_having = false;
+        let res = self.parse_select_inner(depth);
+        self.in_having = saved_in_having;
+        let local_subqueries = std::mem::replace(&mut self.subqueries, saved_subqueries);
+        self.having_aggs = saved_having_aggs;
+        let mut q = res?;
+        q.subqueries = local_subqueries;
+        Ok(q)
+    }
+
+    fn parse_select_inner(&mut self, depth: usize) -> Result<IrQuery> {
+        let distinct = self.consume_kw("DISTINCT");
 
         let mut select_all = false;
         let mut projections = Vec::new();
@@ -614,20 +942,28 @@ impl<'a> SqlParser<'a> {
             select_all = true;
         } else {
             let mut seen_out = BTreeSet::new();
+            let mut auto_idx = 0usize;
             loop {
-                let ident = self.expect_ident("select column or aggregate")?;
-                if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                let is_agg = matches!(
+                    self.peek_kind(),
+                    Some(SqlTokenKind::Ident(name))
+                        if matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "COUNT" | "SUM" | "MIN" | "MAX" | "AVG"
+                        )
+                ) && matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(SqlTokenKind::LParen)
+                );
+                if is_agg {
+                    let ident = self.expect_ident("aggregate function")?;
                     let func = match ident.to_ascii_uppercase().as_str() {
                         "COUNT" => AggFunc::Count,
                         "SUM" => AggFunc::Sum,
                         "MIN" => AggFunc::Min,
                         "MAX" => AggFunc::Max,
                         "AVG" => AggFunc::Avg,
-                        other => {
-                            return Err(VartaError::unsupported_feature(format!(
-                                "unsupported SQL function '{other}'"
-                            )));
-                        }
+                        _ => unreachable!(),
                     };
                     self.next(); // '('
                     let field = if self.peek_kind() == Some(&SqlTokenKind::Star) {
@@ -650,26 +986,37 @@ impl<'a> SqlParser<'a> {
                             "duplicate SELECT output '{alias}'"
                         )));
                     }
+                    projections.push(IrProjection {
+                        output_name: alias.clone(),
+                        path: alias.clone(),
+                        expr: None,
+                    });
                     aggs.push(AggSpec { alias, func, field });
                 } else {
-                    let mut path = ident;
-                    while self.peek_kind() == Some(&SqlTokenKind::Dot) {
-                        self.next();
-                        let seg = self.expect_ident("column name")?;
-                        path.push('.');
-                        path.push_str(&seg);
-                    }
+                    auto_idx += 1;
+                    let val_expr = self.parse_sql_value_expr(depth + 1, true)?;
+                    let (path, expr, default_name) = match val_expr {
+                        ValueExpr::Field(p) => {
+                            let def = p.rsplit('.').next().unwrap_or(&p).to_string();
+                            (p, None, def)
+                        }
+                        other => (String::new(), Some(other), format!("expr_{auto_idx}")),
+                    };
                     let output_name = if self.consume_kw("AS") {
                         self.expect_ident("column alias")?
                     } else {
-                        path.rsplit('.').next().unwrap_or(&path).to_string()
+                        default_name
                     };
                     if !seen_out.insert(output_name.clone()) {
                         return Err(VartaError::invalid_query(format!(
                             "duplicate SELECT output '{output_name}'"
                         )));
                     }
-                    projections.push(IrProjection { output_name, path });
+                    projections.push(IrProjection {
+                        output_name,
+                        path,
+                        expr,
+                    });
                 }
 
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
@@ -681,41 +1028,89 @@ impl<'a> SqlParser<'a> {
         }
 
         self.expect_kw("FROM")?;
-        let table = self.expect_ident("table name")?;
+        let (table, derived_from, alias) = if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+            self.next();
+            let sub_q = self.parse_subquery(depth + 1)?;
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            let al = self.parse_optional_table_alias()?;
+            let name = al.clone().unwrap_or_else(|| "_derived".to_string());
+            (name, Some(Box::new(sub_q)), al)
+        } else {
+            let mut table = self.expect_ident("table name")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                self.next();
+                let view = self.expect_ident("INFORMATION_SCHEMA view name")?;
+                if !table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+                    return Err(VartaError::unsupported_feature(format!(
+                        "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA"
+                    )));
+                }
+                let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
+                if !matches!(
+                    full_view.as_str(),
+                    "information_schema.schemata"
+                        | "information_schema.tables"
+                        | "information_schema.columns"
+                        | "information_schema.table_constraints"
+                        | "information_schema.key_column_usage"
+                        | "information_schema.referential_constraints"
+                        | "information_schema.table_privileges"
+                        | "information_schema.sql_features"
+                ) {
+                    return Err(VartaError::unsupported_feature(format!(
+                        "unsupported INFORMATION_SCHEMA view '{full_view}'"
+                    )));
+                }
+                table = full_view;
+            }
+            let al = self.parse_optional_table_alias()?;
+            (table, None, al)
+        };
 
         let mut stages = Vec::new();
 
-        // Optional S2 INNER JOIN
-        if self.consume_kw("LEFT") || self.consume_kw("RIGHT") || self.consume_kw("FULL") {
-            return Err(VartaError::unsupported_feature(
-                "OUTER JOIN is not yet supported in SQL S2",
-            ));
-        }
-        if self.consume_kw("INNER") || self.peek_kw("JOIN") {
-            if !self.peek_kw("JOIN") {
-                self.expect_kw("JOIN")?;
-            } else {
-                self.next();
-            }
+        // Optional S2 / SQLC04 JOIN
+        let join_kind = if self.consume_kw("CROSS") {
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Cross)
+        } else if self.consume_kw("RIGHT") {
+            let _ = self.consume_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Right)
+        } else if self.consume_kw("FULL") {
+            let _ = self.consume_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Full)
+        } else if self.consume_kw("LEFT") {
+            let _ = self.consume_kw("OUTER");
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Left)
+        } else if self.consume_kw("INNER") {
+            self.expect_kw("JOIN")?;
+            Some(JoinType::Inner)
+        } else if self.consume_kw("JOIN") {
+            Some(JoinType::Inner)
+        } else {
+            None
+        };
+        if let Some(join_type) = join_kind {
             let right_collection = self.expect_ident("joined table")?;
-            self.expect_kw("ON")?;
-            let left_field = self.parse_dotted_name("left join column")?;
-            self.expect_kind(&SqlTokenKind::Eq, "'='")?;
-            let right_field = self.parse_dotted_name("right join column")?;
-            let lf = left_field
-                .rsplit('.')
-                .next()
-                .unwrap_or(&left_field)
-                .to_string();
-            let rf = right_field
-                .rsplit('.')
-                .next()
-                .unwrap_or(&right_field)
-                .to_string();
+            let right_alias = self.parse_optional_table_alias()?;
+            let (left_field, right_field) = if join_type == JoinType::Cross {
+                (String::new(), String::new())
+            } else {
+                self.expect_kw("ON")?;
+                let lf = self.parse_dotted_name("left join column")?;
+                self.expect_kind(&SqlTokenKind::Eq, "'='")?;
+                let rf = self.parse_dotted_name("right join column")?;
+                (lf, rf)
+            };
             stages.push(IrStage::Join(JoinSpec {
                 right_collection,
-                left_field: lf,
-                right_field: rf,
+                right_alias,
+                left_field,
+                right_field,
+                join_type,
             }));
         }
 
@@ -738,18 +1133,16 @@ impl<'a> SqlParser<'a> {
             stages.push(IrStage::GroupBy(group_cols));
         }
 
-        if self.consume_kw("HAVING") {
-            return Err(VartaError::unsupported_feature(
-                "HAVING is not yet supported in SQL",
-            ));
-        }
+        let having_expr = if self.consume_kw("HAVING") {
+            self.in_having = true;
+            let res = self.parse_or_expr(depth + 1);
+            self.in_having = false;
+            Some(res?)
+        } else {
+            None
+        };
 
-        if !aggs.is_empty() {
-            stages.push(IrStage::Aggregate(aggs));
-        } else if !select_all && !projections.is_empty() {
-            stages.push(IrStage::Project(projections));
-        }
-
+        let mut order_keys = None;
         if self.consume_kw("ORDER") {
             self.expect_kw("BY")?;
             let mut keys = Vec::new();
@@ -761,43 +1154,362 @@ impl<'a> SqlParser<'a> {
                     let _ = self.consume_kw("ASC");
                     false
                 };
-                keys.push(IrOrderKey { field, descending });
+                let nulls_first = if self.consume_kw("NULLS") {
+                    if self.consume_kw("FIRST") {
+                        Some(true)
+                    } else if self.consume_kw("LAST") {
+                        Some(false)
+                    } else {
+                        return Err(VartaError::invalid_query(
+                            "expected FIRST or LAST after NULLS",
+                        ));
+                    }
+                } else {
+                    None
+                };
+                keys.push(IrOrderKey {
+                    field,
+                    descending,
+                    nulls_first,
+                });
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                     self.next();
                 } else {
                     break;
                 }
             }
-            stages.push(IrStage::Sort(keys));
+            order_keys = Some(keys);
         }
 
-        if self.consume_kw("LIMIT") {
-            let count = match self.next().cloned() {
-                Some(SqlToken {
-                    kind: SqlTokenKind::Int(n),
-                    ..
-                }) if n >= 0 => usize::try_from(n)
-                    .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
-                _ => {
-                    return Err(VartaError::invalid_query(
-                        "expected non-negative integer LIMIT",
-                    ))
-                }
-            };
-            stages.push(IrStage::Limit(count));
+        let mut limit_spec = None;
+        let mut offset_spec = None;
+        for _ in 0..2 {
+            if limit_spec.is_none() && self.consume_kw("LIMIT") {
+                let spec = match self.next().cloned() {
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Int(n),
+                        ..
+                    }) if n >= 0 => LimitSpec::Literal(
+                        usize::try_from(n)
+                            .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
+                    ),
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Param(p),
+                        ..
+                    }) => LimitSpec::Param(p),
+                    _ => {
+                        return Err(VartaError::invalid_query(
+                            "expected non-negative integer LIMIT",
+                        ))
+                    }
+                };
+                limit_spec = Some(spec);
+            } else if offset_spec.is_none() && self.consume_kw("OFFSET") {
+                let spec = match self.next().cloned() {
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Int(n),
+                        ..
+                    }) if n >= 0 => LimitSpec::Literal(
+                        usize::try_from(n)
+                            .map_err(|_| VartaError::resource_limit("OFFSET exceeds usize"))?,
+                    ),
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Param(p),
+                        ..
+                    }) => LimitSpec::Param(p),
+                    _ => {
+                        return Err(VartaError::invalid_query(
+                            "expected non-negative integer OFFSET",
+                        ))
+                    }
+                };
+                offset_spec = Some(spec);
+            } else {
+                break;
+            }
         }
 
-        if self.consume_kw("OFFSET") {
+        if self.consume_kw("FOR") || self.consume_kw("WINDOW") || self.consume_kw("RETURNING") {
             return Err(VartaError::unsupported_feature(
-                "OFFSET is not supported in SQL S1",
+                "WINDOW, FOR UPDATE, and RETURNING clauses are not supported",
             ));
         }
 
+        // Standard SQL evaluation order:
+        //   Aggregate -> HAVING -> (Sort / Project) -> Distinct -> Offset -> Limit
+        aggs.extend(std::mem::take(&mut self.having_aggs));
+        if !aggs.is_empty() {
+            stages.push(IrStage::Aggregate(aggs));
+            if let Some(h) = having_expr {
+                stages.push(IrStage::Filter(h));
+            }
+            if !select_all && !projections.is_empty() {
+                stages.push(IrStage::Project(projections));
+            }
+            if distinct {
+                stages.push(IrStage::Distinct);
+            }
+            if let Some(keys) = order_keys {
+                stages.push(IrStage::Sort(keys));
+            }
+        } else {
+            if let Some(h) = having_expr {
+                stages.push(IrStage::Filter(h));
+            }
+            if !select_all && !projections.is_empty() {
+                if let Some(mut keys) = order_keys {
+                    for key in &mut keys {
+                        if !key.field.contains('.') {
+                            if let Some(proj) = projections
+                                .iter()
+                                .find(|p| p.output_name == key.field && !p.path.is_empty())
+                            {
+                                key.field = proj.path.clone();
+                            }
+                        }
+                    }
+                    stages.push(IrStage::Sort(keys));
+                    stages.push(IrStage::Project(projections));
+                    if distinct {
+                        stages.push(IrStage::Distinct);
+                    }
+                } else {
+                    stages.push(IrStage::Project(projections));
+                    if distinct {
+                        stages.push(IrStage::Distinct);
+                    }
+                }
+            } else {
+                if distinct {
+                    stages.push(IrStage::Distinct);
+                }
+                if let Some(keys) = order_keys {
+                    stages.push(IrStage::Sort(keys));
+                }
+            }
+        }
+
+        if let Some(spec) = offset_spec {
+            stages.push(IrStage::Offset(spec));
+        }
+        if let Some(spec) = limit_spec {
+            stages.push(IrStage::Limit(spec));
+        }
+
         Ok(IrQuery {
+            ctes: Vec::new(),
             collection: table,
+            alias,
             mode: SemanticMode::Sql,
             stages,
+            subqueries: Vec::new(),
+            derived_from,
         })
+    }
+
+    fn parse_optional_table_alias(&mut self) -> Result<Option<String>> {
+        if self.consume_kw("AS") {
+            return Ok(Some(self.expect_ident("table alias")?));
+        }
+        if let Some(SqlToken {
+            kind: SqlTokenKind::Ident(s),
+            ..
+        }) = self.peek().cloned()
+        {
+            const CLAUSE_KWS: &[&str] = &[
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "FULL",
+                "CROSS",
+                "JOIN",
+                "ON",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "FOR",
+                "WINDOW",
+                "RETURNING",
+            ];
+            if !CLAUSE_KWS.iter().any(|kw| s.eq_ignore_ascii_case(kw)) {
+                self.next();
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_paren_ident_list(&mut self, ctx: &str) -> Result<Vec<String>> {
+        self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+        let mut cols = Vec::new();
+        loop {
+            cols.push(self.expect_ident(ctx)?);
+            if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+        Ok(cols)
+    }
+
+    fn parse_table_or_col_check(
+        &mut self,
+        constraints: &mut BTreeMap<String, Vec<FieldConstraint>>,
+        check_expressions: &mut Vec<String>,
+        fields: &BTreeMap<String, FieldDef>,
+    ) -> Result<()> {
+        self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+        let start_off = self.peek().map_or(self.raw_input.len(), |t| t.offset);
+        let expr = self.parse_or_expr(0)?;
+        let end_off = self.peek().map_or(self.raw_input.len(), |t| t.offset);
+        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+        if expr_contains_subquery(&expr) {
+            return Err(VartaError::unsupported_feature(
+                "subqueries are not supported in CHECK constraints",
+            ));
+        }
+        match self.lower_simple_check(&expr, constraints, fields) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code == varta_types::ErrorCode::UnsupportedFeature => {
+                let raw_expr = self
+                    .raw_input
+                    .get(start_off..end_off)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if raw_expr.is_empty() {
+                    return Err(VartaError::invalid_query("empty CHECK expression"));
+                }
+                check_expressions.push(raw_expr);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn lower_simple_check(
+        &self,
+        expr: &Expr,
+        constraints: &mut BTreeMap<String, Vec<FieldConstraint>>,
+        fields: &BTreeMap<String, FieldDef>,
+    ) -> Result<()> {
+        match expr {
+            Expr::And(parts) => {
+                for p in parts {
+                    self.lower_simple_check(p, constraints, fields)?;
+                }
+                Ok(())
+            }
+            Expr::Compare { field, op, value } => {
+                let Some(def) = fields.get(field) else {
+                    return Err(VartaError::invalid_query(format!(
+                        "CHECK references unknown column '{field}'"
+                    )));
+                };
+                let ValueExpr::Literal(val) = value else {
+                    return Err(VartaError::unsupported_feature(
+                        "CHECK constraint only supports literal bounds",
+                    ));
+                };
+                match (def.field_type, val, op) {
+                    (FieldType::Int, Value::Int(n), Comparator::Ge) => {
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::IntRange {
+                                min: Some(*n),
+                                max: None,
+                            },
+                        );
+                        Ok(())
+                    }
+                    (FieldType::Int, Value::Int(n), Comparator::Gt) => {
+                        let min = n.checked_add(1).ok_or_else(|| {
+                            VartaError::invalid_query("CHECK lower bound overflows i64")
+                        })?;
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::IntRange {
+                                min: Some(min),
+                                max: None,
+                            },
+                        );
+                        Ok(())
+                    }
+                    (FieldType::Int, Value::Int(n), Comparator::Le) => {
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::IntRange {
+                                min: None,
+                                max: Some(*n),
+                            },
+                        );
+                        Ok(())
+                    }
+                    (FieldType::Int, Value::Int(n), Comparator::Lt) => {
+                        let max = n.checked_sub(1).ok_or_else(|| {
+                            VartaError::invalid_query("CHECK upper bound underflows i64")
+                        })?;
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::IntRange {
+                                min: None,
+                                max: Some(max),
+                            },
+                        );
+                        Ok(())
+                    }
+                    (FieldType::Decimal, Value::Decimal(d), Comparator::Ge) => {
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::DecimalRange {
+                                min: Some(*d),
+                                max: None,
+                            },
+                        );
+                        Ok(())
+                    }
+                    (FieldType::Decimal, Value::Decimal(d), Comparator::Le) => {
+                        constraints.entry(field.clone()).or_default().push(
+                            FieldConstraint::DecimalRange {
+                                min: None,
+                                max: Some(*d),
+                            },
+                        );
+                        Ok(())
+                    }
+                    _ => Err(VartaError::unsupported_feature(
+                        "unsupported CHECK constraint expression",
+                    )),
+                }
+            }
+            Expr::CompareExpr {
+                lhs:
+                    ValueExpr::Call {
+                        func: ScalarFunc::Len,
+                        args,
+                    },
+                op: Comparator::Gt,
+                rhs: ValueExpr::Literal(Value::Int(0)),
+            } if args.len() == 1 => {
+                if let ValueExpr::Field(col) = &args[0] {
+                    constraints
+                        .entry(col.clone())
+                        .or_default()
+                        .push(FieldConstraint::NonEmptyString);
+                    Ok(())
+                } else {
+                    Err(VartaError::unsupported_feature(
+                        "unsupported CHECK constraint expression",
+                    ))
+                }
+            }
+            _ => Err(VartaError::unsupported_feature(
+                "unsupported CHECK constraint expression",
+            )),
+        }
     }
 
     fn parse_dotted_name(&mut self, ctx: &str) -> Result<String> {
@@ -843,25 +1555,149 @@ impl<'a> SqlParser<'a> {
             let inner = self.parse_atom(depth + 1)?;
             return Ok(Expr::Not(Box::new(inner)));
         }
-        if self.peek_kind() == Some(&SqlTokenKind::LParen) {
-            self.next();
-            let inner = self.parse_or_expr(depth + 1)?;
+        if self.consume_kw("EXISTS") {
+            self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+            let sub_q = self.parse_subquery(depth + 1)?;
             self.expect_kind(&SqlTokenKind::RParen, "')'")?;
-            return Ok(inner);
+            let idx = self.subqueries.len();
+            self.subqueries.push(sub_q);
+            return Ok(Expr::ExistsSubquery {
+                subquery_idx: idx,
+                negated: false,
+            });
+        }
+        if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+            let saved = self.pos;
+            self.next();
+            if let Ok(inner) = self.parse_or_expr(depth + 1) {
+                if self.peek_kind() == Some(&SqlTokenKind::RParen) {
+                    self.next();
+                    // Check if followed by arithmetic/comparison/predicate; if not, it's a boolean paren expr.
+                    if !matches!(
+                        self.peek_kind(),
+                        Some(
+                            SqlTokenKind::Eq
+                                | SqlTokenKind::NotEq
+                                | SqlTokenKind::Lt
+                                | SqlTokenKind::LtEq
+                                | SqlTokenKind::Gt
+                                | SqlTokenKind::GtEq
+                                | SqlTokenKind::Plus
+                                | SqlTokenKind::Minus
+                                | SqlTokenKind::Star
+                                | SqlTokenKind::Slash
+                                | SqlTokenKind::Percent
+                        )
+                    ) && !self.peek_any_kw(&["IS", "LIKE", "ILIKE", "BETWEEN", "IN", "NOT"])
+                    {
+                        return Ok(inner);
+                    }
+                }
+            }
+            self.pos = saved;
         }
 
-        let field = self.parse_dotted_name("column name")?;
+        let lhs = self.parse_sql_value_expr(depth + 1, true)?;
         if self.consume_kw("IS") {
             let negated = self.consume_kw("NOT");
+            if self.consume_kw("DISTINCT") {
+                self.expect_kw("FROM")?;
+                let rhs = self.parse_sql_value_expr(depth + 1, true)?;
+                return Ok(Expr::IsDistinctFrom { lhs, rhs, negated });
+            }
             self.expect_kw("NULL")?;
-            // SQL IS NULL matches both present null and missing field.
-            let is_null_or_missing =
-                Expr::Or(vec![Expr::IsNull(field.clone()), Expr::IsMissing(field)]);
-            return Ok(if negated {
-                Expr::Not(Box::new(is_null_or_missing))
+            return match lhs {
+                ValueExpr::Field(field) => {
+                    // SQL IS NULL matches both present null and missing field.
+                    let is_null_or_missing =
+                        Expr::Or(vec![Expr::IsNull(field.clone()), Expr::IsMissing(field)]);
+                    Ok(if negated {
+                        Expr::Not(Box::new(is_null_or_missing))
+                    } else {
+                        is_null_or_missing
+                    })
+                }
+                other => Ok(Expr::IsDistinctFrom {
+                    lhs: other,
+                    rhs: ValueExpr::Literal(Value::Null),
+                    negated: !negated,
+                }),
+            };
+        }
+
+        let pred_negated = self.consume_kw("NOT");
+        if self.consume_kw("LIKE") || self.consume_kw("ILIKE") {
+            let case_insensitive = matches!(
+                self.tokens.get(self.pos.saturating_sub(1)).map(|t| &t.kind),
+                Some(SqlTokenKind::Ident(s)) if s.eq_ignore_ascii_case("ILIKE")
+            );
+            let pattern = self.parse_sql_value_expr(depth + 1, true)?;
+            let escape = if self.consume_kw("ESCAPE") {
+                Some(self.parse_sql_value_expr(depth + 1, true)?)
             } else {
-                is_null_or_missing
+                None
+            };
+            return Ok(Expr::Like {
+                expr: lhs,
+                pattern,
+                escape,
+                case_insensitive,
+                negated: pred_negated,
             });
+        }
+        if self.consume_kw("BETWEEN") {
+            let low = self.parse_sql_value_expr(depth + 1, true)?;
+            self.expect_kw("AND")?;
+            let high = self.parse_sql_value_expr(depth + 1, true)?;
+            let range = Expr::And(vec![
+                Self::make_compare_expr(lhs.clone(), Comparator::Ge, low),
+                Self::make_compare_expr(lhs, Comparator::Le, high),
+            ]);
+            return Ok(if pred_negated {
+                Expr::Not(Box::new(range))
+            } else {
+                range
+            });
+        }
+        if self.consume_kw("IN") {
+            self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+            if self.peek_any_kw(&["SELECT", "WITH"]) {
+                let sub_q = self.parse_subquery(depth + 1)?;
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                let idx = self.subqueries.len();
+                self.subqueries.push(sub_q);
+                return Ok(Expr::InSubquery {
+                    expr: lhs,
+                    subquery_idx: idx,
+                    negated: pred_negated,
+                });
+            }
+            let mut items = Vec::new();
+            loop {
+                items.push(self.parse_sql_value_expr(depth + 1, true)?);
+                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            let disj = Expr::Or(
+                items
+                    .into_iter()
+                    .map(|rhs| Self::make_compare_expr(lhs.clone(), Comparator::Eq, rhs))
+                    .collect(),
+            );
+            return Ok(if pred_negated {
+                Expr::Not(Box::new(disj))
+            } else {
+                disj
+            });
+        }
+        if pred_negated {
+            return Err(VartaError::invalid_query(
+                "unexpected 'NOT' before SQL operator (expected LIKE, ILIKE, BETWEEN, or IN)",
+            ));
         }
 
         let op = match self.next().cloned() {
@@ -901,11 +1737,104 @@ impl<'a> SqlParser<'a> {
                 ))
             }
         };
-        let value = self.parse_value_expr()?;
-        Ok(Expr::Compare { field, op, value })
+        let rhs = self.parse_sql_value_expr(depth + 1, true)?;
+        Ok(Self::make_compare_expr(lhs, op, rhs))
+    }
+
+    fn make_compare_expr(lhs: ValueExpr, op: Comparator, rhs: ValueExpr) -> Expr {
+        if let ValueExpr::Field(field) = &lhs {
+            if rhs.is_simple_value() {
+                return Expr::Compare {
+                    field: field.clone(),
+                    op,
+                    value: rhs,
+                };
+            }
+        }
+        Expr::CompareExpr { lhs, op, rhs }
+    }
+
+    fn peek_any_kw(&self, kws: &[&str]) -> bool {
+        matches!(
+            self.peek_kind(),
+            Some(SqlTokenKind::Ident(s)) if kws.iter().any(|k| s.eq_ignore_ascii_case(k))
+        )
     }
 
     fn parse_value_expr(&mut self) -> Result<ValueExpr> {
+        self.parse_sql_value_expr(0, false)
+    }
+
+    fn parse_sql_value_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        let mut expr = self.parse_sql_mul_expr(depth + 1, allow_fields)?;
+        loop {
+            let op = match self.peek_kind() {
+                Some(SqlTokenKind::Plus) => BinaryOp::Add,
+                Some(SqlTokenKind::Minus) => BinaryOp::Sub,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_sql_mul_expr(depth + 1, allow_fields)?;
+            expr = ValueExpr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_sql_mul_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        let mut expr = self.parse_sql_unary_expr(depth + 1, allow_fields)?;
+        loop {
+            let op = match self.peek_kind() {
+                Some(SqlTokenKind::Star) => BinaryOp::Mul,
+                Some(SqlTokenKind::Slash) => BinaryOp::Div,
+                Some(SqlTokenKind::Percent) => BinaryOp::Rem,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_sql_unary_expr(depth + 1, allow_fields)?;
+            expr = ValueExpr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_sql_unary_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        if self.peek_kind() == Some(&SqlTokenKind::Minus) {
+            self.next();
+            let inner = self.parse_sql_unary_expr(depth + 1, allow_fields)?;
+            return Ok(ValueExpr::UnaryNeg(Box::new(inner)));
+        }
+        if self.peek_kind() == Some(&SqlTokenKind::Plus) {
+            self.next();
+            return self.parse_sql_unary_expr(depth + 1, allow_fields);
+        }
+        self.parse_sql_primary_expr(depth + 1, allow_fields)
+    }
+
+    fn parse_sql_primary_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+            self.next();
+            if self.peek_any_kw(&["SELECT", "WITH"]) {
+                let sub_q = self.parse_subquery(depth + 1)?;
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                let idx = self.subqueries.len();
+                self.subqueries.push(sub_q);
+                return Ok(ValueExpr::ScalarSubquery(idx));
+            }
+            let inner = self.parse_sql_value_expr(depth + 1, allow_fields)?;
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            return Ok(inner);
+        }
         match self.next().cloned() {
             Some(SqlToken {
                 kind: SqlTokenKind::Param(p),
@@ -927,24 +1856,228 @@ impl<'a> SqlParser<'a> {
                 kind: SqlTokenKind::Ident(s),
                 offset,
             }) => {
-                if s.eq_ignore_ascii_case("TRUE") {
-                    Ok(ValueExpr::Literal(Value::Bool(true)))
-                } else if s.eq_ignore_ascii_case("FALSE") {
-                    Ok(ValueExpr::Literal(Value::Bool(false)))
-                } else if s.eq_ignore_ascii_case("NULL") {
-                    Ok(ValueExpr::Literal(Value::Null))
-                } else {
-                    Err(VartaError::invalid_query(format!(
+                let upper = s.to_ascii_uppercase();
+                match upper.as_str() {
+                    "TRUE" => Ok(ValueExpr::Literal(Value::Bool(true))),
+                    "FALSE" => Ok(ValueExpr::Literal(Value::Bool(false))),
+                    "NULL" => Ok(ValueExpr::Literal(Value::Null)),
+                    "DECIMAL" | "NUMERIC"
+                        if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) =>
+                    {
+                        let Some(SqlToken {
+                            kind: SqlTokenKind::String(lit),
+                            ..
+                        }) = self.next().cloned()
+                        else {
+                            unreachable!()
+                        };
+                        Ok(ValueExpr::Literal(Value::Decimal(Decimal::parse(&lit)?)))
+                    }
+                    "DATE" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
+                        let Some(SqlToken {
+                            kind: SqlTokenKind::String(lit),
+                            ..
+                        }) = self.next().cloned()
+                        else {
+                            unreachable!()
+                        };
+                        let d = Date::parse_iso(&lit)?;
+                        let ts = Timestamp::parse_rfc3339(&format!("{d}T00:00:00Z"))?;
+                        Ok(ValueExpr::Literal(Value::Timestamp(ts)))
+                    }
+                    "TIMESTAMP" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
+                        let Some(SqlToken {
+                            kind: SqlTokenKind::String(lit),
+                            ..
+                        }) = self.next().cloned()
+                        else {
+                            unreachable!()
+                        };
+                        Ok(ValueExpr::Literal(Value::Timestamp(
+                            Timestamp::parse_rfc3339(&lit)?,
+                        )))
+                    }
+                    "BYTEA" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
+                        let Some(SqlToken {
+                            kind: SqlTokenKind::String(lit),
+                            ..
+                        }) = self.next().cloned()
+                        else {
+                            unreachable!()
+                        };
+                        Ok(ValueExpr::Literal(Value::Bytes(parse_prefixed_bytes(
+                            &lit,
+                        )?)))
+                    }
+                    "CAST" if self.peek_kind() == Some(&SqlTokenKind::LParen) => {
+                        self.next(); // '('
+                        let inner = self.parse_sql_value_expr(depth + 1, allow_fields)?;
+                        self.expect_kw("AS")?;
+                        let ty_name = self.expect_ident("CAST target type")?;
+                        let target = match ty_name.to_ascii_uppercase().as_str() {
+                            "BIGINT" | "INT" | "INTEGER" => CastType::Int,
+                            "DOUBLE" => {
+                                let _ = self.consume_kw("PRECISION");
+                                CastType::Float
+                            }
+                            "FLOAT" => CastType::Float,
+                            "BOOLEAN" | "BOOL" => CastType::Bool,
+                            "TEXT" | "VARCHAR" => CastType::String,
+                            "DECIMAL" | "NUMERIC" => {
+                                if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                                    self.next();
+                                    let _p = self.next();
+                                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                                        self.next();
+                                        let _s = self.next();
+                                    }
+                                    self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                                }
+                                CastType::Decimal
+                            }
+                            "DATE" => CastType::Date,
+                            "TIMESTAMP" => CastType::Timestamp,
+                            "BYTEA" => CastType::Bytes,
+                            other => {
+                                return Err(VartaError::unsupported_feature(format!(
+                                    "unsupported SQL CAST target '{other}'"
+                                )));
+                            }
+                        };
+                        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                        Ok(ValueExpr::Cast {
+                            expr: Box::new(inner),
+                            target,
+                        })
+                    }
+                    "CASE" => self.parse_sql_case(depth + 1, allow_fields),
+                    "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                        if self.in_having && self.peek_kind() == Some(&SqlTokenKind::LParen) =>
+                    {
+                        let agg_func = match upper.as_str() {
+                            "COUNT" => AggFunc::Count,
+                            "SUM" => AggFunc::Sum,
+                            "AVG" => AggFunc::Avg,
+                            "MIN" => AggFunc::Min,
+                            "MAX" => AggFunc::Max,
+                            _ => unreachable!(),
+                        };
+                        self.next(); // '('
+                        let field = if self.peek_kind() == Some(&SqlTokenKind::Star) {
+                            self.next();
+                            if agg_func != AggFunc::Count {
+                                return Err(VartaError::invalid_query(
+                                    "only COUNT(*) supports '*' argument",
+                                ));
+                            }
+                            None
+                        } else {
+                            Some(self.parse_dotted_name("aggregate column")?)
+                        };
+                        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                        let alias = format!("_having_agg_{}", self.having_aggs.len());
+                        self.having_aggs.push(AggSpec {
+                            alias: alias.clone(),
+                            func: agg_func,
+                            field,
+                        });
+                        Ok(ValueExpr::Field(alias))
+                    }
+                    _ if self.peek_kind() == Some(&SqlTokenKind::LParen) => {
+                        let func = match upper.as_str() {
+                            "COALESCE" => ScalarFunc::Coalesce,
+                            "NULLIF" => ScalarFunc::NullIf,
+                            "LOWER" => ScalarFunc::Lower,
+                            "UPPER" => ScalarFunc::Upper,
+                            "LENGTH" | "CHAR_LENGTH" | "LEN" => ScalarFunc::Len,
+                            "ABS" => ScalarFunc::Abs,
+                            "ROUND" => ScalarFunc::Round,
+                            "DECIMAL" => ScalarFunc::Decimal,
+                            "DATE" => ScalarFunc::Date,
+                            "TIMESTAMP" => ScalarFunc::Timestamp,
+                            other => {
+                                return Err(VartaError::unsupported_feature(format!(
+                                    "unsupported SQL scalar function '{other}'"
+                                )));
+                            }
+                        };
+                        self.next(); // '('
+                        let mut args = Vec::new();
+                        if self.peek_kind() != Some(&SqlTokenKind::RParen) {
+                            loop {
+                                args.push(self.parse_sql_value_expr(depth + 1, allow_fields)?);
+                                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                                    self.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                        Ok(ValueExpr::Call { func, args })
+                    }
+                    _ if allow_fields => {
+                        let mut path = s;
+                        while self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                            self.next();
+                            let seg = self.expect_ident("column name")?;
+                            path.push('.');
+                            path.push_str(&seg);
+                        }
+                        Ok(ValueExpr::Field(path))
+                    }
+                    _ => Err(VartaError::invalid_query(format!(
                         "unexpected identifier '{s}' in SQL value position at byte {offset}"
-                    )))
+                    ))),
                 }
             }
             Some(tok) => Err(VartaError::invalid_query(format!(
-                "expected SQL literal or $N parameter, found {:?} at byte {}",
+                "expected SQL value or expression, found {:?} at byte {}",
                 tok.kind, tok.offset
             ))),
             None => Err(VartaError::invalid_query("expected SQL value")),
         }
+    }
+
+    fn parse_sql_case(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        let base_expr = if !self.peek_any_kw(&["WHEN"]) {
+            Some(self.parse_sql_value_expr(depth + 1, allow_fields)?)
+        } else {
+            None
+        };
+        let mut branches = Vec::new();
+        while self.consume_kw("WHEN") {
+            let cond = match &base_expr {
+                Some(base) => {
+                    let cmp_val = self.parse_sql_value_expr(depth + 1, allow_fields)?;
+                    Self::make_compare_expr(base.clone(), Comparator::Eq, cmp_val)
+                }
+                None => self.parse_or_expr(depth + 1)?,
+            };
+            self.expect_kw("THEN")?;
+            let then_expr = self.parse_sql_value_expr(depth + 1, allow_fields)?;
+            branches.push((cond, then_expr));
+        }
+        if branches.is_empty() {
+            return Err(VartaError::invalid_query(
+                "CASE requires at least one WHEN branch",
+            ));
+        }
+        let mut acc = if self.consume_kw("ELSE") {
+            self.parse_sql_value_expr(depth + 1, allow_fields)?
+        } else {
+            ValueExpr::Literal(Value::Null)
+        };
+        self.expect_kw("END")?;
+        for (cond, then_expr) in branches.into_iter().rev() {
+            acc = ValueExpr::If {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(acc),
+            };
+        }
+        Ok(acc)
     }
 }
 
@@ -1033,21 +2166,86 @@ mod tests {
                 .code,
             ErrorCode::InvalidQuery
         );
+        for unsupported in [
+            "WITH RECURSIVE t AS (SELECT _id FROM users) SELECT * FROM t;",
+            "SELECT * FROM users FOR UPDATE;",
+            "SELECT * FROM users WINDOW w AS (ORDER BY age);",
+        ] {
+            assert_eq!(
+                parse_sql_to_ir(unsupported, &limits).unwrap_err().code,
+                ErrorCode::UnsupportedFeature,
+                "expected UnsupportedFeature for `{unsupported}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vql14_vl26_029_sql_parser_lexer_fuzz_and_exhaustion() {
+        let small_bytes = VqlLimits {
+            max_query_bytes: 32,
+            ..VqlLimits::default()
+        };
         assert_eq!(
-            parse_sql_to_ir("SELECT DISTINCT name FROM users;", &limits)
+            parse_sql_to_ir(
+                "SELECT _id, name, age FROM users WHERE age >= 10",
+                &small_bytes
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let small_tokens = VqlLimits {
+            max_tokens: 6,
+            ..VqlLimits::default()
+        };
+        assert_eq!(
+            parse_sql_to_ir("SELECT _id, name, age FROM users", &small_tokens)
                 .unwrap_err()
                 .code,
-            ErrorCode::UnsupportedFeature
+            ErrorCode::ResourceLimit
         );
-        assert_eq!(
-            parse_sql_to_ir("SELECT * FROM users LIMIT 10 OFFSET 5;", &limits)
-                .unwrap_err()
-                .code,
-            ErrorCode::UnsupportedFeature
+
+        let shallow = VqlLimits {
+            max_expr_depth: 4,
+            ..VqlLimits::default()
+        };
+        let deep_parens = format!(
+            "SELECT _id FROM users WHERE {}a = 1{}",
+            "(".repeat(20),
+            ")".repeat(20)
         );
+        let deep_not = format!("SELECT _id FROM users WHERE {}a = 1", "NOT ".repeat(20));
+        for q in [deep_parens, deep_not] {
+            let err = parse_sql_to_ir(&q, &shallow).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::ResourceLimit,
+                "expected ResourceLimit for `{q}`, got {err:?}"
+            );
+        }
+
+        for raw in [
+            "",
+            "\0\0",
+            "SELECT 'unclosed",
+            "SELECT /* unterminated",
+            "SELECT * FROM t WHERE 999999999999999999999999999999999 > 0",
+            "SELECT _id FROM users WHERE (((((",
+        ] {
+            if let Err(err) = parse_sql_to_ir(raw, &VqlLimits::default()) {
+                assert!(matches!(
+                    err.code,
+                    ErrorCode::InvalidQuery
+                        | ErrorCode::ResourceLimit
+                        | ErrorCode::UnsupportedFeature
+                ));
+            }
+        }
     }
 
     proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]
         fn prop_sql_parser_never_panics_on_arbitrary_input(s in ".*") {
             let _ = parse_sql_to_ir(&s, &VqlLimits::default());

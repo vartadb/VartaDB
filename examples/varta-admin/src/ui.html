@@ -408,15 +408,15 @@
       <section id="view-vql" class="card" style="display:none;">
         <div class="toolbar" style="margin-bottom:6px;">
           <strong style="font-size:15px; color:var(--navy);">VQL Query Console</strong>
-          <span style="font-size:12px; color:var(--muted);">Pipeline: <code>collection.where(...).join(...).group_by(...).agg(...).select(...).sort(...).limit(...)</code></span>
+          <span style="font-size:12px; color:var(--muted);">Pipeline: <code>collection.where(...).join(...).group(...).aggregate(...).select(...).sort(...).take(...)</code></span>
         </div>
         <div class="snippet-bar">
-          <button class="btn btn-sm" onclick="setSnippet('users.sort(id asc).limit(20)')">List Users</button>
-          <button class="btn btn-sm" onclick="setSnippet('orders.join(users, user_id == id).select(id, status, amount, users.name).limit(20)')">Join Orders + Users</button>
-          <button class="btn btn-sm" onclick="setSnippet('orders.group_by(status).agg(total_orders = count(), revenue = sum(amount))')">Aggregate Revenue</button>
+          <button class="btn btn-sm" onclick="setSnippet('users.sort(id asc).take(20)')">List Users</button>
+          <button class="btn btn-sm" onclick="setSnippet('orders.join(users, user_id == id).select(id, status, amount, users.name).take(20)')">Join Orders + Users</button>
+          <button class="btn btn-sm" onclick="setSnippet('orders.group(status).aggregate(total_orders = count(), revenue = sum(amount))')">Aggregate Revenue</button>
           <button class="btn btn-sm" onclick="setSnippet('explain users.where(role == &quot;admin&quot;)')">Explain Plan</button>
         </div>
-        <textarea id="vqlInput" rows="5">users.sort(id asc).limit(20)</textarea>
+        <textarea id="vqlInput" rows="5">users.sort(id asc).take(20)</textarea>
         <div style="margin-top:8px;">
           <label style="font-size:12px; font-weight:600; color:var(--muted);">Parameters (optional JSON object):</label>
           <textarea id="vqlParams" rows="2">{}</textarea>

@@ -107,8 +107,27 @@ struct PreviewRecord {
     expires_at_unix_ms: u64,
     approved_by: Option<String>,
     consumed: bool,
+    in_flight: bool,
     idempotency_key: Option<String>,
     outcome: Option<GuardedMutationOutcome>,
+}
+
+struct InFlightResetGuard<'a> {
+    engine: &'a Engine,
+    preview_id: &'a str,
+    disarmed: bool,
+}
+
+impl Drop for InFlightResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            if let Ok(mut reg) = self.engine.inner.guarded_registry.lock() {
+                if let Some(prv) = reg.previews.get_mut(self.preview_id) {
+                    prv.in_flight = false;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -319,15 +338,38 @@ fn params_digest(params: &Params) -> String {
 fn target_read_ir(ir: &IrStatement) -> Result<IrStatement> {
     match ir {
         IrStatement::Update {
-            collection, filter, ..
+            collection,
+            filter: Some(filter),
+            sort,
+            limit,
+            ..
         }
-        | IrStatement::Delete { collection, filter } => Ok(IrStatement::Query(IrQuery {
-            collection: collection.clone(),
-            mode: SemanticMode::VartaQl,
-            stages: vec![IrStage::Filter(filter.clone())],
-        })),
+        | IrStatement::Delete {
+            collection,
+            filter: Some(filter),
+            sort,
+            limit,
+            ..
+        } => {
+            let mut stages = vec![IrStage::Filter(filter.clone())];
+            if !sort.is_empty() {
+                stages.push(IrStage::Sort(sort.clone()));
+            }
+            if let Some(lim) = limit {
+                stages.push(IrStage::Limit(lim.clone()));
+            }
+            Ok(IrStatement::Query(IrQuery {
+                ctes: Vec::new(),
+                collection: collection.clone(),
+                alias: None,
+                mode: SemanticMode::VartaQl,
+                stages,
+                subqueries: Vec::new(),
+                derived_from: None,
+            }))
+        }
         _ => Err(VartaError::invalid_query(
-            "guarded mutation must be Update or Delete",
+            "guarded mutation must be a filtered Update or Delete",
         )),
     }
 }
@@ -521,6 +563,7 @@ impl Engine {
             expires_at_unix_ms,
             approved_by: None,
             consumed: false,
+            in_flight: false,
             idempotency_key: None,
             outcome: None,
         };
@@ -645,7 +688,7 @@ impl Engine {
         let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
 
         let (intent, prv_snapshot) = {
-            let reg = self
+            let mut reg = self
                 .inner
                 .guarded_registry
                 .lock()
@@ -671,11 +714,24 @@ impl Engine {
                     "guarded mutation preview token already consumed (replay denied)",
                 ));
             }
+            if prv.in_flight {
+                return Err(VartaError::conflict(
+                    "guarded mutation execution already in progress for this preview",
+                ));
+            }
+            if let Some(entry) = reg.previews.get_mut(preview_id) {
+                entry.in_flight = true;
+            }
 
             let intent = reg
                 .get_intent(&prv.intent_name, prv.intent_version)?
                 .clone();
             (intent, prv)
+        };
+        let mut in_flight_guard = InFlightResetGuard {
+            engine: self,
+            preview_id,
+            disarmed: false,
         };
 
         // Reauthorize actor, tenant, expiry, approval, params/policy digests.
@@ -816,9 +872,11 @@ impl Engine {
             .map_err(|_| VartaError::internal("guarded_registry lock poisoned"))?;
         if let Some(prv) = reg.previews.get_mut(preview_id) {
             prv.consumed = true;
+            prv.in_flight = false;
             prv.idempotency_key = idempotency_key.map(ToString::to_string);
             prv.outcome = Some(outcome.clone());
         }
+        in_flight_guard.disarmed = true;
 
         let _ = self.inner.chained_audit.append(
             &principal.username,

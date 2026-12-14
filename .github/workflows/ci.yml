@@ -2,12 +2,13 @@ name: VartaDB CI
 
 on:
   push:
-    branches: [main, phase-2.5-validation]
+    branches: [main, phase-2.5-validation, phase-2.6-validation]
   pull_request:
-    branches: [main, phase-2.5-validation]
+    branches: [main, phase-2.5-validation, phase-2.6-validation]
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   lint-and-audit:
@@ -23,6 +24,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: python3 scripts/validate_governance.py --ci
+      - run: python3 -m unittest discover -s tools/varf/tests -v
+      - run: python3 tools/varf/varf.py self-test
       - uses: EmbarkStudios/cargo-deny-action@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -41,7 +44,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features
       - run: cargo test --workspace --no-default-features
       - run: cargo build --workspace --release
+      - run: python3 -m unittest discover -s tools/varf/tests -v
+      - run: python3 tools/varf/varf.py self-test
+      - run: python3 tools/varf/varf.py run --suite smoke --profile disk --seed 42 --out artifacts/varf/ci_smoke
+      - run: python3 tools/varf/varf.py run --suite correctness --profile disk --seed 42 --out artifacts/varf/ci_correctness
+      - run: python3 tools/varf/varf.py verify-manifest artifacts/varf/ci_smoke
+      - run: python3 tools/varf/varf.py verify-manifest artifacts/varf/ci_correctness
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: varf-evidence-${{ matrix.os }}
+          path: artifacts/varf/

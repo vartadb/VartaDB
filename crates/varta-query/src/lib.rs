@@ -7,14 +7,14 @@ pub mod executor;
 pub mod planner;
 pub mod spill;
 
-pub use eval::{eval_expr, BoundExpr};
+pub use eval::{eval_expr, eval_row_check, BoundExpr};
 pub use executor::{
-    execute_in_txn, execute_in_txn_with_stats, CancelToken, ExecutionLimits, ExecutionStats,
-    QueryOutput,
+    execute_in_txn, execute_in_txn_with_info_schema, execute_in_txn_with_stats, CancelToken,
+    ExecutionLimits, ExecutionStats, QueryOutput,
 };
 pub use planner::{
-    plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, Params, PhysicalPlan,
-    PlanCost, QueryAction, QueryAuthorizer,
+    plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, KeysetCursor, Params,
+    PhysicalPlan, PlanCost, QueryAction, QueryAuthorizer,
 };
 pub use spill::EncryptedSpillSorter;
 
@@ -65,7 +65,7 @@ mod tests {
         params.insert("min_age".to_string(), Value::Int(28));
 
         let stmt = parse_statement(
-            "users.where(age >= $min_age).sort(age desc).limit(2).select(_id, name)",
+            "users.where(age >= $min_age).sort(age desc).take(2).select(_id, name)",
             &VqlLimits::default(),
         )
         .expect("parse");
@@ -286,6 +286,70 @@ mod tests {
             let r_idx = execute_in_txn(&mut rtx, &idx_plan, &ExecutionLimits::default(), &CancelToken::new()).expect("exec idx");
             let r_scan = execute_in_txn(&mut rtx, &scan_plan, &ExecutionLimits::default(), &CancelToken::new()).expect("exec scan");
             prop_assert_eq!(r_idx, r_scan);
+        }
+
+        #[test]
+        fn prop_differential_ops_nulls_and_staged_writes_match_scan(
+            bound in -30i64..40i64,
+            op_idx in 0usize..6usize,
+            asc in any::<bool>(),
+            take_n in 0usize..12usize,
+            include_staged_bad in any::<bool>(),
+        ) {
+            let ops = [">=", ">", "<=", "<", "==", "!="];
+            let op = ops[op_idx];
+
+            let mgr = TransactionManager::new(TxnConfig::default());
+            mgr.create_collection("items", None).expect("c");
+            mgr.create_index("items", "age", false).expect("idx");
+
+            let mut cat_indexed = Catalog::new();
+            cat_indexed.create_collection("items", None, &Limits::default()).expect("c");
+            cat_indexed.create_index("items", "age", false, &Limits::default()).expect("i");
+
+            let mut cat_scan = Catalog::new();
+            cat_scan.create_collection("items", None, &Limits::default()).expect("c");
+
+            let mut tx = mgr.begin().expect("b");
+            for i in 0..15i64 {
+                let mut m = BTreeMap::new();
+                m.insert("_id".to_string(), Value::String(format!("id_{i:02}")));
+                if i % 5 == 0 {
+                    m.insert("age".to_string(), Value::Null);
+                } else if i % 7 != 0 {
+                    m.insert("age".to_string(), Value::Int((i * 7) % 60 - 20));
+                }
+                tx.insert("items", Document::from_object(m, &Limits::default()).expect("d")).expect("ins");
+            }
+            tx.commit().expect("commit");
+
+            let dir = if asc { "asc" } else { "desc" };
+            let query_str = format!("items.where(age {op} $b).sort(age {dir}).take({take_n}).select(_id, age)");
+            let stmt = parse_statement(&query_str, &VqlLimits::default()).expect("parse");
+            let mut params = Params::new();
+            params.insert("b".to_string(), Value::Int(bound));
+
+            let idx_plan = plan_statement(&stmt, &cat_indexed, &params, &Limits::default(), &AllowAllAuthorizer).expect("idx plan");
+            let scan_plan = plan_statement(&stmt, &cat_scan, &params, &Limits::default(), &AllowAllAuthorizer).expect("scan plan");
+
+            let mut rtx = mgr.begin().expect("rtx");
+            // Stage own write inside tx to exercise RYOW + index merge parity.
+            let mut m_new = BTreeMap::new();
+            m_new.insert("_id".to_string(), Value::String("id_staged".to_string()));
+            if include_staged_bad {
+                m_new.insert("age".to_string(), Value::String("oops".to_string()));
+            } else {
+                m_new.insert("age".to_string(), Value::Int(bound));
+            }
+            rtx.insert("items", Document::from_object(m_new, &Limits::default()).expect("d")).expect("ins");
+
+            let r_idx = execute_in_txn(&mut rtx, &idx_plan, &ExecutionLimits::default(), &CancelToken::new());
+            let r_scan = execute_in_txn(&mut rtx, &scan_plan, &ExecutionLimits::default(), &CancelToken::new());
+            match (r_idx, r_scan) {
+                (Ok(a), Ok(b)) => prop_assert_eq!(a, b),
+                (Err(ea), Err(eb)) => prop_assert_eq!(ea.code, eb.code),
+                (ra, rb) => prop_assert!(false, "indexed vs scan mismatch for `{query_str}`: {ra:?} vs {rb:?}"),
+            }
         }
     }
 }

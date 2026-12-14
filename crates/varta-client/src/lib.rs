@@ -9,8 +9,9 @@ use reqwest::Certificate;
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use varta_protocol::{
-    BeginTxnResponse, CdcResponse, CommitResponse, ErrorResponse, LoginRequest, LoginResponse,
-    OidcLoginRequest, QueryLanguage, QueryRequest, QueryResponse, StatusResponse,
+    BeginTxnResponse, CapabilitiesResponse, CatalogResponse, CdcResponse, CommitResponse,
+    DatabasesListResponse, ErrorResponse, LoginRequest, LoginResponse, OidcLoginRequest,
+    QueryLanguage, QueryRequest, QueryResponse, StatusResponse,
 };
 use varta_types::{Result, VartaError};
 
@@ -20,6 +21,7 @@ pub struct VartaClient {
     base_url: String,
     http: reqwest::Client,
     token: Option<String>,
+    database: Option<String>,
 }
 
 impl VartaClient {
@@ -52,12 +54,23 @@ impl VartaClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
             token: None,
+            database: None,
         })
     }
 
     /// Sets the bearer token explicitly.
     pub fn set_token(&mut self, token: impl Into<String>) {
         self.token = Some(token.into());
+    }
+
+    /// Selects the target database for subsequent queries and catalog calls (`X-VartaDB-Database`).
+    pub fn set_database(&mut self, database: Option<String>) {
+        self.database = database;
+    }
+
+    /// Returns the currently selected database name, if any.
+    pub fn current_database(&self) -> Option<&str> {
+        self.database.as_deref()
     }
 
     /// Checks `GET /v1/health`.
@@ -79,6 +92,44 @@ impl VartaClient {
             .send()
             .await
             .map_err(map_reqwest_err)?;
+        decode_response(resp).await
+    }
+
+    /// Queries `GET /v1/capabilities` for language/version and feature negotiation (`LS18`).
+    pub async fn capabilities(&self) -> Result<CapabilitiesResponse> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/capabilities", self.base_url))
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        decode_response(resp).await
+    }
+
+    /// Lists databases via `GET /v1/databases`.
+    pub async fn databases(&self) -> Result<DatabasesListResponse> {
+        let token = self.require_token()?;
+        let resp = self
+            .http
+            .get(format!("{}/v1/databases", self.base_url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        decode_response(resp).await
+    }
+
+    /// Fetches the active database catalog via `GET /v1/catalog`.
+    pub async fn catalog(&self) -> Result<CatalogResponse> {
+        let token = self.require_token()?;
+        let mut req = self
+            .http
+            .get(format!("{}/v1/catalog", self.base_url))
+            .bearer_auth(token);
+        if let Some(ref db) = self.database {
+            req = req.header("X-VartaDB-Database", db);
+        }
+        let resp = req.send().await.map_err(map_reqwest_err)?;
         decode_response(resp).await
     }
 
@@ -165,8 +216,19 @@ impl VartaClient {
         params: BTreeMap<String, JsonValue>,
         language: QueryLanguage,
     ) -> Result<QueryResponse> {
+        self.query_with_version(query, params, language, None).await
+    }
+
+    /// Executes a single statement with explicit negotiated `language_version` via `POST /v1/query`.
+    pub async fn query_with_version(
+        &self,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryResponse> {
         let token = self.require_token()?;
-        let resp = self
+        let mut req = self
             .http
             .post(format!("{}/v1/query", self.base_url))
             .bearer_auth(token)
@@ -174,10 +236,12 @@ impl VartaClient {
                 vql: query.to_string(),
                 params,
                 language,
-            })
-            .send()
-            .await
-            .map_err(map_reqwest_err)?;
+                language_version: language_version.map(ToString::to_string),
+            });
+        if let Some(ref db) = self.database {
+            req = req.header("X-VartaDB-Database", db);
+        }
+        let resp = req.send().await.map_err(map_reqwest_err)?;
         decode_response(resp).await
     }
 
@@ -214,6 +278,19 @@ impl VartaClient {
         params: BTreeMap<String, JsonValue>,
         language: QueryLanguage,
     ) -> Result<QueryResponse> {
+        self.txn_query_with_version(txn_id, query, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` inside an open transaction.
+    pub async fn txn_query_with_version(
+        &self,
+        txn_id: &str,
+        query: &str,
+        params: BTreeMap<String, JsonValue>,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryResponse> {
         let token = self.require_token()?;
         let resp = self
             .http
@@ -223,6 +300,7 @@ impl VartaClient {
                 vql: query.to_string(),
                 params,
                 language,
+                language_version: language_version.map(ToString::to_string),
             })
             .send()
             .await

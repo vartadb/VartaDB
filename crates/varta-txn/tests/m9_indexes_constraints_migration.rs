@@ -145,19 +145,11 @@ fn schema_constraints_and_foreign_key_referential_integrity() {
     let mut order_fields = BTreeMap::new();
     order_fields.insert(
         "org_id".to_string(),
-        FieldDef {
-            field_type: FieldType::String,
-            required: true,
-            nullable: false,
-        },
+        FieldDef::scalar(FieldType::String, true, false),
     );
     order_fields.insert(
         "qty".to_string(),
-        FieldDef {
-            field_type: FieldType::Int,
-            required: true,
-            nullable: false,
-        },
+        FieldDef::scalar(FieldType::Int, true, false),
     );
     let mut constraints = BTreeMap::new();
     constraints.insert(
@@ -182,6 +174,7 @@ fn schema_constraints_and_foreign_key_referential_integrity() {
         fields: order_fields,
         strict: true,
         constraints,
+        ..CollectionSchema::default()
     };
     mgr.create_collection("orders", Some(order_schema)).unwrap();
 
@@ -250,17 +243,14 @@ fn online_schema_migration_adds_defaults_and_bumps_version() {
     let mut fields_v1 = BTreeMap::new();
     fields_v1.insert(
         "name".to_string(),
-        FieldDef {
-            field_type: FieldType::String,
-            required: true,
-            nullable: false,
-        },
+        FieldDef::scalar(FieldType::String, true, false),
     );
     let schema_v1 = CollectionSchema {
         version: 1,
         fields: fields_v1.clone(),
         strict: true,
         constraints: BTreeMap::new(),
+        ..CollectionSchema::default()
     };
     mgr.create_collection("profiles", Some(schema_v1)).unwrap();
 
@@ -276,17 +266,14 @@ fn online_schema_migration_adds_defaults_and_bumps_version() {
     tx.commit().unwrap();
 
     let mut fields_v2 = fields_v1;
-    let role_def = FieldDef {
-        field_type: FieldType::String,
-        required: true,
-        nullable: false,
-    };
+    let role_def = FieldDef::scalar(FieldType::String, true, false);
     fields_v2.insert("role".to_string(), role_def.clone());
     let schema_v2 = CollectionSchema {
         version: 2,
         fields: fields_v2,
         strict: true,
         constraints: BTreeMap::new(),
+        ..CollectionSchema::default()
     };
 
     let mut add_fields = BTreeMap::new();

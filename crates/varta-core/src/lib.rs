@@ -2,12 +2,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cdc;
 pub mod contracts;
 pub mod guarded_mutations;
+mod info_schema;
 
+pub use cdc::{
+    CdcBackpressurePolicy, CdcConfig, CdcConsumerOffset, CdcDurabilityMode, CdcEvent, CdcGap,
+    CdcOp, CdcPollResult, CdcStats, CdcStore,
+};
 pub use contracts::{
-    parse_vql_contract_def, ContractAccess, ContractExecutionResult, ContractExecutionStats,
-    ContractFieldSpec, PolicyLimits, QueryContractDef, RegisteredContractInfo,
+    parse_vql_contract_def, ContractAccess, ContractDeliveryMode, ContractExecutionResult,
+    ContractExecutionStats, ContractFieldSpec, PolicyLimits, ProvisionalStreamEvent,
+    QueryContractDef, RegisteredContractInfo,
 };
 pub use guarded_mutations::{
     parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
@@ -22,15 +29,16 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 use varta_catalog::{Catalog, CollectionSchema};
-use varta_ir::{lower_vql, IrQuery, IrStage, IrStatement};
+use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
 use varta_query::{
-    execute_in_txn, plan_ir_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
-    QueryAction, QueryAuthorizer, QueryOutput,
+    eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
+    CancelToken, ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
-    AeadCipher, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
-    OidcVerifier, Permission, Principal, RowFieldPolicy, SecretString, SecurityConfig,
-    SecurityManager, TenantManager, TenantQueryGuard, TenantQuota,
+    AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
+    ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey, OidcVerifier, Permission,
+    Principal, RowFieldPolicy, SecretString, SecurityConfig, SecurityManager, TenantManager,
+    TenantQueryGuard, TenantQuota,
 };
 use varta_sql::parse_sql_to_ir;
 use varta_storage::format::{
@@ -48,7 +56,17 @@ use varta_txn::{
     TxnId, WalRecord,
 };
 use varta_types::{Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{parse_statement, Expr, VqlLimits};
+use varta_vql::{
+    format_statement, parse_statement, parse_statement_with_dialect, Expr, VartaqlDialect,
+    VqlLimits,
+};
+
+/// Canonical default VartaQL language version (`LS18`).
+pub const DEFAULT_VARTAQL_VERSION: &str = "0.4";
+/// Opt-in negotiated legacy VartaQL compatibility version (`LS03`, `LS18`).
+pub const LEGACY_VARTAQL_VERSION: &str = "0.2-legacy";
+/// Supported SQL compatibility profile (`LS16`, `LS18`).
+pub const SQL_COMPATIBILITY_PROFILE: &str = "S1/S2";
 
 /// Query language selector for [`Session`] and [`SessionTransaction`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,9 +76,71 @@ pub enum QueryLanguage {
     Sql,
 }
 
-fn parse_to_ir(input: &str, language: QueryLanguage, limits: &VqlLimits) -> Result<IrStatement> {
+/// Resolves an optional negotiated `language_version` for `language`, failing closed with
+/// [`varta_types::ErrorCode::UnsupportedVersion`] on unknown versions (`LS03`, `LS18`).
+pub fn resolve_language_version(
+    language: QueryLanguage,
+    language_version: Option<&str>,
+) -> Result<VartaqlDialect> {
     match language {
-        QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement(input, limits)?)),
+        QueryLanguage::VartaQl => match language_version.map(str::trim) {
+            None | Some("0.4") | Some("v0.4") => Ok(VartaqlDialect::V0_4),
+            Some("0.2-legacy") | Some("0.2") | Some("v0.2") | Some("v0.2-legacy") => {
+                Ok(VartaqlDialect::V0_2Legacy)
+            }
+            Some(other) => Err(VartaError::unsupported(format!(
+                "unsupported VartaQL language_version '{other}' (supported: '0.4', '0.2-legacy')"
+            ))),
+        },
+        QueryLanguage::Sql => match language_version.map(|s| s.trim().to_ascii_lowercase()) {
+            None => Ok(VartaqlDialect::V0_4),
+            Some(ref v) if matches!(v.as_str(), "s1" | "s2" | "s1/s2") => Ok(VartaqlDialect::V0_4),
+            Some(other) => Err(VartaError::unsupported(format!(
+                "unsupported SQL language_version '{other}' (supported profile: 'S1/S2')"
+            ))),
+        },
+    }
+}
+
+/// Validates and canonicalizes a single VartaQL statement into VartaQL `v0.4` format (`LS03`, `LS18`).
+///
+/// When `source_version` is `Some("0.2-legacy")`, legacy `.limit`/`.group_by`/`.agg` stage aliases
+/// are migrated to canonical `.take`/`.group`/`.aggregate` **only** if stage order and post-projection
+/// visibility are semantically equivalent to VartaQL `v0.4` ordered pipelines.
+pub fn format_and_validate_vartaql(
+    input: &str,
+    source_version: Option<&str>,
+    limits: &VqlLimits,
+) -> Result<String> {
+    let dialect = resolve_language_version(QueryLanguage::VartaQl, source_version)?;
+    let stmt = parse_statement_with_dialect(input, dialect, limits)?;
+    let ir = lower_vql(&stmt);
+    validate_ir_scope(&ir)?;
+    let formatted = format_statement(&stmt);
+    let reparsed = parse_statement(&formatted, limits)?;
+    validate_ir_scope(&lower_vql(&reparsed))?;
+    Ok(formatted)
+}
+
+pub(crate) fn parse_to_ir(
+    input: &str,
+    language: QueryLanguage,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
+    parse_to_ir_versioned(input, language, None, limits)
+}
+
+fn parse_to_ir_versioned(
+    input: &str,
+    language: QueryLanguage,
+    language_version: Option<&str>,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
+    let dialect = resolve_language_version(language, language_version)?;
+    match language {
+        QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement_with_dialect(
+            input, dialect, limits,
+        )?)),
         QueryLanguage::Sql => parse_sql_to_ir(input, limits),
     }
 }
@@ -85,6 +165,8 @@ pub struct EngineConfig {
     pub vql_limits: VqlLimits,
     pub security_config: SecurityConfig,
     pub max_managed_txns: usize,
+    pub audit_config: Option<AuditConfig>,
+    pub cdc_config: Option<CdcConfig>,
 }
 
 impl Default for EngineConfig {
@@ -97,25 +179,10 @@ impl Default for EngineConfig {
             vql_limits: VqlLimits::default(),
             security_config: SecurityConfig::default(),
             max_managed_txns: 256,
+            audit_config: None,
+            cdc_config: None,
         }
     }
-}
-
-/// Type of committed mutation emitted on the CDC stream (`M11-03`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CdcOp {
-    Put,
-    Delete,
-}
-
-/// Single committed Change Data Capture event (`M11-03`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CdcEvent {
-    pub seq: CommitSeq,
-    pub collection: String,
-    pub id: String,
-    pub op: CdcOp,
-    pub doc: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Debug)]
@@ -124,7 +191,7 @@ struct CoreDurabilityHook {
     journal: Option<Arc<Mutex<DiskJournal>>>,
     group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
-    cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
+    cdc_store: Arc<CdcStore>,
 }
 
 impl DurabilityHook for CoreDurabilityHook {
@@ -186,9 +253,13 @@ impl DurabilityHook for CoreDurabilityHook {
                     txn_id: *Uuid::new_v4().as_bytes(),
                     ops,
                 };
-                guard
-                    .append_commit(&entry)
-                    .map_err(CommitPersistenceError::UncertainOutcome)?;
+                guard.append_commit(&entry).map_err(|err| {
+                    if err.code == varta_types::ErrorCode::UnknownCommit {
+                        CommitPersistenceError::UncertainOutcome(err)
+                    } else {
+                        CommitPersistenceError::CertainFailure(err)
+                    }
+                })?;
             }
 
             if let Some(ref req_id) = record.request_id {
@@ -196,21 +267,24 @@ impl DurabilityHook for CoreDurabilityHook {
                     guard.insert(req_id.clone(), record.seq);
                 }
             }
-            if let Ok(mut cdc) = self.cdc_log.lock() {
-                for m in &record.mutations {
-                    cdc.push(CdcEvent {
-                        seq: record.seq,
-                        collection: m.collection.clone(),
-                        id: m.id.as_str().to_string(),
-                        op: if m.doc.is_some() {
-                            CdcOp::Put
-                        } else {
-                            CdcOp::Delete
-                        },
-                        doc: m.doc.as_ref().map(varta_types::Document::to_object),
-                    });
-                }
-            }
+            let batch: Vec<CdcEvent> = record
+                .mutations
+                .iter()
+                .map(|m| CdcEvent {
+                    seq: record.seq,
+                    collection: m.collection.clone(),
+                    id: m.id.as_str().to_string(),
+                    op: if m.doc.is_some() {
+                        CdcOp::Put
+                    } else {
+                        CdcOp::Delete
+                    },
+                    doc: m.doc.as_ref().map(varta_types::Document::to_object),
+                })
+                .collect();
+            self.cdc_store
+                .publish_batch(batch)
+                .map_err(CommitPersistenceError::CertainFailure)?;
         }
         Ok(())
     }
@@ -222,6 +296,9 @@ struct RbacAuthorizer<'a> {
 
 impl QueryAuthorizer for RbacAuthorizer<'_> {
     fn authorize(&self, action: QueryAction, collection: &str) -> Result<()> {
+        if action == QueryAction::Read && collection.starts_with("information_schema.") {
+            return Ok(());
+        }
         let perm = match action {
             QueryAction::Read => Permission::Read,
             QueryAction::Write => Permission::Write,
@@ -249,7 +326,7 @@ struct EngineInner {
     data_dir: Option<PathBuf>,
     managed_txns: Mutex<HashMap<TxnId, ManagedTxn>>,
     idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
-    cdc_log: Arc<Mutex<Vec<CdcEvent>>>,
+    cdc_store: Arc<CdcStore>,
     tenant_mgr: TenantManager,
     tenant_by_user: Mutex<HashMap<String, String>>,
     roles_by_user: Mutex<HashMap<String, BTreeSet<String>>>,
@@ -344,11 +421,50 @@ impl Engine {
     ) -> Result<Self> {
         let security = shared_security
             .unwrap_or_else(|| Arc::new(SecurityManager::new(config.security_config.clone())));
-        let chained_audit = shared_audit.unwrap_or_else(|| Arc::new(ChainedAuditLog::new()));
+        let chained_audit = match shared_audit {
+            Some(a) => a,
+            None => {
+                let audit_cfg = match (&config.audit_config, &config.durability) {
+                    (Some(c), _) => c.clone(),
+                    (None, DurabilityMode::Memory) => AuditConfig::default(),
+                    (
+                        None,
+                        DurabilityMode::Disk {
+                            data_dir,
+                            disk_config,
+                        },
+                    ) => AuditConfig {
+                        durability: AuditDurabilityMode::DurableSegments,
+                        segment_dir: Some(data_dir.join("audit")),
+                        encryption_key: disk_config.encryption_key.clone(),
+                        sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
+                        ..AuditConfig::default()
+                    },
+                };
+                Arc::new(ChainedAuditLog::open(audit_cfg)?)
+            }
+        };
         let mut catalog = Catalog::new();
 
         let idempotency = Arc::new(Mutex::new(BTreeMap::new()));
-        let cdc_log = Arc::new(Mutex::new(Vec::new()));
+        let cdc_cfg = match (&config.cdc_config, &config.durability) {
+            (Some(c), _) => c.clone(),
+            (None, DurabilityMode::Memory) => CdcConfig::default(),
+            (
+                None,
+                DurabilityMode::Disk {
+                    data_dir,
+                    disk_config,
+                },
+            ) => CdcConfig {
+                durability: CdcDurabilityMode::DurableSegments,
+                segment_dir: Some(data_dir.join("cdc")),
+                encryption_key: disk_config.encryption_key.clone(),
+                ..CdcConfig::default()
+            },
+        };
+        let cdc_store = Arc::new(CdcStore::open(cdc_cfg)?);
+        let cdc_preloaded = cdc_store.stats().map(|s| s.latest_seq > 0).unwrap_or(false);
         let replaying = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         match &config.durability {
@@ -358,7 +474,7 @@ impl Engine {
                     journal: None,
                     group_committer: None,
                     idempotency: Arc::clone(&idempotency),
-                    cdc_log: Arc::clone(&cdc_log),
+                    cdc_store: Arc::clone(&cdc_store),
                 });
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
                 Ok(Self {
@@ -373,7 +489,7 @@ impl Engine {
                         data_dir: None,
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
-                        cdc_log,
+                        cdc_store,
                         tenant_mgr: TenantManager::new(),
                         tenant_by_user: Mutex::new(HashMap::new()),
                         roles_by_user: Mutex::new(HashMap::new()),
@@ -421,30 +537,69 @@ impl Engine {
                     journal: Some(Arc::clone(&journal_arc)),
                     group_committer: group_committer.clone(),
                     idempotency: Arc::clone(&idempotency),
-                    cdc_log: Arc::clone(&cdc_log),
+                    cdc_store: Arc::clone(&cdc_store),
                 });
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
 
                 if let Some(ckpt) = recovered.checkpoint {
-                    for (coll_name, coll_snap) in ckpt.collections {
+                    let mut ordered_colls: Vec<(String, varta_storage::CheckpointCollection)> =
+                        Vec::with_capacity(ckpt.collections.len());
+                    let mut remaining = ckpt.collections;
+                    while !remaining.is_empty() {
+                        let ready_name = remaining
+                            .iter()
+                            .find(|(name, snap)| {
+                                snap.def.schema.as_ref().is_none_or(|s| {
+                                    s.all_foreign_keys().into_iter().all(|(_, target, _)| {
+                                        target == *name || !remaining.contains_key(target)
+                                    })
+                                })
+                            })
+                            .map(|(name, _)| name.clone())
+                            .or_else(|| remaining.keys().next().cloned());
+                        let Some(name) = ready_name else {
+                            break;
+                        };
+                        if let Some(snap) = remaining.remove(&name) {
+                            ordered_colls.push((name, snap));
+                        }
+                    }
+
+                    let mut deferred_docs: Vec<(String, Vec<String>)> = Vec::new();
+                    for (coll_name, coll_snap) in ordered_colls {
                         txn_mgr.create_collection(&coll_name, coll_snap.def.schema.clone())?;
                         catalog.create_collection(
                             &coll_name,
                             coll_snap.def.schema,
                             &config.limits,
                         )?;
-                        for field in coll_snap.def.indexes.keys() {
-                            txn_mgr.create_index(&coll_name, field, false)?;
-                            catalog.create_index(&coll_name, field, false, &config.limits)?;
+                        for (idx_name, idx_def) in coll_snap.def.indexes {
+                            txn_mgr.build_index_online(
+                                &coll_name,
+                                idx_name.clone(),
+                                idx_def.fields.clone(),
+                                idx_def.unique,
+                            )?;
+                            catalog.create_composite_index(
+                                &coll_name,
+                                idx_name,
+                                idx_def.fields,
+                                idx_def.unique,
+                                true,
+                                &config.limits,
+                            )?;
                         }
                         if !coll_snap.docs_canonical_json.is_empty() {
-                            let mut tx = txn_mgr.begin()?;
-                            for json_str in coll_snap.docs_canonical_json {
-                                let doc = StorageOp::decode_document(&json_str, &config.limits)?;
-                                tx.insert(&coll_name, doc)?;
-                            }
-                            tx.commit()?;
+                            deferred_docs.push((coll_name, coll_snap.docs_canonical_json));
                         }
+                    }
+                    for (coll_name, docs_json) in deferred_docs {
+                        let mut tx = txn_mgr.begin()?;
+                        for json_str in docs_json {
+                            let doc = StorageOp::decode_document(&json_str, &config.limits)?;
+                            tx.insert(&coll_name, doc)?;
+                        }
+                        tx.commit()?;
                     }
                 }
 
@@ -482,6 +637,30 @@ impl Engine {
                                     &config.limits,
                                 )?;
                             }
+                            StorageOp::CreateCompositeIndex {
+                                collection,
+                                name,
+                                fields,
+                                unique,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                txn_mgr.build_index_online(
+                                    &collection,
+                                    name.clone(),
+                                    fields.clone(),
+                                    unique,
+                                )?;
+                                catalog.create_composite_index(
+                                    &collection,
+                                    name,
+                                    fields,
+                                    unique,
+                                    true,
+                                    &config.limits,
+                                )?;
+                            }
                             StorageOp::IdempotencyMarker {
                                 request_id,
                                 commit_seq,
@@ -507,14 +686,14 @@ impl Engine {
                                     &doc_canonical_json,
                                     &config.limits,
                                 )?;
-                                if let Ok(mut cdc) = cdc_log.lock() {
-                                    cdc.push(CdcEvent {
+                                if !cdc_preloaded {
+                                    let _ = cdc_store.publish_batch(vec![CdcEvent {
                                         seq: entry.seq,
                                         collection: collection.clone(),
                                         id: doc.id.as_str().to_string(),
                                         op: CdcOp::Put,
                                         doc: Some(doc.to_object()),
-                                    });
+                                    }]);
                                 }
                                 if t.get(&collection, &doc.id)?.is_some() {
                                     let patch = doc.fields.clone();
@@ -533,14 +712,14 @@ impl Engine {
                                         })?
                                     }
                                 };
-                                if let Ok(mut cdc) = cdc_log.lock() {
-                                    cdc.push(CdcEvent {
+                                if !cdc_preloaded {
+                                    let _ = cdc_store.publish_batch(vec![CdcEvent {
                                         seq: entry.seq,
                                         collection: collection.clone(),
                                         id: id.clone(),
                                         op: CdcOp::Delete,
                                         doc: None,
-                                    });
+                                    }]);
                                 }
                                 let rid = RecordId::new(id, &config.limits)?;
                                 t.delete(&collection, &rid)?;
@@ -566,7 +745,7 @@ impl Engine {
                         data_dir: Some(data_dir_buf),
                         managed_txns: Mutex::new(HashMap::new()),
                         idempotency,
-                        cdc_log,
+                        cdc_store,
                         tenant_mgr: TenantManager::new(),
                         tenant_by_user: Mutex::new(HashMap::new()),
                         roles_by_user: Mutex::new(HashMap::new()),
@@ -665,7 +844,57 @@ impl Engine {
         Ok(())
     }
 
+    /// Returns `true` if `collection` carries an admin-owned protected policy
+    /// (row/field policy or guarded-mutation requirement) (`VQL11`, `LS13`).
+    pub fn is_protected_collection(&self, collection: &str) -> Result<bool> {
+        let has_row_policy = self
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .contains_key(collection);
+        Ok(has_row_policy || self.is_guarded_mutation_required(collection)?)
+    }
+
+    /// Principal-checked variant of [`Self::set_row_field_policy`]: only global admins may
+    /// define or replace protected row/field policy (`VQL11`, `LS13`). Audited.
+    pub fn set_row_field_policy_as(
+        &self,
+        principal: &Principal,
+        collection: &str,
+        policy: RowFieldPolicy,
+    ) -> Result<()> {
+        let req_id = Uuid::new_v4().to_string();
+        let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
+        if !principal.has_permission(Permission::Admin, "*") {
+            let _ = self.inner.chained_audit.append(
+                &principal.username,
+                &actor_tenant,
+                "protected_policy_set",
+                Some(collection.to_string()),
+                "deny",
+                &req_id,
+                "forbidden:not_admin",
+            );
+            return Err(opaque_forbidden());
+        }
+        self.set_row_field_policy(collection, policy)?;
+        let _ = self.inner.chained_audit.append(
+            &principal.username,
+            &actor_tenant,
+            "protected_policy_set",
+            Some(collection.to_string()),
+            "allow",
+            &req_id,
+            "ok",
+        );
+        Ok(())
+    }
+
     /// Attaches a [`RowFieldPolicy`] to a collection (`M12-04`, `S05`).
+    ///
+    /// Trusted embedded-host API; network/principal callers must use
+    /// [`Self::set_row_field_policy_as`].
     pub fn set_row_field_policy(&self, collection: &str, policy: RowFieldPolicy) -> Result<()> {
         self.inner
             .row_policies
@@ -776,9 +1005,42 @@ impl Engine {
         self.inner.chained_audit.entries()
     }
 
-    /// Verifies the cryptographic SHA-256 hash chain across all audit entries (`M12-04`, `S05`).
+    /// Retrieves historical audit entries strictly after `after_seq` (`OD-118`).
+    pub fn historical_audit_entries(
+        &self,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<ChainedAuditEntry>> {
+        self.inner
+            .chained_audit
+            .historical_entries(after_seq, limit)
+    }
+
+    /// Returns observable audit queue, retention, and durability telemetry (`OD-118`).
+    pub fn audit_stats(&self) -> Result<AuditStats> {
+        self.inner.chained_audit.stats()
+    }
+
+    /// Returns observable CDC queue, retention, and consumer telemetry (`OD-119`).
+    pub fn cdc_stats(&self) -> Result<CdcStats> {
+        self.inner.cdc_store.stats()
+    }
+
+    /// Verifies the cryptographic SHA-256 hash chain across retained in-memory audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
+    }
+
+    /// Verifies the cryptographic SHA-256 hash chain across all retained durable audit segments (`OD-118`).
+    pub fn verify_durable_audit_chain(&self) -> Result<()> {
+        self.inner.chained_audit.verify_durable_chain()
+    }
+
+    /// Flushes durable audit and CDC buffers (`OD-118`, `OD-119`).
+    pub fn flush_streams(&self) -> Result<()> {
+        self.inner.chained_audit.flush()?;
+        self.inner.cdc_store.flush()?;
+        Ok(())
     }
 
     /// Appends a chained audit entry for server-level administrative operations (`GAP-09`).
@@ -829,6 +1091,11 @@ impl Engine {
     /// Returns [`HybridCacheStats`] for the bounded block cache (`S09`).
     pub fn hybrid_cache_stats(&self) -> HybridCacheStats {
         self.inner.hybrid_cache.stats()
+    }
+
+    /// Reclaims superseded MVCC versions no longer visible to any active snapshot.
+    pub fn gc_versions(&self) -> Result<usize> {
+        self.inner.txn_mgr.gc_versions()
     }
 
     /// Exports a collection's committed snapshot to an encrypted `VDBS` v2 segment file (`M8`, `S09`).
@@ -926,9 +1193,74 @@ impl Engine {
                     "direct mutation on '{collection}' denied: guarded mutation preview and approval required"
                 )));
             }
+            IrStatement::TransactionBlock(stmts) => {
+                for s in stmts {
+                    self.ensure_direct_mutation_allowed(s)?;
+                }
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    fn attach_and_validate_check_constraints(&self, plan: &mut PhysicalPlan) -> Result<()> {
+        match plan {
+            PhysicalPlan::Insert { collection, doc } => {
+                let checks = self.bind_collection_check_exprs(collection)?;
+                if !checks.is_empty() {
+                    let row_obj = doc.to_object();
+                    for chk in &checks {
+                        if !eval_row_check(&row_obj, chk)? {
+                            return Err(VartaError::constraint_violation(
+                                "CHECK constraint violated on INSERT",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            PhysicalPlan::Update {
+                collection,
+                check_exprs,
+                ..
+            } => {
+                *check_exprs = self.bind_collection_check_exprs(collection)?;
+                Ok(())
+            }
+            PhysicalPlan::TransactionBlock(steps) => {
+                for step in steps {
+                    self.attach_and_validate_check_constraints(step)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn bind_collection_check_exprs(&self, collection: &str) -> Result<Vec<BoundExpr>> {
+        let raw_exprs = {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let coll = cat.get_collection(collection)?;
+            coll.schema
+                .as_ref()
+                .map(|s| s.check_expressions.clone())
+                .unwrap_or_default()
+        };
+        let empty_params = Params::new();
+        let mut bound = Vec::with_capacity(raw_exprs.len());
+        for raw in raw_exprs {
+            let ast = varta_sql::parse_sql_check_expr(&raw, &self.inner.config.vql_limits)?;
+            bound.push(varta_query::planner::bind_expr(
+                &ast,
+                &empty_params,
+                &self.inner.config.limits,
+            )?);
+        }
+        Ok(bound)
     }
 
     fn authorize_ir_and_acquire_tenant(
@@ -943,9 +1275,12 @@ impl Engine {
         let is_global_admin = principal.has_permission(Permission::Admin, "*");
 
         for coll in &collections {
+            if coll.starts_with("information_schema.") {
+                continue;
+            }
             let coll_tenant = self.collection_tenant(coll)?;
-            if let Err(e) =
-                TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
+            if TenantManager::authorize_tenant_access(&actor_tenant, &coll_tenant, is_global_admin)
+                .is_err()
             {
                 let _ = self.inner.chained_audit.append(
                     &principal.username,
@@ -954,9 +1289,36 @@ impl Engine {
                     Some(coll.clone()),
                     "deny",
                     req_id,
-                    "forbidden",
+                    format!("forbidden:collection_tenant={coll_tenant}"),
                 );
-                return Err(e);
+                return Err(opaque_forbidden());
+            }
+        }
+
+        // VQL11 / LS13: admin-owned protected collection policy on DDL drop paths.
+        if let IrStatement::DropCollection { collection, .. } = ir {
+            if self.is_protected_collection(collection)? {
+                if !is_global_admin {
+                    let _ = self.inner.chained_audit.append(
+                        &principal.username,
+                        &actor_tenant,
+                        "protected_drop",
+                        Some(collection.clone()),
+                        "deny",
+                        req_id,
+                        "forbidden:protected_collection",
+                    );
+                    return Err(opaque_forbidden());
+                }
+                let _ = self.inner.chained_audit.append(
+                    &principal.username,
+                    &actor_tenant,
+                    "protected_drop",
+                    Some(collection.clone()),
+                    "allow",
+                    req_id,
+                    "admin_drop_with_protected_policy",
+                );
             }
         }
 
@@ -970,7 +1332,11 @@ impl Engine {
             for coll in &collections {
                 if let Some(policy) = policies.get(coll) {
                     for field in collect_ir_predicate_fields(ir) {
-                        if let Err(e) = policy.authorize_predicate_field(&field, &actor_roles) {
+                        if policy
+                            .authorize_predicate_field(&field, &actor_roles)
+                            .is_err()
+                        {
+                            // Exact hidden field goes only to the restricted chained audit (LS06/L11).
                             let _ = self.inner.chained_audit.append(
                                 &principal.username,
                                 &actor_tenant,
@@ -978,9 +1344,9 @@ impl Engine {
                                 Some(coll.clone()),
                                 "deny",
                                 req_id,
-                                "forbidden",
+                                format!("forbidden:hidden_field={field}"),
                             );
-                            return Err(e);
+                            return Err(opaque_forbidden());
                         }
                     }
                 }
@@ -1180,11 +1546,31 @@ impl Session {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
+        self.query_with_language_version(input, params, language, None)
+            .await
+    }
+
+    /// Executes a single statement with explicit negotiated `language_version` (`LS03`, `LS18`).
+    pub async fn query_with_language_version(
+        &self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
+        let ver = language_version.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
-            Self::execute_single_blocking(&engine, &principal, &input, &params, language)
+            Self::execute_single_blocking(
+                &engine,
+                &principal,
+                &input,
+                &params,
+                language,
+                ver.as_deref(),
+            )
         })
         .await
         .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
@@ -1196,15 +1582,21 @@ impl Session {
         input: &str,
         params: &Params,
         language: QueryLanguage,
+        language_version: Option<&str>,
     ) -> Result<QueryOutput> {
         let req_id = Uuid::new_v4().to_string();
-        let ir = parse_to_ir(input, language, &engine.inner.config.vql_limits)?;
+        let ir = parse_to_ir_versioned(
+            input,
+            language,
+            language_version,
+            &engine.inner.config.vql_limits,
+        )?;
         engine.ensure_direct_mutation_allowed(&ir)?;
         let (_tenant_guard, primary_coll) =
             engine.authorize_ir_and_acquire_tenant(principal, &ir, &req_id)?;
         let auth = RbacAuthorizer { principal };
 
-        let plan = {
+        let mut plan = {
             let cat_guard = engine
                 .inner
                 .catalog
@@ -1212,6 +1604,7 @@ impl Session {
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
             plan_ir_statement(&ir, &cat_guard, params, &engine.inner.config.limits, &auth)?
         };
+        engine.attach_and_validate_check_constraints(&mut plan)?;
 
         let out = match plan {
             PhysicalPlan::Begin | PhysicalPlan::Commit | PhysicalPlan::Rollback => {
@@ -1248,8 +1641,53 @@ impl Session {
                     affected: usize::from(dropped),
                 })
             }
-            PhysicalPlan::CreateTable { collection, schema } => {
+            PhysicalPlan::CreateTable {
+                collection,
+                schema,
+                unique_indexes,
+            } => {
                 Self::apply_create_collection(engine, &collection, Some(schema))?;
+                for (idx_name, cols) in unique_indexes {
+                    engine.inner.txn_mgr.build_index_online(
+                        &collection,
+                        idx_name.clone(),
+                        cols.clone(),
+                        true,
+                    )?;
+                    if cols.len() == 1 {
+                        Self::persist_ddl_ops(
+                            engine,
+                            vec![StorageOp::CreateIndex {
+                                collection: collection.clone(),
+                                field: cols[0].clone(),
+                                unique: true,
+                            }],
+                        )?;
+                    } else {
+                        Self::persist_ddl_ops(
+                            engine,
+                            vec![StorageOp::CreateCompositeIndex {
+                                collection: collection.clone(),
+                                name: idx_name.clone(),
+                                fields: cols.clone(),
+                                unique: true,
+                            }],
+                        )?;
+                    }
+                    let mut cat = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    cat.create_composite_index(
+                        &collection,
+                        idx_name.clone(),
+                        cols.clone(),
+                        true,
+                        true,
+                        &engine.inner.config.limits,
+                    )?;
+                }
                 engine.inner.security.audit(
                     &principal.username,
                     "create_table",
@@ -1274,12 +1712,24 @@ impl Session {
             }
             _ => {
                 let mut tx = engine.inner.txn_mgr.begin()?;
-                let out = execute_in_txn(
-                    &mut tx,
-                    &plan,
-                    &engine.inner.config.exec_limits,
-                    &CancelToken::new(),
-                )?;
+                let out = if info_schema::plan_uses_info_schema(&plan) {
+                    let info_map = info_schema::build_info_schema_map(engine, principal)?;
+                    let (o, _) = execute_in_txn_with_info_schema(
+                        &mut tx,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                        &info_map,
+                    )?;
+                    o
+                } else {
+                    execute_in_txn(
+                        &mut tx,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                    )?
+                };
                 if matches!(out, QueryOutput::Mutated { .. }) {
                     tx.commit()?;
                 } else {
@@ -1458,19 +1908,38 @@ impl Session {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
+        self.query_managed_with_language_version(txn_id, input, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` inside a server-managed transaction.
+    pub async fn query_managed_with_language_version(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
+        let ver = language_version.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
             let req_id = Uuid::new_v4().to_string();
-            let ir = parse_to_ir(&input, language, &engine.inner.config.vql_limits)?;
+            let ir = parse_to_ir_versioned(
+                &input,
+                language,
+                ver.as_deref(),
+                &engine.inner.config.vql_limits,
+            )?;
             engine.ensure_direct_mutation_allowed(&ir)?;
             let (_tenant_guard, primary_coll) =
                 engine.authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
             let auth = RbacAuthorizer {
                 principal: &principal,
             };
-            let plan = {
+            let mut plan = {
                 let cat = engine
                     .inner
                     .catalog
@@ -1478,6 +1947,7 @@ impl Session {
                     .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
                 plan_ir_statement(&ir, &cat, &params, &engine.inner.config.limits, &auth)?
             };
+            engine.attach_and_validate_check_constraints(&mut plan)?;
 
             let out = {
                 let mut guard = engine
@@ -1493,12 +1963,24 @@ impl Session {
                         "transaction belongs to a different principal",
                     ));
                 }
-                execute_in_txn(
-                    &mut managed.txn,
-                    &plan,
-                    &engine.inner.config.exec_limits,
-                    &CancelToken::new(),
-                )?
+                if info_schema::plan_uses_info_schema(&plan) {
+                    let info_map = info_schema::build_info_schema_map(&engine, &principal)?;
+                    let (o, _) = execute_in_txn_with_info_schema(
+                        &mut managed.txn,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                        &info_map,
+                    )?;
+                    o
+                } else {
+                    execute_in_txn(
+                        &mut managed.txn,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &CancelToken::new(),
+                    )?
+                }
             };
             engine.apply_row_field_policy_to_output(&principal, primary_coll.as_deref(), out)
         })
@@ -1580,16 +2062,20 @@ impl Session {
     }
 
     /// Streams Change Data Capture (CDC) events strictly after `after_seq`,
-    /// filtered by RBAC, tenant isolation, and [`RowFieldPolicy`] (`M11-03`, `S05`).
+    /// filtered by RBAC, tenant isolation, and [`RowFieldPolicy`] (`M11-03`, `S05`, `OD-119`).
     pub fn cdc_since(&self, after_seq: CommitSeq, limit: usize) -> Result<Vec<CdcEvent>> {
+        Ok(self.cdc_poll(after_seq, limit)?.events)
+    }
+
+    /// Polls committed CDC events strictly after `after_seq` with explicit gap detection (`OD-119`).
+    pub fn cdc_poll(&self, after_seq: CommitSeq, limit: usize) -> Result<CdcPollResult> {
         let principal = self.ensure_valid()?;
         let (actor_tenant, actor_roles) = self.engine.user_tenant_and_roles(&principal)?;
-        let guard = self
+        let raw = self
             .engine
             .inner
-            .cdc_log
-            .lock()
-            .map_err(|_| VartaError::internal("cdc_log lock poisoned"))?;
+            .cdc_store
+            .poll_since(after_seq, usize::MAX)?;
         let policies = self
             .engine
             .inner
@@ -1597,10 +2083,7 @@ impl Session {
             .lock()
             .map_err(|_| VartaError::internal("row_policies lock poisoned"))?;
         let mut out = Vec::new();
-        for ev in guard.iter() {
-            if ev.seq <= after_seq {
-                continue;
-            }
+        for ev in raw.events {
             let coll_tenant = self.engine.collection_tenant(&ev.collection)?;
             if TenantManager::authorize_tenant_access(
                 &actor_tenant,
@@ -1612,8 +2095,8 @@ impl Session {
                 continue;
             }
             if principal.require(Permission::Read, &ev.collection).is_ok() {
-                let mut cloned = ev.clone();
-                if let Some(policy) = policies.get(&ev.collection) {
+                let mut cloned = ev;
+                if let Some(policy) = policies.get(&cloned.collection) {
                     if let Some(ref mut doc) = cloned.doc {
                         if !policy.apply_to_row(doc, &principal.username, &actor_roles) {
                             continue;
@@ -1626,7 +2109,30 @@ impl Session {
                 }
             }
         }
-        Ok(out)
+        Ok(CdcPollResult {
+            events: out,
+            gap_detected: raw.gap_detected,
+            earliest_available_seq: raw.earliest_available_seq,
+            latest_seq: raw.latest_seq,
+        })
+    }
+
+    /// Commits a persistent CDC consumer offset scoped to the authenticated principal (`OD-119`).
+    pub fn cdc_commit_offset(&self, consumer_id: &str, seq: CommitSeq) -> Result<()> {
+        let principal = self.ensure_valid()?;
+        self.engine
+            .inner
+            .cdc_store
+            .commit_offset(consumer_id, &principal.username, seq)
+    }
+
+    /// Retrieves a persistent CDC consumer offset scoped to the authenticated principal (`OD-119`).
+    pub fn cdc_get_offset(&self, consumer_id: &str) -> Result<Option<CommitSeq>> {
+        let principal = self.ensure_valid()?;
+        self.engine
+            .inner
+            .cdc_store
+            .get_offset(consumer_id, &principal.username)
     }
 
     /// Rolls back a server-managed transaction, enforcing principal ownership.
@@ -1924,31 +2430,50 @@ impl SessionTransaction {
         params: Params,
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
-        let _ = self.engine.inner.security.validate_token(&self.token)?;
-        let ir = parse_to_ir(input, language, &self.engine.inner.config.vql_limits)?;
+        self.query_with_language_version(input, params, language, None)
+            .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` within this transaction.
+    pub async fn query_with_language_version(
+        &mut self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+    ) -> Result<QueryOutput> {
+        let principal = self.engine.inner.security.validate_token(&self.token)?;
+        let ir = parse_to_ir_versioned(
+            input,
+            language,
+            language_version,
+            &self.engine.inner.config.vql_limits,
+        )?;
         if matches!(
             ir,
             IrStatement::CreateCollection { .. }
                 | IrStatement::DropCollection { .. }
                 | IrStatement::CreateTable { .. }
                 | IrStatement::CreateIndex { .. }
+                | IrStatement::TransactionBlock(_)
                 | IrStatement::Begin
                 | IrStatement::Commit
                 | IrStatement::Rollback
         ) {
             return Err(VartaError::invalid_query(
-                "DDL and transaction control cannot run inside an active SessionTransaction",
+                "DDL, transaction blocks, and transaction control cannot run inside an active SessionTransaction",
             ));
         }
 
+        self.engine.ensure_direct_mutation_allowed(&ir)?;
         let req_id = Uuid::new_v4().to_string();
-        let (_tenant_guard, primary_coll) =
-            self.engine
-                .authorize_ir_and_acquire_tenant(&self.principal, &ir, &req_id)?;
+        let (_tenant_guard, primary_coll) = self
+            .engine
+            .authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
         let auth = RbacAuthorizer {
-            principal: &self.principal,
+            principal: &principal,
         };
-        let plan = {
+        let mut plan = {
             let cat = self
                 .engine
                 .inner
@@ -1957,16 +2482,30 @@ impl SessionTransaction {
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
             plan_ir_statement(&ir, &cat, &params, &self.engine.inner.config.limits, &auth)?
         };
+        self.engine
+            .attach_and_validate_check_constraints(&mut plan)?;
         let tx = self
             .txn
             .as_mut()
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
-        let out = execute_in_txn(
-            tx,
-            &plan,
-            &self.engine.inner.config.exec_limits,
-            &CancelToken::new(),
-        )?;
+        let out = if info_schema::plan_uses_info_schema(&plan) {
+            let info_map = info_schema::build_info_schema_map(&self.engine, &self.principal)?;
+            let (o, _) = execute_in_txn_with_info_schema(
+                tx,
+                &plan,
+                &self.engine.inner.config.exec_limits,
+                &CancelToken::new(),
+                &info_map,
+            )?;
+            o
+        } else {
+            execute_in_txn(
+                tx,
+                &plan,
+                &self.engine.inner.config.exec_limits,
+                &CancelToken::new(),
+            )?
+        };
         self.engine
             .apply_row_field_policy_to_output(&self.principal, primary_coll.as_deref(), out)
     }
@@ -2192,6 +2731,12 @@ pub fn restore_pitr(
     Ok(state.seq)
 }
 
+/// Non-enumerating public denial diagnostic (`LS06`, `L11`): never names hidden
+/// fields, collections, tenants, or row counts. Details go to the restricted audit.
+fn opaque_forbidden() -> VartaError {
+    VartaError::forbidden("access denied")
+}
+
 fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
     let mut out = Vec::new();
     match ir {
@@ -2203,6 +2748,19 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::Get { collection, .. }
         | IrStatement::Update { collection, .. }
         | IrStatement::Delete { collection, .. } => out.push(collection.clone()),
+        IrStatement::Ensure {
+            target: EnsureTarget::Get { collection, .. },
+            ..
+        } => out.push(collection.clone()),
+        IrStatement::Ensure {
+            target: EnsureTarget::ImplicitCurrent,
+            ..
+        } => {}
+        IrStatement::TransactionBlock(stmts) => {
+            for s in stmts {
+                out.extend(collect_ir_collections(s));
+            }
+        }
         IrStatement::Query(q) => collect_query_collections(q, &mut out),
         IrStatement::Explain(inner) => return collect_ir_collections(inner),
         IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => {}
@@ -2211,11 +2769,38 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
 }
 
 fn collect_query_collections(q: &IrQuery, out: &mut Vec<String>) {
-    out.push(q.collection.clone());
+    let mut visible_ctes = std::collections::BTreeSet::new();
+    collect_query_collections_with_ctes(q, &mut visible_ctes, out);
+}
+
+fn collect_query_collections_with_ctes(
+    q: &IrQuery,
+    visible_ctes: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let mut local_ctes = visible_ctes.clone();
+    for (name, cte_q) in &q.ctes {
+        collect_query_collections_with_ctes(cte_q, &mut local_ctes, out);
+        local_ctes.insert(name.clone());
+    }
+    if let Some(ref derived_q) = q.derived_from {
+        collect_query_collections_with_ctes(derived_q, &mut local_ctes, out);
+    } else if !local_ctes.contains(&q.collection) {
+        out.push(q.collection.clone());
+    }
+    for sub in &q.subqueries {
+        collect_query_collections_with_ctes(sub, &mut local_ctes, out);
+    }
     for stage in &q.stages {
         match stage {
-            IrStage::Join(spec) => out.push(spec.right_collection.clone()),
-            IrStage::Union(other) => collect_query_collections(other, out),
+            IrStage::Join(spec) => {
+                if !local_ctes.contains(&spec.right_collection) {
+                    out.push(spec.right_collection.clone());
+                }
+            }
+            IrStage::Union(other) | IrStage::SetOp { right: other, .. } => {
+                collect_query_collections_with_ctes(other, &mut local_ctes, out);
+            }
             _ => {}
         }
     }
@@ -2225,8 +2810,19 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
     let mut out = Vec::new();
     match ir {
         IrStatement::Query(q) => collect_query_predicate_fields(q, &mut out),
-        IrStatement::Update { filter, .. } | IrStatement::Delete { filter, .. } => {
-            collect_expr_fields(filter, &mut out);
+        IrStatement::Update { filter, sort, .. } | IrStatement::Delete { filter, sort, .. } => {
+            if let Some(f) = filter {
+                collect_expr_fields(f, &mut out);
+            }
+            for k in sort {
+                out.push(k.field.clone());
+            }
+        }
+        IrStatement::Ensure { predicate, .. } => collect_expr_fields(predicate, &mut out),
+        IrStatement::TransactionBlock(stmts) => {
+            for s in stmts {
+                out.extend(collect_ir_predicate_fields(s));
+            }
         }
         IrStatement::Explain(inner) => return collect_ir_predicate_fields(inner),
         _ => {}
@@ -2235,6 +2831,15 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
 }
 
 fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
+    if let Some(ref derived_q) = q.derived_from {
+        collect_query_predicate_fields(derived_q, out);
+    }
+    for (_, cte_q) in &q.ctes {
+        collect_query_predicate_fields(cte_q, out);
+    }
+    for sub_q in &q.subqueries {
+        collect_query_predicate_fields(sub_q, out);
+    }
     for stage in &q.stages {
         match stage {
             IrStage::Filter(expr) => collect_expr_fields(expr, out),
@@ -2255,14 +2860,62 @@ fn collect_query_predicate_fields(q: &IrQuery, out: &mut Vec<String>) {
                     out.push(k.field.clone());
                 }
             }
-            IrStage::Union(other) => collect_query_predicate_fields(other, out),
-            IrStage::Project(_) | IrStage::Limit(_) => {}
+            IrStage::Union(other) | IrStage::SetOp { right: other, .. } => {
+                collect_query_predicate_fields(other, out);
+            }
+            IrStage::Project(items) => {
+                for item in items {
+                    if let Some(ref expr) = item.expr {
+                        collect_value_expr_fields(expr, out);
+                    } else if item.output_name != item.path {
+                        // Renamed/nested projections would bypass output masking keyed on the
+                        // source field name, so they are authorized like predicates (VQL11).
+                        out.push(item.path.clone());
+                    }
+                }
+            }
+            IrStage::Distinct | IrStage::Offset(_) | IrStage::Limit(_) => {}
         }
+    }
+}
+
+fn collect_value_expr_fields(val: &varta_vql::ValueExpr, out: &mut Vec<String>) {
+    match val {
+        varta_vql::ValueExpr::Literal(_) | varta_vql::ValueExpr::Param(_) => {}
+        varta_vql::ValueExpr::Field(field) => out.push(field.clone()),
+        varta_vql::ValueExpr::Array(items) | varta_vql::ValueExpr::Call { args: items, .. } => {
+            for it in items {
+                collect_value_expr_fields(it, out);
+            }
+        }
+        varta_vql::ValueExpr::Object(map) => {
+            for v in map.values() {
+                collect_value_expr_fields(v, out);
+            }
+        }
+        varta_vql::ValueExpr::UnaryNeg(inner) | varta_vql::ValueExpr::Cast { expr: inner, .. } => {
+            collect_value_expr_fields(inner, out);
+        }
+        varta_vql::ValueExpr::Binary { lhs, rhs, .. } => {
+            collect_value_expr_fields(lhs, out);
+            collect_value_expr_fields(rhs, out);
+        }
+        varta_vql::ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_fields(cond, out);
+            collect_value_expr_fields(then_expr, out);
+            collect_value_expr_fields(else_expr, out);
+        }
+        varta_vql::ValueExpr::ScalarSubquery(_) => {}
     }
 }
 
 fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
     match expr {
+        Expr::BoolLiteral(_) => {}
         Expr::Or(parts) | Expr::And(parts) => {
             for p in parts {
                 collect_expr_fields(p, out);
@@ -2272,5 +2925,23 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         Expr::Compare { field, .. } | Expr::IsNull(field) | Expr::IsMissing(field) => {
             out.push(field.clone());
         }
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
+            collect_value_expr_fields(lhs, out);
+            collect_value_expr_fields(rhs, out);
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_value_expr_fields(expr, out);
+            collect_value_expr_fields(pattern, out);
+            if let Some(esc) = escape {
+                collect_value_expr_fields(esc, out);
+            }
+        }
+        Expr::ExistsSubquery { .. } => {}
+        Expr::InSubquery { expr, .. } => collect_value_expr_fields(expr, out),
     }
 }

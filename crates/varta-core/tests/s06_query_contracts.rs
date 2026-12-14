@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use varta_core::{
     parse_vql_contract_def, ContractAccess, ContractFieldSpec, DurabilityMode, Engine,
-    EngineConfig, PolicyLimits, QueryContractDef, QueryLanguage,
+    EngineConfig, PolicyLimits, ProvisionalStreamEvent, QueryContractDef, QueryLanguage,
 };
 use varta_ir::IrEffect;
-use varta_query::Params;
+use varta_query::{ExecutionLimits, Params, QueryOutput};
 use varta_security::{Credentials, Permission, SecretString};
 use varta_types::{ErrorCode, FieldType, Value};
 
@@ -257,6 +257,7 @@ async fn s06_l18_policy_intersection_effect_rejection_and_l21_no_partial_success
             "tenant_tight",
             PolicyLimits {
                 allow_write: false,
+                allow_spill: false,
                 max_rows: 1,
                 max_scanned_rows: 100,
                 timeout_ms: 5_000,
@@ -276,6 +277,7 @@ async fn s06_l18_policy_intersection_effect_rejection_and_l21_no_partial_success
         access: ContractAccess::ReadOnly,
         limits: PolicyLimits {
             allow_write: false,
+            allow_spill: false,
             max_rows: 500,
             max_scanned_rows: 500,
             timeout_ms: 5_000,
@@ -298,6 +300,7 @@ async fn s06_l18_policy_intersection_effect_rejection_and_l21_no_partial_success
             "tenant_tight",
             PolicyLimits {
                 allow_write: false,
+                allow_spill: false,
                 max_rows: 100,
                 max_scanned_rows: 2,
                 timeout_ms: 5_000,
@@ -342,7 +345,7 @@ async fn s06_l18_policy_intersection_effect_rejection_and_l21_no_partial_success
     let err = engine
         .execute_query_contract(&reader, "bad_output_shape", 1, &Params::new())
         .expect_err("output shape mismatch must fail");
-    assert_eq!(err.code, ErrorCode::TypeError);
+    assert_eq!(err.code, ErrorCode::ContractViolation);
 
     // Cooperative deadline = 0ms fails with DeadlineExceeded.
     engine
@@ -435,4 +438,221 @@ async fn s06_catalog_change_invalidates_plan_and_sql_contract_works() {
     assert_eq!(r3.stats.returned_rows, 1);
     // With index on age, only 1 row (age=35) is scanned instead of 4!
     assert_eq!(r3.stats.scanned_rows, 1);
+}
+
+#[tokio::test]
+async fn vql09_vl26_020_strict_contract_violation_provisional_stream_and_encrypted_spill() {
+    let spill_dir = std::env::temp_dir().join(format!(
+        "varta_vql09_spill_{}",
+        varta_types::RecordId::generate().as_str()
+    ));
+    std::fs::create_dir_all(&spill_dir).expect("create spill dir");
+
+    let engine = Engine::open(EngineConfig {
+        durability: DurabilityMode::Memory,
+        exec_limits: ExecutionLimits {
+            stream_chunk_size: 2,
+            max_sort_memory_bytes: 64,
+            max_memory_bytes: Some(1024 * 1024),
+            spill_dir: Some(spill_dir.clone()),
+            ..ExecutionLimits::default()
+        },
+        ..EngineConfig::default()
+    })
+    .await
+    .expect("open engine");
+
+    let admin_pw = SecretString::new("AdminPass123!");
+    let admin = engine
+        .bootstrap_owner("admin", &admin_pw)
+        .expect("bootstrap");
+    let reader_pw = SecretString::new("ReaderPass123!");
+    let mut reader_perms = BTreeSet::new();
+    reader_perms.insert(Permission::Read);
+    let mut reader_grants = BTreeMap::new();
+    reader_grants.insert("*".to_string(), reader_perms);
+    engine
+        .security()
+        .create_user(&admin, "reader", &reader_pw, reader_grants, "admin")
+        .expect("create reader");
+    let reader_sess = engine
+        .authenticate(Credentials {
+            username: "reader".to_string(),
+            password: reader_pw,
+        })
+        .await
+        .expect("auth reader");
+    let reader = reader_sess.principal().clone();
+
+    let admin_sess = engine
+        .authenticate(Credentials {
+            username: "admin".to_string(),
+            password: admin_pw,
+        })
+        .await
+        .expect("auth admin");
+    admin_sess
+        .query("create collection events", Params::new())
+        .await
+        .expect("create collection");
+    for (id, seq, tag) in [
+        ("e1", Value::Int(1), "ok1"),
+        ("e2", Value::Int(2), "ok2"),
+        ("e3", Value::String("corrupt_type".to_string()), "bad3"),
+        ("e4", Value::Int(4), "ok4"),
+    ] {
+        let mut p = Params::new();
+        p.insert("s".to_string(), seq);
+        admin_sess
+            .query(
+                &format!(r#"events.insert({{"_id": "{id}", "seq": $s, "tag": "{tag}"}})"#),
+                p,
+            )
+            .await
+            .expect("insert event");
+    }
+
+    // 1. Register strict sorted contract where row 3 (`e3`) violates `seq: int`
+    //    when filtered to `_id <= "e4"`. Wait: sorting mixed types fails, so filter out `seq` comparison and sort by `_id`.
+    let strict_vql = r#"
+query list_events() -> List<{_id: string, seq: int}>:
+    contract:
+        access = read_only
+        spill = true
+        memory = 64MiB
+    events.sort(_id asc).select(_id, seq)
+"#;
+    let strict_def = parse_vql_contract_def(strict_vql, 1).expect("parse vql");
+    engine
+        .register_query_contract(&admin, strict_def)
+        .expect("register strict contract");
+
+    // Complete mode (`strict`) buffers all chunks and fails with ContractViolation BEFORE publishing any rows (L21)
+    let strict_err = engine
+        .execute_query_contract(&reader, "list_events", 1, &Params::new())
+        .expect_err("strict mode must fail on late chunk violation");
+    assert_eq!(strict_err.code, ErrorCode::ContractViolation);
+    assert!(engine
+        .audit_chain_entries()
+        .expect("audit")
+        .iter()
+        .any(|e| e.action == "contract_execute"
+            && e.target.as_deref() == Some("list_events@v1")
+            && e.outcome == "ContractViolation"));
+
+    // Opt-in provisional streaming emits valid chunk 1 (2 rows: e1, e2), then emits TerminalError without Complete
+    let stream_events =
+        engine.execute_query_contract_provisional(&reader, "list_events", 1, &Params::new());
+    assert!(matches!(
+        &stream_events[0],
+        ProvisionalStreamEvent::Chunk(rows) if rows.len() == 2
+    ));
+    assert!(matches!(
+        stream_events.last(),
+        Some(ProvisionalStreamEvent::TerminalError(err)) if err.code == ErrorCode::ContractViolation
+    ));
+    assert!(!stream_events
+        .iter()
+        .any(|ev| matches!(ev, ProvisionalStreamEvent::Complete { .. })));
+
+    // 2. Encrypted spill permission gate & automatic spill file cleanup:
+    //    Register clean collection exceeding `max_sort_memory_bytes: 64`.
+    admin_sess
+        .query("create collection clean_logs", Params::new())
+        .await
+        .expect("create clean_logs");
+    for (id, score) in [("l1", 40), ("l2", 10), ("l3", 30), ("l4", 20)] {
+        admin_sess
+            .query(
+                &format!(r#"clean_logs.insert({{"_id": "{id}", "score": {score}, "msg": "payload_data_{id}"}})"#),
+                Params::new(),
+            )
+            .await
+            .expect("insert clean");
+    }
+
+    // Default (`spill` omitted -> `allow_spill: false`) fails with ResourceLimit instead of spilling
+    let no_spill_vql = r#"
+query sorted_logs() -> List<{_id: string, score: int}>:
+    contract:
+        access = read_only
+        memory = 16MiB
+    clean_logs.sort(score asc).select(_id, score)
+"#;
+    let def_no_spill = parse_vql_contract_def(no_spill_vql, 1).expect("parse no spill");
+    assert!(!def_no_spill.limits.allow_spill);
+    engine
+        .register_query_contract(&admin, def_no_spill)
+        .expect("register v1");
+    let no_spill_err = engine
+        .execute_query_contract(&reader, "sorted_logs", 1, &Params::new())
+        .expect_err("spill-disabled contract must fail when sort exceeds 64B");
+    assert_eq!(no_spill_err.code, ErrorCode::ResourceLimit);
+
+    // Explicitly enable `spill = true` on v2 -> spills cleanly using EncryptedSpillSorter & removes temp files
+    let with_spill_vql = r#"
+query sorted_logs() -> List<{_id: string, score: int}>:
+    contract:
+        access = read_only
+        spill = true
+        memory = 16MiB
+    clean_logs.sort(score asc).select(_id, score)
+"#;
+    let def_with_spill = parse_vql_contract_def(with_spill_vql, 2).expect("parse spill");
+    assert!(def_with_spill.limits.allow_spill);
+    engine
+        .register_query_contract(&admin, def_with_spill)
+        .expect("register v2");
+    let ok_spill = engine
+        .execute_query_contract(&reader, "sorted_logs", 2, &Params::new())
+        .expect("spill-enabled contract should succeed");
+    assert_eq!(ok_spill.stats.returned_rows, 4);
+    assert!(ok_spill.effective_policy.allow_spill);
+    if let QueryOutput::Rows { chunks, .. } = ok_spill.output {
+        let scores: Vec<_> = chunks
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.get("score").cloned())
+            .collect();
+        assert_eq!(
+            scores,
+            vec![
+                Value::Int(10),
+                Value::Int(20),
+                Value::Int(30),
+                Value::Int(40)
+            ]
+        );
+    }
+    let leftover = std::fs::read_dir(&spill_dir)
+        .expect("read spill dir")
+        .count();
+    assert_eq!(
+        leftover, 0,
+        "spill directory must be clean after completion"
+    );
+
+    // Tenant policy intersection (`L18`) overriding `allow_spill: false` blocks spill even on v2
+    engine
+        .assign_user_tenant_and_roles("reader", "tenant_no_spill", BTreeSet::new())
+        .expect("assign tenant");
+    engine
+        .set_collection_tenant("clean_logs", "tenant_no_spill")
+        .expect("set coll tenant");
+    engine
+        .set_tenant_query_policy(
+            &admin,
+            "tenant_no_spill",
+            PolicyLimits {
+                allow_spill: false,
+                ..PolicyLimits::default()
+            },
+        )
+        .expect("set tenant policy");
+    let blocked_by_tenant = engine
+        .execute_query_contract(&reader, "sorted_logs", 2, &Params::new())
+        .expect_err("tenant allow_spill=false must override contract spill=true");
+    assert_eq!(blocked_by_tenant.code, ErrorCode::ResourceLimit);
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
 }

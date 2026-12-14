@@ -1,0 +1,184 @@
+(* VartaQL v0.4 Formal Grammar — Phase-Labeled ISO-style EBNF *)
+(* Phase tags: [P1] Core MVP, [P2] Production Candidate, [P3-PROPOSED] Future/Unsupported *)
+(* Mechanically checked: every non-terminal referenced on RHS is defined below. *)
+
+(* === Entry & Framing (LS01) === *)
+request = statement , EOF ;
+
+statement = ddl_stmt
+          | txn_stmt
+          | explain_stmt
+          | read_query
+          | insert_stmt
+          | update_stmt
+          | delete_stmt
+          | contract_def_stmt
+          | contract_call_stmt
+          | guarded_change_stmt
+          | preview_stmt
+          | approve_stmt
+          | execute_change_stmt
+          | watch_stmt
+          | context_stmt ;
+
+(* === DDL & Transaction Control === *)
+ddl_stmt = "create" , "collection" , name
+         | "drop" , "collection" , [ "if" , "exists" ] , name
+         | "create" , "index" , name , "." , name ;
+
+txn_stmt = "begin" | "commit" | "rollback" | p2_txn_block ;
+
+explain_stmt = "explain" , ( read_query | update_stmt | delete_stmt | insert_stmt ) ;
+
+(* === [P1] / [P2] Composable Read Pipelines (LS03, LS07, LS09) === *)
+read_query = source_expr , { read_stage } ;
+
+source_expr = name , [ "as" , name ]                         (* [P2] optional alias *)
+            | name , "." , "get" , "(" , expr , ")" ;
+
+read_stage = filter_stage
+           | project_stage
+           | sort_stage
+           | take_stage
+           | join_stage
+           | group_stage
+           | aggregate_stage
+           | union_stage ;
+
+filter_stage = "." , "where" , "(" , expr , ")" ;
+
+project_stage = "." , "select" , "(" , projection_item , { "," , projection_item } , ")" ;
+projection_item = [ name , "=" ] , proj_expr ;
+proj_expr = path                                             (* [P1] field/path copy *)
+          | value_expr ;                                     (* [P2] computed projection, LS10 *)
+
+sort_stage = "." , "sort" , "(" , order_item , { "," , order_item } , ")" ;
+order_item = path , [ "asc" | "desc" ] ;
+
+take_stage = "." , "take" , "(" , uint_or_param , ")" ;      (* [P2] parameterized i64 >= 0, LS07 *)
+uint_or_param = uint_literal | parameter ;                   (* [P1] uint_literal; [P2] parameter *)
+
+(* === [P2] Relational Joins, Grouping & Aggregation (LS09) === *)
+join_stage = "." , "join" , "(" , name , [ "as" , name ] , "," ,
+             "on" , "=" , join_cond , [ "," , "type" , "=" , string_literal ] , ")" ;
+join_cond = path , "==" , path ;
+
+group_stage = "." , "group" , "(" , path , { "," , path } , ")" ;
+aggregate_stage = "." , "aggregate" , "(" , agg_item , { "," , agg_item } , ")" ;
+agg_item = name , "=" , agg_call ;
+agg_call = "count" , "(" , [ path ] , ")"
+         | ( "sum" | "min" | "max" | "avg" ) , "(" , path , ")" ;
+
+union_stage = "." , "union" , "(" , read_query , ")" ;
+
+(* === [P1] / [P2] Bounded Mutations & Assertions (LS11, LS15) === *)
+insert_stmt = name , "." , "insert" , "(" , object_or_param , ")" ;
+object_or_param = object_literal | parameter ;
+
+(* [P1] filtered bounded mutation; [P2] ordered bounded sort+take mutation or get-addressed write *)
+update_stmt = name , ( mut_filter_chain | get_addr_prefix ) , "." , mut_update_op
+            | name , "." , "get" , "(" , expr , ")" , "." , ( "increment" | "decrement" ) , "(" , path , "," , expr , ")" ;
+
+mut_filter_chain = filter_stage , { filter_stage } , [ [ sort_stage ] , take_stage ] ;
+get_addr_prefix = "." , "get" , "(" , expr , ")" ;
+mut_update_op = "update" , "(" , ( object_or_param | named_assign_list ) , [ "," , "unset" , "(" , path_list , ")" ] , ")" ;
+named_assign_list = name , "=" , expr , { "," , name , "=" , expr } ;
+path_list = "[" , path , { "," , path } , "]" ;
+
+delete_stmt = name , ( mut_filter_chain | get_addr_prefix ) , "." , "delete" , "(" , ")" ;
+
+(* [P2] Record-local transaction block with ensure assertions (LS15) *)
+p2_txn_block = "transaction" , ":" , NEWLINE , INDENT , p2_txn_stmt , { p2_txn_stmt } , DEDENT ;
+p2_txn_stmt = ( insert_stmt | update_stmt | delete_stmt | ensure_stmt ) , NEWLINE ;
+ensure_stmt = "ensure" , expr ;
+
+(* === [P2] Typed Reusable Query Contracts (LS12) === *)
+contract_def_stmt = "query" , name , "(" , [ typed_param_list ] , ")" , "->" , type_expr , ":" , NEWLINE ,
+                    INDENT , [ contract_meta_block ] , read_query , DEDENT ;
+typed_param_list = typed_param , { "," , typed_param } ;
+typed_param = name , ":" , type_expr ;
+contract_meta_block = "contract" , ":" , NEWLINE , INDENT , contract_meta_entry , { contract_meta_entry } , DEDENT ;
+contract_meta_entry = name , "=" , ( name | string_literal | uint_literal | duration_literal | size_literal ) , NEWLINE ;
+
+contract_call_stmt = "call" , name , [ "@" , uint_literal ] , "(" , [ named_arg_list ] , ")" ;
+named_arg_list = name , "=" , expr , { "," , name , "=" , expr } ;
+
+type_expr = "int" | "i64" | "float" | "f64" | "bool" | "string" | "bytes" | "date" | "timestamp" | "null"
+          | "decimal" , "(" , uint_literal , "," , uint_literal , ")"
+          | "List" , "<" , type_expr , ">"
+          | "{" , [ record_field_type , { "," , record_field_type } ] , "}"
+          | "Optional" , "<" , type_expr , ">"
+          | "Nullable" , "<" , type_expr , ">" ;
+record_field_type = name , [ "?" ] , ":" , type_expr ;
+
+(* === [P2] Guarded Mutation Intents (LS14) === *)
+guarded_change_stmt = "change" , name , ":" , NEWLINE , INDENT ,
+                      "target" , ":" , NEWLINE , INDENT , name , filter_stage , { filter_stage } , NEWLINE , DEDENT ,
+                      "action" , ":" , NEWLINE , INDENT , ( mut_update_op | "delete" , "(" , ")" ) , NEWLINE , DEDENT ,
+                      "guard" , ":" , NEWLINE , INDENT , guard_entry , { guard_entry } , DEDENT ,
+                      DEDENT ;
+guard_entry = name , "=" , ( uint_literal | "true" | "false" | string_literal ) , NEWLINE ;
+
+preview_stmt = "preview" , name , [ "(" , [ named_arg_list ] , ")" ] ;
+approve_stmt = "approve" , string_literal ;
+execute_change_stmt = "execute" , "change" , string_literal ;
+
+(* === [P2] CDC Watch & [P3-PROPOSED] Context / Temporal === *)
+watch_stmt = name , "." , "watch" , "(" , [ "from" , "=" , expr ] , ")" ;
+context_stmt = "context" , "(" , named_arg_list , ")" , ":" , NEWLINE , INDENT , read_query , DEDENT ;
+
+(* === Expressions & Three-Valued Logic (LS02, LS04, LS05, LS06, LS10) === *)
+expr = disjunction ;
+disjunction = conjunction , { "or" , conjunction } ;
+conjunction = negation , { "and" , negation } ;
+negation = "not" , negation
+         | predicate ;
+
+predicate = value_expr , [ cmp_op , value_expr ]
+          | value_expr , ( "in" | "contains" ) , value_expr  (* [P2] *)
+          | "is_null" , "(" , path , ")"
+          | "is_missing" , "(" , path , ")" ;
+
+cmp_op = "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+
+value_expr = additive_expr ;
+additive_expr = mult_expr , { ( "+" | "-" ) , mult_expr } ; (* [P2] arithmetic *)
+mult_expr = unary_expr , { ( "*" | "/" | "%" ) , unary_expr } ;
+unary_expr = [ "-" | "+" ] , primary_expr ;
+
+primary_expr = scalar
+             | typed_ctor
+             | object_literal
+             | array_literal
+             | parameter
+             | p2_func_call
+             | path
+             | "(" , expr , ")" ;
+
+p2_func_call = ( "cast" | "if" | "exists" | "lower" | "upper" | "len" | "abs" | "round" ) ,
+               "(" , [ expr , { "," , expr } ] , ")" ;
+
+typed_ctor = ( "bytes" | "date" | "timestamp" | "decimal" ) , "(" , string_literal , ")" ;
+
+(* === Literals & Identifiers === *)
+path = name , { "." , name } ;
+name = identifier | quoted_identifier ;
+parameter = "$" , identifier ;
+
+scalar = string_literal | int_literal | float_literal | "true" | "false" | "null" ;
+object_literal = "{" , [ string_literal , ":" , value_expr , { "," , string_literal , ":" , value_expr } ] , "}" ;
+array_literal = "[" , [ value_expr , { "," , value_expr } ] , "]" ;
+
+(* === Lexical Terminals === *)
+identifier = ? ASCII [A-Za-z_][A-Za-z0-9_]* excluding hard reserved keywords ? ;
+quoted_identifier = ? Backtick-delimited nonempty UTF-8 string with `` escape ? ;
+string_literal = ? RFC 8259 JSON double-quoted UTF-8 string ? ;
+int_literal = ? Signed 64-bit decimal integer within i64::MIN..=i64::MAX ? ;
+float_literal = ? Finite IEEE 754 float64 with fractional or exponent part ? ;
+uint_literal = ? Non-negative decimal integer within usize/u64 limit ? ;
+duration_literal = ? uint followed by ms | s | m ? ;
+size_literal = ? uint followed by B | KiB | MiB ? ;
+NEWLINE = ? Significant newline inside indented [P2] block ? ;
+INDENT = ? Increase indentation level inside [P2] block ? ;
+DEDENT = ? Decrease indentation level ending [P2] block ? ;
+EOF = ? End of single-statement input ? ;

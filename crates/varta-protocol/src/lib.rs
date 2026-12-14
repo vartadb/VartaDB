@@ -48,6 +48,9 @@ pub struct QueryRequest {
     pub params: BTreeMap<String, JsonValue>,
     #[serde(default)]
     pub language: QueryLanguage,
+    /// Optional negotiated dialect/language version (e.g. `"0.4"` default or `"0.2-legacy"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language_version: Option<String>,
 }
 
 /// Decodes canonical JSON parameters into typed [`Value`]s.
@@ -149,6 +152,8 @@ pub struct StatusResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub code: ErrorCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sqlstate: Option<String>,
     pub message: String,
     pub request_id: String,
 }
@@ -177,6 +182,12 @@ pub struct CapabilitiesResponse {
     pub drop_collection: bool,
     #[serde(default)]
     pub multi_database: bool,
+    #[serde(default)]
+    pub default_vartaql_version: String,
+    #[serde(default)]
+    pub supported_vartaql_versions: Vec<String>,
+    #[serde(default)]
+    pub sql_compatibility_profile: String,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).

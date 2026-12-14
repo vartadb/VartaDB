@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "protocol": "VartaDB_Testing_Validation_Protocol.md",
-  "phase": "Phase 2.5 — Stabilization and PRD Alignment",
-  "baseline_commit": "83055d98d6bc1815f4019a54042b09bf18930582",
-  "last_verified_date": "2026-12-10",
+  "phase": "Phase 2.6 — VartaQL v0.4 Stabilization (VQL01–VQL15)",
+  "baseline_commit": "511edc7599aa32ece7c9d1182c377b4e8017f697",
+  "last_verified_date": "2026-12-13",
   "host_environment": "aarch64-apple-darwin, rustc 1.100.1",
-  "phase_release_decision": "GO",
+  "phase_release_decision": "IN_PROGRESS_T02",
   "gates": [
     {
       "id": "L1-FMT",
@@ -150,6 +150,24 @@
       "status": "PASS",
       "mandatory": true,
       "evidence": "2026-12-10: Owner completed review and issued explicit GO approval for v0.1.0-alpha pre-release; reproducible SBOM & SHA256SUMS generated in target/release-dist/; standalone SDKs/connectors published to vartadb/VartaDB-Connector"
+    },
+    {
+      "id": "VQL01-VQL14-STABILIZATION",
+      "level": "L3",
+      "requirement": "VartaQL v0.4 spec, grammar, parser/formatter, numeric/decimal/temporal types, expressions, joins/aggregates, SQL/IR parity, contracts, protected policy, guarded mutations, optimizer parity, version negotiation, fuzz/exhaustion & 8-writer MVCC recovery",
+      "command": "cargo test --workspace --all-features && cargo test --workspace --no-default-features && cargo build --workspace --release",
+      "status": "PASS",
+      "mandatory": true,
+      "evidence": "2026-12-13 on aarch64-apple-darwin (rustc 1.100.1): fmt PASS, clippy -D warnings PASS, --all-features 125/125 PASS (50 suites), --no-default-features 125/125 PASS (50 suites), --release build PASS; VQL12 YCSB parity captured in docs/benchmarks/vql12_ycsb_raw_results.log & vql12_memory_ycsb.log"
+    },
+    {
+      "id": "VQL15-QUALIFICATION-GATE",
+      "level": "L4",
+      "requirement": "Phase 2.6 qualification report, governance reconciliation & owner Phase 3 gate readiness",
+      "command": "python3 scripts/validate_governance.py --ci",
+      "status": "NOT_RUN",
+      "mandatory": false,
+      "evidence": "Corrected per OD-06: awaiting T02-T11, SQLC01-07, CLI01-10, OD-04 connector E2E, independent review & owner GO"
     }
   ]
 }

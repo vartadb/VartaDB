@@ -12,7 +12,7 @@ users.get($id)
 users.where(age >= $min_age and name != "Blocked")
      .select(_id, name, age)
      .sort(age desc)
-     .limit(20)
+     .take(20)
 
 // 4. Null / Missing predicates
 users.where(is_null(deleted_at) and not is_missing(email))

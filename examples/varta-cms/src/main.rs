@@ -200,7 +200,7 @@ async fn query_rows(
 }
 
 async fn next_id(session: &Session, collection: &str) -> Result<i64, ApiError> {
-    let vql = format!("{collection}.sort(id desc).limit(1)");
+    let vql = format!("{collection}.sort(id desc).take(1)");
     let rows = query_rows(session, &vql, Params::new()).await?;
     let max_id = rows
         .first()
@@ -390,13 +390,13 @@ async fn public_home(State(state): State<AppState>) -> Result<Html<String>, ApiE
     let nav = load_nav(&state.session).await?;
     let pages = query_rows(
         &state.session,
-        r#"pages.where(slug == "home" and status == "published").limit(1)"#,
+        r#"pages.where(slug == "home" and status == "published").take(1)"#,
         Params::new(),
     )
     .await?;
     let posts = query_rows(
         &state.session,
-        r#"posts.where(status == "published").sort(id desc).limit(6)"#,
+        r#"posts.where(status == "published").sort(id desc).take(6)"#,
         Params::new(),
     )
     .await?;
@@ -474,7 +474,7 @@ async fn public_page(
     let params = make_params(vec![("slug", JsonValue::String(slug))])?;
     let pages = query_rows(
         &state.session,
-        r#"pages.where(slug == $slug and status == "published").limit(1)"#,
+        r#"pages.where(slug == $slug and status == "published").take(1)"#,
         params,
     )
     .await?;
@@ -551,7 +551,7 @@ async fn public_blog_post(
     let params = make_params(vec![("slug", JsonValue::String(slug))])?;
     let posts = query_rows(
         &state.session,
-        r#"posts.where(slug == $slug and status == "published").limit(1)"#,
+        r#"posts.where(slug == $slug and status == "published").take(1)"#,
         params,
     )
     .await?;

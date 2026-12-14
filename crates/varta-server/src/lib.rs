@@ -88,7 +88,10 @@ impl AppState {
         &self,
         headers: &HeaderMap,
     ) -> std::result::Result<(String, Engine), ApiError> {
-        let Some(raw) = headers.get("x-varta-database") else {
+        let Some(raw) = headers
+            .get("x-vartadb-database")
+            .or_else(|| headers.get("x-varta-database"))
+        else {
             return Ok(("default".to_string(), self.engine.clone()));
         };
         let db_name = raw
@@ -411,14 +414,22 @@ struct ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match self.err.code {
-            ErrorCode::InvalidQuery | ErrorCode::TypeError | ErrorCode::UnknownField => {
-                StatusCode::BAD_REQUEST
-            }
+            ErrorCode::InvalidQuery
+            | ErrorCode::TypeError
+            | ErrorCode::UnknownField
+            | ErrorCode::AmbiguousReference
+            | ErrorCode::ConstraintViolation
+            | ErrorCode::AssertionFailed
+            | ErrorCode::ContractViolation
+            | ErrorCode::NumericOverflow
+            | ErrorCode::InvalidCursor => StatusCode::BAD_REQUEST,
             ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
             ErrorCode::Forbidden => StatusCode::FORBIDDEN,
             ErrorCode::NotFound => StatusCode::NOT_FOUND,
-            ErrorCode::AlreadyExists | ErrorCode::Conflict => StatusCode::CONFLICT,
-            ErrorCode::DeadlineExceeded => StatusCode::REQUEST_TIMEOUT,
+            ErrorCode::AlreadyExists | ErrorCode::Conflict | ErrorCode::SnapshotExpired => {
+                StatusCode::CONFLICT
+            }
+            ErrorCode::DeadlineExceeded | ErrorCode::Cancelled => StatusCode::REQUEST_TIMEOUT,
             ErrorCode::ResourceLimit => StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::UnsupportedVersion | ErrorCode::UnsupportedFeature => {
                 StatusCode::NOT_IMPLEMENTED
@@ -446,6 +457,7 @@ impl IntoResponse for ApiError {
             status,
             Json(ErrorResponse {
                 code: self.err.code,
+                sqlstate: Some(self.err.code.sqlstate().to_string()),
                 message,
                 request_id: self.request_id,
             }),
@@ -495,6 +507,12 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         guarded_mutations: true,
         drop_collection: true,
         multi_database: true,
+        default_vartaql_version: varta_core::DEFAULT_VARTAQL_VERSION.to_string(),
+        supported_vartaql_versions: vec![
+            varta_core::DEFAULT_VARTAQL_VERSION.to_string(),
+            varta_core::LEGACY_VARTAQL_VERSION.to_string(),
+        ],
+        sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
     })
 }
 
@@ -852,7 +870,12 @@ async fn query(
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
     let out = session
-        .query_with_language(&req.vql, params, map_proto_lang(req.language))
+        .query_with_language_version(
+            &req.vql,
+            params,
+            map_proto_lang(req.language),
+            req.language_version.as_deref(),
+        )
         .await
         .map_err(api_err)?;
     Ok(Json(encode_query_output(out)))
@@ -888,7 +911,13 @@ async fn txn_query(
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
     let out = session
-        .query_managed_with_language(txn_id, &req.vql, params, map_proto_lang(req.language))
+        .query_managed_with_language_version(
+            txn_id,
+            &req.vql,
+            params,
+            map_proto_lang(req.language),
+            req.language_version.as_deref(),
+        )
         .await
         .map_err(api_err)?;
     Ok(Json(encode_query_output(out)))

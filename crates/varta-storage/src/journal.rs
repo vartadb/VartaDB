@@ -102,6 +102,12 @@ pub enum StorageOp {
         request_id: String,
         commit_seq: u64,
     },
+    CreateCompositeIndex {
+        collection: String,
+        name: String,
+        fields: Vec<String>,
+        unique: bool,
+    },
 }
 
 impl StorageOp {
@@ -435,7 +441,7 @@ impl DiskJournal {
             .map_err(|e| VartaError::storage_error(format!("failed writing WAL frame: {e}")))?;
 
         if fp == Failpoint::AfterWalWriteBeforeSync {
-            return Err(VartaError::storage_error(
+            return Err(VartaError::unknown_commit(
                 "injected failpoint: AfterWalWriteBeforeSync",
             ));
         }

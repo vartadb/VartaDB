@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "defect_id": "DEFECT-STUDIO-001",
+  "owner": "OD-11 / OD-19",
+  "description": "Compatibility fixtures for Studio Query Builder legacy vs canonical VartaQL v0.4 and SQL S2",
+  "pinned_targets": {
+    "studio_repo": "VartaDB-Studio",
+    "connector_repo": "VartaDB-Connector"
+  },
+  "cases": [
+    {
+      "case_id": "STUDIO-COMPAT-001",
+      "category": "legacy_vs_canonical_aggregate",
+      "legacy_v02": "orders.group_by(cid).agg(total = sum(amt), cnt = count())",
+      "canonical_v04": "orders.group(cid).aggregate(total = sum(amt), cnt = count())",
+      "negotiated_version_legacy": "0.2-legacy",
+      "negotiated_version_canonical": "0.4",
+      "expected_equivalence": true
+    },
+    {
+      "case_id": "STUDIO-COMPAT-002",
+      "category": "grouping_and_aliases",
+      "vartaql": "orders.as(\"o\").join(customers.as(\"c\"), on: o.cid == c._id, type: \"left\").select(o._id, c.name)",
+      "sql": "SELECT o._id, c.name FROM orders o LEFT JOIN customers c ON o.cid = c._id;",
+      "expected_equivalence": "missing_in_vartaql_vs_null_in_sql"
+    },
+    {
+      "case_id": "STUDIO-COMPAT-003",
+      "category": "null_and_missing_behavior",
+      "vartaql": "profiles.where(age == missing)",
+      "sql": "SELECT _id FROM profiles WHERE age IS NULL;",
+      "notes": "SQL mode treats NULL and MISSING identically in IS NULL / GROUP BY; VartaQL distinguishes them"
+    },
+    {
+      "case_id": "STUDIO-COMPAT-004",
+      "category": "language_version_negotiation",
+      "endpoint": "/v1/query",
+      "request_fields": ["vql", "language", "language_version"],
+      "unsupported_version_error": "UNSUPPORTED_VERSION"
+    },
+    {
+      "case_id": "STUDIO-COMPAT-005",
+      "category": "server_capability_discovery",
+      "endpoint": "/v1/capabilities",
+      "required_keys": ["vartaql_versions", "sql_levels", "features"]
+    },
+    {
+      "case_id": "STUDIO-COMPAT-006",
+      "category": "generated_query_builder_expressions",
+      "sql": "SELECT _id, COALESCE(nickname, name) AS display_name, CASE WHEN qty > 0 THEN 'in_stock' ELSE 'out' END AS stock_state FROM items WHERE name LIKE 'Wid%';",
+      "expected_status": "SUPPORTED_IN_SQLC03"
+    }
+  ]
+}

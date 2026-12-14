@@ -26,3 +26,6 @@ varta-security = { path = "../varta-security" }
 varta-server = { path = "../varta-server" }
 varta-storage = { path = "../varta-storage" }
 varta-types = { path = "../varta-types" }
+
+[target.'cfg(windows)'.dev-dependencies]
+portable-pty = "0.8"

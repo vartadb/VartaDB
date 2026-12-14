@@ -1,6 +1,6 @@
 # VartaDB Known Limitations
 
-> **Current Stage:** **Phase 2.5 — Stabilization and PRD Alignment** — Not production-ready. No production or alpha release has been cut (`S12` pending).
+> **Current Stage:** **Phase 2.5 (`v0.1.0-alpha` pre-release) + Phase 2.6 VartaQL v0.4 Stabilization (`READY FOR OWNER REVIEW`)** — Not production-ready. Phase 3 (`P3A`/`P3B`/`P3C`/`P3-FMC`) remains `PLANNED` and gated on explicit owner authorization.
 
 ---
 
@@ -17,12 +17,13 @@
 
 ## 4. Verification, Tooling & Release Caveats (`S01`, `S10`, `S12`)
 - **Platform Matrix:** Native GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`), `fmt`, `clippy`, `validate_governance.py --ci`, `cargo-deny`, `cargo-audit`, and TypeScript `tsc --noEmit` **PASSED** in run `48473615185` on commit `99687d8b40adfa0a08a862c1a331e69d3f7e714b` (`https://github.com/vartadb/VartaDB/actions/runs/48473615185`).
-- **Tools Not Installed Locally:** `cargo-deny`, `cargo-audit`, `cargo-fuzz`, and `node`/`npm` are not installed locally (`cargo-deny`, `cargo-audit`, and `tsc` ran in remote CI; `cargo-fuzz` remains `NOT RUN`).
-- **Release Governance (`S12`):** Reproducible `v0.1.0-alpha` SBOM and `SHA256SUMS` are generated in `target/release-dist/`, while independent human review and explicit owner `GO` remain pending (`NO-GO` until approved).
+- **Tools Not Installed Locally:** `cargo-deny`, `cargo-audit`, `cargo-fuzz`, and `node`/`npm` are not installed locally (`cargo-deny`, `cargo-audit`, and `tsc` ran in remote CI on `99687d8b`; `cargo-fuzz` remains `NOT RUN`; local `VQL01–VQL15` changes await remote push & CI re-run).
+- **External `VartaDB-Studio` Integration:** Inspected read-only in sibling workspace (`studio/`); live Studio UI integration is **`NOT VERIFIED`** in engine CI, and Studio Query Builder / AI templates still emit legacy `.agg(...)` requiring a Studio-side update to `.aggregate(...)` or `"language_version": "0.2-legacy"`.
+- **Phase 3 Gate:** `v0.1.0-alpha` pre-release was authorized and tagged at `ef3babf`; Phase 2.6 (`VQL01–VQL15`) is **`READY FOR OWNER REVIEW`** ([PHASE_2_6_QUALIFICATION_REPORT.md](PHASE_2_6_QUALIFICATION_REPORT.md)). Explicit owner authorization is required before pushing or advancing to any Phase 3 milestone (`M14–M17`, `EP01–EP06`, `TD01–TD07`, `FMC01–FMC10`).
 
 ## 5. Owner Decisions
 - **License Selection (Resolved):** **Apache-2.0** for Core/SDKs + separate **Commercial License** for Enterprise/Cloud features (see `LICENSE` and `NOTICE`).
-- **Pending:** Independent `S12` human review, owner authorization to tag/release `v0.1.0-alpha` and merge `phase-2.5-validation` -> `main`, and owner approval before advancing to any Phase 3 milestone (`P3A`/`P3B`/`P3C`).
+- **Pending:** Explicit owner review of Phase 2.6 ([PHASE_2_6_QUALIFICATION_REPORT.md](PHASE_2_6_QUALIFICATION_REPORT.md)), authorization to push `VQL01–VQL15` to remote CI, and explicit owner `GO` before advancing to any Phase 3 milestone (`P3A`/`P3B`/`P3C`/`P3-FMC`).
 
 ## 6. Future / Unimplemented Capabilities (`PRD v1.5 §10A & §10B` — `PLANNED / NOT SUPPORTED`)
 The following capabilities from [VartaDB_PRD_V4.md](plan/VartaDB_PRD_V4.md) (v1.5) and [VartaDB_Development_Plan.md](plan/VartaDB_Development_Plan.md) (v2.3) are **`PLANNED` only — NOT implemented, NOT supported, NOT certified, and must return explicit `UNSUPPORTED_FEATURE` errors if invoked**:

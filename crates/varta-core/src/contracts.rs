@@ -68,10 +68,33 @@ impl ContractFieldSpec {
     }
 }
 
+/// Delivery mode for typed query contracts (`L21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContractDeliveryMode {
+    /// Buffers / validates complete output conformance before releasing any rows.
+    #[default]
+    Strict,
+    /// Opt-in chunked streaming: releases valid chunks early, terminating with `TerminalError`
+    /// on any late error (`DeadlineExceeded`, `ResourceLimit`, `ContractViolation`).
+    Provisional,
+}
+
+/// Chunked event emitted by [`Engine::execute_query_contract_provisional`] (`L21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProvisionalStreamEvent {
+    Chunk(Vec<BTreeMap<String, Value>>),
+    Complete {
+        stats: ContractExecutionStats,
+        audit_fingerprint: String,
+    },
+    TerminalError(VartaError),
+}
+
 /// Resource and access policy bounds intersected across server, tenant, principal, and contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyLimits {
     pub allow_write: bool,
+    pub allow_spill: bool,
     pub max_rows: usize,
     pub max_scanned_rows: usize,
     pub timeout_ms: u64,
@@ -82,6 +105,7 @@ impl Default for PolicyLimits {
     fn default() -> Self {
         Self {
             allow_write: true,
+            allow_spill: false,
             max_rows: 100_000,
             max_scanned_rows: 1_000_000,
             timeout_ms: 30_000,
@@ -96,6 +120,7 @@ impl PolicyLimits {
     pub fn intersect(self, other: Self) -> Self {
         Self {
             allow_write: self.allow_write && other.allow_write,
+            allow_spill: self.allow_spill && other.allow_spill,
             max_rows: self.max_rows.min(other.max_rows),
             max_scanned_rows: self.max_scanned_rows.min(other.max_scanned_rows),
             timeout_ms: self.timeout_ms.min(other.timeout_ms),
@@ -317,6 +342,60 @@ fn validate_params(params: &Params, schema: &BTreeMap<String, ContractFieldSpec>
     Ok(())
 }
 
+fn validate_output_field(name: &str, val: Option<&Value>, spec: &ContractFieldSpec) -> Result<()> {
+    match val {
+        None => {
+            if spec.required {
+                return Err(VartaError::contract_violation(format!(
+                    "missing required output field '{name}'"
+                )));
+            }
+            Ok(())
+        }
+        Some(Value::Null) => {
+            if !spec.nullable {
+                return Err(VartaError::contract_violation(format!(
+                    "output field '{name}' is not nullable"
+                )));
+            }
+            Ok(())
+        }
+        Some(v) => {
+            if v.field_type() != spec.field_type {
+                return Err(VartaError::contract_violation(format!(
+                    "output field '{name}' expects {:?}, got {:?}",
+                    spec.field_type,
+                    v.field_type()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_row_output(
+    row: &BTreeMap<String, Value>,
+    schema: &BTreeMap<String, ContractFieldSpec>,
+    strict_output: bool,
+) -> Result<()> {
+    if schema.is_empty() && !strict_output {
+        return Ok(());
+    }
+    if strict_output {
+        for key in row.keys() {
+            if !schema.contains_key(key) {
+                return Err(VartaError::contract_violation(format!(
+                    "unexpected output field '{key}' in strict contract"
+                )));
+            }
+        }
+    }
+    for (name, spec) in schema {
+        validate_output_field(name, row.get(name), spec)?;
+    }
+    Ok(())
+}
+
 fn validate_output(
     out: &QueryOutput,
     schema: &BTreeMap<String, ContractFieldSpec>,
@@ -328,18 +407,7 @@ fn validate_output(
     if let QueryOutput::Rows { chunks, .. } = out {
         for chunk in chunks {
             for row in chunk {
-                if strict_output {
-                    for key in row.keys() {
-                        if !schema.contains_key(key) {
-                            return Err(VartaError::type_error(format!(
-                                "unexpected output field '{key}' in strict contract"
-                            )));
-                        }
-                    }
-                }
-                for (name, spec) in schema {
-                    validate_value_against_spec("output field", name, row.get(name), spec)?;
-                }
+                validate_row_output(row, schema, strict_output)?;
             }
         }
     }
@@ -356,8 +424,9 @@ fn compute_audit_fingerprint(
     catalog_version: u64,
 ) -> String {
     let mut buf = format!(
-        "{name}@v{version}|{principal}|{tenant}|cat={catalog_version}|write={}|rows={}|scan={}|ms={}|mem={}|",
+        "{name}@v{version}|{principal}|{tenant}|cat={catalog_version}|write={}|spill={}|rows={}|scan={}|ms={}|mem={}|",
         effective.allow_write,
+        effective.allow_spill,
         effective.max_rows,
         effective.max_scanned_rows,
         effective.timeout_ms,
@@ -486,7 +555,7 @@ fn parse_memory_bytes(raw: &str) -> Result<usize> {
 ///         timeout = 200ms
 ///         memory = 64MiB
 ///         max_rows = 1000
-///     customers.where(age >= $min_age).limit(100).select(name, age)
+///     customers.where(age >= $min_age).take(100).select(name, age)
 /// ```
 pub fn parse_vql_contract_def(source: &str, version: u32) -> Result<QueryContractDef> {
     let mut lines = source.lines().peekable();
@@ -575,6 +644,17 @@ pub fn parse_vql_contract_def(source: &str, version: u32) -> Result<QueryContrac
                     limits.max_scanned_rows = val
                         .parse::<usize>()
                         .map_err(|_| VartaError::invalid_query("invalid max_scanned_rows"))?;
+                }
+                "spill" => {
+                    limits.allow_spill = match val {
+                        "true" => true,
+                        "false" => false,
+                        other => {
+                            return Err(VartaError::invalid_query(format!(
+                                "invalid spill boolean '{other}'"
+                            )));
+                        }
+                    };
                 }
                 other => {
                     return Err(VartaError::invalid_query(format!(
@@ -689,7 +769,7 @@ impl Engine {
     }
 
     /// Executes a registered typed query contract with full parameter/result validation,
-    /// policy intersection (`L18`), catalog invalidation, resource caps, and audit fingerprinting (`S06`).
+    /// policy intersection (`L18`), catalog invalidation, resource caps, and audit fingerprinting (`S06`, `L21`).
     pub fn execute_query_contract(
         &self,
         principal: &Principal,
@@ -697,6 +777,144 @@ impl Engine {
         version: u32,
         params: &Params,
     ) -> Result<ContractExecutionResult> {
+        let prepared = self.prepare_and_run_contract(principal, name, version, params)?;
+        if let Err(e) = validate_output(
+            &prepared.masked_out,
+            &prepared.def.output_schema,
+            prepared.def.strict_output,
+        ) {
+            let _ = self.inner.chained_audit.append(
+                &principal.username,
+                &prepared.actor_tenant,
+                "contract_execute",
+                Some(format!("{name}@v{version}")),
+                "error",
+                &prepared.req_id,
+                format!("{:?}", e.code),
+            );
+            return Err(e);
+        }
+
+        let elapsed_ms = prepared.started.elapsed().as_millis() as u64;
+        let _ = self.inner.chained_audit.append(
+            &principal.username,
+            &prepared.actor_tenant,
+            "contract_execute",
+            Some(format!("{name}@v{version}")),
+            "allow",
+            &prepared.req_id,
+            &prepared.audit_fingerprint,
+        );
+
+        Ok(ContractExecutionResult {
+            output: prepared.masked_out,
+            contract_name: name.to_string(),
+            contract_version: version,
+            effect: prepared.effect,
+            effective_policy: prepared.effective_policy,
+            stats: ContractExecutionStats {
+                scanned_rows: prepared.exec_stats.scanned_rows,
+                returned_rows: prepared.exec_stats.returned_rows,
+                elapsed_ms,
+                estimated_memory_bytes: prepared.exec_stats.estimated_memory_bytes,
+                catalog_version: prepared.current_cat_ver,
+                plan_revalidated: prepared.plan_revalidated,
+            },
+            audit_fingerprint: prepared.audit_fingerprint,
+        })
+    }
+
+    /// Executes a registered query contract in opt-in provisional streaming mode (`L21`).
+    ///
+    /// Releases validated chunks incrementally and guarantees a `TerminalError` event (never
+    /// emitting `Complete`) whenever chunk validation, cooperative deadline, or limits fail.
+    pub fn execute_query_contract_provisional(
+        &self,
+        principal: &Principal,
+        name: &str,
+        version: u32,
+        params: &Params,
+    ) -> Vec<ProvisionalStreamEvent> {
+        let prepared = match self.prepare_and_run_contract(principal, name, version, params) {
+            Ok(p) => p,
+            Err(e) => return vec![ProvisionalStreamEvent::TerminalError(e)],
+        };
+
+        let mut events = Vec::new();
+        if let QueryOutput::Rows { chunks, .. } = prepared.masked_out {
+            for chunk in chunks {
+                let elapsed = prepared.started.elapsed().as_millis() as u64;
+                if elapsed > prepared.effective_policy.timeout_ms {
+                    let err = VartaError::deadline_exceeded(format!(
+                        "provisional stream '{name}@v{version}' exceeded timeout {}ms (elapsed {elapsed}ms)",
+                        prepared.effective_policy.timeout_ms
+                    ));
+                    let _ = self.inner.chained_audit.append(
+                        &principal.username,
+                        &prepared.actor_tenant,
+                        "contract_stream",
+                        Some(format!("{name}@v{version}")),
+                        "error",
+                        &prepared.req_id,
+                        format!("{:?}", err.code),
+                    );
+                    events.push(ProvisionalStreamEvent::TerminalError(err));
+                    return events;
+                }
+                for row in &chunk {
+                    if let Err(err) = validate_row_output(
+                        row,
+                        &prepared.def.output_schema,
+                        prepared.def.strict_output,
+                    ) {
+                        let _ = self.inner.chained_audit.append(
+                            &principal.username,
+                            &prepared.actor_tenant,
+                            "contract_stream",
+                            Some(format!("{name}@v{version}")),
+                            "error",
+                            &prepared.req_id,
+                            format!("{:?}", err.code),
+                        );
+                        events.push(ProvisionalStreamEvent::TerminalError(err));
+                        return events;
+                    }
+                }
+                events.push(ProvisionalStreamEvent::Chunk(chunk));
+            }
+        }
+
+        let elapsed_ms = prepared.started.elapsed().as_millis() as u64;
+        let _ = self.inner.chained_audit.append(
+            &principal.username,
+            &prepared.actor_tenant,
+            "contract_stream",
+            Some(format!("{name}@v{version}")),
+            "allow",
+            &prepared.req_id,
+            &prepared.audit_fingerprint,
+        );
+        events.push(ProvisionalStreamEvent::Complete {
+            stats: ContractExecutionStats {
+                scanned_rows: prepared.exec_stats.scanned_rows,
+                returned_rows: prepared.exec_stats.returned_rows,
+                elapsed_ms,
+                estimated_memory_bytes: prepared.exec_stats.estimated_memory_bytes,
+                catalog_version: prepared.current_cat_ver,
+                plan_revalidated: prepared.plan_revalidated,
+            },
+            audit_fingerprint: prepared.audit_fingerprint,
+        });
+        events
+    }
+
+    fn prepare_and_run_contract(
+        &self,
+        principal: &Principal,
+        name: &str,
+        version: u32,
+        params: &Params,
+    ) -> Result<PreparedContractRun> {
         let started = Instant::now();
         let req_id = uuid::Uuid::new_v4().to_string();
         let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
@@ -724,6 +942,7 @@ impl Engine {
         // 2. Policy intersection: server ∩ tenant ∩ principal ∩ contract (L18).
         let server_policy = PolicyLimits {
             allow_write: true,
+            allow_spill: self.inner.config.exec_limits.spill_dir.is_some(),
             max_rows: self.inner.config.exec_limits.max_result_rows,
             max_scanned_rows: self
                 .inner
@@ -743,6 +962,7 @@ impl Engine {
             || principal.has_permission(Permission::Write, "*");
         let principal_policy = PolicyLimits {
             allow_write: principal_allows_write,
+            allow_spill: true,
             ..PolicyLimits::default()
         };
         let mut effective_policy = server_policy
@@ -798,6 +1018,11 @@ impl Engine {
         }
 
         // 5. Execute under intersected ExecutionLimits + cooperative deadline.
+        let spill_dir = if effective_policy.allow_spill {
+            self.inner.config.exec_limits.spill_dir.clone()
+        } else {
+            None
+        };
         let exec_limits = ExecutionLimits {
             max_sort_memory_bytes: self
                 .inner
@@ -813,7 +1038,7 @@ impl Engine {
                 .min(effective_policy.max_rows),
             stream_chunk_size: self.inner.config.exec_limits.stream_chunk_size,
             max_result_rows: effective_policy.max_rows,
-            spill_dir: self.inner.config.exec_limits.spill_dir.clone(),
+            spill_dir,
             max_scanned_rows: Some(effective_policy.max_scanned_rows),
             max_memory_bytes: Some(effective_policy.max_memory_bytes),
         };
@@ -857,12 +1082,9 @@ impl Engine {
             }
         };
 
-        // 6. Apply row/field policy, then validate complete output shape before returning (L21).
+        // 6. Apply row/field policy before strict/provisional contract validation.
         let masked_out =
             self.apply_row_field_policy_to_output(principal, primary_coll.as_deref(), raw_out)?;
-        validate_output(&masked_out, &def.output_schema, def.strict_output)?;
-
-        let elapsed_ms = started.elapsed().as_millis() as u64;
         let audit_fingerprint = compute_audit_fingerprint(
             name,
             version,
@@ -872,31 +1094,33 @@ impl Engine {
             &effective_policy,
             current_cat_ver,
         );
-        let _ = self.inner.chained_audit.append(
-            &principal.username,
-            &actor_tenant,
-            "contract_execute",
-            Some(format!("{name}@v{version}")),
-            "allow",
-            &req_id,
-            &audit_fingerprint,
-        );
 
-        Ok(ContractExecutionResult {
-            output: masked_out,
-            contract_name: name.to_string(),
-            contract_version: version,
+        Ok(PreparedContractRun {
+            started,
+            req_id,
+            actor_tenant,
+            def,
             effect,
             effective_policy,
-            stats: ContractExecutionStats {
-                scanned_rows: exec_stats.scanned_rows,
-                returned_rows: exec_stats.returned_rows,
-                elapsed_ms,
-                estimated_memory_bytes: exec_stats.estimated_memory_bytes,
-                catalog_version: current_cat_ver,
-                plan_revalidated,
-            },
+            current_cat_ver,
+            plan_revalidated,
+            exec_stats,
+            masked_out,
             audit_fingerprint,
         })
     }
+}
+
+struct PreparedContractRun {
+    started: Instant,
+    req_id: String,
+    actor_tenant: String,
+    def: QueryContractDef,
+    effect: IrEffect,
+    effective_policy: PolicyLimits,
+    current_cat_ver: u64,
+    plan_revalidated: bool,
+    exec_stats: varta_query::ExecutionStats,
+    masked_out: QueryOutput,
+    audit_fingerprint: String,
 }
