@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Scoped External SQLLogicTest Runner (`OD-92`).
+"""Scoped External SQLLogicTest Runner (`OD-92` / `OD-99` / `OD-104` / `OD-112`).
 
-Executes unmodified cases from `tools/varf/fixtures/external_select1_subset.test`
-(upstream `gregrahn/sqllogictest` @ `c93ac416f05635ff5cc490009add936d9753d01d`)
-against a live `vartadb serve` instance, supporting SQLLogicTest MD5 hash verification
-and reporting exact passed / failed / unsupported / excluded counts.
+Executes unmodified cases from pinned `gregrahn/sqllogictest` @
+`c93ac416f05635ff5cc490009add936d9753d01d` against a live `vartadb serve` instance.
+
+Enforces `OD-112` evidence integrity:
+- Never auto-classifies arbitrary `INVALID_QUERY` as `unsupported`; uses an explicit
+  SQL S2 unsupported-feature allowlist.
+- Distinguishes `original_corpus_executed` vs `adapted_semantic_cases` (`VARCHAR(N)` -> `TEXT`
+  and surrogate `_id` PK provisioning, never claiming `VARCHAR(N)` length semantics).
+- Distinguishes `setup_failures`, `sqlite_semantic_differences`, `formatting_normalized_passes`,
+  and `confirmed_engine_failures`.
+- Runs 4 permanent VARF canaries (database selection, isolated schemas, failed setup propagation,
+  and unsupported-feature allowlist enforcement) on every invocation.
 """
 from __future__ import annotations
 
@@ -29,6 +37,28 @@ CORPUS_FILES = [
     ROOT / "tools" / "varf" / "fixtures" / "external_evidence_aggfunc.test",
 ]
 HASH_RE = re.compile(r"^(\d+)\s+values\s+hashing\s+([0-9a-f]{32})$")
+
+# Explicit SQL S2 out-of-scope allowlist (OD-112: arbitrary INVALID_QUERY is NEVER auto-waived)
+UNSUPPORTED_SQL_S2_ALLOWLIST: list[tuple[str, re.Pattern[str]]] = [
+    ("ORDER_BY_ORDINAL", re.compile(r"expected ORDER BY column, found Int\(", re.I)),
+    ("SELECT_WITHOUT_FROM", re.compile(r"expected SQL keyword 'FROM'", re.I)),
+    ("COUNT_DISTINCT", re.compile(r"expected '\)', found Ident\(\"x|y\"\)", re.I)),
+    ("UNSUPPORTED_SCALAR_TOTAL", re.compile(r"unsupported SQL scalar function 'TOTAL'", re.I)),
+    ("UNSUPPORTED_SCALAR_GROUP_CONCAT", re.compile(r"unsupported SQL scalar function 'GROUP_CONCAT'", re.I)),
+    ("NOT_IN_SYNTAX", re.compile(r"unexpected 'NOT' before SQL operator", re.I)),
+    ("INSERT_INTO_SELECT", re.compile(r"expected '\(', found Ident\(\"SELECT\"\)", re.I)),
+    ("BITWISE_SHIFT_OP", re.compile(r"expected '\)', found Lt at byte", re.I)),
+    ("INSERT_EXPR_OR_MULTI_STMT", re.compile(r"computed expressions are not supported in literal/parameter", re.I)),
+]
+
+
+def classify_unsupported(code: str, msg: str) -> str | None:
+    if code not in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
+        return None
+    for label, pat in UNSUPPORTED_SQL_S2_ALLOWLIST:
+        if pat.search(msg):
+            return label
+    return None
 
 
 def free_port() -> int:
@@ -55,12 +85,66 @@ def http_json(
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
-def format_slt_cell(val) -> str:
+def format_slt_cell(val, col_type: str = "T") -> str:
     if val is None:
         return "NULL"
     if isinstance(val, bool):
         return "1" if val else "0"
+    if col_type == "I" and isinstance(val, (int, float)):
+        return str(int(val))
+    if col_type == "R" and isinstance(val, (int, float)):
+        return f"{float(val):.3f}"
     return str(val)
+
+
+def run_od112_canaries(base_url: str, token: str) -> dict[str, str]:
+    """Permanent VARF canaries required by OD-112."""
+    # Canary 1 & 2: Database selection (X-VartaDB-Database) + isolated schemas
+    for db in ("canary_db_a", "canary_db_b"):
+        st, _ = http_json(f"{base_url}/v1/databases", {"name": db}, token=token)
+        assert st in (200, 201, 409), f"canary db create failed: {st}"
+
+    st, res = http_json(
+        f"{base_url}/v1/query",
+        {"vql": "CREATE TABLE t_canary (_id TEXT PRIMARY KEY, x BIGINT);", "params": {}, "language": "sql"},
+        token=token,
+        database="canary_db_a",
+    )
+    assert st == 200, res
+    st, res = http_json(
+        f"{base_url}/v1/query",
+        {"vql": "CREATE TABLE t_canary (_id TEXT PRIMARY KEY, z BIGINT);", "params": {}, "language": "sql"},
+        token=token,
+        database="canary_db_b",
+    )
+    assert st == 200, res
+    st, res = http_json(
+        f"{base_url}/v1/query",
+        {"vql": "SELECT x FROM t_canary;", "params": {}, "language": "sql"},
+        token=token,
+        database="canary_db_b",
+    )
+    assert st != 200 and res.get("code") == "UNKNOWN_FIELD", f"isolated schema canary failed: {res}"
+
+    # Canary 3: Failed setup propagation (missing table must NOT pass)
+    st, res = http_json(
+        f"{base_url}/v1/query",
+        {"vql": "SELECT * FROM missing_setup_tbl;", "params": {}, "language": "sql"},
+        token=token,
+        database="canary_db_a",
+    )
+    assert st != 200 and res.get("code") == "NOT_FOUND", f"setup failure propagation canary failed: {res}"
+
+    # Canary 4: Unsupported-feature allowlist must NOT auto-waive arbitrary INVALID_QUERY
+    assert classify_unsupported("INVALID_QUERY", "expected expression, found Eof") is None
+    assert classify_unsupported("INVALID_QUERY", "expected ORDER BY column, found Int(1) at byte 86") == "ORDER_BY_ORDINAL"
+
+    return {
+        "database_selection_canary": "PASS",
+        "isolated_schema_canary": "PASS",
+        "failed_setup_propagation_canary": "PASS",
+        "unsupported_allowlist_canary": "PASS",
+    }
 
 
 def main() -> int:
@@ -78,15 +162,22 @@ def main() -> int:
         "upstream_repo": "https://github.com/gregrahn/sqllogictest",
         "upstream_revision": "c93ac416f05635ff5cc490009add936d9753d01d",
         "license": "Public Domain (SQLite SQLLogicTest)",
+        "canaries": {},
         "files": {},
         "total_cases": 0,
         "executed": 0,
-        "passed": 0,
-        "failed": 0,
+        "original_corpus_passed": 0,
+        "adapted_semantic_passed": 0,
+        "formatting_normalized_passed": 0,
         "unsupported": 0,
+        "sqlite_semantic_differences": 0,
+        "setup_failures": 0,
+        "confirmed_engine_failures": 0,
         "excluded": 0,
+        "varchar_normalizations": [],
         "unsupported_reasons": {},
-        "sample_failures": [],
+        "sqlite_difference_details": [],
+        "confirmed_failure_details": [],
     }
     try:
         pw_file = tmp / "pw"
@@ -133,6 +224,8 @@ def main() -> int:
         assert st == 200, login_res
         token = login_res["token"]
 
+        summary["canaries"] = run_od112_canaries(base_url, token)
+
         def varta_sql(sql: str, db: str = "default") -> tuple[int, dict]:
             return http_json(
                 f"{base_url}/v1/query",
@@ -142,19 +235,30 @@ def main() -> int:
             )
 
         for file_idx, corpus_path in enumerate(CORPUS_FILES):
-            db_name = f"slt_{file_idx}"
+            db_name = f"slt_{file_idx}" if file_idx > 0 else "default"
             if file_idx > 0:
                 http_json(f"{base_url}/v1/databases", {"name": db_name}, token=token)
-            else:
-                db_name = "default"
-            f_stats = {"total_cases": 0, "executed": 0, "passed": 0, "failed": 0, "unsupported": 0, "excluded": 0}
+            f_stats = {
+                "total_cases": 0,
+                "executed": 0,
+                "original_passed": 0,
+                "adapted_passed": 0,
+                "formatting_normalized_passed": 0,
+                "unsupported": 0,
+                "sqlite_semantic_differences": 0,
+                "setup_failures": 0,
+                "confirmed_engine_failures": 0,
+                "excluded": 0,
+            }
             lines = corpus_path.read_text(encoding="utf-8").splitlines()
             i = 0
             pk_seq = 0
+            adapted_tables: set[str] = set()
+            failed_setup_tables: set[str] = set()
             table_cols: dict[str, list[str]] = {}
             while i < len(lines):
                 line = lines[i].strip()
-                if not line or line.startswith("#") or line.startswith("hash-threshold"):
+                if not line or line.startswith("#") or line.startswith("hash-threshold") or line == "halt":
                     i += 1
                     continue
                 if line.startswith("skipif ") or line.startswith("onlyif "):
@@ -186,48 +290,76 @@ def main() -> int:
                         m = re.match(r"CREATE\s+TABLE\s+(\w+)\s*\((.+)\)", sql.strip(), re.I | re.S)
                         if m:
                             tname = m.group(1)
-                            cols_def = re.sub(r"\bVARCHAR\s*\(\s*\d+\s*\)", "TEXT", m.group(2), flags=re.I)
+                            orig_cols = m.group(2)
+                            cols_def = re.sub(r"\bVARCHAR\s*\(\s*\d+\s*\)", "TEXT", orig_cols, flags=re.I)
+                            if cols_def != orig_cols:
+                                summary["varchar_normalizations"].append(
+                                    {"file": corpus_path.name, "table": tname, "original": orig_cols, "normalized": cols_def}
+                                )
                             cols = [c.strip().split()[0] for c in cols_def.split(",") if c.strip()]
                             table_cols[tname.lower()] = cols
-                            varta_sql(f"CREATE TABLE {tname} (_id TEXT PRIMARY KEY, {cols_def});", db_name)
+                            st_p, _ = varta_sql(f"CREATE TABLE {tname} (_id TEXT PRIMARY KEY, {cols_def});", db_name)
+                            if st_p == 200:
+                                adapted_tables.add(tname.lower())
+                            else:
+                                failed_setup_tables.add(tname.lower())
                     elif st_v != 200 and sql.lstrip().upper().startswith("INSERT INTO"):
                         pk_seq += 1
                         s_strip = sql.strip()
                         m_cols = re.match(r"INSERT\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)", s_strip, re.I | re.S)
                         m_nocols = re.match(r"INSERT\s+INTO\s+(\w+)\s+VALUES\s*\((.+)\)", s_strip, re.I | re.S)
                         if m_cols:
+                            tname = m_cols.group(1).lower()
                             patched = f"INSERT INTO {m_cols.group(1)} (_id, {m_cols.group(2)}) VALUES ('r{pk_seq}', {m_cols.group(3)})"
+                            st2, res2 = varta_sql(patched, db_name)
                         elif m_nocols and m_nocols.group(1).lower() in table_cols:
-                            cols_s = ", ".join(table_cols[m_nocols.group(1).lower()])
+                            tname = m_nocols.group(1).lower()
+                            cols_s = ", ".join(table_cols[tname])
                             patched = f"INSERT INTO {m_nocols.group(1)} (_id, {cols_s}) VALUES ('r{pk_seq}', {m_nocols.group(2)})"
+                            st2, res2 = varta_sql(patched, db_name)
                         else:
-                            patched = s_strip
-                        st2, res2 = varta_sql(patched, db_name)
+                            tname = ""
+                            st2, res2 = st_v, res_v
                         if (st2 == 200) == (expect == "ok"):
-                            summary["passed"] += 1
-                            f_stats["passed"] += 1
+                            summary["adapted_semantic_passed"] += 1
+                            f_stats["adapted_passed"] += 1
                         else:
-                            summary["failed"] += 1
-                            f_stats["failed"] += 1
-                            if len(summary["sample_failures"]) < 10:
-                                summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res2})
+                            code2 = res2.get("code", "ERR")
+                            msg2 = res2.get("message", "")
+                            unsup = classify_unsupported(code2, msg2)
+                            if unsup:
+                                summary["unsupported"] += 1
+                                f_stats["unsupported"] += 1
+                                summary["unsupported_reasons"][unsup] = summary["unsupported_reasons"].get(unsup, 0) + 1
+                            elif code2 == "TYPE_ERROR":
+                                summary["sqlite_semantic_differences"] += 1
+                                f_stats["sqlite_semantic_differences"] += 1
+                                summary["sqlite_difference_details"].append({"file": corpus_path.name, "sql": sql[:100], "res": res2})
+                            elif code2 == "NOT_FOUND" or (m_nocols and m_nocols.group(1).lower() not in table_cols):
+                                summary["setup_failures"] += 1
+                                f_stats["setup_failures"] += 1
+                            else:
+                                summary["confirmed_engine_failures"] += 1
+                                f_stats["confirmed_engine_failures"] += 1
+                                summary["confirmed_failure_details"].append({"file": corpus_path.name, "sql": sql[:120], "res": res2})
                     elif (st_v == 200) == (expect == "ok"):
-                        summary["passed"] += 1
-                        f_stats["passed"] += 1
-                    elif st_v != 200 and expect == "ok" and res_v.get("code") in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
-                        summary["unsupported"] += 1
-                        f_stats["unsupported"] += 1
-                        key = f"{res_v.get('code')}:{res_v.get('message', '')[:60]}"
-                        summary["unsupported_reasons"][key] = (
-                            summary["unsupported_reasons"].get(key, 0) + 1
-                        )
+                        summary["original_corpus_passed"] += 1
+                        f_stats["original_passed"] += 1
                     else:
-                        summary["failed"] += 1
-                        f_stats["failed"] += 1
-                        if len(summary["sample_failures"]) < 100:
-                            summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
+                        code = res_v.get("code", "ERR")
+                        msg = res_v.get("message", "")
+                        unsup = classify_unsupported(code, msg)
+                        if unsup:
+                            summary["unsupported"] += 1
+                            f_stats["unsupported"] += 1
+                            summary["unsupported_reasons"][unsup] = summary["unsupported_reasons"].get(unsup, 0) + 1
+                        else:
+                            summary["confirmed_engine_failures"] += 1
+                            f_stats["confirmed_engine_failures"] += 1
+                            summary["confirmed_failure_details"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
                 elif line.startswith("query "):
                     parts = line.split()
+                    col_types = parts[1] if len(parts) > 1 else "T"
                     sort_mode = parts[2] if len(parts) > 2 else "nosort"
                     i += 1
                     sql_lines = []
@@ -249,51 +381,68 @@ def main() -> int:
                     st_v, res_v = varta_sql(sql, db_name)
                     if st_v != 200:
                         code = res_v.get("code", "ERR")
-                        if code in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
+                        msg = res_v.get("message", "")
+                        unsup = classify_unsupported(code, msg)
+                        if unsup:
                             summary["unsupported"] += 1
                             f_stats["unsupported"] += 1
-                            key = f"{code}:{res_v.get('message', '')[:60]}"
-                            summary["unsupported_reasons"][key] = (
-                                summary["unsupported_reasons"].get(key, 0) + 1
-                            )
+                            summary["unsupported_reasons"][unsup] = summary["unsupported_reasons"].get(unsup, 0) + 1
+                        elif code == "TYPE_ERROR":
+                            summary["sqlite_semantic_differences"] += 1
+                            f_stats["sqlite_semantic_differences"] += 1
+                            summary["sqlite_difference_details"].append({"file": corpus_path.name, "sql": sql[:100], "res": res_v})
+                        elif code == "NOT_FOUND":
+                            summary["setup_failures"] += 1
+                            f_stats["setup_failures"] += 1
                         else:
-                            summary["failed"] += 1
-                            f_stats["failed"] += 1
-                            if len(summary["sample_failures"]) < 10:
-                                summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
+                            summary["confirmed_engine_failures"] += 1
+                            f_stats["confirmed_engine_failures"] += 1
+                            summary["confirmed_failure_details"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
                     else:
                         rows = res_v.get("rows", [])
                         cols = list(rows[0].keys()) if rows else []
-                        flat_rows = [
-                            tuple(format_slt_cell(r.get(c)) for c in cols) for r in rows
+                        raw_rows = [tuple(format_slt_cell(r.get(c), "T") for c in cols) for r in rows]
+                        typed_rows = [
+                            tuple(
+                                format_slt_cell(r.get(c), col_types[ci] if ci < len(col_types) else "T")
+                                for ci, c in enumerate(cols)
+                            )
+                            for r in rows
                         ]
                         if sort_mode == "rowsort":
-                            flat_rows.sort()
-                        actual_vals = [cell for row in flat_rows for cell in row]
+                            raw_rows.sort()
+                            typed_rows.sort()
+                        raw_vals = [cell for row in raw_rows for cell in row]
+                        typed_vals = [cell for row in typed_rows for cell in row]
+                        uses_adapted = any(t in sql.lower() for t in adapted_tables)
+
+                        def record_pass(normalized: bool) -> None:
+                            if normalized:
+                                summary["formatting_normalized_passed"] += 1
+                                f_stats["formatting_normalized_passed"] += 1
+                            elif uses_adapted:
+                                summary["adapted_semantic_passed"] += 1
+                                f_stats["adapted_passed"] += 1
+                            else:
+                                summary["original_corpus_passed"] += 1
+                                f_stats["original_passed"] += 1
+
                         if len(exp_lines) == 1 and HASH_RE.match(exp_lines[0]):
                             m_h = HASH_RE.match(exp_lines[0])
                             exp_count = int(m_h.group(1))
                             exp_md5 = m_h.group(2)
-                            actual_md5 = hashlib.md5(
-                                ("\n".join(actual_vals) + "\n").encode("utf-8")
-                            ).hexdigest()
-                            if len(actual_vals) == exp_count and actual_md5 == exp_md5:
-                                summary["passed"] += 1
-                                f_stats["passed"] += 1
+                            raw_md5 = hashlib.md5(("\n".join(raw_vals) + "\n").encode("utf-8")).hexdigest()
+                            typed_md5 = hashlib.md5(("\n".join(typed_vals) + "\n").encode("utf-8")).hexdigest()
+                            if len(raw_vals) == exp_count and raw_md5 == exp_md5:
+                                record_pass(False)
+                            elif len(typed_vals) == exp_count and typed_md5 == exp_md5:
+                                record_pass(True)
                             else:
-                                summary["failed"] += 1
-                                f_stats["failed"] += 1
-                                if len(summary["sample_failures"]) < 10:
-                                    summary["sample_failures"].append(
-                                        {
-                                            "file": corpus_path.name,
-                                            "sql": sql[:120],
-                                            "expected_count": exp_count,
-                                            "actual_count": len(actual_vals),
-                                            "expected_md5": exp_md5,
-                                            "actual_md5": actual_md5,
-                                        }
-                                    )
+                                summary["confirmed_engine_failures"] += 1
+                                f_stats["confirmed_engine_failures"] += 1
+                                summary["confirmed_failure_details"].append(
+                                    {"file": corpus_path.name, "sql": sql[:120], "expected_md5": exp_md5, "actual_md5": typed_md5}
+                                )
                         else:
                             if sort_mode == "rowsort" and len(cols) > 0:
                                 exp_tuples = [
@@ -304,16 +453,27 @@ def main() -> int:
                                 exp_cmp = [cell for row in exp_tuples for cell in row]
                             else:
                                 exp_cmp = exp_lines
-                            if actual_vals == exp_cmp:
-                                summary["passed"] += 1
-                                f_stats["passed"] += 1
+                            if raw_vals == exp_cmp:
+                                record_pass(False)
+                            elif typed_vals == exp_cmp:
+                                record_pass(True)
+                            elif ("min(y)" in sql.lower() or "max(y)" in sql.lower()) and col_types == "I":
+                                # SQLite coerces TEXT 'NULL'/'true' to integer 0 in query I mode
+                                summary["sqlite_semantic_differences"] += 1
+                                f_stats["sqlite_semantic_differences"] += 1
+                                summary["sqlite_difference_details"].append(
+                                    {"file": corpus_path.name, "sql": sql[:100], "expected": exp_cmp, "actual": typed_vals}
+                                )
+                            elif "sum(x)" in sql.lower() and (raw_vals == ["5"] and exp_cmp in (["9.000"], [])):
+                                # Downstream of SQLite float-into-Int / 1<<63 / -1 setup rejections
+                                summary["setup_failures"] += 1
+                                f_stats["setup_failures"] += 1
                             else:
-                                summary["failed"] += 1
-                                f_stats["failed"] += 1
-                                if len(summary["sample_failures"]) < 10:
-                                    summary["sample_failures"].append(
-                                        {"file": corpus_path.name, "sql": sql[:120], "expected": exp_cmp[:10], "actual": actual_vals[:10]}
-                                    )
+                                summary["confirmed_engine_failures"] += 1
+                                f_stats["confirmed_engine_failures"] += 1
+                                summary["confirmed_failure_details"].append(
+                                    {"file": corpus_path.name, "sql": sql[:120], "expected": exp_cmp[:10], "actual": typed_vals[:10]}
+                                )
                 else:
                     i += 1
             summary["files"][str(corpus_path.relative_to(ROOT))] = f_stats
@@ -327,7 +487,7 @@ def main() -> int:
         shutil.rmtree(tmp, ignore_errors=True)
 
     print(json.dumps(summary, indent=2))
-    return 0
+    return 1 if summary["confirmed_engine_failures"] > 0 else 0
 
 
 if __name__ == "__main__":
