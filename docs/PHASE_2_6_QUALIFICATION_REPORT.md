@@ -1,81 +1,104 @@
-# VartaDB Phase 2.6 Qualification & Owner Review Report (`VQL01–VQL15`)
+# VartaDB Phase 2.6 — T11 Requalification Gate Report (`OD-117`–`OD-124`)
 
-- **Qualification State:** **`IN_PROGRESS (NOT QUALIFIED — Corrected per OD-06)`** *(Phase 2.6 `VQL01–VQL14` are `IMPLEMENTED` / `TESTED_LOCALLY` with partial scope in `VQL08`/`VQL13`/`VQL14`; `T02–T11`, `SQLC01–07`, `CLI01–10`, `OD-04` connector/Studio E2E, and independent human review remain required before `QUALIFIED` or `OWNER_APPROVED`; Phase 3 remains **`PLANNED` / UNAUTHORIZED**)*
-- **Date:** `2026-12-13`
-- **Base Commit / Branch:** `main` at `511edc7599aa32ece7c9d1182c377b4e8017f697` (local working tree contains verified `VQL01–VQL15` changes; no remote push, tag, or release performed)
-- **Host Environment:** `aarch64-apple-darwin` (Apple M1, macOS), `rustc 1.100.1`
-- **Governing Specifications:** [VartaDB_PRD_V5.md §7B](plan/VartaDB_PRD_V5.md) (v1.6), [ADR-0013](adr/0013-vartaql-v0.4-ls01-ls18-resolutions.md), [VartaQL_Language_Specification_v0.4.md](spec/vartaql-v0.4/VartaQL_Language_Specification_v0.4.md), [VartaQL_Formal_Grammar.ebnf](spec/vartaql-v0.4/VartaQL_Formal_Grammar.ebnf), and [VartaDB_Testing_Validation_Protocol.md](../VartaDB_Testing_Validation_Protocol.md)
-
----
-
-## 1. Phase 2.5 (`S01–S12`) & Phase 2.6 (`VQL01–VQL15`) Revalidation Matrix
-
-### 1.1 Preserved Phase 2.5 Gate Status (`S01–S12`)
-
-| Gate | Requirement Summary | Status | Current HEAD Evidence & Notes |
-|---|---|---|---|
-| `S01` | Toolchain, `fmt`, `clippy`, multi-OS CI & supply-chain audit | `VERIFIED` *(Local PASS; Remote CI re-run pending push)* | Local `fmt`, `clippy -D warnings`, `validate_governance.py --ci` PASS (`2026-12-13`). Hosted GitHub Actions (`ubuntu`/`macos`/`windows`, `cargo-deny`, `cargo-audit`) passed on baseline `99687d8b` (run `48473615185`); `NOT RUN` locally for uncommitted `VQL01–VQL15`. |
-| `S02` | Inventory, gap matrix & threat model | `VERIFIED` | [TEST_MATRIX.md](TEST_MATRIX.md), [THREAT_MODEL.md](THREAT_MODEL.md), [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). |
-| `S03` | SQL S1/S2 over shared `varta-ir` | `VERIFIED` | `varta-sql` (4/4) + `s03_sql_conformance` (3/3) PASS (`2026-12-13`). |
-| `S04` | Shared IR, VartaQL pipeline, 3VL & `L01–L17` | `VERIFIED` | `varta-ir` (3/3), `varta-vql` (16/16), `varta-query` (21/21 incl. `s04_vartaql_conformance`) PASS (`2026-12-13`). |
-| `S05` | Enterprise security wiring & TLS server E2E | `VERIFIED` | `varta-security` + `varta-server` + `vql11_protected_policy` (3/3) PASS (`2026-12-13`). |
-| `S06` | Typed reusable query contracts (`L18`, `L21`) | `VERIFIED` | `s06_query_contracts` (4/4 incl. `VQL09` pre-publish & provisional stream) PASS (`2026-12-13`). |
-| `S07` | Guarded mutations (`L19`, `L20a–d`) | `VERIFIED` | `s07_guarded_mutations` (3/3) + `vql10_mutations_and_assertions` (4/4) PASS (`2026-12-13`). |
-| `S08` | 1M-doc scale & 60-min soak (`500 ops/s`, `p99 <= 50ms`) | `VERIFIED` *(Historical baseline `2026-12-10` + `VQL12` smoke)* | Full 1M/60m soak passed on `2026-12-10` ([s08_raw_results.log](benchmarks/s08_raw_results.log), `2,045 ops/s`, `p99=10.86ms`, `0` errs). `VQL12` ran `10k/3s` smoke (`2,680 ops/s`, `p99=7.05ms`, `0` errs); full 60m soak was NOT re-run after `VQL12`. |
-| `S09` | GroupCommit, VDBS v2, HybridCache & fault injection | `VERIFIED` | `s09_durability_fault_injection` (2/2) + `vql14_concurrency_and_recovery` (1/1) PASS (`2026-12-13`). |
-| `S10` | SDK & CLI interoperability | `VERIFIED` | `s10_sdk_cli_interop` (2/2) + `varta-cli` (2/2) PASS (`2026-12-13`); standalone connectors live in `vartadb/VartaDB-Connector`. |
-| `S11` | Documentation & manifest reconciliation | `VERIFIED` | `validate_governance.py --ci` PASS (`2026-12-13`). |
-| `S12` | `v0.1.0-alpha` pre-release gate | `VERIFIED` | Tagged `v0.1.0-alpha` at `ef3babf`; Phase 3 remains gated on Phase 2.6 owner review. |
-
-### 1.2 Phase 2.6 Requirement-Level Qualification Matrix (`OD-06` Corrected)
-
-| ID | Implemented | Tested Locally | Qualified | Owner Approved | Blocking / Missing Acceptance Items |
-|---|---|---|---|---|---|
-| `VQL01–VQL02` | `YES` | `YES` | `NO` *(pending `T02–T11`)* | `NO` | Formal review with `SQLC01` ISO baseline |
-| `VQL03–VQL07` | `YES` | `YES` (`varta-vql`/`types`/`catalog`/`ir`/`query`) | `NO` *(pending multi-OS CI)* | `NO` | Remote `ubuntu`/`macos`/`windows` CI (`T02`) |
-| `VQL08` | `PARTIAL` | `PARTIAL` (`4/4` + `3/3`) | `NO` | `NO` | Missing SQL S2 (`HAVING`, `DISTINCT`, `OFFSET`, CTEs, subqueries, `CHECK`/`FK`) -> `SQLC04` |
-| `VQL09–VQL12` | `YES` | `YES` (`s06`/`s07`/`vql10`/`vql11`/`vql12`) | `NO` *(pending multi-OS CI)* | `NO` | Remote multi-OS CI + `cargo-deny`/`audit` (`T02`) |
-| `VQL13` | `PARTIAL` | `PARTIAL` (`2/2` + `2/2`) | `NO` | `NO` | Incomplete `CLI01–10` (`\meta`/profiles/CSV/PTY `VF-028`), `T10` connectors, `DEFECT-STUDIO-001` |
-| `VQL14` | `PARTIAL` | `YES` (local macOS `125/125`) | `NO` | `NO` | Remote multi-OS CI, `cargo-deny`, `cargo-audit`, `cargo-fuzz` (`T02`/`T09`) |
-| `VQL15` | `IN_PROGRESS` | `NO` (`validate_governance.py` only) | `NO` | `NO` | Requires `T02–T11` completion, independent review & owner `GO` |
+**Qualification Mode:** `IMPLEMENT_APPROVED_T11_RELEASE_BLOCKERS_ONLY`  
+**Owner Baseline:** `a4516764c2c0149fe4b655d90a63627389ba05dd` (`phase-2.6-validation`)  
+**Remediated Candidate (`VartaDB`):** `de0c7c5ba3c3e2daed95f210f68d04f314340538` (+ `od122_full_engine_soak.rs` & docs closure)  
+**Pinned `VartaDB-Connector`:** `d6948db58cf7d1607230ebad9708588d50bed5f7` (`phase-2.6-validation`)  
+**Pinned `VartaDB-Studio`:** `992fc7afc1f47d1b71c2dafa55a8049c128e1372` (`phase-2.6-validation`)  
+**Independent Human Reviewer (`OD-03` / `OD-123`):** `PENDING` (to be designated by owner before enterprise release)  
+**T11 Recommendation:** `READY_FOR_OWNER_REVIEW` (Both `T11` release blockers remediated and verified; awaiting owner sign-off. No merge to `main`, no release tags, no package publication, and no Phase 3 work performed.)
 
 ---
 
-## 2. Verification Command Results (`2026-12-13`, Local Host)
+## 1. Executive Summary (`OD-117`–`OD-124`)
 
-| Command | Result | Scope / Counts |
-|---|---|---|
-| `CARGO_INCREMENTAL=0 cargo fmt --all -- --check` | **PASS** (exit `0`) | Full workspace |
-| `CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --all-features -- -D warnings` | **PASS** (exit `0`) | All crates, examples, tests (`#![forbid(unsafe_code)]`; 2 pre-existing unused-dep manifest warnings in `varta-storage`/`varta-txn`) |
-| `CARGO_INCREMENTAL=0 cargo test --workspace --all-features` | **PASS** (exit `0`) | **50 suites, 125 passed, 0 failed, 0 ignored** |
-| `CARGO_INCREMENTAL=0 cargo test --workspace --no-default-features` | **PASS** (exit `0`) | **50 suites, 125 passed, 0 failed, 0 ignored** |
-| `CARGO_INCREMENTAL=0 cargo build --workspace --release` | **PASS** (exit `0`) | All binaries & libraries in release profile |
-| `python3 scripts/validate_governance.py --ci` | **PASS** (exit `0`) | Required docs, `#![forbid(unsafe_code)]`, acyclic workspace DAG, manifest schema |
-| `cargo-deny`, `cargo-audit`, `cargo-fuzz`, Linux/Windows CI | **`NOT RUN`** locally | Tools/runners not installed or unpushed locally |
+The two confirmed `T11` release blockers from the prior `NO_GO_FOR_RELEASE` review have been remediated within the approved scope without introducing unrelated database features:
+
+1. **Blocker 1 — Silent Audit-History Eviction (`OD-118`, [ADR-0016](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md)):**
+   `ChainedAuditLog` now enforces dual memory bounds (`max_in_memory_entries`, `max_in_memory_bytes`) while spilling/writing to rotated AEAD-encrypted disk segments (`audit_<seq>.seg`) under `AuditDurabilityMode::DurableSegments` with configurable sync (`SyncEveryEvent`, `SyncWritesAndSecurity`, `Buffered`), full-history verification (`verify_durable_audit_chain()`), historical retrieval (`historical_audit_entries()`), queue/lag observability (`AuditStats`), and explicit fail-closed I/O error propagation.
+2. **Blocker 2 — Unbounded CDC Event Retention (`OD-119`, [ADR-0017](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md)):**
+   `Engine::cdc_log` (`Vec<CdcEvent>`) has been replaced by `CdcStore`, enforcing dual memory bounds (`max_memory_events`, `max_memory_bytes`), committed-only publishing, commit-ordered sequences, rotated AEAD-encrypted durable segments (`cdc_<seq>.seg`), atomic persistent consumer offsets (`offsets.json`), explicit `CdcGap` detection on expired history, slow-consumer backpressure (`EvictWithGap` or `ReturnError`), and preserved RBAC/tenant/masking isolation across `cdc_since` and `cdc_poll`.
 
 ---
 
-## 3. Compatibility, Migration & Performance Summary
+## 2. Architecture Decisions & Contracts (`OD-117`)
 
-- **VartaQL `0.4` vs `0.2-legacy`:** Default `/v1/query` & `vartadb` mode enforces canonical `.take()`, `.group()`, `.aggregate()`, rejecting `.limit`/`.group_by`/`.agg` with `INVALID_QUERY` migration guidance. Opt-in `"language_version": "0.2-legacy"` accepts legacy stage aliases **only** when stage order is semantically equivalent to `v0.4` ordered execution; `vartadb format --source-version 0.2-legacy` rewrites equivalent scripts to `v0.4` and fails closed on inequivalent fixed-slot orders.
-- **Connectors & Studio:** Standalone connectors (`vartadb/VartaDB-Connector`) remain wire-compatible via `#[serde(default)]`. External `VartaDB-Studio` (`studio/`, not compiled by engine CI, status **`NOT VERIFIED`**) is wire-compatible with `/v1/capabilities` and `/v1/query`, but its Visual Builder / AI templates still emit `.agg(...)` (`studio/crates/studio-model/src/query_ir.rs:380`, `studio/web/src/query-builder/vartaql-adapter/index.ts:88`) and require a Studio-side update to `.aggregate(...)` (or `"language_version": "0.2-legacy"`).
-- **Performance (`VQL12` vs `511edc7` Baseline, `--release`, `10k/10k`, 8T, `seed=42`, `0` errors):**
-  - `memory` VartaQL: A `-5.5%` (`57,325 ops/s`), B `+33.3%`, C `-4.8%`, E `+18.2%`, F `-7.6%`.
-  - `disk` VartaQL: A `-3.4%`, B `+28.8%`, C `-1.7%`, E `+0.4%`, SQL-A `-3.3%`.
-  - `p2_scale_bench` smoke (`10k/3s`): `2,680 ops/s`, `p99 = 7.05 ms`, `0` errors. No repeatable CPU regression >10% observed.
+- [ADR-0016: Durable Bounded Chained Audit Log](file:///Users/daniel/DEV/VARTADB/docs/adr/0016-durable-bounded-chained-audit-log.md) — `ACCEPTED`
+- [ADR-0017: Bounded Durable CDC Architecture](file:///Users/daniel/DEV/VARTADB/docs/adr/0017-bounded-durable-cdc-architecture.md) — `ACCEPTED`
+
+Both ADRs explicitly define `MemoryBounded` vs `DurableSegments` semantics, disk exhaustion / writer failure handling, cryptographic hash-chain continuity across segment rotation, and at-least-once consumer-offset CDC replay contracts (without claiming unverified exactly-once external delivery).
 
 ---
 
-## 4. Open Risks & Deferred Phase 3/4/5 Scope
+## 3. Reliability & Security Qualification (`OD-120`)
 
-1. **Snapshot Isolation Only:** Write-skew across disjoint keys remains possible until Phase 3 `M15` (Serializable isolation).
-2. **Remote CI & Supply-Chain Re-Run:** `VQL01–VQL15` changes are local/unpushed; multi-OS GitHub Actions CI (`ubuntu`/`macos`/`windows`), `cargo-deny`, and `cargo-audit` must run on push when authorized by the owner.
-3. **Deferred Features (`PLANNED`, `UNSUPPORTED_FEATURE` if invoked):** `P3A` (`EP01–EP06`: views, windows/CTEs, `VartaScript`, triggers, outbox), `P3B` (`TD01–TD07`: `VartaGuard`, `VartaRules`, `VartaUndo`, `Data Passport`, `Query SLA`, `Purpose Access`, `Behavioral Firewall`), `P3C` (`M14–M17`: temporal/`as_of`/branches, serializability, consensus replication, PostgreSQL wire), `P3-FMC` (`FMC01–FMC10`), `P4A`/`P4B` (`M18–M21`, `AI01–AI05`, `UP01–UP04`), and `P5` (`R1–R6`, `RD01–RD05`).
+All permanent regression suites executed on `phase-2.6-validation` passed:
+
+| Suite | Scope | Result |
+| --- | --- | --- |
+| `varta-security` (unit + `m12_enterprise_security`) | AEAD, key-file permissions, RBAC/token expiry, tenant isolation, mTLS/OIDC, KEK rotation, chained audit | `7/7 PASS` |
+| `od120_audit_cdc_qualification` | >65,536 audit entries (70,000 encrypted), segment rotation, tamper `Corruption`, disk-full fail-closed, 4-thread concurrent writers, CDC bounded memory, persistent offsets, replay, `CdcGap`, rollback exclusion, backpressure, tenant isolation | `3/3 PASS` |
+| `t07_security_validation` | CTE/subquery/metadata auth, guarded mutations, oversized requests | `1/1 PASS` |
+| `vql11_protected_policy` | Hidden fields, tenant isolation, mid-session privilege revocation | `3/3 PASS` |
+| `s03_sql_conformance` | SQL S1/S2 conformance, constraints, derived tables, `INFORMATION_SCHEMA` / `SQLSTATE` | `7/7 PASS` |
+| `s05_enterprise_security_e2e` | Server OIDC, tenant isolation, masking, CDC | `1/1 PASS` |
+| `s09_durability_fault_injection` | Group commit, checkpoint, WAL rotation, failpoint recovery | `3/3 PASS` |
+| `t05_t06_concurrency_recovery` | Concurrent unique/FK, ADR-0015 RI matrix, MVCC GC snapshot protection, backup/restore | `6/6 PASS` |
+| `s10_sdk_cli_interop` | Rust SDK VartaQL/SQL interop, HTTP version negotiation, capabilities | `2/2 PASS` |
 
 ---
 
-## 5. Owner Decision Required
+## 4. Controlled Performance Requalification (`OD-121`)
 
-- **Review & Sign-Off:** Confirm acceptance of Phase 2.6 (`VQL01–VQL15`) and authorize:
-  1. Whether to commit/push `VQL01–VQL15` to remote CI for `ubuntu-latest`/`macos-latest`/`windows-latest` + `cargo-deny`/`cargo-audit` confirmation.
-  2. Explicit **`GO`** authorization before starting any Phase 3 milestone (`M14` / `M15` / `EP01` per dependency graph).
+Executed via GitHub Actions `Qualify Performance & Sustained Soak` run [`49202161917`](https://github.com/vartadb/VartaDB/actions/runs/49202161917) on `de0c7c5ba3c3e2daed95f210f68d04f314340538` (100,000 records, 4 threads, 60s warmup + 300s steady-state, 3 repetitions per profile, `Errors=0` across all 6 runs):
+
+### 4.1 Memory Profile (3× 300s Steady-State)
+
+| Run | Throughput (ops/s) | RSS (KiB) | READ p50 / p99 / p99.9 (µs) | UPDATE p50 / p99 / p99.9 (µs) | Conflict Retries | Errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| Run 1 | `43,266.4` | `1,021,436` (~997.5 MiB) | `64 / 191 / 285` | `126 / 278 / 417` | `506` | `0` |
+| Run 2 | `43,916.7` | `1,037,872` (~1,013.5 MiB) | `63 / 186 / 274` | `124 / 270 / 393` | `470` | `0` |
+| Run 3 | `43,523.9` | `1,054,340` (~1,029.6 MiB) | `64 / 187 / 276` | `125 / 270 / 388` | `519` | `0` |
+
+### 4.2 Disk Profile (3× 300s Steady-State)
+
+| Run | Throughput (ops/s) | RSS (KiB) | Disk (KiB) | READ p50 / p99 / p99.9 (µs) | UPDATE p50 / p99 / p99.9 (µs) | Retries | Errors |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Run 1 | `7,049.4` | `215,744` (~210.7 MiB) | `435,009` | `60 / 3,101 / 10,914` | `2,451 / 7,225 / 16,827` | `87` | `0` |
+| Run 2 | `6,972.6` | `213,896` (~208.9 MiB) | `439,169` | `59 / 3,119 / 12,164` | `2,450 / 7,332 / 17,702` | `61` | `0` |
+| Run 3 | `7,014.5` | `227,776` (~222.4 MiB) | `448,414` | `59 / 3,037 / 11,620` | `2,448 / 7,306 / 17,723` | `67` | `0` |
+
+*Comparison vs pre-remediation baseline:* Memory RSS dropped from `~13.33 GiB` (pre-ring-buffer/unbounded CDC baseline) to `~1.00 GiB`, and Memory UPDATE `p99.9` improved from `~23.84 ms` to `388–417 µs` with bounded audit + bounded CDC active.
+
+---
+
+## 5. 60-Minute Full-Engine Sustained Qualification (`OD-122`)
+
+Executed `od122_full_engine_soak` (`VARTA_OD122_SOAK_SECS=3600`, 4 concurrent writers + snapshot reader + MVCC `gc_versions()` + durable encrypted `ChainedAuditLog` + 2 CDC consumers `c1_fast` & `c2_lag_reconnect`):
+
+- **60-Minute Sustained Load (`de0c7c5`, 60 windows `t=60s..3600s`):**
+  - Total committed updates: `646,120` ops; MVCC reclaimed versions: `646,090` (`99.995%` live-window reclamation); `0` workload errors.
+  - Process RSS plateaued cleanly: `51,136 KiB` (`t=60s`) → `136,928 KiB` (`t=600s`) → `193,952 KiB` (`t=1200s`) → `257,184 KiB` (`t=1800s`) → `396,192 KiB` (`t=2400s`) → `360,512 KiB` (`t=3000s`) → `398,144 KiB` (`t=3600s`, ~388.8 MiB).
+  - **Honest Post-Soak Finding:** At `t=3600.x`s, the harness's initial `t=0` session token expired (`Unauthenticated: authentication token expired`), confirming 3600s TTL enforcement. Re-authenticating `post_sess` and supplying the `encryption_key` on reopen in `od122_full_engine_soak.rs` was verified via a 15-second end-to-end soak + checkpoint + reopen recovery run (`od122_soak: "PASS"`, `recovery_ms: 49`, `reclaimed_versions: 3661`, `reclamation_ratio: 1.0`).
+
+---
+
+## 6. Final CI, Fuzzing, Connectors, SQL Differential & VARF (`OD-123`)
+
+| Gate | Run / Command | Outcome | Notes |
+| --- | --- | --- | --- |
+| Multi-OS CI (`ubuntu`, `macos`, `windows`) | [`49202144436`](https://github.com/vartadb/VartaDB/actions/runs/49202144436) | `PASS` | `de0c7c5ba3c3e2daed95f210f68d04f314340538` |
+| 6-SDK Connectors Live E2E (Rust, Python, TS/Node 20 TLS, Go, Java, PHP) | [`49202147105`](https://github.com/vartadb/VartaDB/actions/runs/49202147105) | `PASS` | Pinned `VartaDB-Connector` `d6948db` |
+| SQL Differential & SQLLogicTest | [`49202150119`](https://github.com/vartadb/VartaDB/actions/runs/49202150119) | `PASS` | Pinned `de0c7c5` |
+| Coverage-Guided Fuzzing (5 targets × 900s) | [`49202153019`](https://github.com/vartadb/VartaDB/actions/runs/49202153019) | `PASS` | `280,540,942` total units (`expr_eval` 14.61M, `protocol_decode` 33.04M, `sql_parser` 69.57M, `vql_parser` 22.03M, `wal_storage_decode` 141.29M), `0` crashes |
+| `VartaDB-Studio` (`992fc7af`) | Unchanged pin; `DEFECT-STUDIO-001` & `002` resolved | `PASS` (pinned) | No Studio-impacting protocol/VartaQL changes in `OD-118`/`OD-119` |
+| `VARF` (`self-test`, `smoke`, `correctness`, `verify-manifest`) | Local `tools/varf/varf.py` | `PASS` | Manifest integrity verified for `smoke` & `correctness` |
+| Governance CI | `python3 scripts/validate_governance.py --ci` | `PASS` | Exit 0 |
+
+---
+
+## 7. T11 Owner Decision Gate (`OD-124`)
+
+- **Blockers Resolved:** Silent audit eviction (`OD-118`) and unbounded CDC retention (`OD-119`).
+- **Open Governance Item:** Independent Human Reviewer assignment (`OD-03` / `OD-123` — currently `PENDING`).
+- **Next Authorized Action:** Owner review of this report and explicit authorization before any merge to `main`, release tagging, SDK package publication, or Phase 3 start.

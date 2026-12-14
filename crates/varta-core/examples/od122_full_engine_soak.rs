@@ -291,16 +291,24 @@ async fn main() {
         assert_eq!(total_reclaimed, eligible_denominator);
 
         engine.flush_streams().unwrap();
-        sess.checkpoint().await.unwrap();
+        let post_sess = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        post_sess.checkpoint().await.unwrap();
         let a_stats = engine.audit_stats().unwrap();
         let c_stats = engine.cdc_stats().unwrap();
-        let c1_off = sess.cdc_get_offset("c1_fast").unwrap().unwrap_or(0);
-        let c2_off = sess
+        let c1_off = post_sess.cdc_get_offset("c1_fast").unwrap().unwrap_or(0);
+        let c2_off = post_sess
             .cdc_get_offset("c2_lag_reconnect")
             .unwrap()
             .unwrap_or(0);
 
         engine.shutdown();
+        drop(post_sess);
         drop(sess);
         drop(engine);
         (
@@ -322,18 +330,20 @@ async fn main() {
         durability: DurabilityMode::Disk {
             data_dir: data_dir.clone(),
             disk_config: DiskConfig {
-                encryption_key: Some(key),
+                encryption_key: Some(key.clone()),
                 ..DiskConfig::default()
             },
         },
         audit_config: Some(AuditConfig {
             durability: AuditDurabilityMode::DurableSegments,
             segment_dir: Some(data_dir.join("audit")),
+            encryption_key: Some(key.clone()),
             ..AuditConfig::default()
         }),
         cdc_config: Some(CdcConfig {
             durability: CdcDurabilityMode::DurableSegments,
             segment_dir: Some(data_dir.join("cdc")),
+            encryption_key: Some(key),
             ..CdcConfig::default()
         }),
         ..EngineConfig::default()
