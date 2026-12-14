@@ -1,6 +1,6 @@
 # ADR-0018: Serializable Snapshot Isolation (SSI) for `M15`
 
-- **Status:** `PROPOSED` *(Awaiting owner & architectural review at `PHASE_3_M15_ARCHITECTURE_APPROVAL_GATE`; NO `M15` production code implemented.)*
+- **Status:** `ACCEPTED` *(Approved by Project Owner Daniel Hendrawan; `M15-A`–`M15-G` implemented on `p3/m15-ssi`.)*
 - **Milestone:** `M15` (`P3C` — prerequisite for cross-record `TD02` `VartaRules` and `FMC01` Strict Correctness & Money Semantics)
 - **Crates Affected:** `varta-txn`, `varta-core`, `varta-query`, `varta-sql`, `varta-vql`, `varta-protocol`, `varta-server`, `varta-client`, `varta-cli`
 

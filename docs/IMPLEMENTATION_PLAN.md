@@ -107,7 +107,7 @@ Governed by [VartaDB_PRD_V5.md](plan/VartaDB_PRD_V5.md) (**v1.6**, canonical inc
 | ID | Track | Depends on | Scope Summary | Status |
 |---|---|---|---|---|
 | `M14` | `P3C` | `S01–S12` + Owner GO | Temporal system-time snapshots, provenance (`as_of`), copy-on-write branches, bounded quota & merge conflict rules | `PLANNED` |
-| `M15` | `P3C` | `S01–S12` + Owner GO | Serializability ADR & implementation (write-skew elimination, reference histories, anomaly detection, retry policy) | `PLANNED` |
+| `M15` | `P3C` | `S01–S12` + Owner GO | Serializability ADR & implementation (write-skew elimination, reference histories, anomaly detection, retry policy) | `TESTED_LOCALLY` *(Wave 0 + `ADR-0018` + `M15-A..G` implemented & tested on `p3/m15-ssi`; awaiting 60m SSI soak & multi-OS CI)* |
 | `M16` | `P3C` | `M14`, `S09` | Vetted consensus replication, fencing, failover, partition tolerance (`no cross-shard ACID` unless separately validated) | `PLANNED` |
 | `M17` | `P3C` | `S03`, `S10` + Owner GO | PostgreSQL wire profile & selected driver/ORM interoperability | `PLANNED` |
 | `EP01` | `P3A` | `S03`, `S04` + Owner GO | Persistent logical views (security invoker default) & transactional materialized views with acyclic dependency tracking | `PLANNED` |

@@ -4,12 +4,14 @@
 
 pub mod coordinator;
 pub mod mvcc;
+pub mod ssi;
 
 pub use coordinator::{
     CommitPersistenceError, DurabilityHook, MemoryDurabilityHook, Transaction, TransactionManager,
     TxnConfig, TxnId, WalMutation, WalRecord,
 };
 pub use mvcc::CommitSeq;
+pub use ssi::{IsolationLevel, SsiStats};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

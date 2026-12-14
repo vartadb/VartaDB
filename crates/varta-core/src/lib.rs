@@ -56,6 +56,7 @@ use varta_txn::{
     CommitPersistenceError, CommitSeq, DurabilityHook, Transaction, TransactionManager, TxnConfig,
     TxnId, WalRecord,
 };
+pub use varta_txn::{IsolationLevel, SsiStats};
 use varta_types::{Limits, RecordId, Result, Value, VartaError};
 use varta_vql::{
     format_statement, parse_statement, parse_statement_with_dialect, Expr, VartaqlDialect,
@@ -1027,6 +1028,11 @@ impl Engine {
         self.inner.cdc_store.stats()
     }
 
+    /// Returns observable SSI lock/history/abort telemetry (`M15-E`, `ADR-0018`).
+    pub fn ssi_stats(&self) -> Result<SsiStats> {
+        self.inner.txn_mgr.ssi_stats()
+    }
+
     /// Verifies the cryptographic SHA-256 hash chain across retained in-memory audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
@@ -1852,10 +1858,19 @@ impl Session {
         cat.create_index(collection, field, false, &engine.inner.config.limits)
     }
 
-    /// Begins an explicit session-bound transaction.
+    /// Begins an explicit session-bound transaction using default isolation.
     pub async fn begin(&self) -> Result<SessionTransaction> {
+        self.begin_with_isolation(self.engine.inner.config.txn_config.default_isolation)
+            .await
+    }
+
+    /// Begins an explicit session-bound transaction with the specified [`IsolationLevel`] (`M15-A`).
+    pub async fn begin_with_isolation(
+        &self,
+        isolation: IsolationLevel,
+    ) -> Result<SessionTransaction> {
         let principal = self.ensure_valid()?;
-        let txn = self.engine.inner.txn_mgr.begin()?;
+        let txn = self.engine.inner.txn_mgr.begin_with_isolation(isolation)?;
         Ok(SessionTransaction {
             engine: self.engine.clone(),
             principal,
@@ -1866,6 +1881,11 @@ impl Session {
 
     /// Begins a server-managed transaction handle bound to this session's principal.
     pub fn begin_managed(&self) -> Result<TxnId> {
+        self.begin_managed_with_isolation(self.engine.inner.config.txn_config.default_isolation)
+    }
+
+    /// Begins a server-managed transaction handle with the specified [`IsolationLevel`] (`M15-A`).
+    pub fn begin_managed_with_isolation(&self, isolation: IsolationLevel) -> Result<TxnId> {
         let principal = self.ensure_valid()?;
         let mut guard = self
             .engine
@@ -1878,7 +1898,7 @@ impl Session {
                 "too many active managed transactions",
             ));
         }
-        let txn = self.engine.inner.txn_mgr.begin()?;
+        let txn = self.engine.inner.txn_mgr.begin_with_isolation(isolation)?;
         let id = txn.id();
         guard.insert(
             id,

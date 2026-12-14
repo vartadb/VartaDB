@@ -11,9 +11,10 @@ use varta_catalog::{CollectionSchema, SchemaMigration};
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
 
 use crate::mvcc::{index_key_for_doc, index_key_tuple_for_doc, CommitSeq, MvccStore};
+use crate::ssi::{IsolationLevel, SsiStats, SsiTracker};
 
 /// Unique identifier for a transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TxnId(Uuid);
 
 impl TxnId {
@@ -36,6 +37,10 @@ pub struct TxnConfig {
     pub max_writes_per_txn: usize,
     pub txn_timeout: Duration,
     pub limits: Limits,
+    pub default_isolation: IsolationLevel,
+    pub max_siread_entries: usize,
+    pub max_siread_bytes: usize,
+    pub max_ssi_history_txns: usize,
 }
 
 impl Default for TxnConfig {
@@ -45,6 +50,10 @@ impl Default for TxnConfig {
             max_writes_per_txn: 10_000,
             txn_timeout: Duration::from_secs(30),
             limits: Limits::default(),
+            default_isolation: IsolationLevel::SnapshotIsolation,
+            max_siread_entries: 16_384,
+            max_siread_bytes: 16 * 1024 * 1024,
+            max_ssi_history_txns: 4_096,
         }
     }
 }
@@ -102,6 +111,7 @@ struct CoordinatorInner {
     active_snapshots: HashMap<TxnId, CommitSeq>,
     collection_epochs: HashMap<String, u64>,
     store: MvccStore,
+    ssi: SsiTracker,
 }
 
 /// Coordinates MVCC snapshots, DDL serialization, conflict detection, and commits.
@@ -121,6 +131,11 @@ impl TransactionManager {
     /// Creates a new [`TransactionManager`] with a custom [`DurabilityHook`].
     pub fn with_durability(config: TxnConfig, durability: Arc<dyn DurabilityHook>) -> Self {
         let store = MvccStore::new(config.limits.clone());
+        let ssi = SsiTracker::new(
+            config.max_siread_entries,
+            config.max_siread_bytes,
+            config.max_ssi_history_txns,
+        );
         Self {
             config,
             durability,
@@ -130,6 +145,7 @@ impl TransactionManager {
                 active_snapshots: HashMap::new(),
                 collection_epochs: HashMap::new(),
                 store,
+                ssi,
             })),
         }
     }
@@ -169,8 +185,13 @@ impl TransactionManager {
         Ok(())
     }
 
-    /// Begins a new snapshot-isolated transaction.
+    /// Begins a new transaction using `config.default_isolation`.
     pub fn begin(&self) -> Result<Transaction> {
+        self.begin_with_isolation(self.config.default_isolation)
+    }
+
+    /// Begins a new transaction with explicit [`IsolationLevel`] (`M15-A`, `ADR-0018`).
+    pub fn begin_with_isolation(&self, isolation: IsolationLevel) -> Result<Transaction> {
         let mut guard = self.lock_inner()?;
         if guard.active_snapshots.len() >= self.config.max_active_snapshots {
             return Err(VartaError::resource_limit(format!(
@@ -182,10 +203,12 @@ impl TransactionManager {
         let txn_id = TxnId::new();
         let snapshot_seq = guard.latest_seq;
         guard.active_snapshots.insert(txn_id, snapshot_seq);
+        guard.ssi.begin(txn_id, isolation, snapshot_seq);
         let now = Instant::now();
 
         Ok(Transaction {
             id: txn_id,
+            isolation,
             snapshot_seq,
             deadline: now + self.config.txn_timeout,
             config: self.config.clone(),
@@ -196,6 +219,12 @@ impl TransactionManager {
             expected_collection_epoch: None,
             finished: false,
         })
+    }
+
+    /// Returns observable SSI lock/history/abort statistics (`M15-E`).
+    pub fn ssi_stats(&self) -> Result<SsiStats> {
+        let guard = self.lock_inner()?;
+        Ok(guard.ssi.stats())
     }
 
     /// Creates a collection. Requires quiescent active transactions in P1.
@@ -311,6 +340,7 @@ impl TransactionManager {
         for coll in guard.store.collections.values_mut() {
             reclaimed += coll.gc_before(safe_seq);
         }
+        guard.ssi.prune(safe_seq);
         Ok(reclaimed)
     }
 
@@ -325,6 +355,7 @@ impl TransactionManager {
 #[derive(Debug)]
 pub struct Transaction {
     id: TxnId,
+    isolation: IsolationLevel,
     snapshot_seq: CommitSeq,
     deadline: Instant,
     config: TxnConfig,
@@ -340,6 +371,11 @@ impl Transaction {
     /// Returns this transaction's ID.
     pub fn id(&self) -> TxnId {
         self.id
+    }
+
+    /// Returns this transaction's isolation level (`M15-A`).
+    pub fn isolation_level(&self) -> IsolationLevel {
+        self.isolation
     }
 
     /// Arms a serialized collection-epoch precondition checked under the commit lock (`S07`).
@@ -380,6 +416,14 @@ impl Transaction {
             self.finished = true;
             if let Ok(mut guard) = self.inner.lock() {
                 guard.active_snapshots.remove(&self.id);
+                guard.ssi.release_unfinished(self.id);
+                let safe_seq = guard
+                    .active_snapshots
+                    .values()
+                    .copied()
+                    .min()
+                    .unwrap_or(guard.latest_seq);
+                guard.ssi.prune(safe_seq);
             }
         }
     }
@@ -387,7 +431,7 @@ impl Transaction {
     /// Reads a document by `_id`, honoring staged own writes before the MVCC snapshot.
     pub fn get(&self, collection: &str, id: &RecordId) -> Result<Option<Document>> {
         self.ensure_active()?;
-        let guard = self.lock_inner()?;
+        let mut guard = self.lock_inner()?;
         if !guard.store.collections.contains_key(collection) {
             return Err(VartaError::not_found(format!(
                 "collection '{collection}' not found"
@@ -395,6 +439,9 @@ impl Transaction {
         }
         if let Some(staged) = self.write_set.get(&(collection.to_string(), id.clone())) {
             return Ok(staged.clone());
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            guard.ssi.record_read_point(self.id, collection, id);
         }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
@@ -570,7 +617,15 @@ impl Transaction {
     /// Scans all documents in `collection` visible in this transaction (snapshot + own writes).
     pub fn scan(&self, collection: &str) -> Result<Vec<Document>> {
         self.ensure_active()?;
-        let guard = self.lock_inner()?;
+        let mut guard = self.lock_inner()?;
+        if !guard.store.collections.contains_key(collection) {
+            return Err(VartaError::not_found(format!(
+                "collection '{collection}' not found"
+            )));
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            guard.ssi.record_read_collection(self.id, collection);
+        }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
                 VartaError::not_found(format!("collection '{collection}' not found"))
@@ -621,7 +676,15 @@ impl Transaction {
     ) -> Result<Vec<Document>> {
         self.ensure_active()?;
         let has_staged_for_coll = self.write_set.keys().any(|(c, _)| c == collection);
-        let guard = self.lock_inner()?;
+        let mut guard = self.lock_inner()?;
+        if !guard.store.collections.contains_key(collection) {
+            return Err(VartaError::not_found(format!(
+                "collection '{collection}' not found"
+            )));
+        }
+        if self.isolation == IsolationLevel::Serializable {
+            guard.ssi.record_read_collection(self.id, collection);
+        }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
                 VartaError::not_found(format!("collection '{collection}' not found"))
@@ -710,6 +773,29 @@ impl Transaction {
 
         if self.write_set.is_empty() {
             let seq = self.snapshot_seq;
+            if self.isolation == IsolationLevel::Serializable {
+                let inner = Arc::clone(&self.inner);
+                let mut guard = inner
+                    .lock()
+                    .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
+                guard.active_snapshots.remove(&self.id);
+                let res = guard
+                    .ssi
+                    .validate_before_wal(self.id, self.isolation, seq, seq, &[]);
+                if let Err(err) = res {
+                    self.finished = true;
+                    return Err(err);
+                }
+                let safe_seq = guard
+                    .active_snapshots
+                    .values()
+                    .copied()
+                    .min()
+                    .unwrap_or(guard.latest_seq);
+                guard.ssi.prune(safe_seq);
+                self.finished = true;
+                return Ok(seq);
+            }
             self.release_snapshot();
             return Ok(seq);
         }
@@ -954,8 +1040,55 @@ impl Transaction {
             }
         }
 
-        // 2. Assign monotonic sequence & persist WAL frame before atomic publication.
+        // 1b. SSI rw-antidependency validation (M15-C/D, ADR-0018) before WAL persistence.
+        let write_keys: Vec<(String, RecordId)> = self.write_set.keys().cloned().collect();
+        if self.isolation == IsolationLevel::Serializable {
+            let mut fk_read_colls: Vec<String> = Vec::new();
+            for (coll_name, staged) in &self.write_set {
+                if let Ok(coll_def) = guard.store.catalog.get_collection(&coll_name.0) {
+                    if let Some(schema) = &coll_def.schema {
+                        for (_, target_coll_name, _) in schema.all_foreign_keys() {
+                            fk_read_colls.push(target_coll_name.to_string());
+                        }
+                    }
+                    if staged.is_none() {
+                        let child_names: Vec<String> = guard
+                            .store
+                            .catalog
+                            .list_collections()
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                        for child_name in child_names {
+                            if let Ok(cdef) = guard.store.catalog.get_collection(&child_name) {
+                                if let Some(cschema) = &cdef.schema {
+                                    if cschema
+                                        .all_foreign_keys()
+                                        .iter()
+                                        .any(|(_, t, _)| t == &coll_name.0)
+                                    {
+                                        fk_read_colls.push(child_name);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for fc in fk_read_colls {
+                guard.ssi.record_read_collection(self.id, &fc);
+            }
+        }
         let next_seq = guard.latest_seq.saturating_add(1);
+        guard.ssi.validate_before_wal(
+            self.id,
+            self.isolation,
+            self.snapshot_seq,
+            next_seq,
+            &write_keys,
+        )?;
+
+        // 2. Assign monotonic sequence & persist WAL frame before atomic publication.
         let mutations = self
             .write_set
             .iter()
@@ -975,9 +1108,11 @@ impl Transaction {
         match self.durability.persist_commit(&wal_record) {
             Ok(()) => {}
             Err(CommitPersistenceError::CertainFailure(err)) => {
+                guard.ssi.release_unfinished(self.id);
                 return Err(err);
             }
             Err(CommitPersistenceError::UncertainOutcome(err)) => {
+                guard.ssi.release_unfinished(self.id);
                 guard.write_disabled = true;
                 return Err(VartaError::unknown_commit(format!(
                     "commit outcome uncertain after WAL failure: {}",
@@ -1000,6 +1135,16 @@ impl Transaction {
             *entry = entry.saturating_add(1);
         }
         guard.latest_seq = next_seq;
+        guard
+            .ssi
+            .finalize_commit(self.id, self.isolation, next_seq, &write_keys);
+        let safe_seq = guard
+            .active_snapshots
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(guard.latest_seq);
+        guard.ssi.prune(safe_seq);
         Ok(next_seq)
     }
 

@@ -90,6 +90,13 @@ pub enum QueryResponse {
     },
 }
 
+/// `POST /v1/transactions` optional request payload (`M15-G`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BeginTxnRequest {
+    #[serde(default)]
+    pub isolation_level: Option<String>,
+}
+
 /// `POST /v1/transactions` response payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BeginTxnResponse {
@@ -188,6 +195,8 @@ pub struct CapabilitiesResponse {
     pub supported_vartaql_versions: Vec<String>,
     #[serde(default)]
     pub sql_compatibility_profile: String,
+    #[serde(default)]
+    pub serializable_isolation: bool,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).

@@ -29,15 +29,16 @@ use varta_core::{
 };
 use varta_protocol::{
     decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
-    BackupRequest, BackupResponse, BeginTxnResponse, CapabilitiesResponse, CatalogCollectionDto,
-    CatalogFieldDto, CatalogIndexDto, CatalogResponse, CdcEventDto, CdcResponse, CommitRequest,
-    CommitResponse, ContractExecuteResponse, ContractInfoDto, ContractsListResponse,
-    CreateDatabaseRequest, CreateUserRequest, DatabaseInfoDto, DatabasesListResponse,
-    ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest, ExecuteGuardedResponse,
-    IdempotencyLookupResponse, LoginRequest, LoginResponse, OidcLoginRequest, PreviewDiffItemDto,
-    PreviewGuardedMutationRequest, PreviewGuardedResponse, QueryLanguage, QueryRequest,
-    QueryResponse, RegisterContractRequest, RegisterGuardedMutationRequest, RestoreRequest,
-    RestoreResponse, SetCollectionGuardRequest, StatusResponse,
+    BackupRequest, BackupResponse, BeginTxnRequest, BeginTxnResponse, CapabilitiesResponse,
+    CatalogCollectionDto, CatalogFieldDto, CatalogIndexDto, CatalogResponse, CdcEventDto,
+    CdcResponse, CommitRequest, CommitResponse, ContractExecuteResponse, ContractInfoDto,
+    ContractsListResponse, CreateDatabaseRequest, CreateUserRequest, DatabaseInfoDto,
+    DatabasesListResponse, ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest,
+    ExecuteGuardedResponse, IdempotencyLookupResponse, LoginRequest, LoginResponse,
+    OidcLoginRequest, PreviewDiffItemDto, PreviewGuardedMutationRequest, PreviewGuardedResponse,
+    QueryLanguage, QueryRequest, QueryResponse, RegisterContractRequest,
+    RegisterGuardedMutationRequest, RestoreRequest, RestoreResponse, SetCollectionGuardRequest,
+    StatusResponse,
 };
 use varta_query::QueryOutput;
 use varta_security::{AuthToken, Credentials, EncryptionKey, Permission, SecretString};
@@ -513,6 +514,7 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
             varta_core::LEGACY_VARTAQL_VERSION.to_string(),
         ],
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
+        serializable_isolation: true,
     })
 }
 
@@ -884,11 +886,30 @@ async fn query(
 async fn begin_txn(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: Option<Json<BeginTxnRequest>>,
 ) -> std::result::Result<Json<BeginTxnResponse>, ApiError> {
     let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
-    let id = session.begin_managed().map_err(api_err)?;
+    let isolation = match body
+        .and_then(|Json(r)| r.isolation_level)
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("snapshot_isolation" | "snapshot") => {
+            varta_core::IsolationLevel::SnapshotIsolation
+        }
+        Some("serializable" | "ssi") => varta_core::IsolationLevel::Serializable,
+        Some(other) => {
+            return Err(api_err(varta_types::VartaError::invalid_query(format!(
+                "unsupported isolation_level '{other}'"
+            ))));
+        }
+    };
+    let id = session
+        .begin_managed_with_isolation(isolation)
+        .map_err(api_err)?;
     let id_json = serde_json::to_value(id)
         .ok()
         .and_then(|v| v.as_str().map(ToString::to_string))

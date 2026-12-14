@@ -259,6 +259,24 @@ impl VartaClient {
         Ok(out.transaction_id)
     }
 
+    /// Begins a server-managed transaction with explicit isolation (`"snapshot_isolation"` or `"serializable"`).
+    pub async fn begin_transaction_with_isolation(&self, isolation_level: &str) -> Result<String> {
+        let token = self.require_token()?;
+        let req = varta_protocol::BeginTxnRequest {
+            isolation_level: Some(isolation_level.to_string()),
+        };
+        let resp = self
+            .http
+            .post(format!("{}/v1/transactions", self.base_url))
+            .bearer_auth(token)
+            .json(&req)
+            .send()
+            .await
+            .map_err(map_reqwest_err)?;
+        let out: BeginTxnResponse = decode_response(resp).await?;
+        Ok(out.transaction_id)
+    }
+
     /// Executes a VartaQL statement inside an open transaction.
     pub async fn txn_query(
         &self,

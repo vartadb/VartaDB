@@ -190,6 +190,7 @@ async fn vql13_vl26_028_http_version_negotiation_legacy_stage_order_and_capabili
         vec!["0.4".to_string(), "0.2-legacy".to_string()]
     );
     assert_eq!(caps.sql_compatibility_profile, "S1/S2");
+    assert!(caps.serializable_isolation);
 
     client.login("owner", "owner-vql13-pass").await.unwrap();
     client
@@ -364,6 +365,51 @@ async fn vql13_vl26_028_http_version_negotiation_legacy_stage_order_and_capabili
         QueryResponse::Rows { rows, .. } => assert_eq!(rows[0].get("_id"), Some(&json!("o1"))),
         _ => panic!("expected rows from SQL S1/S2"),
     }
+
+    // M15-G: HTTP Serializable isolation prevents write-skew across managed transactions.
+    let tx1 = client
+        .begin_transaction_with_isolation("serializable")
+        .await
+        .unwrap();
+    let tx2 = client
+        .begin_transaction_with_isolation("serializable")
+        .await
+        .unwrap();
+    client
+        .txn_query(
+            &tx1,
+            r#"orders.where(_id == "o1" or _id == "o2")"#,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    client
+        .txn_query(
+            &tx2,
+            r#"orders.where(_id == "o1" or _id == "o2")"#,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    client
+        .txn_query(
+            &tx1,
+            r#"orders.where(_id == "o1").update({"amt": 101})"#,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    client
+        .txn_query(
+            &tx2,
+            r#"orders.where(_id == "o2").update({"amt": 251})"#,
+            BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    client.commit_transaction(&tx1).await.unwrap();
+    let ssi_http_err = client.commit_transaction(&tx2).await.unwrap_err();
+    assert_eq!(ssi_http_err.code, ErrorCode::Conflict);
 
     handle.shutdown();
 }
