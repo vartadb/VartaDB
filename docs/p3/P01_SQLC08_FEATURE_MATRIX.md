@@ -1,0 +1,12 @@
+# Track P01 — SQLC08 Implementation-Ready Feature Matrix
+
+- **Status:** `PREPARATION_COMPLETE` (`NO SQLC08 production code implemented`; `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`)
+- **Branch:** `p3/parallel-prep`
+
+| Feature ID / Scope | Grammar (`varta-sql`) | Binder & Shared IR (`varta-ir`) | Execution (`varta-query`/`varta-txn`) | Security (`RBAC`/`Masking`) | Dependencies | Independent Acceptance Tests |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Window Functions (`OVER`, `PARTITION BY`, `ORDER BY`, `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `SUM/COUNT OVER`)** | `SelectItem::WindowCall` + `WindowSpec` | `IrStage::Window(Vec<BoundWindowExpr>)` | Partitioned sort + bounded frame buffer (`spill_dir` aware) | `authorize_ir_and_acquire_tenant` + hidden-field `FORBIDDEN` before evaluation | `S03`, `S04`, `EP02` | Partitioned ties, empty partitions, `NULLS FIRST/LAST`, spill-budget enforcement, masked column denial |
+| **Recursive CTEs (`WITH RECURSIVE`)** | `CteDef { recursive: true, anchor, step }` | `IrCte::Recursive` with `max_recursion_depth` | Semi-naive fixpoint loop bounded by `Limits.max_scanned_rows` & `CancelToken` | Tenant + row/field policy checked on both anchor and recursive term | `S03`, `S04`, `EP02` | Tree traversal, cycle termination (`ResourceLimit`), cancellation mid-recursion, SQLite/PG differential |
+| **Views & Materialized Views (`EP01`)** | `CREATE [MATERIALIZED] VIEW`, `DROP VIEW` | `CatalogViewDef` (`SECURITY INVOKER` default) | Query rewrite into `DerivedTable` (logical) or snapshot refresh (materialized) | Invoker RBAC + masking evaluated at query time | `S03`, `M14` (optional snapshot) | Dependency cycle rejection, stale/invalidated view after `ALTER/DROP`, cross-tenant denial |
+| **Multi-Row `INSERT` & `RETURNING`** | `VALUES (...), (...)` + `RETURNING` | `IrStatement::InsertBatch` + `returning` projection | Single atomic txn write-set + `SSI`/`ADR-0015` validation | Output masking applied to `RETURNING` rows | `S03`, `M15` | Multi-row atomicity on constraint failure, `RETURNING` masked columns |
+| **`CHECK` / `UNIQUE` / `FK` Extensions (`ON DELETE CASCADE/RESTRICT`)** | `ON DELETE/UPDATE` referential actions | `ForeignKeyAction` in `varta-catalog` | Transactional cascade/restrict inside `commit_locked` (`ADR-0015` + `ADR-0018`) | Audit + guarded-mutation checks preserved | `M15`, `S03` | Concurrent parent delete + child insert, cascade depth limit, crash recovery |
