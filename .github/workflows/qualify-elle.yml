@@ -51,8 +51,8 @@ jobs:
             sudo apt-get update && sudo apt-get install -y xvfb
           fi
           xvfb-run -a clojure -Sdeps '{:deps {elle/elle {:mvn/version "0.2.8"} spootnik/unilog {:mvn/version "0.7.32"}}}' -M -e '
-            (require '\''[clojure.edn :as edn] '\''[elle.list-append :as la])
-            (let [history (edn/read-string (slurp "artifacts/elle/history.edn"))
+            (require '\''[clojure.edn :as edn] '\''[jepsen.history :as h] '\''[elle.list-append :as la])
+            (let [history (h/history (edn/read-string (slurp "artifacts/elle/history.edn")))
                   res (la/check {:consistency-models [:serializable]} history)]
               (spit "artifacts/elle/elle_result.edn" (pr-str res))
               (println "ELLE_RESULT:" (pr-str res))
