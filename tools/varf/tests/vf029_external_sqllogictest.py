@@ -23,7 +23,11 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-CORPUS_PATH = ROOT / "tools" / "varf" / "fixtures" / "external_select1_subset.test"
+CORPUS_FILES = [
+    ROOT / "tools" / "varf" / "fixtures" / "external_select1_subset.test",
+    ROOT / "tools" / "varf" / "fixtures" / "external_evidence_in1.test",
+    ROOT / "tools" / "varf" / "fixtures" / "external_evidence_aggfunc.test",
+]
 HASH_RE = re.compile(r"^(\d+)\s+values\s+hashing\s+([0-9a-f]{32})$")
 
 
@@ -58,7 +62,11 @@ def format_slt_cell(val) -> str:
 def main() -> int:
     server_bin = ROOT / "target" / "release" / ("vartadb.exe" if os.name == "nt" else "vartadb")
     if not server_bin.exists():
-        subprocess.run(["cargo", "build", "--release", "-p", "varta-cli"], cwd=ROOT, check=True)
+        debug_bin = ROOT / "target" / "debug" / ("vartadb.exe" if os.name == "nt" else "vartadb")
+        if debug_bin.exists():
+            server_bin = debug_bin
+        else:
+            subprocess.run(["cargo", "build", "--release", "-p", "varta-cli"], cwd=ROOT, check=True)
 
     tmp = Path(tempfile.mkdtemp(prefix="varta_ext_slt_"))
     proc = None
@@ -66,7 +74,7 @@ def main() -> int:
         "upstream_repo": "https://github.com/gregrahn/sqllogictest",
         "upstream_revision": "c93ac416f05635ff5cc490009add936d9753d01d",
         "license": "Public Domain (SQLite SQLLogicTest)",
-        "file": str(CORPUS_PATH.relative_to(ROOT)),
+        "files": {},
         "total_cases": 0,
         "executed": 0,
         "passed": 0,
@@ -121,149 +129,181 @@ def main() -> int:
         assert st == 200, login_res
         token = login_res["token"]
 
-        def varta_sql(sql: str) -> tuple[int, dict]:
+        def varta_sql(sql: str, db: str = "default") -> tuple[int, dict]:
             return http_json(
                 f"{base_url}/v1/query",
-                {"vql": sql, "params": {}, "language": "sql"},
+                {"vql": sql, "params": {}, "language": "sql", "database": db},
                 token=token,
             )
 
-        lines = CORPUS_PATH.read_text(encoding="utf-8").splitlines()
-        i = 0
-        pk_seq = 0
-        while i < len(lines):
-            line = lines[i].strip()
-            if not line or line.startswith("#") or line.startswith("hash-threshold"):
-                i += 1
-                continue
-            if line.startswith("skipif ") or line.startswith("onlyif "):
-                summary["excluded"] += 1
-                i += 1
-                while i < len(lines) and lines[i].strip() != "":
-                    i += 1
-                continue
-            if line.startswith("statement "):
-                expect = line.split()[1]
-                i += 1
-                sql_lines = []
-                while i < len(lines) and lines[i].strip() != "":
-                    sql_lines.append(lines[i])
-                    i += 1
-                sql = "\n".join(sql_lines)
-                summary["total_cases"] += 1
-                summary["executed"] += 1
-                st_v, res_v = varta_sql(sql)
-                if st_v != 200 and sql.lstrip().upper().startswith("CREATE TABLE"):
-                    # VartaDB SQL S1 policy requires explicit PRIMARY KEY
-                    summary["unsupported"] += 1
-                    summary["unsupported_reasons"]["CREATE_TABLE_REQUIRES_PK"] = (
-                        summary["unsupported_reasons"].get("CREATE_TABLE_REQUIRES_PK", 0) + 1
-                    )
-                    # Provision table with surrogate _id PK so subsequent upstream INSERT/SELECTs run
-                    m = re.match(r"CREATE\s+TABLE\s+(\w+)\s*\((.+)\)", sql.strip(), re.I | re.S)
-                    if m:
-                        varta_sql(f"CREATE TABLE {m.group(1)} (_id TEXT PRIMARY KEY, {m.group(2)});")
-                elif st_v != 200 and sql.lstrip().upper().startswith("INSERT INTO"):
-                    # If table was provisioned with _id PK, insert with deterministic _id
-                    pk_seq += 1
-                    patched = re.sub(
-                        r"INSERT\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)",
-                        rf"INSERT INTO \1 (_id, \2) VALUES ('r{pk_seq}', \3)",
-                        sql.strip(),
-                        flags=re.I | re.S,
-                    )
-                    st2, res2 = varta_sql(patched)
-                    if (st2 == 200) == (expect == "ok"):
-                        summary["passed"] += 1
-                    else:
-                        summary["failed"] += 1
-                elif (st_v == 200) == (expect == "ok"):
-                    summary["passed"] += 1
-                else:
-                    summary["failed"] += 1
-                    if len(summary["sample_failures"]) < 10:
-                        summary["sample_failures"].append({"sql": sql[:120], "res": res_v})
-            elif line.startswith("query "):
-                parts = line.split()
-                sort_mode = parts[2] if len(parts) > 2 else "nosort"
-                i += 1
-                sql_lines = []
-                while i < len(lines) and lines[i].strip() != "----":
-                    sql_lines.append(lines[i])
-                    i += 1
-                if i >= len(lines):
-                    break
-                i += 1  # skip ----
-                exp_lines = []
-                while i < len(lines) and lines[i].strip() != "":
-                    exp_lines.append(lines[i].strip())
-                    i += 1
-                sql = "\n".join(sql_lines)
-                summary["total_cases"] += 1
-                summary["executed"] += 1
-                st_v, res_v = varta_sql(sql)
-                if st_v != 200:
-                    code = res_v.get("code", "ERR")
-                    if code in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
-                        summary["unsupported"] += 1
-                        key = f"{code}:{res_v.get('message', '')[:60]}"
-                        summary["unsupported_reasons"][key] = (
-                            summary["unsupported_reasons"].get(key, 0) + 1
-                        )
-                    else:
-                        summary["failed"] += 1
-                        if len(summary["sample_failures"]) < 10:
-                            summary["sample_failures"].append({"sql": sql[:120], "res": res_v})
-                else:
-                    rows = res_v.get("rows", [])
-                    cols = list(rows[0].keys()) if rows else []
-                    flat_rows = [
-                        tuple(format_slt_cell(r.get(c)) for c in cols) for r in rows
-                    ]
-                    if sort_mode == "rowsort":
-                        flat_rows.sort()
-                    actual_vals = [cell for row in flat_rows for cell in row]
-                    if len(exp_lines) == 1 and HASH_RE.match(exp_lines[0]):
-                        m_h = HASH_RE.match(exp_lines[0])
-                        exp_count = int(m_h.group(1))
-                        exp_md5 = m_h.group(2)
-                        actual_md5 = hashlib.md5(
-                            ("\n".join(actual_vals) + "\n").encode("utf-8")
-                        ).hexdigest()
-                        if len(actual_vals) == exp_count and actual_md5 == exp_md5:
-                            summary["passed"] += 1
-                        else:
-                            summary["failed"] += 1
-                            if len(summary["sample_failures"]) < 10:
-                                summary["sample_failures"].append(
-                                    {
-                                        "sql": sql[:120],
-                                        "expected_count": exp_count,
-                                        "actual_count": len(actual_vals),
-                                        "expected_md5": exp_md5,
-                                        "actual_md5": actual_md5,
-                                    }
-                                )
-                    else:
-                        if sort_mode == "rowsort" and len(cols) > 0:
-                            exp_tuples = [
-                                tuple(exp_lines[j : j + len(cols)])
-                                for j in range(0, len(exp_lines), len(cols))
-                            ]
-                            exp_tuples.sort()
-                            exp_cmp = [cell for row in exp_tuples for cell in row]
-                        else:
-                            exp_cmp = exp_lines
-                        if actual_vals == exp_cmp:
-                            summary["passed"] += 1
-                        else:
-                            summary["failed"] += 1
-                            if len(summary["sample_failures"]) < 10:
-                                summary["sample_failures"].append(
-                                    {"sql": sql[:120], "expected": exp_cmp[:10], "actual": actual_vals[:10]}
-                                )
+        for file_idx, corpus_path in enumerate(CORPUS_FILES):
+            db_name = f"slt_{file_idx}"
+            if file_idx > 0:
+                http_json(f"{base_url}/v1/databases", {"name": db_name}, token=token)
             else:
-                i += 1
+                db_name = "default"
+            f_stats = {"total_cases": 0, "executed": 0, "passed": 0, "failed": 0, "unsupported": 0, "excluded": 0}
+            lines = corpus_path.read_text(encoding="utf-8").splitlines()
+            i = 0
+            pk_seq = 0
+            table_cols: dict[str, list[str]] = {}
+            while i < len(lines):
+                line = lines[i].strip()
+                if not line or line.startswith("#") or line.startswith("hash-threshold"):
+                    i += 1
+                    continue
+                if line.startswith("skipif ") or line.startswith("onlyif "):
+                    summary["excluded"] += 1
+                    f_stats["excluded"] += 1
+                    i += 1
+                    while i < len(lines) and lines[i].strip() != "":
+                        i += 1
+                    continue
+                if line.startswith("statement "):
+                    expect = line.split()[1]
+                    i += 1
+                    sql_lines = []
+                    while i < len(lines) and lines[i].strip() != "":
+                        sql_lines.append(lines[i])
+                        i += 1
+                    sql = "\n".join(sql_lines)
+                    summary["total_cases"] += 1
+                    summary["executed"] += 1
+                    f_stats["total_cases"] += 1
+                    f_stats["executed"] += 1
+                    st_v, res_v = varta_sql(sql, db_name)
+                    if st_v != 200 and sql.lstrip().upper().startswith("CREATE TABLE"):
+                        summary["unsupported"] += 1
+                        f_stats["unsupported"] += 1
+                        summary["unsupported_reasons"]["CREATE_TABLE_REQUIRES_PK"] = (
+                            summary["unsupported_reasons"].get("CREATE_TABLE_REQUIRES_PK", 0) + 1
+                        )
+                        m = re.match(r"CREATE\s+TABLE\s+(\w+)\s*\((.+)\)", sql.strip(), re.I | re.S)
+                        if m:
+                            tname = m.group(1)
+                            cols = [c.strip().split()[0] for c in m.group(2).split(",") if c.strip()]
+                            table_cols[tname.lower()] = cols
+                            varta_sql(f"CREATE TABLE {tname} (_id TEXT PRIMARY KEY, {m.group(2)});", db_name)
+                    elif st_v != 200 and sql.lstrip().upper().startswith("INSERT INTO"):
+                        pk_seq += 1
+                        s_strip = sql.strip()
+                        m_cols = re.match(r"INSERT\s+INTO\s+(\w+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)", s_strip, re.I | re.S)
+                        m_nocols = re.match(r"INSERT\s+INTO\s+(\w+)\s+VALUES\s*\((.+)\)", s_strip, re.I | re.S)
+                        if m_cols:
+                            patched = f"INSERT INTO {m_cols.group(1)} (_id, {m_cols.group(2)}) VALUES ('r{pk_seq}', {m_cols.group(3)})"
+                        elif m_nocols and m_nocols.group(1).lower() in table_cols:
+                            cols_s = ", ".join(table_cols[m_nocols.group(1).lower()])
+                            patched = f"INSERT INTO {m_nocols.group(1)} (_id, {cols_s}) VALUES ('r{pk_seq}', {m_nocols.group(2)})"
+                        else:
+                            patched = s_strip
+                        st2, res2 = varta_sql(patched, db_name)
+                        if (st2 == 200) == (expect == "ok"):
+                            summary["passed"] += 1
+                            f_stats["passed"] += 1
+                        else:
+                            summary["failed"] += 1
+                            f_stats["failed"] += 1
+                            if len(summary["sample_failures"]) < 10:
+                                summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res2})
+                    elif (st_v == 200) == (expect == "ok"):
+                        summary["passed"] += 1
+                        f_stats["passed"] += 1
+                    else:
+                        summary["failed"] += 1
+                        f_stats["failed"] += 1
+                        if len(summary["sample_failures"]) < 10:
+                            summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
+                elif line.startswith("query "):
+                    parts = line.split()
+                    sort_mode = parts[2] if len(parts) > 2 else "nosort"
+                    i += 1
+                    sql_lines = []
+                    while i < len(lines) and lines[i].strip() != "----":
+                        sql_lines.append(lines[i])
+                        i += 1
+                    if i >= len(lines):
+                        break
+                    i += 1  # skip ----
+                    exp_lines = []
+                    while i < len(lines) and lines[i].strip() != "":
+                        exp_lines.append(lines[i].strip())
+                        i += 1
+                    sql = "\n".join(sql_lines)
+                    summary["total_cases"] += 1
+                    summary["executed"] += 1
+                    f_stats["total_cases"] += 1
+                    f_stats["executed"] += 1
+                    st_v, res_v = varta_sql(sql, db_name)
+                    if st_v != 200:
+                        code = res_v.get("code", "ERR")
+                        if code in ("UNSUPPORTED_FEATURE", "INVALID_QUERY"):
+                            summary["unsupported"] += 1
+                            f_stats["unsupported"] += 1
+                            key = f"{code}:{res_v.get('message', '')[:60]}"
+                            summary["unsupported_reasons"][key] = (
+                                summary["unsupported_reasons"].get(key, 0) + 1
+                            )
+                        else:
+                            summary["failed"] += 1
+                            f_stats["failed"] += 1
+                            if len(summary["sample_failures"]) < 10:
+                                summary["sample_failures"].append({"file": corpus_path.name, "sql": sql[:120], "res": res_v})
+                    else:
+                        rows = res_v.get("rows", [])
+                        cols = list(rows[0].keys()) if rows else []
+                        flat_rows = [
+                            tuple(format_slt_cell(r.get(c)) for c in cols) for r in rows
+                        ]
+                        if sort_mode == "rowsort":
+                            flat_rows.sort()
+                        actual_vals = [cell for row in flat_rows for cell in row]
+                        if len(exp_lines) == 1 and HASH_RE.match(exp_lines[0]):
+                            m_h = HASH_RE.match(exp_lines[0])
+                            exp_count = int(m_h.group(1))
+                            exp_md5 = m_h.group(2)
+                            actual_md5 = hashlib.md5(
+                                ("\n".join(actual_vals) + "\n").encode("utf-8")
+                            ).hexdigest()
+                            if len(actual_vals) == exp_count and actual_md5 == exp_md5:
+                                summary["passed"] += 1
+                                f_stats["passed"] += 1
+                            else:
+                                summary["failed"] += 1
+                                f_stats["failed"] += 1
+                                if len(summary["sample_failures"]) < 10:
+                                    summary["sample_failures"].append(
+                                        {
+                                            "file": corpus_path.name,
+                                            "sql": sql[:120],
+                                            "expected_count": exp_count,
+                                            "actual_count": len(actual_vals),
+                                            "expected_md5": exp_md5,
+                                            "actual_md5": actual_md5,
+                                        }
+                                    )
+                        else:
+                            if sort_mode == "rowsort" and len(cols) > 0:
+                                exp_tuples = [
+                                    tuple(exp_lines[j : j + len(cols)])
+                                    for j in range(0, len(exp_lines), len(cols))
+                                ]
+                                exp_tuples.sort()
+                                exp_cmp = [cell for row in exp_tuples for cell in row]
+                            else:
+                                exp_cmp = exp_lines
+                            if actual_vals == exp_cmp:
+                                summary["passed"] += 1
+                                f_stats["passed"] += 1
+                            else:
+                                summary["failed"] += 1
+                                f_stats["failed"] += 1
+                                if len(summary["sample_failures"]) < 10:
+                                    summary["sample_failures"].append(
+                                        {"file": corpus_path.name, "sql": sql[:120], "expected": exp_cmp[:10], "actual": actual_vals[:10]}
+                                    )
+                else:
+                    i += 1
+            summary["files"][str(corpus_path.relative_to(ROOT))] = f_stats
     finally:
         if proc:
             proc.terminate()
