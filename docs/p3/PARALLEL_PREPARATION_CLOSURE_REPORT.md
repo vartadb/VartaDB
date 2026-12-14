@@ -67,7 +67,7 @@
 | **Bank Transfer SI TPS (3x)** | `1,035.1 TPS` | **`22,541.0 TPS`** | **21.8x** |
 | **Official Elle (`elle/elle 0.2.8`)** | `NOT RUN` locally -> `PASS` (`1` seed) | **`PASS` (`3` seeds, 1,920 events `{:valid? true}`)** | Expanded |
 | **Windows CI (`od120`)** | `FAILURE` (`token_ttl=500ms`) | **`PASS`** (`advance_clock`, stripped from `--release`) | Fixed |
-| **3,600s Full-Engine SSI Soak** | `PASS` (`375,906` commits, `958,807` aborts, `1.39 GiB` RSS) | `IN_PROGRESS` on `cab81fe` (`t=1920s`: `310,122` commits, `163,577` aborts, `356 MiB` RSS) | Pending completion |
+| **3,600s Full-Engine SSI Soak** | `PASS` (`375,906` commits, `958,807` aborts, `1.39 GiB` RSS) | **`PASS` on `cab81fe` (`573,271` commits, `303,170` aborts, `406,080 KiB` peak RSS, `905 ms` recovery, `0` errors)** | **`+52.5%` commits / `-68.4%` aborts / `-70.9%` peak RSS** |
 
 ---
 
