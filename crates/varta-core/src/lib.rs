@@ -52,11 +52,11 @@ use varta_storage::{
     GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats, Manifest, SegmentReader,
     SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp, WalEntry,
 };
+pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
     CommitPersistenceError, CommitSeq, DurabilityHook, Transaction, TransactionManager, TxnConfig,
     TxnId, WalRecord,
 };
-pub use varta_txn::{IsolationLevel, SsiStats};
 use varta_types::{Limits, RecordId, Result, Value, VartaError};
 use varta_vql::{
     format_statement, parse_statement, parse_statement_with_dialect, Expr, VartaqlDialect,
@@ -211,17 +211,35 @@ impl DurabilityHook for CoreDurabilityHook {
                 });
             }
             for m in &record.mutations {
-                match &m.doc {
-                    Some(doc) => {
-                        let op = StorageOp::put_document(&m.collection, doc)
-                            .map_err(CommitPersistenceError::CertainFailure)?;
-                        ops.push(op);
-                    }
-                    None => {
-                        ops.push(StorageOp::DeleteRecord {
+                if let Some(ref branch_name) = record.branch {
+                    match &m.doc {
+                        Some(doc) => ops.push(StorageOp::BranchPutRecord {
+                            branch: branch_name.clone(),
+                            collection: m.collection.clone(),
+                            doc_canonical_json: varta_types::to_canonical_json_string(
+                                &varta_types::Value::Object(doc.to_object()),
+                            )
+                            .map_err(CommitPersistenceError::CertainFailure)?,
+                        }),
+                        None => ops.push(StorageOp::BranchDeleteRecord {
+                            branch: branch_name.clone(),
                             collection: m.collection.clone(),
                             id: m.id.as_str().to_string(),
-                        });
+                        }),
+                    }
+                } else {
+                    match &m.doc {
+                        Some(doc) => {
+                            let op = StorageOp::put_document(&m.collection, doc)
+                                .map_err(CommitPersistenceError::CertainFailure)?;
+                            ops.push(op);
+                        }
+                        None => {
+                            ops.push(StorageOp::DeleteRecord {
+                                collection: m.collection.clone(),
+                                id: m.id.as_str().to_string(),
+                            });
+                        }
                     }
                 }
             }
@@ -269,24 +287,26 @@ impl DurabilityHook for CoreDurabilityHook {
                     guard.insert(req_id.clone(), record.seq);
                 }
             }
-            let batch: Vec<CdcEvent> = record
-                .mutations
-                .iter()
-                .map(|m| CdcEvent {
-                    seq: record.seq,
-                    collection: m.collection.clone(),
-                    id: m.id.as_str().to_string(),
-                    op: if m.doc.is_some() {
-                        CdcOp::Put
-                    } else {
-                        CdcOp::Delete
-                    },
-                    doc: m.doc.as_ref().map(varta_types::Document::to_object),
-                })
-                .collect();
-            self.cdc_store
-                .publish_batch(batch)
-                .map_err(CommitPersistenceError::CertainFailure)?;
+            if record.branch.is_none() {
+                let batch: Vec<CdcEvent> = record
+                    .mutations
+                    .iter()
+                    .map(|m| CdcEvent {
+                        seq: record.seq,
+                        collection: m.collection.clone(),
+                        id: m.id.as_str().to_string(),
+                        op: if m.doc.is_some() {
+                            CdcOp::Put
+                        } else {
+                            CdcOp::Delete
+                        },
+                        doc: m.doc.as_ref().map(varta_types::Document::to_object),
+                    })
+                    .collect();
+                self.cdc_store
+                    .publish_batch(batch)
+                    .map_err(CommitPersistenceError::CertainFailure)?;
+            }
         }
         Ok(())
     }
@@ -670,6 +690,59 @@ impl Engine {
                                 if let Ok(mut guard) = idempotency.lock() {
                                     guard.insert(request_id, commit_seq);
                                 }
+                            }
+                            StorageOp::CreateBranch {
+                                name,
+                                parent,
+                                base_seq,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                txn_mgr.replay_create_branch(&name, &parent, base_seq)?;
+                            }
+                            StorageOp::DropBranch { name } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let _ = txn_mgr.drop_branch(&name);
+                            }
+                            StorageOp::BranchPutRecord {
+                                branch,
+                                collection,
+                                doc_canonical_json,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let doc = StorageOp::decode_document(
+                                    &doc_canonical_json,
+                                    &config.limits,
+                                )?;
+                                txn_mgr.replay_branch_mutation(
+                                    &branch,
+                                    &collection,
+                                    doc.id.clone(),
+                                    Some(doc),
+                                    entry.seq,
+                                )?;
+                            }
+                            StorageOp::BranchDeleteRecord {
+                                branch,
+                                collection,
+                                id,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let rec_id = RecordId::new(id, &config.limits)?;
+                                txn_mgr.replay_branch_mutation(
+                                    &branch,
+                                    &collection,
+                                    rec_id,
+                                    None,
+                                    entry.seq,
+                                )?;
                             }
                             StorageOp::PutRecord {
                                 collection,
@@ -1878,6 +1951,110 @@ impl Session {
     ) -> Result<SessionTransaction> {
         let principal = self.ensure_valid()?;
         let txn = self.engine.inner.txn_mgr.begin_with_isolation(isolation)?;
+        Ok(SessionTransaction {
+            engine: self.engine.clone(),
+            principal,
+            token: self.token.clone(),
+            txn: Some(txn),
+        })
+    }
+
+    /// Creates a Copy-on-Write branch atomically (`M14-B`, `ADR-0019`).
+    pub fn create_branch(&self, name: &str, parent: Option<&str>) -> Result<BranchMeta> {
+        let principal = self.ensure_valid()?;
+        principal.require(Permission::Write, "*")?;
+        let meta = self.engine.inner.txn_mgr.create_branch(name, parent)?;
+        Self::persist_ddl_ops(
+            &self.engine,
+            vec![StorageOp::CreateBranch {
+                name: meta.name.clone(),
+                parent: meta.parent.clone(),
+                base_seq: meta.base_seq,
+            }],
+        )?;
+        let _ = self.engine.record_admin_audit(
+            &principal.username,
+            "branch_create",
+            Some(name),
+            "allow",
+            &Uuid::new_v4().to_string(),
+            "ok",
+        );
+        Ok(meta)
+    }
+
+    /// Drops a Copy-on-Write branch and unpins its `base_seq` (`M14-B`, `ADR-0019`).
+    pub fn drop_branch(&self, name: &str) -> Result<()> {
+        let principal = self.ensure_valid()?;
+        principal.require(Permission::Write, "*")?;
+        self.engine.inner.txn_mgr.drop_branch(name)?;
+        Self::persist_ddl_ops(
+            &self.engine,
+            vec![StorageOp::DropBranch {
+                name: name.to_string(),
+            }],
+        )?;
+        let _ = self.engine.record_admin_audit(
+            &principal.username,
+            "branch_drop",
+            Some(name),
+            "allow",
+            &Uuid::new_v4().to_string(),
+            "ok",
+        );
+        Ok(())
+    }
+
+    /// Lists all active Copy-on-Write branches (`M14-B`).
+    pub fn list_branches(&self) -> Result<Vec<BranchMeta>> {
+        let principal = self.ensure_valid()?;
+        principal.require(Permission::Read, "*")?;
+        self.engine.inner.txn_mgr.list_branches()
+    }
+
+    /// Computes a deterministic diff and parent conflict check for `name` (`M14-C`).
+    pub fn diff_branch(&self, name: &str) -> Result<Vec<BranchDiffEntry>> {
+        let principal = self.ensure_valid()?;
+        principal.require(Permission::Read, "*")?;
+        self.engine.inner.txn_mgr.diff_branch(name)
+    }
+
+    /// Begins a transaction on `branch` (`M14-B`, `ADR-0019`).
+    pub async fn begin_on_branch(
+        &self,
+        branch: &str,
+        isolation: IsolationLevel,
+    ) -> Result<SessionTransaction> {
+        let principal = self.ensure_valid()?;
+        let txn = self
+            .engine
+            .inner
+            .txn_mgr
+            .begin_on_branch(branch, isolation)?;
+        Ok(SessionTransaction {
+            engine: self.engine.clone(),
+            principal,
+            token: self.token.clone(),
+            txn: Some(txn),
+        })
+    }
+
+    /// Begins a strictly read-only temporal `as_of` snapshot at `seq` (`M14-A`, `ADR-0019`).
+    pub async fn begin_as_of_seq(&self, seq: CommitSeq) -> Result<SessionTransaction> {
+        let principal = self.ensure_valid()?;
+        let txn = self.engine.inner.txn_mgr.begin_as_of_seq(seq)?;
+        Ok(SessionTransaction {
+            engine: self.engine.clone(),
+            principal,
+            token: self.token.clone(),
+            txn: Some(txn),
+        })
+    }
+
+    /// Begins a strictly read-only temporal `as_of` snapshot at `ts_ns` (`M14-A`, `ADR-0019`).
+    pub async fn begin_as_of_timestamp_ns(&self, ts_ns: u64) -> Result<SessionTransaction> {
+        let principal = self.ensure_valid()?;
+        let txn = self.engine.inner.txn_mgr.begin_as_of_timestamp_ns(ts_ns)?;
         Ok(SessionTransaction {
             engine: self.engine.clone(),
             principal,

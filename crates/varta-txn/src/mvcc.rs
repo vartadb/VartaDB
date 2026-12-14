@@ -48,6 +48,10 @@ impl MvccCollection {
             .is_some_and(|chain| chain.partition_point(|e| e.seq <= snapshot_seq) > 0)
     }
 
+    pub fn all_ids(&self) -> impl Iterator<Item = &RecordId> {
+        self.versions.keys()
+    }
+
     pub fn latest_seq(&self, id: &RecordId) -> CommitSeq {
         self.versions
             .get(id)
