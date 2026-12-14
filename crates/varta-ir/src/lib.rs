@@ -97,6 +97,13 @@ pub struct IrOrderKey {
     pub nulls_first: Option<bool>,
 }
 
+/// Temporal snapshot target (`M14-A`, `ADR-0019`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsOfSpec {
+    Seq(u64),
+    TimestampNs(u64),
+}
+
 /// Ordered logical pipeline stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrStage {
@@ -109,6 +116,7 @@ pub enum IrStage {
     Sort(Vec<IrOrderKey>),
     Offset(LimitSpec),
     Limit(LimitSpec),
+    AsOf(AsOfSpec),
     SetOp {
         op: SetOpKind,
         all: bool,
@@ -148,6 +156,14 @@ pub enum IrStatement {
         collection: String,
         field: String,
     },
+    CreateBranch {
+        name: String,
+        parent: Option<String>,
+    },
+    DropBranch {
+        name: String,
+    },
+    ListBranches,
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
@@ -296,6 +312,7 @@ fn lower_vql_query(q: &QueryStmt) -> IrQuery {
             ),
             PipelineStage::Limit(spec) => IrStage::Limit(spec.clone()),
             PipelineStage::Union(other) => IrStage::Union(Box::new(lower_vql_query(other))),
+            PipelineStage::AsOf(seq) => IrStage::AsOf(AsOfSpec::Seq(*seq)),
         })
         .collect();
 
@@ -317,7 +334,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         IrStatement::CreateCollection { .. }
         | IrStatement::DropCollection { .. }
         | IrStatement::CreateTable { .. }
-        | IrStatement::CreateIndex { .. } => IrEffect::Catalog,
+        | IrStatement::CreateIndex { .. }
+        | IrStatement::CreateBranch { .. }
+        | IrStatement::DropBranch { .. } => IrEffect::Catalog,
+        IrStatement::ListBranches => IrEffect::Read,
         IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {
             IrEffect::Write
         }
@@ -454,7 +474,7 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                 }
                 rel_kind = RelationKind::OrderedRelation;
             }
-            IrStage::Limit(_) | IrStage::Offset(_) | IrStage::Distinct => {}
+            IrStage::Limit(_) | IrStage::Offset(_) | IrStage::Distinct | IrStage::AsOf(_) => {}
             IrStage::Union(other) => {
                 validate_query_scope(other)?;
                 rel_kind = RelationKind::Relation;

@@ -766,6 +766,11 @@ pub fn plan_ir_statement(
                 predicate: bound_pred,
             })
         }
+        IrStatement::CreateBranch { .. }
+        | IrStatement::DropBranch { .. }
+        | IrStatement::ListBranches => Err(VartaError::invalid_query(
+            "branch statements must be executed via Session::query_with_language",
+        )),
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
             for s in stmts {
@@ -1247,6 +1252,7 @@ fn plan_ir_query_with_ctes(
                 }
                 pending_stages.push(PhysicalStage::Sort(norm_keys));
             }
+            IrStage::AsOf(_) => {}
             IrStage::Offset(spec) => {
                 let bound_n = bind_limit_spec(spec, params)?;
                 pending_stages.push(PhysicalStage::Offset(bound_n));

@@ -609,6 +609,22 @@ impl<'a> Parser<'a> {
                     self.expect_kind(TokenKind::RParen, "')'")?;
                     stages.push(PipelineStage::Union(Box::new(right_q)));
                 }
+                "as_of" => {
+                    self.expect_kind(TokenKind::LParen, "'('")?;
+                    let seq = match self.next() {
+                        Some(Token {
+                            kind: TokenKind::Int(n),
+                            ..
+                        }) if *n >= 0 => *n as u64,
+                        _ => {
+                            return Err(VartaError::invalid_query(
+                                "expected non-negative commit sequence in .as_of(...)",
+                            ));
+                        }
+                    };
+                    self.expect_kind(TokenKind::RParen, "')'")?;
+                    stages.push(PipelineStage::AsOf(seq));
+                }
                 other => {
                     return Err(VartaError::unsupported(format!(
                         "unsupported pipeline method '.{other}(...)' in VartaQL"

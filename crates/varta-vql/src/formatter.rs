@@ -248,6 +248,9 @@ pub fn format_query(query: &QueryStmt) -> String {
                 out.push_str(&format_query(other));
                 out.push(')');
             }
+            PipelineStage::AsOf(seq) => {
+                out.push_str(&format!("as_of({seq})"));
+            }
         }
     }
     out

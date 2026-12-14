@@ -98,6 +98,8 @@ pub enum PipelineStage {
     Sort(Vec<SortSpec>),
     Limit(LimitSpec),
     Union(Box<QueryStmt>),
+    /// Temporal snapshot read at commit sequence (`M14-D`).
+    AsOf(u64),
 }
 
 /// Read pipeline query (`collection [as alias][.where(...) | .join(...) | .select(...) | ...]`).
