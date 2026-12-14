@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -41,6 +41,9 @@ pub struct TxnConfig {
     pub max_siread_entries: usize,
     pub max_siread_bytes: usize,
     pub max_ssi_history_txns: usize,
+    pub temporal_retention_seqs: u64,
+    pub max_branches: usize,
+    pub max_branch_bytes: usize,
 }
 
 impl Default for TxnConfig {
@@ -54,6 +57,9 @@ impl Default for TxnConfig {
             max_siread_entries: 16_384,
             max_siread_bytes: 16 * 1024 * 1024,
             max_ssi_history_txns: 4_096,
+            temporal_retention_seqs: 0,
+            max_branches: 16,
+            max_branch_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -107,11 +113,21 @@ impl DurabilityHook for MemoryDurabilityHook {
 #[derive(Debug)]
 struct CoordinatorInner {
     latest_seq: CommitSeq,
+    min_retained_seq: CommitSeq,
+    next_pin_id: u64,
+    temporal_pins: BTreeMap<u64, CommitSeq>,
+    seq_timestamps: BTreeMap<CommitSeq, u64>,
     write_disabled: bool,
     active_snapshots: HashMap<TxnId, CommitSeq>,
     collection_epochs: HashMap<String, u64>,
     store: MvccStore,
     ssi: SsiTracker,
+}
+
+fn current_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64)
 }
 
 /// Coordinates MVCC snapshots, DDL serialization, conflict detection, and commits.
@@ -141,6 +157,10 @@ impl TransactionManager {
             durability,
             inner: Arc::new(Mutex::new(CoordinatorInner {
                 latest_seq: 0,
+                min_retained_seq: 0,
+                next_pin_id: 1,
+                temporal_pins: BTreeMap::new(),
+                seq_timestamps: BTreeMap::from([(0, current_unix_ns())]),
                 write_disabled: false,
                 active_snapshots: HashMap::new(),
                 collection_epochs: HashMap::new(),
@@ -226,8 +246,89 @@ impl TransactionManager {
             write_set: BTreeMap::new(),
             request_id: None,
             expected_collection_epoch: None,
+            read_only: false,
             finished: false,
         })
+    }
+
+    /// Begins a strictly read-only temporal `as_of` snapshot at `seq` (`M14-A`, `ADR-0019`).
+    pub fn begin_as_of_seq(&self, seq: CommitSeq) -> Result<Transaction> {
+        let mut guard = self.lock_inner()?;
+        if seq > guard.latest_seq {
+            return Err(VartaError::invalid_query(format!(
+                "temporal as_of sequence {seq} exceeds latest commit sequence {}",
+                guard.latest_seq
+            )));
+        }
+        if seq < guard.min_retained_seq {
+            return Err(VartaError::invalid_query(format!(
+                "temporal as_of sequence {seq} was already reclaimed (min_retained_seq={})",
+                guard.min_retained_seq
+            )));
+        }
+        if guard.active_snapshots.len() >= self.config.max_active_snapshots {
+            return Err(VartaError::resource_limit(format!(
+                "active snapshot limit ({}) exceeded",
+                self.config.max_active_snapshots
+            )));
+        }
+        let txn_id = TxnId::new();
+        guard.active_snapshots.insert(txn_id, seq);
+        Ok(Transaction {
+            id: txn_id,
+            isolation: IsolationLevel::SnapshotIsolation,
+            snapshot_seq: seq,
+            deadline: Instant::now() + self.config.txn_timeout,
+            config: self.config.clone(),
+            durability: Arc::clone(&self.durability),
+            inner: Arc::clone(&self.inner),
+            write_set: BTreeMap::new(),
+            request_id: None,
+            expected_collection_epoch: None,
+            read_only: true,
+            finished: false,
+        })
+    }
+
+    /// Begins a strictly read-only temporal `as_of` snapshot at or before `ts_ns` (`M14-A`, `ADR-0019`).
+    pub fn begin_as_of_timestamp_ns(&self, ts_ns: u64) -> Result<Transaction> {
+        let seq = {
+            let guard = self.lock_inner()?;
+            guard
+                .seq_timestamps
+                .iter()
+                .rev()
+                .find(|(_, ts)| **ts <= ts_ns)
+                .map(|(s, _)| *s)
+                .ok_or_else(|| {
+                    VartaError::not_found(format!(
+                        "no retained commit sequence at or before timestamp {ts_ns}"
+                    ))
+                })?
+        };
+        self.begin_as_of_seq(seq)
+    }
+
+    /// Pins a historical commit sequence against MVCC GC (`M14-A`, `ADR-0019`).
+    pub fn pin_temporal_seq(&self, seq: CommitSeq) -> Result<u64> {
+        let mut guard = self.lock_inner()?;
+        if seq > guard.latest_seq || seq < guard.min_retained_seq {
+            return Err(VartaError::invalid_query(format!(
+                "cannot pin sequence {seq} outside retained window [{}..={}]",
+                guard.min_retained_seq, guard.latest_seq
+            )));
+        }
+        let pin_id = guard.next_pin_id;
+        guard.next_pin_id = guard.next_pin_id.saturating_add(1);
+        guard.temporal_pins.insert(pin_id, seq);
+        Ok(pin_id)
+    }
+
+    /// Releases a temporal GC pin (`M14-A`, `ADR-0019`).
+    pub fn unpin_temporal(&self, pin_id: u64) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.temporal_pins.remove(&pin_id);
+        Ok(())
     }
 
     /// Returns observable SSI lock/history/abort statistics (`M15-E`).
@@ -332,22 +433,38 @@ impl TransactionManager {
             .store
             .migrate_schema(collection, new_schema, migration, next_seq)?;
         guard.latest_seq = next_seq;
+        guard.seq_timestamps.insert(next_seq, current_unix_ns());
         Ok(next_seq)
     }
 
     /// Reclaims superseded MVCC versions that are no longer visible to any active snapshot.
     pub fn gc_versions(&self) -> Result<usize> {
         let mut guard = self.lock_inner()?;
-        let safe_seq = guard
+        let mut safe_seq = guard
             .active_snapshots
             .values()
             .copied()
             .min()
             .unwrap_or(guard.latest_seq);
+        if let Some(pin_min) = guard.temporal_pins.values().copied().min() {
+            safe_seq = safe_seq.min(pin_min);
+        }
+        if self.config.temporal_retention_seqs > 0 {
+            safe_seq = safe_seq.min(
+                guard
+                    .latest_seq
+                    .saturating_sub(self.config.temporal_retention_seqs),
+            );
+        }
 
         let mut reclaimed = 0usize;
         for coll in guard.store.collections.values_mut() {
             reclaimed += coll.gc_before(safe_seq);
+        }
+        if reclaimed > 0 {
+            guard.min_retained_seq = guard.min_retained_seq.max(safe_seq);
+            let min_ret = guard.min_retained_seq;
+            guard.seq_timestamps.retain(|s, _| *s >= min_ret);
         }
         guard.ssi.prune(safe_seq);
         Ok(reclaimed)
@@ -373,6 +490,7 @@ pub struct Transaction {
     write_set: BTreeMap<(String, RecordId), Option<Document>>,
     request_id: Option<String>,
     expected_collection_epoch: Option<(String, u64)>,
+    read_only: bool,
     finished: bool,
 }
 
@@ -464,6 +582,11 @@ impl Transaction {
     /// Stages an insert into the transaction's write buffer.
     pub fn insert(&mut self, collection: &str, doc: Document) -> Result<RecordId> {
         self.ensure_active()?;
+        if self.read_only {
+            return Err(VartaError::invalid_query(
+                "temporal as_of snapshot is read-only",
+            ));
+        }
         doc.validate(&self.config.limits)?;
 
         if self.write_set.len() >= self.config.max_writes_per_txn {
@@ -514,6 +637,11 @@ impl Transaction {
         patch: BTreeMap<String, Value>,
     ) -> Result<Document> {
         self.ensure_active()?;
+        if self.read_only {
+            return Err(VartaError::invalid_query(
+                "temporal as_of snapshot is read-only",
+            ));
+        }
         if patch.contains_key("_id") {
             return Err(VartaError::invalid_query("_id is immutable"));
         }
@@ -582,6 +710,11 @@ impl Transaction {
     /// Stages a delete on an existing document.
     pub fn delete(&mut self, collection: &str, id: &RecordId) -> Result<Document> {
         self.ensure_active()?;
+        if self.read_only {
+            return Err(VartaError::invalid_query(
+                "temporal as_of snapshot is read-only",
+            ));
+        }
         if self.write_set.len() >= self.config.max_writes_per_txn
             && !self
                 .write_set
@@ -1249,6 +1382,7 @@ impl Transaction {
             *entry = entry.saturating_add(1);
         }
         guard.latest_seq = next_seq;
+        guard.seq_timestamps.insert(next_seq, current_unix_ns());
         if track_ssi {
             guard
                 .ssi

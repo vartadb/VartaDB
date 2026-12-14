@@ -41,6 +41,13 @@ impl MvccCollection {
         chain[idx - 1].doc.as_ref()
     }
 
+    /// Returns `true` if a version (including a `None` tombstone) exists at `<= snapshot_seq`.
+    pub fn has_version_at(&self, id: &RecordId, snapshot_seq: CommitSeq) -> bool {
+        self.versions
+            .get(id)
+            .is_some_and(|chain| chain.partition_point(|e| e.seq <= snapshot_seq) > 0)
+    }
+
     pub fn latest_seq(&self, id: &RecordId) -> CommitSeq {
         self.versions
             .get(id)
