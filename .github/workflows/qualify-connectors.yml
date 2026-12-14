@@ -73,7 +73,7 @@ jobs:
           (cd sdks/go && go test -v ./...) | tee ../VartaDB/artifacts/connectors/go_unit.log
           (cd sdks/java && mvn -q test) | tee ../VartaDB/artifacts/connectors/java_unit.log
           (cd sdks/php && php tests/run_tests.php) | tee ../VartaDB/artifacts/connectors/php_unit.log
-          (cd sdks/typescript && npx --yes -p typescript tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
+          (cd sdks/typescript && npx --yes -p typescript@5 tsc --noEmit --lib ES2022,DOM) | tee ../VartaDB/artifacts/connectors/ts_typecheck.log
       - name: Run Go Live TLS Server E2E
         working-directory: VartaDB
         run: |
