@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "varta-catalog"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "thiserror",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "varta-core"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde_json",
  "thiserror",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "varta-ir"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "varta-catalog",
  "varta-types",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "varta-protocol"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "varta-query"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "thiserror",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "varta-security"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "argon2",
  "base64",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "varta-sql"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "uuid",
  "varta-catalog",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "varta-storage"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "serde_json",
@@ -795,7 +795,7 @@ dependencies = [
 
 [[package]]
 name = "varta-txn"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "thiserror",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "varta-types"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "base64",
  "serde",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "varta-vql"
-version = "0.1.0-dev"
+version = "0.2.0-dev"
 dependencies = [
  "serde",
  "thiserror",

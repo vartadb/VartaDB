@@ -2,9 +2,9 @@ name: VartaDB CI
 
 on:
   push:
-    branches: [main, phase-2.5-validation, phase-2.6-validation]
+    branches: [main, phase-2.5-validation, phase-2.6-validation, phase-3-dev]
   pull_request:
-    branches: [main, phase-2.5-validation, phase-2.6-validation]
+    branches: [main, phase-2.5-validation, phase-2.6-validation, phase-3-dev]
 
 env:
   CARGO_TERM_COLOR: always
