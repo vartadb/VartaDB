@@ -1,10 +1,10 @@
 # VartaDB Project Status
 
 ## Current baseline
-- **Commit/branch:** `phase-3-dev` (`53016a1a821364478b3a45855690f519106e0df1` + M15 Final Closure Docs) | `main` (`fd8dee7e19f4cfc26cbcafb666bd9ad56adc026d`, untouched) | Released tag **`v0.2.0-alpha.1`** (developer-alpha pre-release) | `VartaDB-Connector` (`p3/m15-connector-ssi` `b9d27d0`) | `VartaDB-Studio` (`p3/m15-studio-ssi` `4d8ddcb`) | `VartaDB-p3-parallel` (`p3/parallel-prep` `9902230`)
-- **Current milestone:** **Phase 3 `M15` Final Remediation & Qualification Closure (`PHASE_3_M15_FINAL_CLOSURE_GATE` — `CONDITIONAL_GO` pending `Test (macos-latest)` completion in CI `49316841839`; `Independent Human Reviewer` remains `PENDING`; `SQLC01` remains `UNRESOLVED_NORMATIVE_ACCESS`; `ADR-0019` remains `PROPOSED`).**
-- **Next actionable task:** Await `Test (macos-latest)` completion on `49316841839` and owner authorization at `PHASE_3_M15_FINAL_CLOSURE_GATE` before any `main` merge or `M14` / `TD02` / `Track F` implementation.
-- **Canonical Phase 3 M15 & Phase 2.6 Reports:** [PHASE_3_M15_FINAL_CLOSURE_REPORT.md](PHASE_3_M15_FINAL_CLOSURE_REPORT.md), [PHASE_3_M15_FINAL_QUALIFICATION_AND_PARALLEL_REPORT.md](PHASE_3_M15_FINAL_QUALIFICATION_AND_PARALLEL_REPORT.md), [PHASE_2_6_QUALIFICATION_REPORT.md](PHASE_2_6_QUALIFICATION_REPORT.md).
+- **Commit/branch:** `phase-3-dev` (`4131b127b4b7db8e20f75a741f50c41a27d7d4ce` + Remediation Report) | `main` (`fd8dee7e19f4cfc26cbcafb666bd9ad56adc026d`, untouched) | Released tag **`v0.2.0-alpha.1`** | `VartaDB-Connector` (`p3/m15-connector-ssi` `b9d27d0`) | `VartaDB-Studio` (`p3/m15-studio-ssi` `4d8ddcb`) | `VartaDB-p3-parallel` (`p3/parallel-prep` `9902230`)
+- **Current milestone:** **Phase 3 `M15` Query Access Path & SSI Optimization Remediation (`M15-R01`–`M15-R08` `PASS`: `disjoint_key_1000` `0.00%` SSI aborts, YCSB-B Memory `49,902.4 ops/s`, Official Elle `{:valid? true}`, 6-SDK E2E `PASS`, Studio `PASS`, Linux+Windows CI `PASS`; awaiting `Test (macos-latest)` rerun completion & owner sign-off; `Independent Human Reviewer` `PENDING`; `SQLC01` `UNRESOLVED_NORMATIVE_ACCESS`; `ADR-0019` `PROPOSED`).**
+- **Next actionable task:** Confirm `Test (macos-latest)` rerun on `49323767116` and obtain owner authorization before advancing to `M14`/`TD02`.
+- **Canonical Phase 3 M15 & Phase 2.6 Reports:** [PHASE_3_M15_REMEDIATION_QUALIFICATION_REPORT.md](PHASE_3_M15_REMEDIATION_QUALIFICATION_REPORT.md), [PHASE_3_M15_FINAL_CLOSURE_REPORT.md](PHASE_3_M15_FINAL_CLOSURE_REPORT.md), [PHASE_2_6_QUALIFICATION_REPORT.md](PHASE_2_6_QUALIFICATION_REPORT.md).
 - **Verified tasks and evidence (`2026-12-13` on `aarch64-apple-darwin`, Rust `1.100.1`):**
   - `cargo fmt --all -- --check`: **PASS**
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS** (0 errors across workspace; pre-existing unused-dependency manifest warnings only in `varta-storage`/`varta-txn`)
