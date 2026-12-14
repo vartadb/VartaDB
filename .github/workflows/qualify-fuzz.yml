@@ -60,16 +60,16 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then { echo "### Fuzz Build Failed (${{ matrix.target }}, exit $rc)"; echo "\`\`\`"; tail -n 80 "artifacts/fuzz/${{ matrix.target }}_build.log" 2>/dev/null || true; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
-          cargo fuzz build --fuzz-dir fuzz -v ${{ matrix.target }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_build.log
+          cargo fuzz build --fuzz-dir fuzz --target x86_64-unknown-linux-gnu -v ${{ matrix.target }} 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_build.log
       - name: Run 5-second isolated fuzz smoke
         run: |
           set -euo pipefail
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=5 -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_smoke.log
+          cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=5 -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}_smoke.log
           grep -E "Done [0-9]+ runs|stat::number_of_executed_units" artifacts/fuzz/${{ matrix.target }}_smoke.log
       - name: Run cargo-fuzz target ${{ matrix.target }} (900s)
         run: |
           set -euo pipefail
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
+          cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=${{ github.event.inputs.seconds_per_target || '900' }} -print_final_stats=1 2>&1 | tee artifacts/fuzz/${{ matrix.target }}.log
           grep -E "Done [0-9]+ runs|stat::number_of_executed_units" artifacts/fuzz/${{ matrix.target }}.log
       - uses: actions/upload-artifact@v4
         if: always()
