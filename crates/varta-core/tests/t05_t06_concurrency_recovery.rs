@@ -825,3 +825,212 @@ async fn od90_mvcc_gc_snapshot_protection_and_recovery() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn od100_checkpoint_fk_graph_self_ref_corrupt_and_gc_integrity() {
+    let root = std::env::temp_dir().join(format!(
+        "varta_od100_ckpt_fk_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = root.join("data");
+    let key = EncryptionKey::from_bytes([0x5a; 32]);
+    let pass = SecretString::new("OwnerPass123!".to_string());
+
+    {
+        let engine = Engine::open(EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: data_dir.clone(),
+                disk_config: DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    ..DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        engine.bootstrap_owner("owner", &pass).unwrap();
+        let sess = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Alphabetically reverse of topological parent -> child order:
+        // c_root <- b_mid <- a_leaf, plus z_other_parent, self-ref b_self, composite z_comp_parent <- a_comp_child
+        for ddl in [
+            "CREATE TABLE c_root (id BIGINT PRIMARY KEY, name TEXT NOT NULL);",
+            "CREATE TABLE z_other_parent (id BIGINT PRIMARY KEY, tag TEXT NOT NULL);",
+            "CREATE TABLE b_mid (id BIGINT PRIMARY KEY, root_id BIGINT NOT NULL REFERENCES c_root(id));",
+            "CREATE TABLE a_leaf (id BIGINT PRIMARY KEY, mid_id BIGINT NOT NULL REFERENCES b_mid(id));",
+            "CREATE TABLE a_multi_child (id BIGINT PRIMARY KEY, r_id BIGINT NOT NULL REFERENCES c_root(id), o_id BIGINT NOT NULL REFERENCES z_other_parent(id));",
+            "CREATE TABLE b_self (id BIGINT PRIMARY KEY, parent_id BIGINT REFERENCES b_self(id));",
+            "CREATE TABLE z_comp_parent (k1 BIGINT NOT NULL, k2 TEXT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (k1, k2));",
+            "CREATE TABLE a_comp_child (id BIGINT PRIMARY KEY, p1 BIGINT NOT NULL, p2 TEXT NOT NULL, FOREIGN KEY (p1, p2) REFERENCES z_comp_parent(k1, k2));",
+        ] {
+            sess.query_with_language(ddl, Params::new(), QueryLanguage::Sql)
+                .await
+                .unwrap();
+        }
+
+        // Circular FK forward reference: verify both tables can be created with NULLable cycle,
+        // checkpointed, and reopened cleanly without topological sort failure
+        for ddl in [
+            "CREATE TABLE x_cyc (id BIGINT PRIMARY KEY, y_id BIGINT REFERENCES y_cyc(id));",
+            "CREATE TABLE y_cyc (id BIGINT PRIMARY KEY, x_id BIGINT REFERENCES x_cyc(id));",
+        ] {
+            sess.query_with_language(ddl, Params::new(), QueryLanguage::Sql)
+                .await
+                .unwrap();
+        }
+
+        for ins in [
+            "INSERT INTO c_root (id, name) VALUES (1, 'root1');",
+            "INSERT INTO z_other_parent (id, tag) VALUES (10, 't10');",
+            "INSERT INTO b_mid (id, root_id) VALUES (2, 1);",
+            "INSERT INTO a_leaf (id, mid_id) VALUES (3, 2);",
+            "INSERT INTO a_multi_child (id, r_id, o_id) VALUES (4, 1, 10);",
+            "INSERT INTO b_self (id, parent_id) VALUES (100, NULL);",
+            "INSERT INTO b_self (id, parent_id) VALUES (101, 100);",
+            "INSERT INTO z_comp_parent (k1, k2, v) VALUES (7, 'us', 99);",
+            "INSERT INTO a_comp_child (id, p1, p2) VALUES (8, 7, 'us');",
+            "INSERT INTO x_cyc (id, y_id) VALUES (1, NULL);",
+            "INSERT INTO y_cyc (id, x_id) VALUES (2, 1);",
+        ] {
+            sess.query_with_language(ins, Params::new(), QueryLanguage::Sql)
+                .await
+                .unwrap();
+        }
+
+        sess.checkpoint().await.unwrap();
+        engine.shutdown();
+    }
+
+    // Reopen from checkpoint: topological restoration must succeed and enforce all FK constraints
+    {
+        let reopened = Engine::open(EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: data_dir.clone(),
+                disk_config: DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    ..DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        })
+        .await
+        .unwrap();
+        reopened.bootstrap_owner("owner", &pass).unwrap();
+        let sess = reopened
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass,
+            })
+            .await
+            .unwrap();
+
+        let rows = collect_rows(
+            sess.query_with_language(
+                "SELECT id, p1, p2 FROM a_comp_child;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("p1"), Some(&Value::Int(7)));
+
+        let fk_err = sess
+            .query_with_language(
+                "INSERT INTO a_leaf (id, mid_id) VALUES (99, 999);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            fk_err.code,
+            ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+        ));
+
+        let self_err = sess
+            .query_with_language(
+                "INSERT INTO b_self (id, parent_id) VALUES (102, 999);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            self_err.code,
+            ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+        ));
+
+        let comp_err = sess
+            .query_with_language(
+                "INSERT INTO a_comp_child (id, p1, p2) VALUES (9, 7, 'eu');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            comp_err.code,
+            ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+        ));
+
+        let cyc_fk_err = sess
+            .query_with_language(
+                "INSERT INTO x_cyc (id, y_id) VALUES (99, 999);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            cyc_fk_err.code,
+            ErrorCode::InvalidQuery | ErrorCode::ConstraintViolation
+        ));
+        reopened.shutdown();
+    }
+
+    // Corrupt checkpoint file(s) in data_dir so Engine::open must fail closed (never silently drop constraints/data)
+    let mut corrupted = 0usize;
+    for entry in std::fs::read_dir(&data_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("ckpt_") {
+                std::fs::write(&p, b"CORRUPTED_CHECKPOINT_BYTES").unwrap();
+                corrupted += 1;
+            }
+        }
+    }
+    assert!(
+        corrupted >= 1,
+        "expected at least one ckpt_* file in data_dir to corrupt"
+    );
+    let open_err = Engine::open(EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir,
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    })
+    .await;
+    assert!(
+        open_err.is_err(),
+        "corrupted checkpoint must fail closed on reopen"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
