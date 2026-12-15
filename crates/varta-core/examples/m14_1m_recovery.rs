@@ -74,10 +74,10 @@ async fn main() {
             temporal_retention_seqs: 0,
             ..TxnConfig::default()
         },
-        exec_limits: varta_query::ExecLimits {
-            max_scanned_rows: 2_000_000,
+        exec_limits: varta_query::ExecutionLimits {
+            max_scanned_rows: Some(2_000_000),
             max_result_rows: 2_000_000,
-            ..varta_query::ExecLimits::default()
+            ..varta_query::ExecutionLimits::default()
         },
         audit_config: Some(AuditConfig {
             max_in_memory_entries: 64,

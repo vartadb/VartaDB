@@ -43,6 +43,7 @@ async fn main() {
             data_dir: data_dir.clone(),
             disk_config: DiskConfig {
                 encryption_key: Some(key.clone()),
+                max_frame_bytes: 256 * 1024 * 1024,
                 ..DiskConfig::default()
             },
         },
