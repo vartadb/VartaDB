@@ -626,6 +626,7 @@ impl Engine {
                             }
                             txn_mgr.restore_checkpoint_collection(ckpt.seq, &coll_name, batch)?;
                         }
+                        txn_mgr.validate_self_fks(&coll_name)?;
                     }
                     for cb in ckpt.branches {
                         let mut entries =

@@ -615,6 +615,9 @@ impl TransactionManager {
             for doc in &docs {
                 coll_def.validate_document(doc)?;
                 for (fk_fields, target_coll_name, target_fields) in schema.all_foreign_keys() {
+                    if target_coll_name == collection {
+                        continue;
+                    }
                     let mut fk_vals = Vec::with_capacity(fk_fields.len());
                     let mut any_null = false;
                     for ff in &fk_fields {
@@ -672,6 +675,53 @@ impl TransactionManager {
                 }
             }
             coll.apply_mutation(0, id, Some(doc));
+        }
+        Ok(())
+    }
+
+    /// Validates self-referencing foreign keys on `collection` after all recovery chunks are loaded (`M14-R01`).
+    pub fn validate_self_fks(&self, collection: &str) -> Result<()> {
+        let guard = self.lock_inner()?;
+        let coll_def = guard.store.catalog.get_collection(collection)?;
+        let Some(ref schema) = coll_def.schema else {
+            return Ok(());
+        };
+        let self_fks: Vec<_> = schema
+            .all_foreign_keys()
+            .into_iter()
+            .filter(|(_, t, _)| *t == collection)
+            .collect();
+        if self_fks.is_empty() {
+            return Ok(());
+        }
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        let empty_excl = BTreeSet::new();
+        for id in coll.all_ids() {
+            if let Some(doc) = coll.visible_at(id, 0) {
+                for (fk_fields, _, target_fields) in &self_fks {
+                    let mut fk_vals = Vec::with_capacity(fk_fields.len());
+                    let mut any_null = false;
+                    for ff in fk_fields {
+                        match doc.get_field(ff) {
+                            Some(v) if !matches!(v, Value::Null) => fk_vals.push(v),
+                            _ => {
+                                any_null = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !any_null
+                        && !coll.has_fields_tuple_at(target_fields, &fk_vals, &empty_excl, 0)
+                    {
+                        return Err(VartaError::invalid_query(format!(
+                            "self-referencing foreign key violation during checkpoint recovery on '{collection}'"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
