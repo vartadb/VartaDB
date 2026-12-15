@@ -18,6 +18,10 @@ on:
         description: "Run full 1M-doc / 60-min soak (true/false)"
         required: false
         default: "true"
+      run_m14_1m_recovery:
+        description: "Run M14 1M-record encrypted recovery qualification (true/false)"
+        required: false
+        default: "false"
   push:
     branches: [qualify-run-phase-2.6, qualify-run-ycsb]
 
