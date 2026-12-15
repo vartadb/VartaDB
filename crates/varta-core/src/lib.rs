@@ -1555,7 +1555,23 @@ impl Engine {
                 "VartaRule assertion cannot use AS OF SYSTEM TIME",
             ));
         }
-        let _tenant_guard = self.authorize_ir_and_acquire_tenant(principal, &ir, req_id)?;
+        if let IrStatement::Query(q) = &ir {
+            for stage in &q.stages {
+                if let IrStage::Project(items) = stage {
+                    if items.len() != 1 {
+                        return Err(VartaError::invalid_query(format!(
+                            "VartaRule '{name}' assertion must project exactly 1 boolean column"
+                        )));
+                    }
+                }
+            }
+        }
+        let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
+        let _tenant_guard = match self.inner.tenant_mgr.acquire_query_slot(&actor_tenant) {
+            Ok(g) => Some(g),
+            Err(e) if e.code == varta_types::ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
         let mut scope_collections = collect_ir_collections(&ir);
         scope_collections.sort();
         scope_collections.dedup();
@@ -2430,6 +2446,20 @@ impl Session {
             return Err(VartaError::forbidden(format!(
                 "drop denied for '{collection}': guarded mutation policy is enabled; disable policy first"
             )));
+        }
+        {
+            let cat = engine
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let referencing_rules = cat.rules_for_collections(&[collection.to_string()]);
+            if !referencing_rules.is_empty() {
+                return Err(VartaError::conflict(format!(
+                    "cannot drop collection '{collection}': referenced by VartaRule '{}'",
+                    referencing_rules[0].name
+                )));
+            }
         }
         let dropped = engine
             .inner
