@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "manifest_id": "M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+  "frozen_date": "2026-12-15",
+  "owner": "Daniel Hendrawan",
+  "gate": "PHASE_3_M14_OWNER_ACCEPTANCE_GATE",
+  "decision": "M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+  "revisions": {
+    "vartadb_branch": "phase-3-dev",
+    "vartadb_final_code_sha": "310b1fbd20ad6cf0c7907586966b68ce27848af8",
+    "vartadb_recovery_fix_sha": "9668af42a002304cd1ff4c2a8642ae7283c545af",
+    "vartadb_legacy_guard_sha": "173c6735f77ac3d4729ec61cbe7536fade29438a",
+    "vartadb_docs_closure_sha": "ca71ff07365e8fe58423062415808b4e8c7000a0",
+    "vartadb_main_ci_only_sha": "eaadf28",
+    "vartadb_m15_accepted_sha": "cab81fe6a3cff867db7e86a524c6b8261900fb37",
+    "vartadb_connector_sha": "b9d27d02871976a3f15dfe9687d92d06082b2447",
+    "vartadb_studio_sha": "c9fdb7759243428f239612f5d424207757709ee1",
+    "immutable_release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev"
+  },
+  "governance": {
+    "kl_02": "TARGET_MET",
+    "td_m14_01": "CLOSED",
+    "td_m14_02": "CLOSED",
+    "independent_human_reviewer": "PENDING",
+    "sqlc01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "branch_merging_in_m14": false,
+    "future_sizing_items": [
+      "Streaming CheckpointState decoding for multi-million-record memory footprint optimization"
+    ]
+  },
+  "evidence": {
+    "m14_temporal_branches": { "passed": 16, "failed": 0, "status": "PASS" },
+    "m14_recovery_remediation": { "passed": 6, "failed": 0, "status": "PASS" },
+    "m15_critical_ssi_regressions": { "passed": 4, "failed": 0, "status": "PASS" },
+    "m15_hermitage_suite": { "passed": 2, "failed": 0, "status": "PASS" },
+    "one_million_encrypted_recovery": {
+      "run_id": "49474392441",
+      "runner": "ubuntu-latest",
+      "records": 1000000,
+      "ckpt_ms": 5112,
+      "ckpt_bytes": 165174655,
+      "reopen_ms": 7150,
+      "disk_bytes": 198534886,
+      "peak_rss_kib": 3408184,
+      "status": "PASS"
+    },
+    "coverage_guided_fuzzing": {
+      "run_id": "49466222393",
+      "target_triple": "x86_64-unknown-linux-gnu",
+      "targets_passed": 10,
+      "targets_total": 10,
+      "seconds_per_target": 900,
+      "crashes": 0,
+      "status": "PASS"
+    },
+    "final_60m_branch_soak": {
+      "revision": "310b1fbd20ad6cf0c7907586966b68ce27848af8",
+      "elapsed_s": 3601.40,
+      "main_commits": 405902,
+      "branch_commits": 405902,
+      "total_committed": 811804,
+      "temporal_reads": 81179,
+      "branches_cycled": 1741,
+      "unexpected_errors": 0,
+      "peak_rss_kib": 98816,
+      "ckpt_ms": 17437,
+      "reopen_ms": 2001,
+      "recovered_branches": 4,
+      "cdc_latest_seq": 813739,
+      "status": "PASS"
+    },
+    "ci_runs": {
+      "vartadb_ci_9668af4": { "run_id": "49461966671", "lint": "PASS", "ubuntu": "PASS", "macos": "PASS", "windows": "PASS" },
+      "vartadb_ci_310b1fb": { "run_id": "49474390845", "lint": "PASS", "ubuntu": "PASS", "windows": "PASS", "macos_hosted": "CANCELLED", "macos_native": "PASS" },
+      "official_elle": { "run_id": "49474390847", "status": "PASS" },
+      "six_sdk_e2e": { "run_id": "49462007977", "status": "PASS" },
+      "sql_differential": { "run_id": "49462014052", "status": "PASS" },
+      "studio_e2e": { "revision": "c9fdb7759243428f239612f5d424207757709ee1", "status": "PASS" }
+    }
+  }
+}
