@@ -397,10 +397,23 @@ impl CollectionDef {
     }
 }
 
+/// Declarative cross-record invariant rule definition (`TD02`, `ADR-0020`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleDef {
+    pub name: String,
+    pub version: u64,
+    pub scope_collections: Vec<String>,
+    pub assertion_sql: String,
+    pub enabled: bool,
+    pub created_at_ns: u64,
+}
+
 /// In-memory catalog state for a single database (`"default"` in P1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     collections: BTreeMap<String, CollectionDef>,
+    #[serde(default)]
+    rules: BTreeMap<String, RuleDef>,
     #[serde(default)]
     version: u64,
 }
@@ -487,6 +500,16 @@ impl Catalog {
         limits: &Limits,
     ) -> Result<bool> {
         Self::validate_identifier(name, limits)?;
+        if let Some(r) = self
+            .rules
+            .values()
+            .find(|r| r.enabled && r.scope_collections.iter().any(|c| c == name))
+        {
+            return Err(VartaError::conflict(format!(
+                "cannot drop collection '{name}' while active VartaRule '{}' references it",
+                r.name
+            )));
+        }
         if self.collections.remove(name).is_some() {
             self.version = self.version.saturating_add(1);
             Ok(true)
@@ -497,6 +520,67 @@ impl Catalog {
                 "collection '{name}' not found"
             )))
         }
+    }
+
+    /// Creates a versioned `TD02` VartaRule in the catalog (`ADR-0020`).
+    pub fn create_rule(&mut self, rule: RuleDef, limits: &Limits) -> Result<RuleDef> {
+        Self::validate_identifier(&rule.name, limits)?;
+        if rule.scope_collections.is_empty() {
+            return Err(VartaError::invalid_query(
+                "VartaRule must reference at least one collection",
+            ));
+        }
+        for coll in &rule.scope_collections {
+            if !self.collections.contains_key(coll) {
+                return Err(VartaError::not_found(format!(
+                    "VartaRule '{}' references unknown collection '{coll}'",
+                    rule.name
+                )));
+            }
+        }
+        if self.rules.contains_key(&rule.name) {
+            return Err(VartaError::already_exists(format!(
+                "VartaRule '{}' already exists",
+                rule.name
+            )));
+        }
+        self.rules.insert(rule.name.clone(), rule.clone());
+        self.version = self.version.saturating_add(1);
+        Ok(rule)
+    }
+
+    /// Drops a `TD02` VartaRule from the catalog (`ADR-0020`).
+    pub fn drop_rule(&mut self, name: &str, if_exists: bool, limits: &Limits) -> Result<bool> {
+        Self::validate_identifier(name, limits)?;
+        if self.rules.remove(name).is_some() {
+            self.version = self.version.saturating_add(1);
+            Ok(true)
+        } else if if_exists {
+            Ok(false)
+        } else {
+            Err(VartaError::not_found(format!(
+                "VartaRule '{name}' not found"
+            )))
+        }
+    }
+
+    /// Lists all registered `TD02` VartaRules.
+    pub fn list_rules(&self) -> Vec<RuleDef> {
+        self.rules.values().cloned().collect()
+    }
+
+    /// Returns enabled `TD02` VartaRules whose scope intersects `collections`.
+    pub fn rules_for_collections(&self, collections: &[String]) -> Vec<RuleDef> {
+        self.rules
+            .values()
+            .filter(|r| {
+                r.enabled
+                    && r.scope_collections
+                        .iter()
+                        .any(|sc| collections.iter().any(|c| c == sc))
+            })
+            .cloned()
+            .collect()
     }
 
     /// Creates a single-field secondary index (unique or non-unique) on an existing collection.

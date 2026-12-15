@@ -304,6 +304,7 @@ fn main() {
                         collections: BTreeMap::new(),
                         branches: Vec::new(),
                         min_retained_seq: 0,
+                        rules: Vec::new(),
                     })
                     .unwrap();
                 drop(journal);

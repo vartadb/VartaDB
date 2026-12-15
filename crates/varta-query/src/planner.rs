@@ -768,8 +768,11 @@ pub fn plan_ir_statement(
         }
         IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
-        | IrStatement::ListBranches => Err(VartaError::invalid_query(
-            "branch statements must be executed via Session::query_with_language",
+        | IrStatement::ListBranches
+        | IrStatement::CreateRule { .. }
+        | IrStatement::DropRule { .. }
+        | IrStatement::ListRules => Err(VartaError::invalid_query(
+            "branch and rule statements must be executed via Session::query_with_language",
         )),
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
