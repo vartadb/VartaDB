@@ -75,6 +75,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
                     indexes: BTreeMap::new(),
                 },
                 docs_canonical_json: vec![op1_json],
+                version_history: Vec::new(),
             },
         );
         journal
@@ -82,6 +83,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
                 seq: 1,
                 collections,
                 branches: Vec::new(),
+                min_retained_seq: 0,
             })
             .expect("checkpoint");
 
@@ -319,6 +321,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
                     seq: 1,
                     collections: BTreeMap::new(),
                     branches: Vec::new(),
+                    min_retained_seq: 0,
                 })
                 .unwrap_err()
                 .code,

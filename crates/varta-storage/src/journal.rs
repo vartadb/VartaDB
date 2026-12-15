@@ -169,11 +169,21 @@ pub struct Manifest {
     pub wal_file: String,
 }
 
+/// Serializable MVCC version entry (preserving original commit sequence and tombstones).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointVersionEntry {
+    pub id: String,
+    pub seq: u64,
+    pub doc_canonical_json: Option<String>,
+}
+
 /// Serializable snapshot of a collection inside a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointCollection {
     pub def: CollectionDef,
     pub docs_canonical_json: Vec<String>,
+    #[serde(default)]
+    pub version_history: Vec<CheckpointVersionEntry>,
 }
 
 /// Consistent point-in-time Copy-on-Write branch snapshot (`M14`).
@@ -195,6 +205,8 @@ pub struct CheckpointState {
     pub collections: BTreeMap<String, CheckpointCollection>,
     #[serde(default)]
     pub branches: Vec<CheckpointBranch>,
+    #[serde(default)]
+    pub min_retained_seq: u64,
 }
 
 /// State recovered on [`DiskJournal::open`].

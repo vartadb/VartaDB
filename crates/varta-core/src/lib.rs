@@ -48,10 +48,10 @@ use varta_storage::format::{
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    CheckpointBranch, CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint,
-    GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats,
-    Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp,
-    WalEntry,
+    CheckpointBranch, CheckpointCollection, CheckpointState, CheckpointVersionEntry, DiskConfig,
+    DiskJournal, Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
+    HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
+    StorageOp, WalEntry,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
@@ -588,7 +588,8 @@ impl Engine {
                         }
                     }
 
-                    let mut deferred_docs: Vec<(String, Vec<String>)> = Vec::new();
+                    let mut deferred_docs: Vec<(String, Vec<String>, Vec<CheckpointVersionEntry>)> =
+                        Vec::new();
                     for (coll_name, coll_snap) in ordered_colls {
                         txn_mgr.create_collection(&coll_name, coll_snap.def.schema.clone())?;
                         catalog.create_collection(
@@ -612,19 +613,47 @@ impl Engine {
                                 &config.limits,
                             )?;
                         }
-                        if !coll_snap.docs_canonical_json.is_empty() {
-                            deferred_docs.push((coll_name, coll_snap.docs_canonical_json));
+                        if !coll_snap.docs_canonical_json.is_empty()
+                            || !coll_snap.version_history.is_empty()
+                        {
+                            deferred_docs.push((
+                                coll_name,
+                                coll_snap.docs_canonical_json,
+                                coll_snap.version_history,
+                            ));
                         }
                     }
                     txn_mgr.set_recovered_seq(ckpt.seq)?;
+                    txn_mgr.set_min_retained_seq(ckpt.min_retained_seq)?;
                     const RECOVERY_BATCH_SIZE: usize = 5_000;
-                    for (coll_name, docs_json) in deferred_docs {
-                        for chunk in docs_json.chunks(RECOVERY_BATCH_SIZE) {
-                            let mut batch = Vec::with_capacity(chunk.len());
-                            for json_str in chunk {
-                                batch.push(StorageOp::decode_document(json_str, &config.limits)?);
+                    for (coll_name, docs_json, ver_hist) in deferred_docs {
+                        if !ver_hist.is_empty() {
+                            for chunk in ver_hist.chunks(RECOVERY_BATCH_SIZE) {
+                                let mut batch = Vec::with_capacity(chunk.len());
+                                for entry in chunk {
+                                    let rid = RecordId::new(&entry.id, &config.limits)?;
+                                    let doc = match &entry.doc_canonical_json {
+                                        Some(j) => {
+                                            Some(StorageOp::decode_document(j, &config.limits)?)
+                                        }
+                                        None => None,
+                                    };
+                                    batch.push((rid, entry.seq, doc));
+                                }
+                                txn_mgr.restore_checkpoint_versions(ckpt.seq, &coll_name, batch)?;
                             }
-                            txn_mgr.restore_checkpoint_collection(ckpt.seq, &coll_name, batch)?;
+                        } else {
+                            for chunk in docs_json.chunks(RECOVERY_BATCH_SIZE) {
+                                let mut batch = Vec::with_capacity(chunk.len());
+                                for json_str in chunk {
+                                    batch.push(StorageOp::decode_document(
+                                        json_str,
+                                        &config.limits,
+                                    )?);
+                                }
+                                txn_mgr
+                                    .restore_checkpoint_collection(ckpt.seq, &coll_name, batch)?;
+                            }
                         }
                         txn_mgr.validate_self_fks(&coll_name)?;
                     }
@@ -2581,17 +2610,30 @@ impl Session {
             let mut collections = BTreeMap::new();
             for coll_name in cat_snapshot.list_collections() {
                 let def = cat_snapshot.get_collection(coll_name)?.clone();
-                let docs = tx.scan(coll_name)?;
-                let mut docs_json = Vec::with_capacity(docs.len());
-                for d in docs {
-                    let obj = Value::Object(d.to_object());
-                    docs_json.push(varta_types::to_canonical_json_string(&obj)?);
+                let ver_entries = engine
+                    .inner
+                    .txn_mgr
+                    .export_retained_versions_for_checkpoint(coll_name)?;
+                let mut version_history = Vec::with_capacity(ver_entries.len());
+                for (rid, vseq, doc_opt) in ver_entries {
+                    let doc_canonical_json = match doc_opt {
+                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
+                            d.to_object(),
+                        ))?),
+                        None => None,
+                    };
+                    version_history.push(CheckpointVersionEntry {
+                        id: rid.as_str().to_string(),
+                        seq: vseq,
+                        doc_canonical_json,
+                    });
                 }
                 collections.insert(
                     coll_name.to_string(),
                     CheckpointCollection {
                         def,
-                        docs_canonical_json: docs_json,
+                        docs_canonical_json: Vec::new(),
+                        version_history,
                     },
                 );
             }
@@ -2607,11 +2649,13 @@ impl Session {
                 .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
                 .unwrap_or(0);
             let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
             let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
             j.checkpoint(&CheckpointState {
                 seq: ckpt_seq,
                 collections,
                 branches,
+                min_retained_seq,
             })?;
             drop(j);
 
@@ -2698,27 +2742,42 @@ impl Session {
             let mut collections = BTreeMap::new();
             for coll_name in cat_snapshot.list_collections() {
                 let def = cat_snapshot.get_collection(coll_name)?.clone();
-                let docs = tx.scan(coll_name)?;
-                let mut docs_json = Vec::with_capacity(docs.len());
-                for d in docs {
-                    let obj = Value::Object(d.to_object());
-                    docs_json.push(varta_types::to_canonical_json_string(&obj)?);
+                let ver_entries = engine
+                    .inner
+                    .txn_mgr
+                    .export_retained_versions_for_checkpoint(coll_name)?;
+                let mut version_history = Vec::with_capacity(ver_entries.len());
+                for (rid, vseq, doc_opt) in ver_entries {
+                    let doc_canonical_json = match doc_opt {
+                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
+                            d.to_object(),
+                        ))?),
+                        None => None,
+                    };
+                    version_history.push(CheckpointVersionEntry {
+                        id: rid.as_str().to_string(),
+                        seq: vseq,
+                        doc_canonical_json,
+                    });
                 }
                 collections.insert(
                     coll_name.to_string(),
                     CheckpointCollection {
                         def,
-                        docs_canonical_json: docs_json,
+                        docs_canonical_json: Vec::new(),
+                        version_history,
                     },
                 );
             }
             tx.rollback();
 
             let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
             let state = CheckpointState {
                 seq,
                 collections,
                 branches,
+                min_retained_seq,
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;

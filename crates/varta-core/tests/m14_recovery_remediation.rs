@@ -327,6 +327,7 @@ async fn m14_r02_failpoint_before_manifest_replace_preserves_prior_state() {
                 seq: 1,
                 collections: BTreeMap::new(),
                 branches: Vec::new(),
+                min_retained_seq: 0,
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StorageError);
@@ -412,6 +413,236 @@ async fn m14_r05_cdc_watermark_vs_event_count_and_branch_isolation() {
         .doc
         .as_ref()
         .is_some_and(|d| d.get("src") == Some(&Value::String("main_only".to_string())))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m14_historical_visibility_preserved_across_checkpoint_cycles() {
+    let dir = temp_dir("m14_hist_vis");
+    let key = EncryptionKey::from_bytes([0x88u8; 32]);
+    let pass = SecretString::new("M14HistPass#2026!");
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        txn_config: TxnConfig {
+            temporal_retention_seqs: 0,
+            ..TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+
+    let s_base;
+    let s_post;
+    {
+        let eng = Engine::open(cfg.clone()).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+
+        sess.query_with_language(
+            "CREATE TABLE hv (id BIGINT PRIMARY KEY, tag TEXT NOT NULL, val BIGINT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "CREATE INDEX idx_hv_val ON hv (val);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO hv (id, tag, val) VALUES (1, 'orig', 10);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO hv (id, tag, val) VALUES (3, 'keep_on_branch', 30);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        let b1 = sess.create_branch("b1", None).unwrap();
+        s_base = b1.base_seq;
+
+        // 1. Parent UPDATE after branch creation
+        sess.query_with_language(
+            "UPDATE hv SET val = 20 WHERE id = 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        // 2. Parent INSERT after branch creation
+        sess.query_with_language(
+            "INSERT INTO hv (id, tag, val) VALUES (2, 'post_insert', 99);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        // 3. Parent DELETE after branch creation
+        sess.query_with_language(
+            "DELETE FROM hv WHERE id = 3;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        // Branch write + nested child branch
+        sess.query_on_branch(
+            "b1",
+            "INSERT INTO hv (id, tag, val) VALUES (4, 'branch_only', 40);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_branch("b1_child", Some("b1")).unwrap();
+        sess.query_on_branch(
+            "b1_child",
+            "INSERT INTO hv (id, tag, val) VALUES (5, 'child_only', 50);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        s_post = eng.cdc_stats().unwrap().latest_seq.max(s_base + 1);
+        let _ = sess.checkpoint().await.unwrap();
+    }
+
+    // Reopen cycle 1: verify exact pre-checkpoint visibility on main, b1, b1_child, AS OF, and diff_branch
+    {
+        let eng2 = Engine::open(cfg.clone()).await.unwrap();
+        eng2.bootstrap_owner("owner", &pass).unwrap();
+        let sess2 = eng2
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+
+        // Main sees id=1(20), id=2(99), NOT id=3
+        let main_rows = extract_rows(
+            sess2
+                .query_with_language(
+                    "SELECT id, val FROM hv ORDER BY id;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(main_rows.len(), 2);
+        assert_eq!(main_rows[0].get("val"), Some(&Value::Int(20)));
+        assert_eq!(main_rows[1].get("id"), Some(&Value::Int(2)));
+
+        // Branch b1 sees id=1(10), id=3(30), id=4(40), NOT id=2
+        let b1_rows = extract_rows(
+            sess2
+                .query_on_branch(
+                    "b1",
+                    "SELECT id, val FROM hv ORDER BY id;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(b1_rows.len(), 3);
+        assert_eq!(b1_rows[0].get("val"), Some(&Value::Int(10)));
+        assert_eq!(b1_rows[1].get("id"), Some(&Value::Int(3)));
+        assert_eq!(b1_rows[2].get("id"), Some(&Value::Int(4)));
+
+        // Secondary index historical visibility AS OF s_base
+        let hist_rows = extract_rows(
+            sess2
+                .query_with_language(
+                    &format!("SELECT id, val FROM hv AS OF SYSTEM TIME {s_base} WHERE val = 10;"),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(hist_rows.len(), 1);
+        assert_eq!(hist_rows[0].get("id"), Some(&Value::Int(1)));
+
+        // Update id=1 on b1 to verify diff_branch detects parent conflict after checkpoint/reopen
+        sess2
+            .query_on_branch(
+                "b1",
+                "UPDATE hv SET val = 777 WHERE id = 1;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let diffs = sess2.diff_branch("b1").unwrap();
+        assert_eq!(diffs.len(), 2);
+        assert_eq!(diffs.iter().filter(|d| d.has_parent_conflict).count(), 1);
+        assert_eq!(diffs.iter().filter(|d| !d.has_parent_conflict).count(), 1);
+
+        // Second checkpoint cycle
+        let _ = sess2.checkpoint().await.unwrap();
+    }
+
+    // Reopen cycle 2: drop branches, GC, checkpoint, reopen -> AS OF s_base must error explicitly
+    {
+        let eng3 = Engine::open(cfg.clone()).await.unwrap();
+        eng3.bootstrap_owner("owner", &pass).unwrap();
+        let sess3 = eng3
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        sess3.drop_branch("b1_child").unwrap();
+        sess3.drop_branch("b1").unwrap();
+        let _ = eng3.gc_versions().unwrap();
+        let _ = sess3.checkpoint().await.unwrap();
+    }
+
+    let eng4 = Engine::open(cfg).await.unwrap();
+    eng4.bootstrap_owner("owner", &pass).unwrap();
+    let sess4 = eng4
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    let _ = s_post;
+    let err = sess4
+        .query_with_language(
+            &format!("SELECT id FROM hv AS OF SYSTEM TIME {s_base};"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidQuery);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

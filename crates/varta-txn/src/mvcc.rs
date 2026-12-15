@@ -117,12 +117,17 @@ impl MvccCollection {
         snapshot_seq: CommitSeq,
     ) -> bool {
         if let Some((_, set)) = self.composite_indexes.get(index_name) {
-            for (cand_tuple, id) in set {
-                if cand_tuple.as_slice() == tuple && !excluded_ids.contains(id) {
-                    if let Some(doc) = self.visible_at(id, snapshot_seq) {
-                        if let Ok(actual) = index_key_tuple_for_doc(doc, fields) {
-                            if actual.as_slice() == tuple {
-                                return true;
+            if let Ok(min_id) = RecordId::new("\x00", &varta_types::Limits::default()) {
+                for (cand_tuple, id) in set.range((tuple.to_vec(), min_id)..) {
+                    if cand_tuple.as_slice() != tuple {
+                        break;
+                    }
+                    if !excluded_ids.contains(id) {
+                        if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                            if let Ok(actual) = index_key_tuple_for_doc(doc, fields) {
+                                if actual.as_slice() == tuple {
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -197,6 +202,18 @@ impl MvccCollection {
             .filter(|id| self.visible_at(id, snapshot_seq).is_some())
             .cloned()
             .collect()
+    }
+
+    /// Exports all retained MVCC versions and tombstones with original `CommitSeq` (`M14`).
+    pub fn export_all_versions(&self) -> Vec<(RecordId, CommitSeq, Option<Document>)> {
+        let mut out = Vec::new();
+        for (id, chain) in &self.versions {
+            for entry in chain {
+                out.push((id.clone(), entry.seq, entry.doc.clone()));
+            }
+        }
+        out.sort_by_key(|(_, seq, _)| *seq);
+        out
     }
 
     pub fn scan_at(&self, snapshot_seq: CommitSeq) -> Vec<Document> {

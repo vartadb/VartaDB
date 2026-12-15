@@ -34,6 +34,7 @@ async fn main() {
             data_dir: data_dir.clone(),
             disk_config: DiskConfig {
                 encryption_key: Some(key),
+                max_frame_bytes: 64 * 1024 * 1024,
                 ..DiskConfig::default()
             },
         },
@@ -139,6 +140,16 @@ async fn main() {
     let ckpt_t0 = Instant::now();
     let _ = sess.checkpoint().await.unwrap();
     let ckpt_ms = ckpt_t0.elapsed().as_millis();
+    let ckpt_bytes: u64 = std::fs::read_dir(&data_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("checkpoint") || n.starts_with("ckpt"))
+        })
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .sum();
 
     let mut drop_us_sum = 0.0;
     let active_branches = sess.list_branches().unwrap();
@@ -161,6 +172,6 @@ async fn main() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
     println!(
-        "M14_BENCH_SUMMARY records={records} avg_drop_us={avg_drop_us:.1} reclaimed_versions={reclaimed} ckpt_ms={ckpt_ms} reopen_ms={rec_ms} rss_after_gc_kib={rss_after_gc}"
+        "M14_BENCH_SUMMARY records={records} avg_drop_us={avg_drop_us:.1} reclaimed_versions={reclaimed} ckpt_ms={ckpt_ms} ckpt_bytes={ckpt_bytes} reopen_ms={rec_ms} rss_after_gc_kib={rss_after_gc}"
     );
 }

@@ -600,6 +600,53 @@ impl TransactionManager {
         Ok(())
     }
 
+    /// Returns the minimum retained commit sequence (`min_retained_seq`) for checkpointing (`M14`).
+    pub fn min_retained_seq(&self) -> Result<CommitSeq> {
+        let guard = self.lock_inner()?;
+        Ok(guard.min_retained_seq)
+    }
+
+    /// Restores the `min_retained_seq` retention watermark after checkpoint load (`M14`).
+    pub fn set_min_retained_seq(&self, seq: CommitSeq) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.min_retained_seq = guard.min_retained_seq.max(seq);
+        Ok(())
+    }
+
+    /// Exports all retained MVCC versions and tombstones for `collection` (`M14`).
+    #[allow(clippy::type_complexity)]
+    pub fn export_retained_versions_for_checkpoint(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<(RecordId, CommitSeq, Option<Document>)>> {
+        let guard = self.lock_inner()?;
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        Ok(coll.export_all_versions())
+    }
+
+    /// Restores a bounded batch of retained MVCC versions/tombstones with their exact original
+    /// `CommitSeq`s (`M14` historical visibility preservation).
+    pub fn restore_checkpoint_versions(
+        &self,
+        ckpt_seq: CommitSeq,
+        collection: &str,
+        entries: Vec<(RecordId, CommitSeq, Option<Document>)>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.latest_seq = guard.latest_seq.max(ckpt_seq);
+        let coll =
+            guard.store.collections.get_mut(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        for (id, ver_seq, doc_opt) in entries {
+            coll.apply_mutation(ver_seq, id, doc_opt);
+        }
+        Ok(())
+    }
+
     /// Restores a bounded batch of checkpoint documents directly at `seq` without
     /// consuming user transaction write limits, emitting CDC, or generating audit events (`M14-R01`).
     pub fn restore_checkpoint_collection(
