@@ -8,7 +8,7 @@ pub mod ssi;
 
 pub use coordinator::{
     BranchDiffEntry, BranchMeta, CommitPersistenceError, DurabilityHook, MemoryDurabilityHook,
-    Transaction, TransactionManager, TxnConfig, TxnId, WalMutation, WalRecord,
+    Transaction, TransactionManager, TxnConfig, TxnId, UndoTargetRecord, WalMutation, WalRecord,
 };
 pub use mvcc::CommitSeq;
 pub use ssi::{IsolationLevel, SsiStats};

@@ -118,7 +118,7 @@ Governed by [VartaDB_PRD_V5.md](plan/VartaDB_PRD_V5.md) (**v1.6**, canonical inc
 | `EP06` | `P3A` | `EP01–EP05` incrementally | Programmable-object DDL lifecycle (`CREATE`/`ALTER`/`DROP`/`CALL`), grants, versioning, audit & backup/restore | `PLANNED` |
 | `TD01` | `P3B` | `S07`, `EP01`/`EP06` | `VartaGuard` — redacted impact graph preview, explicit incompleteness bounds & replay/TOCTOU defenses | `PLANNED` |
 | `TD02` | `P3B` | `M15` (mandatory), `M9` | `VartaRules` — versioned declarative cross-record invariants enforced atomically at commit | `OWNER_APPROVED` (`TD02_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`, `40bcb8e`, [TD02_QUALIFICATION_MANIFEST.json](TD02_QUALIFICATION_MANIFEST.json)) |
-| `TD03` | `P3B` | `M14` (mandatory), `TD01`, `EP05` | `VartaUndo` — selective compensating transactions with conflict & external-effect checks; respects erasure/retention | `PLANNED` |
+| `TD03` | `P3B` | `M14` (mandatory), `TD01`, `EP05` | `VartaUndo` — selective compensating transactions with conflict & external-effect checks; respects erasure/retention | `TESTED_LOCALLY` (`p3/td03-vartaundo`, [PHASE_3_TD03_QUALIFICATION_REPORT.md](PHASE_3_TD03_QUALIFICATION_REPORT.md)) |
 | `TD04` | `P3B` | `S05`, `varta-catalog` | `Data Passport` — typed origin, classification, purpose, retention & lineage propagation | `PLANNED` |
 | `TD05` | `P3B` | `S06`, `varta-core` | `Query SLA Contract` — workload classes, admission control, fair scheduling & bounded deadlines | `PLANNED` |
 | `TD06` | `P3B` | `S05`, `TD04` | `Purpose-Based Access` — independently authorized purpose intersected with RBAC/ABAC/row-field/retention | `PLANNED` |

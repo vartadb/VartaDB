@@ -85,6 +85,16 @@ pub struct WalRecord {
     pub mutations: Vec<WalMutation>,
 }
 
+/// Historical record change discovered for a target commit sequence (`TD03`, `ADR-0021`).
+#[derive(Debug, Clone)]
+pub struct UndoTargetRecord {
+    pub collection: String,
+    pub id: RecordId,
+    pub before_doc: Option<Document>,
+    pub after_doc: Option<Document>,
+    pub latest_seq: CommitSeq,
+}
+
 /// Metadata for a Copy-on-Write branch (`M14-B`, `ADR-0019`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BranchMeta {
@@ -625,6 +635,113 @@ impl TransactionManager {
                 VartaError::not_found(format!("collection '{collection}' not found"))
             })?;
         Ok(coll.export_all_versions())
+    }
+
+    /// Inspects retained MVCC history at `target_seq` (on `main` or `branch`) for selective
+    /// compensating undo (`TD03`, `ADR-0021`). Fails closed if history has expired.
+    pub fn inspect_commit_for_undo(
+        &self,
+        target_seq: CommitSeq,
+        branch: Option<&str>,
+        collections_filter: Option<&[String]>,
+    ) -> Result<Vec<UndoTargetRecord>> {
+        if target_seq == 0 {
+            return Err(VartaError::invalid_query("cannot undo commit sequence 0"));
+        }
+        let guard = self.lock_inner()?;
+        if target_seq > guard.latest_seq {
+            return Err(VartaError::not_found(format!(
+                "commit sequence {target_seq} not found"
+            )));
+        }
+        if guard.min_retained_seq > 0 && target_seq <= guard.min_retained_seq {
+            return Err(VartaError::snapshot_expired(format!(
+                "history for commit sequence {target_seq} expired (min_retained_seq={})",
+                guard.min_retained_seq
+            )));
+        }
+
+        let mut records = Vec::new();
+        match branch {
+            None => {
+                for (coll_name, coll) in &guard.store.collections {
+                    if let Some(filter) = collections_filter {
+                        if !filter.iter().any(|c| c == coll_name) {
+                            continue;
+                        }
+                    }
+                    for (id, before_doc, after_doc, latest_seq) in
+                        coll.collect_versions_at_seq(target_seq)
+                    {
+                        records.push(UndoTargetRecord {
+                            collection: coll_name.clone(),
+                            id,
+                            before_doc,
+                            after_doc,
+                            latest_seq,
+                        });
+                    }
+                }
+            }
+            Some(bname) => {
+                let meta = guard
+                    .branches
+                    .get(bname)
+                    .ok_or_else(|| VartaError::not_found(format!("branch '{bname}' not found")))?;
+                let b_store = guard.branch_stores.get(bname).ok_or_else(|| {
+                    VartaError::not_found(format!("branch '{bname}' store not found"))
+                })?;
+                if target_seq <= meta.base_seq {
+                    for (coll_name, coll) in &guard.store.collections {
+                        if let Some(filter) = collections_filter {
+                            if !filter.iter().any(|c| c == coll_name) {
+                                continue;
+                            }
+                        }
+                        for (id, before_doc, after_doc, main_latest) in
+                            coll.collect_versions_at_seq(target_seq)
+                        {
+                            let branch_latest = b_store
+                                .collections
+                                .get(coll_name)
+                                .map_or(0, |bc| bc.latest_seq(&id));
+                            records.push(UndoTargetRecord {
+                                collection: coll_name.clone(),
+                                id,
+                                before_doc,
+                                after_doc,
+                                latest_seq: main_latest.max(branch_latest),
+                            });
+                        }
+                    }
+                } else {
+                    for (coll_name, coll) in &b_store.collections {
+                        if let Some(filter) = collections_filter {
+                            if !filter.iter().any(|c| c == coll_name) {
+                                continue;
+                            }
+                        }
+                        for (id, before_doc, after_doc, latest_seq) in
+                            coll.collect_versions_at_seq(target_seq)
+                        {
+                            records.push(UndoTargetRecord {
+                                collection: coll_name.clone(),
+                                id,
+                                before_doc,
+                                after_doc,
+                                latest_seq,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if records.is_empty() {
+            return Err(VartaError::not_found(format!(
+                "no retained mutations found at commit sequence {target_seq}"
+            )));
+        }
+        Ok(records)
     }
 
     /// Restores a bounded batch of retained MVCC versions/tombstones with their exact original
