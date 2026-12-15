@@ -1,11 +1,15 @@
 # VartaDB Known Limitations
 
-> **Current Stage:** **Phase 2.5 (`v0.1.0-alpha` pre-release) + Phase 2.6 VartaQL v0.4 Stabilization (`READY FOR OWNER REVIEW`)** — Not production-ready. Phase 3 (`P3A`/`P3B`/`P3C`/`P3-FMC`) remains `PLANNED` and gated on explicit owner authorization.
+> **Current Stage:** **Phase 2.6 (`v0.2.0-alpha.1` developer alpha) + Phase 3 `M15` SSI & `M14` Temporal Snapshots / CoW Branches (`M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT` on `phase-3-dev` @ `310b1fb`)** — Not enterprise-production-ready (`Independent Human Reviewer = PENDING`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`). Subsequent Phase 3 milestones (`M16`, `M17`, `EP01–EP06`, `TD01–TD07`, `FMC01–FMC10`) remain `PLANNED` and gated on explicit owner authorization.
 
 ---
 
-## 1. Concurrency & Isolation Model
-- **Snapshot Isolation (Not Serializable):** MVCC provides Snapshot Isolation with first-committer-wins write-write conflict detection. Write skew across disjoint keys is possible under concurrent transactions. Serializable isolation (`M15`) is deferred to Phase 3.
+## 1. Concurrency & Isolation Model (`M15` Verified)
+- **Serializable Snapshot Isolation (SSI):** `IsolationLevel::Serializable` (plus default `SnapshotIsolation`) is implemented and qualified (`M15_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`), preventing write-skew and phantom anomalies (SQLSTATE `40001`). `KL-02 = TARGET_MET` (`57,971.7 ops/s` YCSB-B Memory baseline preserved).
+
+## 1A. Temporal Snapshots & Copy-on-Write Branches (`M14` Verified, No Branch Merging)
+- **Branch Merging Excluded:** M14 implements `AS OF SYSTEM TIME <seq>` / `.as_of(<seq>)`, `CREATE BRANCH`, `DROP BRANCH`, `SHOW BRANCHES`, and read-only `diff_branch`; branch merging is intentionally excluded from M14 scope.
+- **Checkpoint Materialization:** `DiskJournal::open` materializes `CheckpointState` before `Engine::open` bounded `5,000`-entry recovery batching; streaming checkpoint decoding is retained as a future sizing item (`1M` encrypted recovery verified at `3.25 GiB` peak RSS and `7.15 s` reopen on `15 GiB` RAM).
 
 ## 2. Scale, Performance & Soak Verification (`S08`)
 - **Large-Scale Benchmark & 60-Min Soak (`VERIFIED`):** Full 1M-document / 60-minute soak passed on `2026-12-10` ([docs/benchmarks/s08_raw_results.log](benchmarks/s08_raw_results.log), `1h0m51s`, exit `0`): `1,000,000` docs (`1,009,864 KiB` segment vs `65,536 KiB` cache = `15.4x` cache RAM), 4x+ lookups (`908 ops/s`, `p99=3.65 ms`, `0` errors), 16-writer `GroupCommitter` (`2,045 ops/s`, `p99=10.86 ms`, `0` errors), 60-minute soak across `60/60` windows (`6` WAL checkpoint rotations, `peak_rss=89,040 KiB`, `0` errors), and exact post-soak durability recovery (`checkpoint_seq=458631`, `latest_seq=476865`, `replayed_wal_entries=18234`).

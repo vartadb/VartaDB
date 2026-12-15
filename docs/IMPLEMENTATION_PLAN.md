@@ -2,8 +2,8 @@
 
 Governed by [VartaDB_PRD_V5.md](plan/VartaDB_PRD_V5.md) (**v1.6**, canonical incl. §7B `LS01–LS18` Phase 2.6 VartaQL stabilization & §10B `FMC01–FMC10`; [VartaDB_PRD_V4.md](plan/VartaDB_PRD_V4.md) v1.5, [VartaDB_PRD_V3.md](plan/VartaDB_PRD_V3.md) v1.4, and [VartaDB_PRD.md](plan/VartaDB_PRD.md) v1.3 preserved for history), [VartaQL_Language_Specification_v0.4.md](spec/vartaql-v0.4/VartaQL_Language_Specification_v0.4.md) (`0.4-draft`), [VartaDB_Development_Plan.md](plan/VartaDB_Development_Plan.md) (**v2.3**), and [VartaDB_Testing_Validation_Protocol.md](../VartaDB_Testing_Validation_Protocol.md) (`L1–L4`, [validation_manifest.json](validation_manifest.json)).
 
-> **Current Stage:** **Phase 2.5 (`S01–S12` `VERIFIED / OWNER_APPROVED` `v0.1.0-alpha` at `ef3babf`) → Phase 2.6 Stabilization (`VQL01–VQL07, VQL09–VQL12` `TESTED_LOCALLY`; `VQL08, VQL13, VQL14` `PARTIAL / TESTED_LOCALLY`; `VQL15` `IN_PROGRESS` — NOT QUALIFIED; `T02` CI & VARF Hardening Active per `OD-06..OD-12`)**.  
-> Historical repository milestones (`M0–M13`) and Phase 2.5 (`S01–S12`) are preserved below. **Do not start Phase 3 (`P3A`/`P3B`/`P3C`/`P3-FMC`, `M14–M17`, `EP01–EP06`, `TD01–TD07`, `FMC01–FMC10`)** until all `S01–S12` + `VQL01–VQL15` gates pass with explicit owner authorization.
+> **Current Stage:** **Phase 2.5 (`S01–S12` `VERIFIED`) → Phase 2.6 (`v0.2.0-alpha.1` released) → Phase 3 (`M15` `M15_QUALIFIED_FOR_PHASE_3_DEVELOPMENT` at `cab81fe`; `M14` `M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT` at `310b1fb` / `9668af4` per [PHASE_3_M14_FINAL_QUALIFICATION_REPORT.md](PHASE_3_M14_FINAL_QUALIFICATION_REPORT.md); `TD02`, `TD03`, `M16`, `EP01–EP06`, `FMC01–FMC10` gated on owner approval)**.
+> Historical repository milestones (`M0–M13`) and Phase 2.5 (`S01–S12`) are preserved below.
 
 ---
 
