@@ -1,6 +1,6 @@
 # ADR-0021: TD03 — VartaUndo Selective Compensating Transactions
 
-- **Status:** PROPOSED (awaiting owner approval at `PHASE_3_NEXT_MILESTONE_ARCHITECTURE_APPROVAL_GATE`)
+- **Status:** ACCEPTED (reviewed against `PRD V6` and `TD02` baseline; controlled implementation authorized on `p3/td03-vartaundo`)
 - **Date:** 2026-12-15
 - **PRD IDs:** `TD03` (`PRD V5` §P3B)
 - **Hard Prerequisites:** `M14` (`M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`), `S07` (Guarded Mutations approval workflow), `ChainedAuditLog` (`ADR-0016`)
