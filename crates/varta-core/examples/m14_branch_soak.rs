@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use varta_core::{
-    AuditConfig, AuditDurabilityMode, AuditSyncPolicy, CdcConfig, CdcDurabilityMode,
-    DurabilityMode, Engine, EngineConfig, IsolationLevel, QueryLanguage,
+    CdcConfig, CdcDurabilityMode, DurabilityMode, Engine, EngineConfig, IsolationLevel,
+    QueryLanguage,
 };
 use varta_query::Params;
-use varta_security::{Credentials, EncryptionKey, SecretString};
+use varta_security::{
+    AuditConfig, AuditDurabilityMode, AuditSyncPolicy, Credentials, EncryptionKey, SecretString,
+};
 use varta_storage::DiskConfig;
 use varta_txn::TxnConfig;
 use varta_types::ErrorCode;
@@ -62,8 +64,8 @@ async fn main() {
             sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
         }),
         cdc_config: Some(CdcConfig {
-            max_in_memory_events: 512,
-            max_in_memory_bytes: 512 * 1024,
+            max_memory_events: 512,
+            max_memory_bytes: 512 * 1024,
             durability: CdcDurabilityMode::DurableSegments,
             segment_dir: Some(data_dir.join("cdc")),
             encryption_key: Some(key),
