@@ -126,6 +126,12 @@ pub enum StorageOp {
         fields: Vec<String>,
         unique: bool,
     },
+    CreateRule {
+        rule: varta_catalog::RuleDef,
+    },
+    DropRule {
+        name: String,
+    },
 }
 
 impl StorageOp {
@@ -207,6 +213,8 @@ pub struct CheckpointState {
     pub branches: Vec<CheckpointBranch>,
     #[serde(default)]
     pub min_retained_seq: u64,
+    #[serde(default)]
+    pub rules: Vec<varta_catalog::RuleDef>,
 }
 
 /// State recovered on [`DiskJournal::open`].

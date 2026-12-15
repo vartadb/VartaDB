@@ -9,6 +9,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
+use crate::{collect_ir_collections, IsolationLevel};
+
 use varta_ir::{statement_effect, IrEffect, IrStatement};
 use varta_query::{
     execute_in_txn_with_stats, plan_ir_statement, CancelToken, ExecutionLimits, Params,
@@ -1048,7 +1050,12 @@ impl Engine {
             cancel.cancel();
         }
 
-        let mut tx = self.inner.txn_mgr.begin()?;
+        let iso = if self.collections_have_active_rules(&collect_ir_collections(&ir))? {
+            IsolationLevel::Serializable
+        } else {
+            IsolationLevel::SnapshotIsolation
+        };
+        let mut tx = self.inner.txn_mgr.begin_with_isolation(iso)?;
         let exec_res = execute_in_txn_with_stats(&mut tx, &plan, &exec_limits, &cancel);
         let (raw_out, exec_stats) = match exec_res {
             Ok(pair) => {
@@ -1061,6 +1068,7 @@ impl Engine {
                     )));
                 }
                 if matches!(pair.0, QueryOutput::Mutated { .. }) {
+                    self.enforce_rules_before_commit(principal, &mut tx)?;
                     tx.commit()?;
                 } else {
                     tx.rollback();

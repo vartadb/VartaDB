@@ -164,6 +164,15 @@ pub enum IrStatement {
         name: String,
     },
     ListBranches,
+    CreateRule {
+        name: String,
+        assertion_sql: String,
+    },
+    DropRule {
+        name: String,
+        if_exists: bool,
+    },
+    ListRules,
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
@@ -336,8 +345,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         | IrStatement::CreateTable { .. }
         | IrStatement::CreateIndex { .. }
         | IrStatement::CreateBranch { .. }
-        | IrStatement::DropBranch { .. } => IrEffect::Catalog,
-        IrStatement::ListBranches => IrEffect::Read,
+        | IrStatement::DropBranch { .. }
+        | IrStatement::CreateRule { .. }
+        | IrStatement::DropRule { .. } => IrEffect::Catalog,
+        IrStatement::ListBranches | IrStatement::ListRules => IrEffect::Read,
         IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {
             IrEffect::Write
         }

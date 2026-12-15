@@ -1120,6 +1120,20 @@ impl Transaction {
         }
     }
 
+    /// Returns the transaction's isolation level.
+    pub fn isolation(&self) -> IsolationLevel {
+        self.isolation
+    }
+
+    /// Returns the distinct collection names touched by staged writes in this transaction (`TD02`).
+    pub fn written_collections(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for (coll, _) in self.write_set.keys() {
+            set.insert(coll.clone());
+        }
+        set.into_iter().collect()
+    }
+
     /// Reads a document by `_id`, honoring staged own writes before the MVCC snapshot.
     pub fn get(&self, collection: &str, id: &RecordId) -> Result<Option<Document>> {
         self.ensure_active()?;

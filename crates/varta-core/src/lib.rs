@@ -29,8 +29,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
+pub use varta_catalog::RuleDef;
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
+use varta_query::planner::AllowAllAuthorizer;
 use varta_query::{
     eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
     CancelToken, ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
@@ -688,6 +690,9 @@ impl Engine {
                         )?;
                     }
                     txn_mgr.validate_branch_ancestry()?;
+                    for rule in ckpt.rules {
+                        let _ = catalog.create_rule(rule, &config.limits);
+                    }
                 }
 
                 for entry in recovered.replayed_wal_entries {
@@ -771,6 +776,18 @@ impl Engine {
                                     t.commit()?;
                                 }
                                 let _ = txn_mgr.drop_branch(&name);
+                            }
+                            StorageOp::CreateRule { rule } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let _ = catalog.create_rule(rule, &config.limits);
+                            }
+                            StorageOp::DropRule { name } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let _ = catalog.drop_rule(&name, true, &config.limits);
                             }
                             StorageOp::BranchPutRecord {
                                 branch,
@@ -1415,6 +1432,284 @@ impl Engine {
         Ok(bound)
     }
 
+    fn collections_have_active_rules(&self, collections: &[String]) -> Result<bool> {
+        if collections.is_empty() {
+            return Ok(false);
+        }
+        let cat = self
+            .inner
+            .catalog
+            .lock()
+            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+        Ok(!cat.rules_for_collections(collections).is_empty())
+    }
+
+    fn evaluate_rule_assertion_in_txn(
+        &self,
+        rule_name: &str,
+        rule_version: u64,
+        assertion_sql: &str,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let ir = parse_sql_to_ir(assertion_sql, &self.inner.config.vql_limits)?;
+        if varta_ir::statement_effect(&ir) != varta_ir::IrEffect::Read {
+            return Err(VartaError::invalid_query(format!(
+                "VartaRule '{rule_name}' assertion must be a read-only SELECT query"
+            )));
+        }
+        let auth = AllowAllAuthorizer;
+        let plan = {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            plan_ir_statement(&ir, &cat, &Params::new(), &self.inner.config.limits, &auth)?
+        };
+        let out = execute_in_txn(
+            tx,
+            &plan,
+            &self.inner.config.exec_limits,
+            &CancelToken::new(),
+        )?;
+        match out {
+            QueryOutput::Rows { chunks, .. } => {
+                for chunk in chunks {
+                    for row in chunk {
+                        if row.len() != 1 {
+                            return Err(VartaError::invalid_query(format!(
+                                "VartaRule '{rule_name}' assertion must project exactly 1 boolean column"
+                            )));
+                        }
+                        let val = row.into_values().next().unwrap_or(Value::Null);
+                        match val {
+                            Value::Bool(true) => {}
+                            Value::Bool(false) | Value::Null => {
+                                return Err(VartaError::constraint_violation(format!(
+                                    "VartaRule '{rule_name}' v{rule_version} violated"
+                                )));
+                            }
+                            _ => {
+                                return Err(VartaError::invalid_query(format!(
+                                    "VartaRule '{rule_name}' assertion must evaluate to boolean"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(VartaError::invalid_query(format!(
+                "VartaRule '{rule_name}' assertion must return rows"
+            ))),
+        }
+    }
+
+    fn enforce_rules_before_commit(
+        &self,
+        _principal: &Principal,
+        tx: &mut Transaction,
+    ) -> Result<()> {
+        let written = tx.written_collections();
+        if written.is_empty() {
+            return Ok(());
+        }
+        let rules: Vec<RuleDef> = {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            cat.rules_for_collections(&written)
+        };
+        if rules.is_empty() {
+            return Ok(());
+        }
+        if tx.isolation() != IsolationLevel::Serializable {
+            return Err(VartaError::invalid_query(
+                "mutations on rule-governed collections require IsolationLevel::Serializable",
+            ));
+        }
+        for rule in rules {
+            self.evaluate_rule_assertion_in_txn(&rule.name, rule.version, &rule.assertion_sql, tx)?;
+        }
+        Ok(())
+    }
+
+    fn create_rule_internal(
+        &self,
+        principal: &Principal,
+        name: &str,
+        assertion_sql: &str,
+        req_id: &str,
+    ) -> Result<RuleDef> {
+        principal.require(Permission::Admin, "*")?;
+        let ir = parse_sql_to_ir(assertion_sql, &self.inner.config.vql_limits)?;
+        if varta_ir::statement_effect(&ir) != varta_ir::IrEffect::Read {
+            return Err(VartaError::invalid_query(
+                "VartaRule assertion must be a read-only SELECT query",
+            ));
+        }
+        if extract_ir_as_of(&ir).is_some() {
+            return Err(VartaError::invalid_query(
+                "VartaRule assertion cannot use AS OF SYSTEM TIME",
+            ));
+        }
+        if let IrStatement::Query(q) = &ir {
+            for stage in &q.stages {
+                if let IrStage::Project(items) = stage {
+                    if items.len() != 1 {
+                        return Err(VartaError::invalid_query(format!(
+                            "VartaRule '{name}' assertion must project exactly 1 boolean column"
+                        )));
+                    }
+                }
+            }
+        }
+        let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
+        let _tenant_guard = match self.inner.tenant_mgr.acquire_query_slot(&actor_tenant) {
+            Ok(g) => Some(g),
+            Err(e) if e.code == varta_types::ErrorCode::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut scope_collections = collect_ir_collections(&ir);
+        scope_collections.sort();
+        scope_collections.dedup();
+        if scope_collections.is_empty() {
+            return Err(VartaError::invalid_query(
+                "VartaRule assertion must reference at least one collection",
+            ));
+        }
+        if scope_collections.iter().any(|c| {
+            c.eq_ignore_ascii_case("information_schema") || c.starts_with("information_schema.")
+        }) {
+            return Err(VartaError::invalid_query(
+                "VartaRule cannot reference information_schema",
+            ));
+        }
+        {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            for coll in &scope_collections {
+                cat.get_collection(coll)?;
+            }
+        }
+
+        let created_at_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let rule = RuleDef {
+            name: name.to_string(),
+            version: 1,
+            scope_collections,
+            assertion_sql: assertion_sql.to_string(),
+            enabled: true,
+            created_at_ns,
+        };
+
+        // Pre-validate existing data before registering.
+        let mut pre_tx = self
+            .inner
+            .txn_mgr
+            .begin_with_isolation(IsolationLevel::Serializable)?;
+        if let Err(e) = self.evaluate_rule_assertion_in_txn(name, 1, assertion_sql, &mut pre_tx) {
+            pre_tx.rollback();
+            return Err(e);
+        }
+        pre_tx.rollback();
+
+        {
+            let mut cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            cat.create_rule(rule.clone(), &self.inner.config.limits)?;
+        }
+
+        // Post-registration validation closes the race window with concurrent commits.
+        let mut post_tx = self
+            .inner
+            .txn_mgr
+            .begin_with_isolation(IsolationLevel::Serializable)?;
+        let post_res = self.evaluate_rule_assertion_in_txn(name, 1, assertion_sql, &mut post_tx);
+        post_tx.rollback();
+        if let Err(e) = post_res {
+            if let Ok(mut cat) = self.inner.catalog.lock() {
+                let _ = cat.drop_rule(name, true, &self.inner.config.limits);
+            }
+            return Err(e);
+        }
+
+        if let Err(e) =
+            Session::persist_ddl_ops(self, vec![StorageOp::CreateRule { rule: rule.clone() }])
+        {
+            if let Ok(mut cat) = self.inner.catalog.lock() {
+                let _ = cat.drop_rule(name, true, &self.inner.config.limits);
+            }
+            return Err(e);
+        }
+
+        self.record_admin_audit(
+            &principal.username,
+            "rule_create",
+            Some(name),
+            "allow",
+            req_id,
+            "ok",
+        );
+        Ok(rule)
+    }
+
+    fn drop_rule_internal(
+        &self,
+        principal: &Principal,
+        name: &str,
+        if_exists: bool,
+        req_id: &str,
+    ) -> Result<bool> {
+        principal.require(Permission::Admin, "*")?;
+        let dropped = {
+            let mut cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            cat.drop_rule(name, if_exists, &self.inner.config.limits)?
+        };
+        if dropped {
+            Session::persist_ddl_ops(
+                self,
+                vec![StorageOp::DropRule {
+                    name: name.to_string(),
+                }],
+            )?;
+        }
+        self.record_admin_audit(
+            &principal.username,
+            "rule_drop",
+            Some(name),
+            "allow",
+            req_id,
+            if dropped { "ok" } else { "noop" },
+        );
+        Ok(dropped)
+    }
+
+    fn list_rules_internal(&self, principal: &Principal) -> Result<Vec<RuleDef>> {
+        principal.require(Permission::Read, "*")?;
+        let cat = self
+            .inner
+            .catalog
+            .lock()
+            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+        Ok(cat.list_rules())
+    }
+
     fn authorize_ir_and_acquire_tenant(
         &self,
         principal: &Principal,
@@ -1843,6 +2138,47 @@ impl Session {
                 };
                 return Ok(QueryOutput::Rows { chunks, total_rows });
             }
+            IrStatement::CreateRule {
+                name,
+                assertion_sql,
+            } => {
+                let _rule = engine.create_rule_internal(principal, name, assertion_sql, &req_id)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::DropRule { name, if_exists } => {
+                let dropped = engine.drop_rule_internal(principal, name, *if_exists, &req_id)?;
+                return Ok(QueryOutput::Mutated {
+                    affected: usize::from(dropped),
+                });
+            }
+            IrStatement::ListRules => {
+                let rules = engine.list_rules_internal(principal)?;
+                let total_rows = rules.len();
+                let rows: Vec<BTreeMap<String, Value>> = rules
+                    .into_iter()
+                    .map(|r| {
+                        let mut doc = BTreeMap::new();
+                        doc.insert("name".to_string(), Value::String(r.name));
+                        doc.insert(
+                            "version".to_string(),
+                            Value::Int(i64::try_from(r.version).unwrap_or(i64::MAX)),
+                        );
+                        doc.insert(
+                            "scope_collections".to_string(),
+                            Value::String(r.scope_collections.join(",")),
+                        );
+                        doc.insert("assertion_sql".to_string(), Value::String(r.assertion_sql));
+                        doc.insert("enabled".to_string(), Value::Bool(r.enabled));
+                        doc
+                    })
+                    .collect();
+                let chunks = if rows.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![rows]
+                };
+                return Ok(QueryOutput::Rows { chunks, total_rows });
+            }
             _ => {}
         }
         engine.ensure_direct_mutation_allowed(&ir)?;
@@ -1966,11 +2302,14 @@ impl Session {
                 Ok(QueryOutput::Mutated { affected: 0 })
             }
             _ => {
+                let ir_colls = collect_ir_collections(&ir);
+                let iso = if engine.collections_have_active_rules(&ir_colls)? {
+                    IsolationLevel::Serializable
+                } else {
+                    IsolationLevel::SnapshotIsolation
+                };
                 let mut tx = match (branch, as_of) {
-                    (Some(b), None) => engine
-                        .inner
-                        .txn_mgr
-                        .begin_on_branch(b, IsolationLevel::SnapshotIsolation)?,
+                    (Some(b), None) => engine.inner.txn_mgr.begin_on_branch(b, iso)?,
                     (Some(_), Some(_)) => {
                         return Err(VartaError::invalid_query(
                             "AS OF SYSTEM TIME cannot be combined with branch execution",
@@ -1982,7 +2321,7 @@ impl Session {
                     (None, Some(varta_ir::AsOfSpec::TimestampNs(ts))) => {
                         engine.inner.txn_mgr.begin_as_of_timestamp_ns(ts)?
                     }
-                    (None, None) => engine.inner.txn_mgr.begin()?,
+                    (None, None) => engine.inner.txn_mgr.begin_with_isolation(iso)?,
                 };
                 let out = if info_schema::plan_uses_info_schema(&plan) {
                     let info_map = info_schema::build_info_schema_map(engine, principal)?;
@@ -2002,7 +2341,10 @@ impl Session {
                         &CancelToken::new(),
                     )?
                 };
-                if matches!(out, QueryOutput::Mutated { .. }) {
+                if matches!(out, QueryOutput::Mutated { .. })
+                    || !tx.written_collections().is_empty()
+                {
+                    engine.enforce_rules_before_commit(principal, &mut tx)?;
                     tx.commit()?;
                 } else {
                     tx.rollback();
@@ -2105,6 +2447,20 @@ impl Session {
                 "drop denied for '{collection}': guarded mutation policy is enabled; disable policy first"
             )));
         }
+        {
+            let cat = engine
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let referencing_rules = cat.rules_for_collections(&[collection.to_string()]);
+            if !referencing_rules.is_empty() {
+                return Err(VartaError::conflict(format!(
+                    "cannot drop collection '{collection}': referenced by VartaRule '{}'",
+                    referencing_rules[0].name
+                )));
+            }
+        }
         let dropped = engine
             .inner
             .txn_mgr
@@ -2194,6 +2550,30 @@ impl Session {
             "ok",
         );
         Ok(meta)
+    }
+
+    /// Creates a versioned cross-record VartaRule (`TD02`, `ADR-0020`).
+    pub fn create_rule(&self, name: &str, assertion_sql: &str) -> Result<RuleDef> {
+        let principal = self.ensure_valid()?;
+        self.engine.create_rule_internal(
+            &principal,
+            name,
+            assertion_sql,
+            &Uuid::new_v4().to_string(),
+        )
+    }
+
+    /// Drops a VartaRule (`TD02`, `ADR-0020`).
+    pub fn drop_rule(&self, name: &str, if_exists: bool) -> Result<bool> {
+        let principal = self.ensure_valid()?;
+        self.engine
+            .drop_rule_internal(&principal, name, if_exists, &Uuid::new_v4().to_string())
+    }
+
+    /// Lists all registered VartaRules (`TD02`, `ADR-0020`).
+    pub fn list_rules(&self) -> Result<Vec<RuleDef>> {
+        let principal = self.ensure_valid()?;
+        self.engine.list_rules_internal(&principal)
     }
 
     /// Drops a Copy-on-Write branch and unpins its `base_seq` (`M14-B`, `ADR-0019`).
@@ -2480,6 +2860,7 @@ impl Session {
             if let Some(req_id) = request_id {
                 managed.txn.set_request_id(req_id);
             }
+            engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
             managed.txn.commit()
         })
         .await
@@ -2663,6 +3044,7 @@ impl Session {
                 collections,
                 branches,
                 min_retained_seq,
+                rules: cat_snapshot.list_rules(),
             })?;
             drop(j);
 
@@ -2785,6 +3167,7 @@ impl Session {
                 collections,
                 branches,
                 min_retained_seq,
+                rules: cat_snapshot.list_rules(),
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
@@ -2926,6 +3309,9 @@ impl SessionTransaction {
                 | IrStatement::CreateBranch { .. }
                 | IrStatement::DropBranch { .. }
                 | IrStatement::ListBranches
+                | IrStatement::CreateRule { .. }
+                | IrStatement::DropRule { .. }
+                | IrStatement::ListRules
                 | IrStatement::TransactionBlock(_)
                 | IrStatement::Begin
                 | IrStatement::Commit
@@ -2988,14 +3374,18 @@ impl SessionTransaction {
 
     /// Commits the transaction.
     pub async fn commit(mut self) -> Result<CommitSeq> {
-        let _ = self.engine.inner.security.validate_token(&self.token)?;
-        let tx = self
+        let principal = self.engine.inner.security.validate_token(&self.token)?;
+        let mut tx = self
             .txn
             .take()
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
-        tokio::task::spawn_blocking(move || tx.commit())
-            .await
-            .map_err(|e| VartaError::internal(format!("commit worker panicked: {e}")))?
+        let engine = self.engine.clone();
+        tokio::task::spawn_blocking(move || {
+            engine.enforce_rules_before_commit(&principal, &mut tx)?;
+            tx.commit()
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("commit worker panicked: {e}")))?
     }
 
     /// Rolls back the transaction.
@@ -3244,7 +3634,10 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::Rollback
         | IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
-        | IrStatement::ListBranches => {}
+        | IrStatement::ListBranches
+        | IrStatement::CreateRule { .. }
+        | IrStatement::DropRule { .. }
+        | IrStatement::ListRules => {}
     }
     out
 }

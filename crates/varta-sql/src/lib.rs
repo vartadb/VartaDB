@@ -472,8 +472,15 @@ impl<'a> SqlParser<'a> {
             return self.parse_drop();
         }
         if self.consume_kw("SHOW") {
-            self.expect_kw("BRANCHES")?;
-            return Ok(IrStatement::ListBranches);
+            if self.consume_kw("BRANCHES") {
+                return Ok(IrStatement::ListBranches);
+            }
+            if self.consume_kw("RULES") {
+                return Ok(IrStatement::ListRules);
+            }
+            return Err(VartaError::unsupported_feature(
+                "only SHOW BRANCHES and SHOW RULES are supported",
+            ));
         }
         if self.consume_kw("INSERT") {
             return self.parse_insert();
@@ -711,8 +718,27 @@ impl<'a> SqlParser<'a> {
             };
             return Ok(IrStatement::CreateBranch { name, parent });
         }
+        if self.consume_kw("RULE") {
+            let name = self.expect_ident("rule name")?;
+            self.expect_kw("AS")?;
+            let start_tok = self.peek().ok_or_else(|| {
+                VartaError::invalid_query("expected SELECT assertion after CREATE RULE ... AS")
+            })?;
+            let offset = start_tok.offset;
+            let raw_sql = self.raw_input[offset..].trim().trim_end_matches(';').trim();
+            if raw_sql.is_empty() {
+                return Err(VartaError::invalid_query(
+                    "expected SELECT assertion after CREATE RULE ... AS",
+                ));
+            }
+            self.pos = self.tokens.len();
+            return Ok(IrStatement::CreateRule {
+                name,
+                assertion_sql: raw_sql.to_string(),
+            });
+        }
         Err(VartaError::unsupported_feature(
-            "only CREATE TABLE, CREATE INDEX, and CREATE BRANCH are supported in SQL S1/S2",
+            "only CREATE TABLE, CREATE INDEX, CREATE BRANCH, and CREATE RULE are supported in SQL S1/S2",
         ))
     }
 
@@ -733,6 +759,16 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("BRANCH") {
             let name = self.expect_ident("branch name")?;
             return Ok(IrStatement::DropBranch { name });
+        }
+        if self.consume_kw("RULE") {
+            let if_exists = if self.consume_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.expect_ident("rule name")?;
+            return Ok(IrStatement::DropRule { name, if_exists });
         }
         Err(VartaError::unsupported_feature(
             "only DROP TABLE [IF EXISTS] is supported in SQL",
