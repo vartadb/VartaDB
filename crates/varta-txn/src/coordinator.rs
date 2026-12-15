@@ -1643,7 +1643,11 @@ impl Transaction {
         }
 
         // 1b. SSI rw-antidependency validation (M15-C/D, ADR-0018) before WAL persistence.
-        let write_keys: Vec<(String, RecordId)> = self.write_set.keys().cloned().collect();
+        let write_keys: Vec<(String, RecordId)> = self
+            .write_set
+            .keys()
+            .map(|(c, id)| (self.ssi_scope_coll(c), id.clone()))
+            .collect();
         if self.isolation == IsolationLevel::Serializable {
             let mut fk_read_colls: Vec<String> = Vec::new();
             for (coll_name, staged) in &self.write_set {
@@ -1678,7 +1682,8 @@ impl Transaction {
                 }
             }
             for fc in fk_read_colls {
-                guard.ssi.record_read_collection(self.id, &fc);
+                let scoped = self.ssi_scope_coll(&fc);
+                guard.ssi.record_read_collection(self.id, &scoped);
             }
         }
         let next_seq = guard.latest_seq.saturating_add(1);
@@ -1688,8 +1693,9 @@ impl Transaction {
             let mut wck = Vec::new();
             for ((coll_name, id), staged_doc) in &self.write_set {
                 if let Some(coll) = guard.store.collections.get(coll_name) {
+                    let scoped_coll = self.ssi_scope_coll(coll_name);
                     coll.collect_ssi_write_keys(
-                        coll_name,
+                        &scoped_coll,
                         id,
                         guard.latest_seq,
                         staged_doc,

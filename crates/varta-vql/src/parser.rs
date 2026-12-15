@@ -284,6 +284,7 @@ impl<'a> Parser<'a> {
             "take",
             "limit",
             "union",
+            "as_of",
         ];
 
         while self.peek_dot_ident(&stage_methods) {
