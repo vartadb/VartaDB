@@ -593,14 +593,122 @@ impl TransactionManager {
         Ok(out)
     }
 
+    /// Sets the recovered latest sequence after checkpoint load (`M14-R01`).
+    pub fn set_recovered_seq(&self, seq: CommitSeq) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.latest_seq = guard.latest_seq.max(seq);
+        Ok(())
+    }
+
+    /// Restores a bounded batch of checkpoint documents directly at `seq` without
+    /// consuming user transaction write limits, emitting CDC, or generating audit events (`M14-R01`).
+    pub fn restore_checkpoint_collection(
+        &self,
+        seq: CommitSeq,
+        collection: &str,
+        docs: Vec<Document>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        guard.latest_seq = guard.latest_seq.max(seq);
+        let coll_def = guard.store.catalog.get_collection(collection)?.clone();
+        if let Some(ref schema) = coll_def.schema {
+            for doc in &docs {
+                coll_def.validate_document(doc)?;
+                for (fk_fields, target_coll_name, target_fields) in schema.all_foreign_keys() {
+                    let mut fk_vals = Vec::with_capacity(fk_fields.len());
+                    let mut any_null = false;
+                    for ff in &fk_fields {
+                        match doc.get_field(ff) {
+                            Some(v) if !matches!(v, Value::Null) => fk_vals.push(v),
+                            _ => {
+                                any_null = true;
+                                break;
+                            }
+                        }
+                    }
+                    if any_null {
+                        continue;
+                    }
+                    let target_coll =
+                        guard
+                            .store
+                            .collections
+                            .get(target_coll_name)
+                            .ok_or_else(|| {
+                                VartaError::not_found(format!(
+                                    "foreign key target collection '{target_coll_name}' not found"
+                                ))
+                            })?;
+                    let empty_excl = BTreeSet::new();
+                    if !target_coll.has_fields_tuple_at(&target_fields, &fk_vals, &empty_excl, 0) {
+                        return Err(VartaError::invalid_query(format!(
+                            "foreign key violation during checkpoint recovery on '{collection}'"
+                        )));
+                    }
+                }
+            }
+        }
+        let unique_indexes: Vec<(String, Vec<String>)> = coll_def
+            .indexes
+            .iter()
+            .filter(|(_, def)| def.unique)
+            .map(|(n, def)| (n.clone(), def.fields.clone()))
+            .collect();
+        let coll =
+            guard.store.collections.get_mut(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        for doc in docs {
+            let id = doc.id.clone();
+            for (idx_name, fields) in &unique_indexes {
+                let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                let tuple = index_key_tuple_for_doc(&doc, &field_refs)?;
+                let mut excl = BTreeSet::new();
+                excl.insert(id.clone());
+                if coll.has_other_with_tuple(idx_name, &field_refs, &tuple, &excl, 0) {
+                    return Err(VartaError::conflict(format!(
+                        "unique constraint violation during checkpoint recovery on '{collection}.{idx_name}'"
+                    )));
+                }
+            }
+            coll.apply_mutation(0, id, Some(doc));
+        }
+        Ok(())
+    }
+
     /// Restores a branch and its overlay entries from a checkpoint (`M14`).
     pub fn restore_branch_checkpoint(
         &self,
         meta: BranchMeta,
         entries: Vec<(String, RecordId, Option<Document>)>,
     ) -> Result<()> {
+        if meta.name.is_empty()
+            || meta.name == "main"
+            || meta.name.len() > 64
+            || !meta
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(VartaError::corruption(format!(
+                "invalid branch name '{}' in checkpoint",
+                meta.name
+            )));
+        }
         let mut guard = self.lock_inner()?;
         let latest = guard.latest_seq;
+        if meta.base_seq > latest {
+            return Err(VartaError::corruption(format!(
+                "branch '{}' base_seq {} exceeds recovered checkpoint seq {}",
+                meta.name, meta.base_seq, latest
+            )));
+        }
+        if meta.parent == meta.name {
+            return Err(VartaError::corruption(format!(
+                "branch '{}' cannot be its own parent",
+                meta.name
+            )));
+        }
         let mut store = MvccStore::new(self.config.limits.clone());
         for (cname, id, doc_opt) in entries {
             if !store.collections.contains_key(&cname) {
@@ -612,6 +720,27 @@ impl TransactionManager {
         }
         guard.branches.insert(meta.name.clone(), meta.clone());
         guard.branch_stores.insert(meta.name, store);
+        Ok(())
+    }
+
+    /// Validates that all restored checkpoint branches form an acyclic DAG rooted at `main` (`M14-R02`).
+    pub fn validate_branch_ancestry(&self) -> Result<()> {
+        let guard = self.lock_inner()?;
+        for name in guard.branches.keys() {
+            let mut cur = name.as_str();
+            let mut seen = std::collections::HashSet::new();
+            while cur != "main" {
+                if !seen.insert(cur) {
+                    return Err(VartaError::corruption(format!(
+                        "branch ancestry cycle detected involving '{cur}'"
+                    )));
+                }
+                let meta = guard.branches.get(cur).ok_or_else(|| {
+                    VartaError::corruption(format!("missing parent branch '{cur}' in checkpoint"))
+                })?;
+                cur = meta.parent.as_str();
+            }
+        }
         Ok(())
     }
 

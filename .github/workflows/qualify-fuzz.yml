@@ -40,6 +40,8 @@ jobs:
           - audit_segment_decode
           - cdc_segment_decode
           - cdc_offsets_decode
+          - checkpoint_branch_decode
+          - branch_storage_op_decode
     steps:
       - uses: actions/checkout@v4
         with:

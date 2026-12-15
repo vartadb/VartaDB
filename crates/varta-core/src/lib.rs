@@ -616,13 +616,16 @@ impl Engine {
                             deferred_docs.push((coll_name, coll_snap.docs_canonical_json));
                         }
                     }
+                    txn_mgr.set_recovered_seq(ckpt.seq)?;
+                    const RECOVERY_BATCH_SIZE: usize = 5_000;
                     for (coll_name, docs_json) in deferred_docs {
-                        let mut tx = txn_mgr.begin()?;
-                        for json_str in docs_json {
-                            let doc = StorageOp::decode_document(&json_str, &config.limits)?;
-                            tx.insert(&coll_name, doc)?;
+                        for chunk in docs_json.chunks(RECOVERY_BATCH_SIZE) {
+                            let mut batch = Vec::with_capacity(chunk.len());
+                            for json_str in chunk {
+                                batch.push(StorageOp::decode_document(json_str, &config.limits)?);
+                            }
+                            txn_mgr.restore_checkpoint_collection(ckpt.seq, &coll_name, batch)?;
                         }
-                        tx.commit()?;
                     }
                     for cb in ckpt.branches {
                         let mut entries =
@@ -647,6 +650,7 @@ impl Engine {
                             entries,
                         )?;
                     }
+                    txn_mgr.validate_branch_ancestry()?;
                 }
 
                 for entry in recovered.replayed_wal_entries {

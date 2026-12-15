@@ -17,6 +17,7 @@ varta-protocol = { path = "../crates/varta-protocol" }
 varta-security = { path = "../crates/varta-security" }
 varta-sql = { path = "../crates/varta-sql" }
 varta-storage = { path = "../crates/varta-storage" }
+varta-txn = { path = "../crates/varta-txn" }
 varta-types = { path = "../crates/varta-types" }
 varta-vql = { path = "../crates/varta-vql" }
 
@@ -72,6 +73,20 @@ bench = false
 [[bin]]
 name = "cdc_offsets_decode"
 path = "fuzz_targets/cdc_offsets_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint_branch_decode"
+path = "fuzz_targets/checkpoint_branch_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "branch_storage_op_decode"
+path = "fuzz_targets/branch_storage_op_decode.rs"
 test = false
 doc = false
 bench = false
