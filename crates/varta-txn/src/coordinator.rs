@@ -569,6 +569,7 @@ impl TransactionManager {
     }
 
     /// Exports all active branches and their overlay entries for checkpointing (`M14`).
+    #[allow(clippy::type_complexity)]
     pub fn export_branch_checkpoints(
         &self,
     ) -> Result<Vec<(BranchMeta, Vec<(String, RecordId, Option<Document>)>)>> {

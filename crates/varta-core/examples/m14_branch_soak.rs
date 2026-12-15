@@ -53,6 +53,10 @@ async fn main() {
             temporal_retention_seqs: 64,
             ..TxnConfig::default()
         },
+        security_config: varta_security::SecurityConfig {
+            token_ttl: Duration::from_secs(7200),
+            ..varta_security::SecurityConfig::default()
+        },
         audit_config: Some(AuditConfig {
             max_in_memory_entries: 64,
             max_in_memory_bytes: 128 * 1024,
@@ -138,7 +142,7 @@ async fn main() {
             let mut iter = 0_u64;
             while !stop_w.load(Ordering::Relaxed) {
                 iter += 1;
-                if iter % 500 == 0 {
+                if iter.is_multiple_of(500) {
                     if let Ok(ns) = eng_w
                         .authenticate(Credentials {
                             username: "owner".to_string(),
@@ -163,7 +167,7 @@ async fn main() {
                             .await;
                         let upd = tx
                             .query_with_language(
-                                &format!("UPDATE soak_kv SET val = val + 1 WHERE id = {id};"),
+                                &format!("UPDATE soak_kv SET val = {iter} WHERE id = {id};"),
                                 Params::new(),
                                 QueryLanguage::Sql,
                             )
@@ -193,7 +197,7 @@ async fn main() {
                 match s
                     .query_on_branch(
                         &branch,
-                        &format!("UPDATE soak_kv SET val = val + 1 WHERE id = {id};"),
+                        &format!("UPDATE soak_kv SET val = {iter} WHERE id = {id};"),
                         Params::new(),
                         QueryLanguage::Sql,
                     )
@@ -213,7 +217,7 @@ async fn main() {
                     }
                 }
                 // 3. Temporal AS OF query
-                if iter % 5 == 0 {
+                if iter.is_multiple_of(5) {
                     let seq = eng_w.cdc_stats().map(|c| c.latest_seq).unwrap_or(1).max(1);
                     match s
                         .query_with_language(
@@ -251,7 +255,7 @@ async fn main() {
             let _ = sess
                 .query_on_branch(
                     &bname,
-                    "UPDATE soak_kv SET val = val + 10 WHERE id = 1;",
+                    &format!("UPDATE soak_kv SET val = {cycle} WHERE id = 1;"),
                     Params::new(),
                     QueryLanguage::Sql,
                 )
@@ -259,7 +263,7 @@ async fn main() {
             let _ = sess.drop_branch(&bname);
             branches_cycled.fetch_add(1, Ordering::Relaxed);
         }
-        if cycle % 5 == 0 {
+        if cycle.is_multiple_of(5) {
             if let Ok(pid) = sess.pin_temporal_seq(1) {
                 let _ = sess.unpin_temporal(pid);
             }
