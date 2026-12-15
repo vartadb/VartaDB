@@ -1205,13 +1205,7 @@ change gm_acct_drain:
     eng.register_guarded_mutation(owner.principal(), def)
         .unwrap();
     let prev = eng
-        .preview_guarded_mutation(
-            owner.principal(),
-            "gm_acct_drain",
-            1,
-            &Params::new(),
-            1_000,
-        )
+        .preview_guarded_mutation(owner.principal(), "gm_acct_drain", 1, &Params::new(), 1_000)
         .unwrap();
     eng.approve_guarded_mutation(approver.principal(), &prev.preview_id, 1_100)
         .unwrap();
@@ -1305,7 +1299,9 @@ async fn td02_encrypted_backup_restore_and_nested_sibling_branches() {
         .await
         .unwrap();
 
-        sess.backup(&bkp_dir, Some(key.clone()), false).await.unwrap();
+        sess.backup(&bkp_dir, Some(key.clone()), false)
+            .await
+            .unwrap();
     }
 
     // Restore encrypted backup into fresh directory and verify rule is preserved

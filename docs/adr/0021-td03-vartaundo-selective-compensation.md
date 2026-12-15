@@ -20,6 +20,17 @@
    - Reuse the `S07` two-step flow: `preview_undo` (read-only diff + conflict report + redacted values per `RowFieldPolicy`, returning bounded-TTL `undo_preview_id`) → `approve_undo` (separation-of-duties admin/approver) → `execute_undo` (one-use atomic, idempotent via `request_id`, executed under `IsolationLevel::Serializable` so `TD02` invariants and FK/UNIQUE/CHECK constraints are re-validated at commit time).
 4. **Audit & CDC:**
    - Emit `undo_preview`, `undo_approve`, and `undo_execute` events to `ChainedAuditLog`, and emit standard forward compensating events to `CdcStore`.
+5. **TD02 VartaRules Integration Contract:**
+   - `execute_undo` MUST begin its compensating transaction under `IsolationLevel::Serializable` whenever any target collection has active `RuleDef`s (via `collections_have_active_rules`), and MUST invoke `Engine::enforce_rules_before_commit(principal, &mut tx)` prior to `tx.commit()`.
+   - If a rule was activated *after* `target_seq` and the compensating write would violate the newly active invariant, `execute_undo` MUST fail closed with `ErrorCode::ConstraintViolation`, roll back atomically, and leave `undo_preview_id` unconsumed or marked failed-audit without partial state.
+   - `preview_undo` MAY run a non-mutating read-only dry-run evaluation of matching `RuleDef`s to surface potential rule conflicts in the preview report without leaking masked field values.
+
+## Deterministic Test Fixtures (Planned — Zero TD03 Production Code)
+
+1. `td03_undo_respects_active_td02_rule`: Compensating a prior transfer when a `SUM(bal) >= 0` rule is active succeeds if invariant holds and aborts (`ConstraintViolation`) if compensation would break a post-`target_seq` invariant.
+2. `td03_undo_conflict_on_later_record_mutation`: Record modified after `target_seq` (`record_latest_seq > target_seq`) fails closed in `preview_undo` / `execute_undo` even when unrelated collections advanced the global watermark.
+3. `td03_undo_history_purged_fails_closed`: `target_seq < min_retained_seq` returns `ErrorCode::InvalidQuery`.
+4. `td03_undo_idempotency_and_separation_of_duties`: Same actor cannot approve own undo; duplicate `request_id` returns the original compensating `CommitSeq`.
 
 ## Consequences
 
