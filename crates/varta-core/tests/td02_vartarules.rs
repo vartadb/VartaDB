@@ -967,3 +967,381 @@ async fn td02_randomized_state_machine_concurrency() {
     );
     assert_eq!(rows[0].get("total"), Some(&Value::Int(400)));
 }
+
+#[tokio::test]
+async fn td02_barrier_activation_vs_preexisting_si_and_ssi_and_deletion() {
+    let (_eng, sess) = open_authed(EngineConfig::default()).await;
+    let sess = Arc::new(sess);
+    sess.query_with_language(
+        "CREATE TABLE bar_acct (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO bar_acct (_id, bal) VALUES ('a1', 100);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    // Pre-existing SI and SSI transactions begin BEFORE rule exists
+    let mut si_tx = sess
+        .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+        .await
+        .unwrap();
+    let mut ssi_tx = sess
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+
+    si_tx
+        .query_with_language(
+            "UPDATE bar_acct SET bal = -50 WHERE _id = 'a1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    ssi_tx
+        .query_with_language(
+            "UPDATE bar_acct SET bal = -50 WHERE _id = 'a1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let s_act = Arc::clone(&sess);
+
+    let act_h = tokio::spawn(async move {
+        s_act
+            .create_rule("bar_pos", "SELECT FALSE FROM bar_acct HAVING SUM(bal) < 0")
+            .unwrap();
+        b1.wait().await;
+    });
+    let si_h = tokio::spawn(async move {
+        b2.wait().await;
+        si_tx.commit().await
+    });
+    barrier.wait().await;
+    act_h.await.unwrap();
+
+    // Pre-existing SI tx MUST fail closed after rule activation
+    assert_eq!(
+        si_h.await.unwrap().unwrap_err().code,
+        ErrorCode::InvalidQuery
+    );
+    // Pre-existing SSI tx MUST fail with ConstraintViolation
+    assert_eq!(
+        ssi_tx.commit().await.unwrap_err().code,
+        ErrorCode::ConstraintViolation
+    );
+
+    // Rule deletion allows subsequent mutation to commit
+    assert!(sess.drop_rule("bar_pos", false).unwrap());
+    sess.query_with_language(
+        "UPDATE bar_acct SET bal = -10 WHERE _id = 'a1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn td02_assertion_contract_matrix() {
+    let (_eng, sess) = open_authed(EngineConfig::default()).await;
+    sess.query_with_language(
+        "CREATE TABLE contract_tbl (_id TEXT PRIMARY KEY, bal INT);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    // 1. Zero rows & empty aggregate pass
+    sess.create_rule(
+        "empty_agg",
+        "SELECT FALSE FROM contract_tbl HAVING SUM(bal) < 0",
+    )
+    .unwrap();
+    sess.drop_rule("empty_agg", false).unwrap();
+
+    // 2. Non-deterministic / unsupported functions rejected
+    for bad_sql in [
+        "SELECT NOW() IS NOT NULL FROM contract_tbl",
+        "SELECT RANDOM() >= 0 FROM contract_tbl",
+    ] {
+        let err = sess.create_rule("bad_nondet", bad_sql).unwrap_err();
+        assert!(
+            matches!(
+                err.code,
+                ErrorCode::InvalidQuery | ErrorCode::UnsupportedFeature
+            ),
+            "expected InvalidQuery/UnsupportedFeature for '{bad_sql}', got {:?}",
+            err
+        );
+    }
+
+    // 3. Multi-row per-row boolean projection: TRUE passes, NULL or FALSE fails closed
+    sess.query_with_language(
+        "INSERT INTO contract_tbl (_id, bal) VALUES ('r1', 10);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO contract_tbl (_id, bal) VALUES ('r2', 20);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.create_rule(
+        "row_pos",
+        "SELECT FALSE FROM contract_tbl WHERE bal < 0 OR bal IS NULL",
+    )
+    .unwrap();
+
+    // NULL violates rule (fail closed on UNKNOWN)
+    let null_err = sess
+        .query_with_language(
+            "INSERT INTO contract_tbl (_id, bal) VALUES ('r3', NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(null_err.code, ErrorCode::ConstraintViolation);
+}
+
+#[tokio::test]
+async fn td02_guarded_mutation_and_multi_row_update_enforcement() {
+    let (eng, owner) = open_authed(EngineConfig::default()).await;
+    let approver_pass = SecretString::new("ApproverPass#2026!");
+    let mut admin_grants = BTreeMap::new();
+    admin_grants.insert(
+        "*".to_string(),
+        [varta_security::Permission::Admin].into_iter().collect(),
+    );
+    owner
+        .create_user("approver", &approver_pass, admin_grants)
+        .unwrap();
+    let approver = eng
+        .authenticate(Credentials {
+            username: "approver".to_string(),
+            password: approver_pass,
+        })
+        .await
+        .unwrap();
+
+    owner
+        .query_with_language(
+            "CREATE TABLE gm_acct (_id TEXT PRIMARY KEY, tier TEXT NOT NULL, bal INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO gm_acct (_id, tier, bal) VALUES ('g1', 'std', 50);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO gm_acct (_id, tier, bal) VALUES ('g2', 'std', 50);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .create_rule(
+            "gm_min_total",
+            "SELECT FALSE FROM gm_acct HAVING SUM(bal) < 80",
+        )
+        .unwrap();
+
+    // Multi-row SQL update violating invariant rolls back atomically
+    let multi_err = owner
+        .query_with_language(
+            "UPDATE gm_acct SET bal = 10 WHERE tier = 'std';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(multi_err.code, ErrorCode::ConstraintViolation);
+
+    // Guarded mutation violating invariant also fails closed
+    let def = varta_core::parse_vql_guarded_mutation(
+        r#"
+change gm_acct_drain:
+    target:
+        gm_acct.where(_id == "g1")
+    action:
+        update(bal = 10)
+    guard:
+        max_affected = 5
+        require_preview = true
+        require_approval = true
+        separation_of_duties = true
+        preview_ttl_ms = 60000
+"#,
+        1,
+    )
+    .unwrap();
+    eng.register_guarded_mutation(owner.principal(), def)
+        .unwrap();
+    let prev = eng
+        .preview_guarded_mutation(
+            owner.principal(),
+            "gm_acct_drain",
+            1,
+            &Params::new(),
+            1_000,
+        )
+        .unwrap();
+    eng.approve_guarded_mutation(approver.principal(), &prev.preview_id, 1_100)
+        .unwrap();
+    let gm_err = eng
+        .execute_guarded_mutation(
+            owner.principal(),
+            &prev.preview_id,
+            &Params::new(),
+            Some("req-gm-1"),
+            1_200,
+        )
+        .unwrap_err();
+    assert_eq!(gm_err.code, ErrorCode::ConstraintViolation);
+
+    let rows = extract_rows(
+        owner
+            .query_with_language(
+                "SELECT SUM(bal) AS total FROM gm_acct;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rows[0].get("total"), Some(&Value::Int(100)));
+}
+
+#[tokio::test]
+async fn td02_encrypted_backup_restore_and_nested_sibling_branches() {
+    let dir = temp_dir("td02_bkp_src");
+    let bkp_dir = temp_dir("td02_bkp_out");
+    let dst_dir = temp_dir("td02_bkp_dst");
+    let key = EncryptionKey::from_bytes([0x33u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+
+    {
+        let (_eng, sess) = open_authed(cfg.clone()).await;
+        sess.query_with_language(
+            "CREATE TABLE br_tbl (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO br_tbl (_id, bal) VALUES ('b1', 100);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        // Branch created BEFORE rule
+        sess.create_branch("sib_a", None).unwrap();
+        sess.create_rule("br_min", "SELECT FALSE FROM br_tbl HAVING SUM(bal) < 50")
+            .unwrap();
+        // Sibling & nested child created AFTER rule
+        sess.create_branch("sib_b", None).unwrap();
+        sess.create_branch("sib_b_child", Some("sib_b")).unwrap();
+
+        // Violating write fails on sib_a, sib_b, and sib_b_child
+        for b in ["sib_a", "sib_b", "sib_b_child"] {
+            let err = sess
+                .query_on_branch(
+                    b,
+                    "UPDATE br_tbl SET bal = 10 WHERE _id = 'b1';",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConstraintViolation);
+        }
+
+        // Valid write on sib_b_child isolated from sib_a and main
+        sess.query_on_branch(
+            "sib_b_child",
+            "INSERT INTO br_tbl (_id, bal) VALUES ('b2', 25);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        sess.backup(&bkp_dir, Some(key.clone()), false).await.unwrap();
+    }
+
+    // Restore encrypted backup into fresh directory and verify rule is preserved
+    varta_core::restore_backup(&bkp_dir, &dst_dir, Some(&key), Some(&key), false).unwrap();
+    let dst_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dst_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+    let dst_eng = Engine::open(dst_cfg).await.unwrap();
+    let pass = SecretString::new("Td02QualPass#2026!");
+    let _ = dst_eng.bootstrap_owner("owner", &pass);
+    let dst_sess = dst_eng
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dst_sess.list_rules().unwrap().len(), 1);
+    let err = dst_sess
+        .query_with_language(
+            "UPDATE br_tbl SET bal = 10 WHERE _id = 'b1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ConstraintViolation);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bkp_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}

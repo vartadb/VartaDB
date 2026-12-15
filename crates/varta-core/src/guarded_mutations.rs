@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::IsolationLevel;
+
 use varta_ir::{statement_effect, IrEffect, IrQuery, IrStage, IrStatement, SemanticMode};
 use varta_query::{
     execute_in_txn, plan_ir_statement, CancelToken, ExecutionLimits, Params, PhysicalPlan,
@@ -790,7 +792,12 @@ impl Engine {
         };
 
         // Re-verify target IDs & arm Transaction with serialized collection epoch check (L19).
-        let mut tx = self.inner.txn_mgr.begin()?;
+        let iso = if self.collections_have_active_rules(&collect_ir_collections(&intent.ir))? {
+            IsolationLevel::Serializable
+        } else {
+            IsolationLevel::SnapshotIsolation
+        };
+        let mut tx = self.inner.txn_mgr.begin_with_isolation(iso)?;
         tx.require_collection_epoch(&prv_snapshot.collection, prv_snapshot.collection_epoch);
         if let Some(k) = idempotency_key {
             tx.set_request_id(k);
@@ -846,6 +853,7 @@ impl Engine {
             QueryOutput::Mutated { affected } => affected,
             _ => 0,
         };
+        self.enforce_rules_before_commit(principal, &mut tx)?;
         let commit_seq = tx.commit()?;
 
         let audit_fingerprint = sha256_hex(
