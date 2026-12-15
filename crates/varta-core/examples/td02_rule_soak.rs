@@ -1,9 +1,9 @@
-//! TD02 Full-Engine Sustained VartaRules Soak (`3,600s` default).
+//! TD02 Full-Engine Sustained VartaRules Soak — Profile A (`3,600s` default).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use varta_core::{
     parse_vql_contract_def, parse_vql_guarded_mutation, CdcConfig, CdcDurabilityMode,
@@ -43,6 +43,10 @@ fn extract_rows(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
         QueryOutput::Rows { chunks, .. } => chunks.into_iter().flatten().collect(),
         other => panic!("expected Rows output, got {other:?}"),
     }
+}
+
+fn is_branch_quota_error(msg: &str) -> bool {
+    msg.contains("branch '") && msg.contains("quota (") && msg.contains("bytes) exceeded")
 }
 
 #[tokio::main]
@@ -161,7 +165,6 @@ async fn main() {
     .await
     .unwrap();
 
-    // Multiple active VartaRules
     sess.create_rule(
         "acct_non_negative",
         "SELECT FALSE FROM accounts WHERE bal < 0",
@@ -172,9 +175,10 @@ async fn main() {
         "SELECT FALSE FROM accounts HAVING SUM(bal) < 10000",
     )
     .unwrap();
-    sess.create_branch("branch_soak", None).unwrap();
 
-    // Register a Query Contract & Guarded Mutation
+    sess.create_branch("branch_soak_0", None).unwrap();
+    let active_branch = Arc::new(RwLock::new("branch_soak_0".to_string()));
+
     let contract_def = parse_vql_contract_def(
         r#"
 query acct_read(target_grp: string) -> List<{_id: string, bal: int}>:
@@ -213,37 +217,56 @@ change gm_bump_a0:
         .unwrap();
 
     let stop = Arc::new(AtomicBool::new(false));
-    let committed = Arc::new(AtomicU64::new(0));
+    let logical_ops = Arc::new(AtomicU64::new(0));
+    let tx_attempts = Arc::new(AtomicU64::new(0));
+    let committed_main = Arc::new(AtomicU64::new(0));
+    let committed_branch = Arc::new(AtomicU64::new(0));
     let rule_rejections = Arc::new(AtomicU64::new(0));
     let serialization_aborts = Arc::new(AtomicU64::new(0));
     let retries = Arc::new(AtomicU64::new(0));
+    let branch_quota_rejections = Arc::new(AtomicU64::new(0));
+    let other_resource_limits = Arc::new(AtomicU64::new(0));
     let unexpected_errors = Arc::new(AtomicU64::new(0));
+    let per_worker_commits = Arc::new([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ]);
     let peak_rss = Arc::new(AtomicU64::new(current_rss_kib().unwrap_or(0)));
     let lat_samples = Arc::new(std::sync::Mutex::new(Vec::<u128>::new()));
 
     let mut handles = Vec::new();
-    for worker in 0..4u64 {
+    for worker in 0..4usize {
         let s = Arc::clone(&sess);
+        let br = Arc::clone(&active_branch);
         let st = Arc::clone(&stop);
-        let cm = Arc::clone(&committed);
+        let lo = Arc::clone(&logical_ops);
+        let ta = Arc::clone(&tx_attempts);
+        let cm_main = Arc::clone(&committed_main);
+        let cm_br = Arc::clone(&committed_branch);
         let rr = Arc::clone(&rule_rejections);
         let sa = Arc::clone(&serialization_aborts);
         let rt = Arc::clone(&retries);
+        let bqr = Arc::clone(&branch_quota_rejections);
+        let orl = Arc::clone(&other_resource_limits);
         let ue = Arc::clone(&unexpected_errors);
+        let pwc = Arc::clone(&per_worker_commits);
         let ls = Arc::clone(&lat_samples);
 
         handles.push(tokio::spawn(async move {
-            let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (worker + 1);
+            let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (worker as u64 + 1);
             let mut step = 0u64;
             while !st.load(Ordering::Relaxed) {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
                 step += 1;
+                lo.fetch_add(1, Ordering::Relaxed);
 
                 let op_t0 = Instant::now();
                 if step % 10 == 0 {
-                    // Intentionally invalid mutation -> must fail with ConstraintViolation
+                    ta.fetch_add(1, Ordering::Relaxed);
                     let key_id = format!("a{}", rng % 20);
                     let res = s
                         .query_with_language(
@@ -264,12 +287,13 @@ change gm_bump_a0:
                         }
                     }
                 } else if step % 7 == 0 {
-                    // Branch transaction
+                    ta.fetch_add(1, Ordering::Relaxed);
+                    let branch_name = br.read().unwrap().clone();
                     let key_id = format!("a{}", rng % 20);
                     let bal = 1000 + ((rng % 100) as i64);
                     match s
                         .query_on_branch(
-                            "branch_soak",
+                            &branch_name,
                             &format!("UPDATE accounts SET bal = {bal} WHERE _id = '{key_id}';"),
                             Params::new(),
                             QueryLanguage::Sql,
@@ -277,20 +301,30 @@ change gm_bump_a0:
                         .await
                     {
                         Ok(_) => {
-                            cm.fetch_add(1, Ordering::Relaxed);
+                            cm_br.fetch_add(1, Ordering::Relaxed);
+                            pwc[worker].fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) if e.code == ErrorCode::Conflict => {
                             sa.fetch_add(1, Ordering::Relaxed);
                         }
+                        Err(e) if e.code == ErrorCode::ResourceLimit => {
+                            if is_branch_quota_error(&e.message) {
+                                bqr.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                orl.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        // Expected transient race during branch rotation drop
+                        Err(e) if e.code == ErrorCode::NotFound => {}
                         Err(_) => {
                             ue.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 } else {
-                    // Main Serializable update with bounded retry on 40001
                     let key_id = format!("a{}", rng % 20);
                     let bal = 1000 + ((rng % 50) as i64);
                     for attempt in 0..3 {
+                        ta.fetch_add(1, Ordering::Relaxed);
                         if attempt > 0 {
                             rt.fetch_add(1, Ordering::Relaxed);
                         }
@@ -311,11 +345,16 @@ change gm_bump_a0:
                                 match q {
                                     Ok(_) => match tx.commit().await {
                                         Ok(_) => {
-                                            cm.fetch_add(1, Ordering::Relaxed);
+                                            cm_main.fetch_add(1, Ordering::Relaxed);
+                                            pwc[worker].fetch_add(1, Ordering::Relaxed);
                                             break;
                                         }
                                         Err(e) if e.code == ErrorCode::Conflict => {
                                             sa.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(e) if e.code == ErrorCode::ResourceLimit => {
+                                            orl.fetch_add(1, Ordering::Relaxed);
+                                            break;
                                         }
                                         Err(_) => {
                                             ue.fetch_add(1, Ordering::Relaxed);
@@ -352,25 +391,52 @@ change gm_bump_a0:
         }));
     }
 
-    // Lifecycle & checkpoint maintenance task
     let start = Instant::now();
     let mut next_gc = 10u64;
     let mut next_rule_cycle = 60u64;
+    let mut next_branch_rotate = 180u64;
     let mut next_progress = 300u64;
+    let mut branch_gen = 0u64;
+    let mut branches_created = 1u64;
+    let mut branches_dropped = 0u64;
     let mut rule_toggle = false;
     let mut gc_reclaimed = 0u64;
+
     while start.elapsed().as_secs() < soak_secs {
         tokio::time::sleep(Duration::from_secs(5)).await;
         if let Some(rss) = current_rss_kib() {
             peak_rss.fetch_max(rss, Ordering::Relaxed);
         }
         let elapsed = start.elapsed().as_secs();
+
+        if elapsed >= next_branch_rotate {
+            next_branch_rotate += 180;
+            let next_gen = branch_gen + 1;
+            let next_name = format!("branch_soak_{next_gen}");
+            if sess.create_branch(&next_name, None).is_ok() {
+                branches_created += 1;
+                let old_name = {
+                    let mut guard = active_branch.write().unwrap();
+                    let old = guard.clone();
+                    *guard = next_name;
+                    old
+                };
+                // Brief drain before dropping previous branch
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if sess.drop_branch(&old_name).is_ok() {
+                    branches_dropped += 1;
+                }
+                branch_gen = next_gen;
+            }
+        }
+
         if elapsed >= next_gc {
             next_gc += 10;
             if let Ok(rec) = eng.gc_versions() {
                 gc_reclaimed += rec as u64;
             }
         }
+
         if elapsed >= next_rule_cycle {
             next_rule_cycle += 60;
             if rule_toggle {
@@ -381,7 +447,20 @@ change gm_bump_a0:
             }
             rule_toggle = !rule_toggle;
 
-            // Exercise contract + guarded mutation
+            // Periodic invariant check mid-soak
+            let sum_rows = extract_rows(
+                sess.query_with_language(
+                    "SELECT SUM(bal) AS total FROM accounts;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            );
+            if let Some(Value::Int(v)) = sum_rows[0].get("total") {
+                assert!(*v >= 10_000, "mid-soak invariant broken: {v}");
+            }
+
             let mut c_params = Params::new();
             c_params.insert("target_grp".to_string(), Value::String("core".to_string()));
             if eng
@@ -413,7 +492,7 @@ change gm_bump_a0:
                         elapsed * 1000 + 2,
                     ) {
                         Ok(_) => {
-                            committed.fetch_add(1, Ordering::Relaxed);
+                            committed_main.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) if e.code == ErrorCode::Conflict => {
                             serialization_aborts.fetch_add(1, Ordering::Relaxed);
@@ -425,13 +504,17 @@ change gm_bump_a0:
                 }
             }
         }
+
         if elapsed >= next_progress {
             next_progress += 300;
             println!(
-                "TD02_SOAK_PROGRESS elapsed_s={elapsed} committed={} rule_rejections={} serialization_aborts={} unexpected_errors={} gc_reclaimed={gc_reclaimed} peak_rss_kib={}",
-                committed.load(Ordering::Relaxed),
+                "TD02_SOAK_PROGRESS elapsed_s={elapsed} main_commits={} branch_commits={} rule_rejections={} serialization_aborts={} branch_quota_rejections={} other_resource_limits={} unexpected_errors={} branches_created={branches_created} branches_dropped={branches_dropped} gc_reclaimed={gc_reclaimed} peak_rss_kib={}",
+                committed_main.load(Ordering::Relaxed),
+                committed_branch.load(Ordering::Relaxed),
                 rule_rejections.load(Ordering::Relaxed),
                 serialization_aborts.load(Ordering::Relaxed),
+                branch_quota_rejections.load(Ordering::Relaxed),
+                other_resource_limits.load(Ordering::Relaxed),
                 unexpected_errors.load(Ordering::Relaxed),
                 peak_rss.load(Ordering::Relaxed),
             );
@@ -446,7 +529,6 @@ change gm_bump_a0:
     let elapsed_s = start.elapsed().as_secs_f64();
     let _ = sess.drop_rule("scratch_pos", true);
 
-    // Verify ZERO committed business invariant violations
     let sum_rows = extract_rows(
         sess.query_with_language(
             "SELECT SUM(bal) AS total FROM accounts;",
@@ -474,6 +556,7 @@ change gm_bump_a0:
 
     sess.checkpoint().await.unwrap();
     let audit_valid_before = eng.verify_audit_chain().is_ok();
+    let cdc_before = eng.cdc_stats().map(|s| s.latest_seq).unwrap_or(0);
     drop(sess);
     drop(approver);
     drop(eng);
@@ -491,18 +574,29 @@ change gm_bump_a0:
         .unwrap();
     let active_rules = r_sess.list_rules().unwrap();
     let audit_valid_after = reopened.verify_audit_chain().is_ok();
+    let cdc_after = reopened.cdc_stats().map(|s| s.latest_seq).unwrap_or(0);
 
     let mut lats = lat_samples.lock().unwrap().clone();
     lats.sort_unstable();
-    let cm = committed.load(Ordering::Relaxed);
+    let lo = logical_ops.load(Ordering::Relaxed);
+    let ta = tx_attempts.load(Ordering::Relaxed);
+    let cm_m = committed_main.load(Ordering::Relaxed);
+    let cm_b = committed_branch.load(Ordering::Relaxed);
+    let cm = cm_m + cm_b;
     let rr = rule_rejections.load(Ordering::Relaxed);
     let sa = serialization_aborts.load(Ordering::Relaxed);
     let rt = retries.load(Ordering::Relaxed);
+    let bqr = branch_quota_rejections.load(Ordering::Relaxed);
+    let orl = other_resource_limits.load(Ordering::Relaxed);
     let ue = unexpected_errors.load(Ordering::Relaxed);
     let pr = peak_rss.load(Ordering::Relaxed);
+    let w_commits: Vec<u64> = per_worker_commits
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed))
+        .collect();
 
     println!(
-        "TD02_SOAK_COMPLETE duration_s={elapsed_s:.2} committed={cm} rule_rejections={rr} serialization_aborts={sa} retries={rt} unexpected_errors={ue} throughput_ops_s={:.1} p50_us={} p95_us={} p99_us={} peak_rss_kib={pr} gc_reclaimed={gc_reclaimed} total_bal={total_bal} active_rules={} audit_before={audit_valid_before} audit_after={audit_valid_after} reopen_ms={reopen_ms}",
+        "TD02_SOAK_COMPLETE duration_s={elapsed_s:.2} logical_ops={lo} tx_attempts={ta} committed_total={cm} committed_main={cm_m} committed_branch={cm_b} rule_rejections={rr} serialization_aborts={sa} retries={rt} branch_quota_rejections={bqr} other_resource_limits={orl} unexpected_errors={ue} branches_created={branches_created} branches_dropped={branches_dropped} throughput_ops_s={:.1} p50_us={} p95_us={} p99_us={} peak_rss_kib={pr} gc_reclaimed={gc_reclaimed} total_bal={total_bal} active_rules={} audit_before={audit_valid_before} audit_after={audit_valid_after} cdc_before={cdc_before} cdc_after={cdc_after} reopen_ms={reopen_ms} worker_commits={w_commits:?}",
         cm as f64 / elapsed_s,
         percentile(&lats, 0.50),
         percentile(&lats, 0.95),
@@ -510,6 +604,12 @@ change gm_bump_a0:
         active_rules.len(),
     );
     assert_eq!(ue, 0, "unexpected errors must be zero");
+    assert_eq!(orl, 0, "other resource limits must be zero");
+    assert_eq!(bqr, 0, "branch quota rejections must be zero with rotation");
+    assert!(
+        w_commits.iter().all(|&c| c > 0),
+        "all workers must make progress"
+    );
     assert!(audit_valid_before && audit_valid_after);
     assert_eq!(active_rules.len(), 2);
 

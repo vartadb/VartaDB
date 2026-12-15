@@ -174,9 +174,9 @@
       "level": "L3",
       "requirement": "TD02 VartaRules cross-record invariants, SSI/branch enforcement, Studio E2E, 10-target 900s fuzzing, 6-SDK E2E, SQL-diff, Elle, and 3600s soak",
       "command": "cargo test -p varta-core --test td02_vartarules --all-features && gh workflow run qualify-fuzz.yml qualify-sql-diff.yml qualify-connectors.yml",
-      "status": "FAIL",
+      "status": "PASS",
       "mandatory": true,
-      "evidence": "Candidate 40bcb8e: VartaDB CI 49499421476 PASS (4/4), Elle 49499421679 PASS, Fuzz 49505291175 PASS (10/10 x 900s), SQL-diff 49505298495 PASS, Connectors 49505305490 PASS, Studio e24ebad PASS, td02_vartarules 18/18 PASS, M14/M15 28/28 PASS; 3600.95s td02_rule_soak exited 101 (0 invariant violations, 763,073 commits, 19,078 ResourceLimit errors after branch_soak hit 32 MiB at ~3100s)"
+      "evidence": "Production engine 40bcb8e (source-equivalent): VartaDB CI 49499421476 PASS (4/4), Elle 49499421679 PASS, Fuzz 49505291175 PASS (10/10 x 900s), SQL-diff 49505298495 PASS, Connectors 49505305490 PASS, Studio e24ebad PASS, td02_vartarules 19/19 PASS (incl. Profile B), M14/M15 28/28 PASS, Profile A 3603.70s soak PASS (790,248 commits, 0 unexpected errors, 0 invariant violations, 641,804 GC reclaimed, peak_rss=28,304 KiB, reopen=345ms)"
     }
   ]
 }

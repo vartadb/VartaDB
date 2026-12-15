@@ -1,18 +1,17 @@
 # VartaDB Phase 3 — TD02 VartaRules Final Qualification Report
 
 **Gate:** `PHASE_3_TD02_OWNER_ACCEPTANCE_GATE`
-**Recommendation:** **`CONDITIONAL_GO_FOR_TD02_QUALIFICATION`** *(All remote CI, 10-target 900s Linux GNU fuzzing, SQL differential/SQLLogicTest, 6-SDK E2E, Official Elle, Studio E2E, M14/M15 regressions, `td02_vartarules` 18/18, VARF, and 3-repetition benchmarks **PASS**; the 3,600.95s sustained rule soak completed with **0 business invariant violations**, **763,073 commits**, **peak RSS 38,048 KiB**, and **1,592 ms encrypted reopen PASS**, but exited `101` because the uncycled `branch_soak` hit its `32 MiB` `max_branch_bytes` quota at ~3,100s (`19,078` `ResourceLimit` errors counted as `unexpected_errors` by the soak harness).)*
+**Recommendation:** **`TD02_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`** *(All mandatory correctness, security, durability, Studio E2E, M14/M15 regressions, multi-OS CI, Official Elle, 10-target 900s Linux GNU fuzzing, SQL differential/SQLLogicTest, 6-SDK E2E, 3-repetition benchmarks, Profile A 3,603.70s encrypted soak with branch rotation, and Profile B intentional branch quota exhaustion **PASS**.)*
 
 ---
 
-## 1. Frozen Revisions & Provenance
+## 1. Frozen Revisions & Source-Equivalence Provenance
 
-- **VartaDB (`phase-3-dev`):** `40bcb8efe5d7c8c92d1710b0b063d53efe3335ec` (merged `p3/td02-vartarules` `a944556` at `d9d873345dc22e60e07557ee69a67873ba90cf8b`)
-- **Accepted Baseline:** `phase-3-dev` (`204d560283e9ba7aaffa3156778f6c6c1c0213c3` / `310b1fbd20ad6cf0c7907586966b68ce27848af8`)
+- **VartaDB Production Engine (`phase-3-dev`):** `40bcb8efe5d7c8c92d1710b0b063d53efe3335ec` (`git diff 40bcb8e -- crates/*/src/` is empty — **zero** production source changes between `40bcb8e` and final soak/docs closure; all remote CI, Official Elle, 10-target 900s fuzzing, SQL-diff, and 6-SDK E2E evidence on `40bcb8e` remains directly applicable).
 - **VartaDB-Studio (`p3/td02-studio-vartarules`):** `e24ebad07976106626354e5d4fe7a57656e042b6`
 - **VartaDB-Connector (`p3/m15-connector-ssi`):** `b9d27d02871976a3f15dfe9687d92d06082b2447`
 - **Immutable Release:** `v0.2.0-alpha.1` | **Workspace Version:** `0.2.0-dev`
-- **Governance:** `Independent Human Reviewer = PENDING`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`, `KL-02 = TARGET_MET`, zero `TD03` production code implemented.
+- **Governance Preserved:** `Independent Human Reviewer = PENDING`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`, `KL-02 = TARGET_MET`, zero `TD03` production code implemented.
 
 ---
 
@@ -26,25 +25,30 @@
 | `Qualify SQL Differential & SQLLogicTest` | Run [`49505298495`](https://github.com/vartadb/VartaDB/actions/runs/49505298495) (`40bcb8e`) | SQLite3 & PostgreSQL differential + SQLLogicTest | **PASS** |
 | `Qualify Multi-Language Connectors E2E` | Run [`49505305490`](https://github.com/vartadb/VartaDB/actions/runs/49505305490) (`40bcb8e` + `b9d27d0`) | 6-SDK live-server E2E (Rust, Python, TS/JS, Go, Java, PHP) | **PASS** |
 | `VartaDB-Studio` (`p3/td02-studio-vartarules`) | `e24ebad` against `TD02` engine | Full Studio workspace + live E2E (`st02`–`st11`, `ux10`, `ux12`, `ux13`, `qb_p8`) | **PASS** |
-| `td02_vartarules` | `40bcb8e` (`--all-features`) | 18/18 tests (barriers, contract matrix, guarded mutations, contracts, branches, RBAC/masking, FK/UNIQUE, limits, encrypted WAL/ckpt/backup/restore, legacy ckpt, randomized concurrency) | **PASS (18/18)** |
+| `td02_vartarules` (`--all-features`) | `phase-3-dev` (`19/19`) | 18 core tests + Profile B (`td02_profile_b_intentional_branch_quota_exhaustion`) | **PASS (19/19)** |
 | `M14` & `M15` Regressions | `40bcb8e` (`--all-features`) | `m14_temporal_branches` (16/16), `m14_recovery_remediation` (6/6), `m15_critical_ssi_regressions` (4/4), `m15_hermitage_suite` (2/2) | **PASS (28/28)** |
-| `VARF` & Governance | `40bcb8e` | `VARF self-test`, `VARF smoke`, `VARF correctness`, `validate_governance.py --ci` | **PASS** |
-| Sustained 3,600s Rule Soak (`td02_rule_soak`) | Local `aarch64-apple-darwin` (`40bcb8e` engine + soak example) | 3,600.95s encrypted disk soak (see Section 3) | **PARTIAL / EXIT 101** |
+| `VARF` & Governance | `40bcb8e` / `phase-3-dev` | `VARF self-test`, `VARF smoke`, `VARF correctness`, `validate_governance.py --ci` | **PASS** |
+| **Profile A:** 3,600s Encrypted Rule Soak (`td02_rule_soak`) | `phase-3-dev` (`aarch64-apple-darwin`) | 3,603.70s with 180s branch rotation & GC | **PASS (exit 0)** |
+| **Profile B:** Intentional Quota Exhaustion | `td02_vartarules` | `max_branch_bytes = 16 KiB` fail-closed quota + safe drop + GC + encrypted reopen | **PASS (exit 0)** |
 
 ---
 
-## 3. Sustained 3,600-Second Encrypted Rule Soak (`td02_rule_soak`)
+## 3. Sustained Rule Workload & Quota Root-Cause Closure
 
-Executed on `aarch64-apple-darwin` (`--release`, encrypted disk WAL + `AuditDurabilityMode::DurableSegments` + `CdcDurabilityMode::DurableSegments`, 4 concurrent workers, 2 active rules `acct_non_negative` & `acct_total_floor`, periodic `scratch_pos` rule lifecycle, query contract, guarded mutation, CoW branch `branch_soak`, and `eng.gc_versions()`):
+### 3.1 Historical Run (`PARTIAL / EXIT 101`, Preserved)
+The initial 3,600.95s soak run on `54f607f` (`committed=763,073`, `rule_rejections=130,735`, `serialization_aborts=1,547,052`, `retries=1,152,512`, `peak_rss_kib=38,048`, `total_bal=20,420`, `audit_before=true`, `audit_after=true`, `reopen_ms=1,592`, **0 invariant violations**) exited `101` with `unexpected_errors=19,078` starting at `~3,100s`. Root-cause verification confirmed all `19,078` errors were `ErrorCode::ResourceLimit` (`"branch 'branch_soak' quota (33554432 bytes) exceeded"` in `varta-txn/src/coordinator.rs:2063`) after ~104,206 unrotated branch updates exceeded `max_branch_bytes = 32 MiB`.
 
-- **Duration:** `3,600.95s`
-- **Committed Transactions:** `763,073` (`211.9 ops/s`)
-- **Expected Rule Rejections (`ConstraintViolation`):** `130,735`
-- **Expected Serialization Aborts (`40001` / `Conflict`):** `1,547,052` (retries: `1,152,512`)
-- **Latency:** `p50 = 4,776 us`, `p95 = 20,931 us`, `p99 = 30,538 us`
-- **Memory (`peak_rss_kib`):** `38,048 KiB` (~37.2 MiB, flat from `2,101s` to `3,600s`)
-- **Invariant & Recovery Verification:** `total_bal = 20,420 >= 10,000` (0 negative rows, **0 committed business invariant violations**), `active_rules = 2`, `audit_before = true`, `audit_after = true`, encrypted reopen = `1,592 ms`.
-- **Finding (`unexpected_errors = 19,078`, exit `101`):** For the first `3,004s` (`640,618` commits), `unexpected_errors = 0`. Starting around `~3,100s`, the single uncycled `branch_soak` reached its configured `max_branch_bytes = 32 MiB` quota (`ErrorCode::ResourceLimit`), and the soak harness counted `ResourceLimit` rejections as `unexpected_errors` instead of `quota_rejections` (also pinning `min_retained_seq`, keeping `gc_reclaimed = 0`).
+### 3.2 Remediated Profile A (`3,603.70s`, **PASS / EXIT 0**)
+Executed on `aarch64-apple-darwin` (`--release`, encrypted disk WAL + `AuditDurabilityMode::DurableSegments` + `CdcDurabilityMode::DurableSegments`, 4 concurrent workers, 2 active rules, periodic `scratch_pos` rule lifecycle, query contract, guarded mutation, 180s branch rotation, and 10s `eng.gc_versions()`):
+- **Duration:** `3,603.70s` | **Logical Ops:** `1,323,380` | **Tx Attempts:** `2,486,079`
+- **Committed Transactions:** `790,248` (`committed_main = 641,861`, `committed_branch = 148,387`, `219.3 ops/s`)
+- **Per-Worker Commits:** `[197,349, 197,556, 197,555, 197,788]` (zero starvation)
+- **Expected Rule Rejections (`ConstraintViolation`):** `132,335`
+- **Expected Serialization Aborts (`40001` / `Conflict`):** `1,563,556` (retries: `1,162,699`)
+- **Branch Quota Rejections:** `0` | **Other Resource Limits:** `0` | **Unexpected Errors:** **`0`**
+- **Branch Lifecycle & GC:** `branches_created = 21`, `branches_dropped = 20`, `gc_reclaimed = 641,804`
+- **Latency & Memory:** `p50 = 4,608 us`, `p95 = 20,153 us`, `p99 = 27,177 us`, `peak_rss_kib = 28,304` (~27.6 MiB)
+- **Integrity & Recovery:** `total_bal = 20,480 >= 10,000` (0 negative rows, **0 committed business invariant violations**), `active_rules = 2`, `audit_before = true`, `audit_after = true`, `cdc_before = 790,269`, `cdc_after = 790,269`, encrypted reopen = `345 ms`.
 
 ---
 
@@ -67,7 +71,7 @@ Native `aarch64-apple-darwin`, 150 iters/writer (75 iters/writer for 4-writer pr
 
 ## 5. Residual Risk Register & TD03 Preparation
 
-- **TD02-RR-01 (Soak Quota Accounting):** `td02_rule_soak` hit `max_branch_bytes = 32 MiB` on an uncycled branch at ~3,100s and failed its `unexpected_errors == 0` assertion (`19,078` `ResourceLimit` rejections). Engine fail-closed quota enforcement and invariant integrity (`0` violations) held throughout.
+- **TD02-RR-01 (Closed via Profile A/B):** Branch quota exhaustion (`max_branch_bytes`) verified fail-closed in Profile B; Profile A sustained 3,603.70s run with 180s branch rotation completed with `0` unexpected errors and `641,804` reclaimed MVCC versions.
 - **TD02-RR-02 (Studio Visual Rule Builder):** `VartaDB-Studio` (`e24ebad`) handles `CreateRule` / `DropRule` / `ListRules` explicitly in Code-Only / Read-Only mode; visual rule builder UI is deferred.
-- **TD02-RR-03 (Unindexed Rule Scan Cost):** Unindexed cross-record assertions incur full-collection scan cost (`10,435.8` vs `27,490.7 ops/s` indexed) and may hit `max_scanned_rows` on large tables (fail closed).
+- **TD02-RR-03 (Unindexed Rule Scan Advice):** Unindexed cross-record assertions incur full-collection scan cost (`10,435.8` vs `27,490.7 ops/s` indexed); retained as future optimization advice.
 - **TD03 (`ADR-0021`):** Refined with Section 5 (`TD02 VartaRules Integration Contract`) and 4 planned deterministic test fixtures; zero `TD03` production code implemented.

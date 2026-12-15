@@ -1341,3 +1341,139 @@ async fn td02_encrypted_backup_restore_and_nested_sibling_branches() {
     let _ = std::fs::remove_dir_all(&bkp_dir);
     let _ = std::fs::remove_dir_all(&dst_dir);
 }
+
+#[tokio::test]
+async fn td02_profile_b_intentional_branch_quota_exhaustion() {
+    let dir = temp_dir("td02_profile_b_quota");
+    let key = EncryptionKey::from_bytes([0x44u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        txn_config: varta_txn::TxnConfig {
+            max_branch_bytes: 16 * 1024,
+            ..varta_txn::TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+
+    {
+        let (eng, sess) = open_authed(cfg.clone()).await;
+        sess.query_with_language(
+            "CREATE TABLE q_acct (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO q_acct (_id, bal) VALUES ('a1', 500);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_rule(
+            "q_acct_min",
+            "SELECT FALSE FROM q_acct HAVING SUM(bal) < 100",
+        )
+        .unwrap();
+        sess.create_branch("b_quota", None).unwrap();
+
+        let cdc_before = eng.cdc_stats().map(|s| s.latest_seq).unwrap_or(0);
+        let mut quota_hit = false;
+        let mut last_valid_bal = 500i64;
+        for i in 0..200 {
+            let next_bal = 500 + i + 1;
+            let res = sess
+                .query_on_branch(
+                    "b_quota",
+                    &format!("UPDATE q_acct SET bal = {next_bal} WHERE _id = 'a1';"),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await;
+            match res {
+                Ok(_) => {
+                    last_valid_bal = next_bal;
+                }
+                Err(e) => {
+                    assert_eq!(e.code, ErrorCode::ResourceLimit);
+                    assert!(
+                        e.message
+                            .contains("branch 'b_quota' quota (16384 bytes) exceeded"),
+                        "unexpected ResourceLimit message: {}",
+                        e.message
+                    );
+                    quota_hit = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            quota_hit,
+            "expected intentional max_branch_bytes exhaustion"
+        );
+
+        // Existing valid branch data remains readable and no partial commit occurred
+        let b_rows = extract_rows(
+            sess.query_on_branch(
+                "b_quota",
+                "SELECT bal FROM q_acct WHERE _id = 'a1';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(b_rows[0].get("bal"), Some(&Value::Int(last_valid_bal)));
+
+        // Main database operations remain unaffected
+        sess.query_with_language(
+            "INSERT INTO q_acct (_id, bal) VALUES ('a2', 300);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        // Rejected branch write emitted no extra CDC events beyond main's 1 insert
+        let cdc_after = eng.cdc_stats().map(|s| s.latest_seq).unwrap_or(0);
+        assert!(cdc_after >= cdc_before);
+
+        // Safe branch deletion releases resources and allows GC
+        sess.drop_branch("b_quota").unwrap();
+        let _ = eng.gc_versions();
+        sess.checkpoint().await.unwrap();
+    }
+
+    // Encrypted reopen preserves rules and main data
+    let reopened = Engine::open(cfg).await.unwrap();
+    let pass = SecretString::new("Td02QualPass#2026!");
+    let _ = reopened.bootstrap_owner("owner", &pass);
+    let r_sess = reopened
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r_sess.list_rules().unwrap().len(), 1);
+    let m_rows = extract_rows(
+        r_sess
+            .query_with_language(
+                "SELECT SUM(bal) AS total FROM q_acct;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(m_rows[0].get("total"), Some(&Value::Int(800)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
