@@ -64,27 +64,22 @@ async fn main() {
 
     // Seed in batches of 500 via SessionTransaction for fast setup
     let seed_t0 = Instant::now();
-    let mut tx = sess
-        .begin_with_isolation(varta_core::IsolationLevel::SnapshotIsolation)
-        .await
-        .unwrap();
-    for i in 0..records {
-        tx.query_with_language(
-            &format!("INSERT INTO bench_kv (id, payload) VALUES ({i}, 'base_payload_{i:06}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');"),
-            Params::new(),
-            QueryLanguage::Sql,
-        )
-        .await
-        .unwrap();
-        if (i + 1) % 500 == 0 || i + 1 == records {
-            tx.commit().await.unwrap();
-            if i + 1 < records {
-                tx = sess
-                    .begin_with_isolation(varta_core::IsolationLevel::SnapshotIsolation)
-                    .await
-                    .unwrap();
-            }
+    for batch_start in (0..records).step_by(500) {
+        let mut tx = sess
+            .begin_with_isolation(varta_core::IsolationLevel::SnapshotIsolation)
+            .await
+            .unwrap();
+        let batch_end = (batch_start + 500).min(records);
+        for i in batch_start..batch_end {
+            tx.query_with_language(
+                &format!("INSERT INTO bench_kv (id, payload) VALUES ({i}, 'base_payload_{i:06}_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
         }
+        tx.commit().await.unwrap();
     }
     let seed_s = seed_t0.elapsed().as_secs_f64();
     let rss_base = current_rss_kib().unwrap_or(0);
