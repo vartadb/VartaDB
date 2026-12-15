@@ -1,6 +1,6 @@
 # ADR-0020: TD02 — VartaRules Cross-Record Business Invariants
 
-- **Status:** PROPOSED (awaiting owner approval at `PHASE_3_NEXT_MILESTONE_ARCHITECTURE_APPROVAL_GATE`)
+- **Status:** ACCEPTED (approved for `TD02` implementation on `p3/td02-vartarules`)
 - **Date:** 2026-12-15
 - **PRD IDs:** `TD02` (`PRD V5` §P3B)
 - **Hard Prerequisites:** `M15` (`M15_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`), `M14` (`M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT`)
