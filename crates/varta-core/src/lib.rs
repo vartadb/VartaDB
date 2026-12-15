@@ -625,6 +625,7 @@ impl Engine {
                     }
                     txn_mgr.set_recovered_seq(ckpt.seq)?;
                     txn_mgr.set_min_retained_seq(ckpt.min_retained_seq)?;
+                    let has_branches = !ckpt.branches.is_empty();
                     const RECOVERY_BATCH_SIZE: usize = 5_000;
                     for (coll_name, docs_json, ver_hist) in deferred_docs {
                         if !ver_hist.is_empty() {
@@ -643,6 +644,12 @@ impl Engine {
                                 txn_mgr.restore_checkpoint_versions(ckpt.seq, &coll_name, batch)?;
                             }
                         } else {
+                            if has_branches {
+                                return Err(VartaError::corruption(format!(
+                                    "legacy checkpoint for collection '{coll_name}' without version_history cannot safely recover retained CoW branches"
+                                )));
+                            }
+                            txn_mgr.set_min_retained_seq(ckpt.seq)?;
                             for chunk in docs_json.chunks(RECOVERY_BATCH_SIZE) {
                                 let mut batch = Vec::with_capacity(chunk.len());
                                 for json_str in chunk {

@@ -646,3 +646,96 @@ async fn m14_historical_visibility_preserved_across_checkpoint_cycles() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn m14_legacy_checkpoint_without_version_history_safety() {
+    use varta_catalog::{CollectionDef, IndexDef};
+    use varta_storage::{CheckpointBranch, CheckpointCollection, CheckpointState};
+
+    let dir = temp_dir("m14_legacy_ckpt");
+    let key = EncryptionKey::from_bytes([0x91u8; 32]);
+    let disk_cfg = DiskConfig {
+        encryption_key: Some(key.clone()),
+        ..DiskConfig::default()
+    };
+    let pass = SecretString::new("M14LegPass#2026!");
+
+    let mut colls = BTreeMap::new();
+    colls.insert(
+        "leg".to_string(),
+        CheckpointCollection {
+            def: CollectionDef {
+                name: "leg".to_string(),
+                schema: None,
+                indexes: BTreeMap::<String, IndexDef>::new(),
+            },
+            docs_canonical_json: vec![r#"{"_id":"1","v":42}"#.to_string()],
+            version_history: Vec::new(),
+        },
+    );
+
+    // 1. Legacy checkpoint WITHOUT branches recovers main cleanly
+    {
+        let (mut j, _) = DiskJournal::open(&dir, &disk_cfg).unwrap();
+        j.checkpoint(&CheckpointState {
+            seq: 5,
+            collections: colls.clone(),
+            branches: Vec::new(),
+            min_retained_seq: 0,
+        })
+        .unwrap();
+    }
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: disk_cfg.clone(),
+        },
+        ..EngineConfig::default()
+    };
+    {
+        let eng = Engine::open(cfg.clone()).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        let rows = extract_rows(
+            sess.query_with_language(
+                "SELECT v FROM leg WHERE _id = '1';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("v"), Some(&Value::Int(42)));
+    }
+
+    // 2. Legacy checkpoint WITH branches but missing version_history MUST fail closed
+    {
+        let (mut j, _) = DiskJournal::open(&dir, &disk_cfg).unwrap();
+        j.checkpoint(&CheckpointState {
+            seq: 5,
+            collections: colls,
+            branches: vec![CheckpointBranch {
+                name: "legacy_b".to_string(),
+                parent: "main".to_string(),
+                base_seq: 2,
+                created_at_ns: 1,
+                delta_bytes: 0,
+                overlay_puts: Vec::new(),
+                overlay_deletes: Vec::new(),
+            }],
+            min_retained_seq: 0,
+        })
+        .unwrap();
+    }
+    let err = Engine::open(cfg).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Corruption);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
