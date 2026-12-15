@@ -471,6 +471,10 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("DROP") {
             return self.parse_drop();
         }
+        if self.consume_kw("SHOW") {
+            self.expect_kw("BRANCHES")?;
+            return Ok(IrStatement::ListBranches);
+        }
         if self.consume_kw("INSERT") {
             return self.parse_insert();
         }
@@ -698,8 +702,17 @@ impl<'a> SqlParser<'a> {
                 field: col,
             });
         }
+        if self.consume_kw("BRANCH") {
+            let name = self.expect_ident("branch name")?;
+            let parent = if self.consume_kw("FROM") {
+                Some(self.expect_ident("parent branch")?)
+            } else {
+                None
+            };
+            return Ok(IrStatement::CreateBranch { name, parent });
+        }
         Err(VartaError::unsupported_feature(
-            "only CREATE TABLE and CREATE INDEX are supported in SQL S1",
+            "only CREATE TABLE, CREATE INDEX, and CREATE BRANCH are supported in SQL S1/S2",
         ))
     }
 
@@ -716,6 +729,10 @@ impl<'a> SqlParser<'a> {
                 collection: table,
                 if_exists,
             });
+        }
+        if self.consume_kw("BRANCH") {
+            let name = self.expect_ident("branch name")?;
+            return Ok(IrStatement::DropBranch { name });
         }
         Err(VartaError::unsupported_feature(
             "only DROP TABLE [IF EXISTS] is supported in SQL",
@@ -1028,6 +1045,7 @@ impl<'a> SqlParser<'a> {
         }
 
         self.expect_kw("FROM")?;
+        let mut as_of_seq: Option<u64> = None;
         let (table, derived_from, alias) = if self.peek_kind() == Some(&SqlTokenKind::LParen) {
             self.next();
             let sub_q = self.parse_subquery(depth + 1)?;
@@ -1063,11 +1081,40 @@ impl<'a> SqlParser<'a> {
                 }
                 table = full_view;
             }
-            let al = self.parse_optional_table_alias()?;
+            let mut al = None;
+            let is_as_of = matches!(
+                (self.tokens.get(self.pos).map(|t| &t.kind), self.tokens.get(self.pos + 1).map(|t| &t.kind)),
+                (Some(SqlTokenKind::Ident(a)), Some(SqlTokenKind::Ident(b)))
+                    if a.eq_ignore_ascii_case("AS") && b.eq_ignore_ascii_case("OF")
+            );
+            if is_as_of {
+                self.pos += 2;
+                self.expect_kw("SYSTEM")?;
+                self.expect_kw("TIME")?;
+                match self.next() {
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Int(n),
+                        ..
+                    }) if *n >= 0 => as_of_seq = Some(*n as u64),
+                    _ => {
+                        return Err(VartaError::invalid_query(
+                            "expected non-negative commit sequence after AS OF SYSTEM TIME",
+                        ));
+                    }
+                }
+            } else {
+                al = self.parse_optional_table_alias()?;
+            }
+            if al.is_none() && as_of_seq.is_some() {
+                al = self.parse_optional_table_alias()?;
+            }
             (table, None, al)
         };
 
         let mut stages = Vec::new();
+        if let Some(seq) = as_of_seq {
+            stages.push(IrStage::AsOf(varta_ir::AsOfSpec::Seq(seq)));
+        }
 
         // Optional S2 / SQLC04 JOIN
         let join_kind = if self.consume_kw("CROSS") {

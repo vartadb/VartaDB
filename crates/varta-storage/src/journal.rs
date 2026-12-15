@@ -102,6 +102,24 @@ pub enum StorageOp {
         request_id: String,
         commit_seq: u64,
     },
+    CreateBranch {
+        name: String,
+        parent: String,
+        base_seq: u64,
+    },
+    DropBranch {
+        name: String,
+    },
+    BranchPutRecord {
+        branch: String,
+        collection: String,
+        doc_canonical_json: String,
+    },
+    BranchDeleteRecord {
+        branch: String,
+        collection: String,
+        id: String,
+    },
     CreateCompositeIndex {
         collection: String,
         name: String,
