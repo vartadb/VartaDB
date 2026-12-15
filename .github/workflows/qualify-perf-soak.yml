@@ -125,3 +125,34 @@ jobs:
         with:
           name: perf-soak-evidence
           path: artifacts/perf/
+
+  m14-1m-recovery:
+    name: M14 1M Encrypted Recovery (ubuntu-latest)
+    if: ${{ github.event.inputs.run_m14_1m_recovery == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Record hardware, OS, disk headroom & revision
+        run: |
+          mkdir -p artifacts/m14
+          git rev-parse HEAD | tee artifacts/m14/m14_1m_env.txt
+          uname -a | tee -a artifacts/m14/m14_1m_env.txt
+          nproc | tee -a artifacts/m14/m14_1m_env.txt
+          free -h | tee -a artifacts/m14/m14_1m_env.txt
+          df -h . | tee -a artifacts/m14/m14_1m_env.txt
+      - name: Build & run m14_1m_recovery (1,000,000 records)
+        run: |
+          set -euo pipefail
+          CARGO_INCREMENTAL=0 M14_1M_RECORDS=1000000 cargo run --release -p varta-core --example m14_1m_recovery | tee artifacts/m14/m14_1m_recovery.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m14-1m-recovery-evidence
+          path: artifacts/m14/
