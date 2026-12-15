@@ -865,3 +865,242 @@ async fn m14_diff_branch_conflict_detection() {
     assert_eq!(conflicts, 1);
     assert_eq!(non_conflicts, 1);
 }
+
+#[tokio::test]
+async fn m14_active_txn_blocks_drop_branch_until_finished() {
+    let (_eng, sess) = open_authed(EngineConfig::default()).await;
+    sess.create_branch("act_b", None).unwrap();
+    let tx = sess
+        .begin_on_branch("act_b", IsolationLevel::SnapshotIsolation)
+        .await
+        .unwrap();
+    let err = sess.drop_branch("act_b").unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    tx.rollback();
+    sess.drop_branch("act_b").unwrap();
+}
+
+#[tokio::test]
+async fn m14_nested_branch_visibility_and_checkpoint_reopen() {
+    let dir = temp_dir("m14_ckpt_nested");
+    let key = EncryptionKey::from_bytes([0x55u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+    let pass = SecretString::new("M14CkptPass#2026!");
+
+    {
+        let eng = Engine::open(cfg.clone()).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        sess.query_with_language(
+            "CREATE TABLE nest (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.query_with_language(
+            "INSERT INTO nest (id, val) VALUES (1, 10);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_branch("p1", None).unwrap();
+        sess.query_on_branch(
+            "p1",
+            "UPDATE nest SET val = 20 WHERE id = 1;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_branch("c1", Some("p1")).unwrap();
+        sess.query_on_branch(
+            "c1",
+            "INSERT INTO nest (id, val) VALUES (2, 30);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+        // Force checkpoint (truncates WAL)
+        let _seq = sess.checkpoint().await.unwrap();
+    }
+
+    let eng2 = Engine::open(cfg).await.unwrap();
+    eng2.bootstrap_owner("owner", &pass).unwrap();
+    let sess2 = eng2
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+
+    let branches = sess2.list_branches().unwrap();
+    assert_eq!(branches.len(), 2);
+    assert!(branches
+        .iter()
+        .any(|b| b.name == "p1" && b.parent == "main"));
+    assert!(branches.iter().any(|b| b.name == "c1" && b.parent == "p1"));
+
+    let c1_rows = extract_rows(
+        sess2
+            .query_on_branch(
+                "c1",
+                "SELECT id, val FROM nest ORDER BY id;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(c1_rows.len(), 2);
+    assert_eq!(c1_rows[0].get("val"), Some(&Value::Int(10)));
+    assert_eq!(c1_rows[1].get("val"), Some(&Value::Int(30)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m14_abrupt_torn_wal_tail_recovery() {
+    use std::io::Write;
+
+    let dir = temp_dir("m14_torn_wal");
+    let key = EncryptionKey::from_bytes([0x77u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+    let pass = SecretString::new("M14TornPass#2026!");
+
+    {
+        let eng = Engine::open(cfg.clone()).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        sess.query_with_language(
+            "CREATE TABLE torn_t (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_branch("torn_b", None).unwrap();
+        sess.query_on_branch(
+            "torn_b",
+            "INSERT INTO torn_t (id, val) VALUES (1, 123);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Simulate abrupt crash mid-write by appending partial garbage to wal.log
+    let wal_path = dir.join("wal.log");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal_path)
+        .unwrap();
+    f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let eng2 = Engine::open(cfg).await.unwrap();
+    eng2.bootstrap_owner("owner", &pass).unwrap();
+    let sess2 = eng2
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    let rows = extract_rows(
+        sess2
+            .query_on_branch(
+                "torn_b",
+                "SELECT val FROM torn_t WHERE id = 1;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rows[0].get("val"), Some(&Value::Int(123)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m14_temporal_pin_resource_limit_and_invalid_boundaries() {
+    let cfg = EngineConfig {
+        txn_config: TxnConfig {
+            max_temporal_pins: 2,
+            ..TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (_eng, sess) = open_authed(cfg).await;
+    sess.query_with_language(
+        "CREATE TABLE p (id BIGINT PRIMARY KEY);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO p (id) VALUES (1);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+
+    // Invalid future sequence rejected
+    let fut_err = sess
+        .query_with_language(
+            "SELECT id FROM p AS OF SYSTEM TIME 999999;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(fut_err.code, ErrorCode::InvalidQuery);
+
+    // Pin quota enforcement
+    let p1 = sess.pin_temporal_seq(1).unwrap();
+    let _p2 = sess.pin_temporal_seq(1).unwrap();
+    let lim_err = sess.pin_temporal_seq(1).unwrap_err();
+    assert_eq!(lim_err.code, ErrorCode::ResourceLimit);
+
+    sess.unpin_temporal(p1).unwrap();
+    let _p3 = sess.pin_temporal_seq(1).unwrap();
+}

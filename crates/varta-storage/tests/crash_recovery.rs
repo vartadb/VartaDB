@@ -81,6 +81,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
             .checkpoint(&CheckpointState {
                 seq: 1,
                 collections,
+                branches: Vec::new(),
             })
             .expect("checkpoint");
 
@@ -317,6 +318,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
                 .checkpoint(&CheckpointState {
                     seq: 1,
                     collections: BTreeMap::new(),
+                    branches: Vec::new(),
                 })
                 .unwrap_err()
                 .code,

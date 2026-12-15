@@ -13,8 +13,8 @@ use std::ops::Bound;
 
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};
 pub use journal::{
-    CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint, Manifest,
-    RecoveredJournalState, StorageOp, WalEntry,
+    CheckpointBranch, CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint,
+    Manifest, RecoveredJournalState, StorageOp, WalEntry,
 };
 pub use platform::DirectoryLock;
 pub use segment::{

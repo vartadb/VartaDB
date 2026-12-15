@@ -48,9 +48,10 @@ use varta_storage::format::{
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint, GroupCommitStats,
-    GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats, Manifest, SegmentReader,
-    SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp, WalEntry,
+    CheckpointBranch, CheckpointCollection, CheckpointState, DiskConfig, DiskJournal, Failpoint,
+    GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats,
+    Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp,
+    WalEntry,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
@@ -622,6 +623,29 @@ impl Engine {
                             tx.insert(&coll_name, doc)?;
                         }
                         tx.commit()?;
+                    }
+                    for cb in ckpt.branches {
+                        let mut entries =
+                            Vec::with_capacity(cb.overlay_puts.len() + cb.overlay_deletes.len());
+                        for (cname, id_str, json_str) in cb.overlay_puts {
+                            let rid = RecordId::new(id_str, &config.limits)?;
+                            let doc = StorageOp::decode_document(&json_str, &config.limits)?;
+                            entries.push((cname, rid, Some(doc)));
+                        }
+                        for (cname, id_str) in cb.overlay_deletes {
+                            let rid = RecordId::new(id_str, &config.limits)?;
+                            entries.push((cname, rid, None));
+                        }
+                        txn_mgr.restore_branch_checkpoint(
+                            BranchMeta {
+                                name: cb.name,
+                                parent: cb.parent,
+                                base_seq: cb.base_seq,
+                                created_at_ns: cb.created_at_ns,
+                                delta_bytes: cb.delta_bytes,
+                            },
+                            entries,
+                        )?;
                     }
                 }
 
@@ -1958,6 +1982,34 @@ impl Session {
         engine.apply_row_field_policy_to_output(principal, primary_coll.as_deref(), out)
     }
 
+    fn build_checkpoint_branches(txn_mgr: &TransactionManager) -> Result<Vec<CheckpointBranch>> {
+        let exported = txn_mgr.export_branch_checkpoints()?;
+        let mut out = Vec::with_capacity(exported.len());
+        for (meta, entries) in exported {
+            let mut overlay_puts = Vec::new();
+            let mut overlay_deletes = Vec::new();
+            for (cname, rid, doc_opt) in entries {
+                if let Some(doc) = doc_opt {
+                    let obj = Value::Object(doc.to_object());
+                    let json = varta_types::to_canonical_json_string(&obj)?;
+                    overlay_puts.push((cname, rid.as_str().to_string(), json));
+                } else {
+                    overlay_deletes.push((cname, rid.as_str().to_string()));
+                }
+            }
+            out.push(CheckpointBranch {
+                name: meta.name,
+                parent: meta.parent,
+                base_seq: meta.base_seq,
+                created_at_ns: meta.created_at_ns,
+                delta_bytes: meta.delta_bytes,
+                overlay_puts,
+                overlay_deletes,
+            });
+        }
+        Ok(out)
+    }
+
     fn persist_ddl_ops(engine: &Engine, ops: Vec<StorageOp>) -> Result<()> {
         if let Some(ref gc_slot) = engine.inner.group_committer {
             let gc = {
@@ -2137,6 +2189,19 @@ impl Session {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Read, "*")?;
         self.engine.inner.txn_mgr.diff_branch(name)
+    }
+
+    /// Pins a historical commit sequence against MVCC GC (`M14-A`, `ADR-0019`).
+    pub fn pin_temporal_seq(&self, seq: CommitSeq) -> Result<u64> {
+        let principal = self.ensure_valid()?;
+        principal.require(Permission::Read, "*")?;
+        self.engine.inner.txn_mgr.pin_temporal_seq(seq)
+    }
+
+    /// Releases a temporal GC pin (`M14-A`, `ADR-0019`).
+    pub fn unpin_temporal(&self, pin_id: u64) -> Result<()> {
+        let _principal = self.ensure_valid()?;
+        self.engine.inner.txn_mgr.unpin_temporal(pin_id)
     }
 
     /// Begins a transaction on `branch` (`M14-B`, `ADR-0019`).
@@ -2536,10 +2601,12 @@ impl Session {
                 .as_ref()
                 .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
                 .unwrap_or(0);
+            let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
             j.checkpoint(&CheckpointState {
                 seq: ckpt_seq,
                 collections,
+                branches,
             })?;
             drop(j);
 
@@ -2642,7 +2709,12 @@ impl Session {
             }
             tx.rollback();
 
-            let state = CheckpointState { seq, collections };
+            let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let state = CheckpointState {
+                seq,
+                collections,
+                branches,
+            };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
             let max_frame = 64 * 1024 * 1024;

@@ -42,6 +42,7 @@ pub struct TxnConfig {
     pub max_siread_bytes: usize,
     pub max_ssi_history_txns: usize,
     pub temporal_retention_seqs: u64,
+    pub max_temporal_pins: usize,
     pub max_branches: usize,
     pub max_branch_bytes: usize,
 }
@@ -58,6 +59,7 @@ impl Default for TxnConfig {
             max_siread_bytes: 16 * 1024 * 1024,
             max_ssi_history_txns: 4_096,
             temporal_retention_seqs: 0,
+            max_temporal_pins: 128,
             max_branches: 16,
             max_branch_bytes: 64 * 1024 * 1024,
         }
@@ -144,6 +146,7 @@ struct CoordinatorInner {
     store: MvccStore,
     branches: BTreeMap<String, BranchMeta>,
     branch_stores: BTreeMap<String, MvccStore>,
+    active_branch_txns: HashMap<TxnId, String>,
     ssi: SsiTracker,
 }
 
@@ -190,6 +193,7 @@ impl TransactionManager {
                 store,
                 branches: BTreeMap::new(),
                 branch_stores: BTreeMap::new(),
+                active_branch_txns: HashMap::new(),
                 ssi,
             })),
         }
@@ -343,6 +347,12 @@ impl TransactionManager {
             return Err(VartaError::invalid_query(format!(
                 "cannot pin sequence {seq} outside retained window [{}..={}]",
                 guard.min_retained_seq, guard.latest_seq
+            )));
+        }
+        if guard.temporal_pins.len() >= self.config.max_temporal_pins {
+            return Err(VartaError::resource_limit(format!(
+                "max_temporal_pins ({}) reached",
+                self.config.max_temporal_pins
             )));
         }
         let pin_id = guard.next_pin_id;
@@ -501,6 +511,11 @@ impl TransactionManager {
                 "cannot drop branch '{name}' while child branches exist"
             )));
         }
+        if guard.active_branch_txns.values().any(|b| b == name) {
+            return Err(VartaError::conflict(format!(
+                "cannot drop branch '{name}' while active transactions exist"
+            )));
+        }
         guard.branches.remove(name);
         guard.branch_stores.remove(name);
         Ok(())
@@ -553,6 +568,52 @@ impl TransactionManager {
         Ok(diffs)
     }
 
+    /// Exports all active branches and their overlay entries for checkpointing (`M14`).
+    pub fn export_branch_checkpoints(
+        &self,
+    ) -> Result<Vec<(BranchMeta, Vec<(String, RecordId, Option<Document>)>)>> {
+        let guard = self.lock_inner()?;
+        let latest = guard.latest_seq;
+        let mut out = Vec::with_capacity(guard.branches.len());
+        for (name, meta) in &guard.branches {
+            let mut entries = Vec::new();
+            if let Some(overlay) = guard.branch_stores.get(name) {
+                for (cname, ocoll) in &overlay.collections {
+                    for id in ocoll.all_ids() {
+                        if ocoll.has_version_at(id, latest) {
+                            let doc = ocoll.visible_at(id, latest).cloned();
+                            entries.push((cname.clone(), id.clone(), doc));
+                        }
+                    }
+                }
+            }
+            out.push((meta.clone(), entries));
+        }
+        Ok(out)
+    }
+
+    /// Restores a branch and its overlay entries from a checkpoint (`M14`).
+    pub fn restore_branch_checkpoint(
+        &self,
+        meta: BranchMeta,
+        entries: Vec<(String, RecordId, Option<Document>)>,
+    ) -> Result<()> {
+        let mut guard = self.lock_inner()?;
+        let latest = guard.latest_seq;
+        let mut store = MvccStore::new(self.config.limits.clone());
+        for (cname, id, doc_opt) in entries {
+            if !store.collections.contains_key(&cname) {
+                let _ = store.create_collection(cname.clone(), None);
+            }
+            if let Some(ocoll) = store.collections.get_mut(&cname) {
+                ocoll.apply_mutation(latest, id, doc_opt);
+            }
+        }
+        guard.branches.insert(meta.name.clone(), meta.clone());
+        guard.branch_stores.insert(meta.name, store);
+        Ok(())
+    }
+
     /// Begins a transaction on `branch` (`"main"` uses the zero-overhead fast path).
     pub fn begin_on_branch(&self, branch: &str, isolation: IsolationLevel) -> Result<Transaction> {
         if branch == "main" {
@@ -583,6 +644,7 @@ impl TransactionManager {
             guard.ssi.begin(txn_id, isolation, snapshot_seq)?;
         }
         guard.active_snapshots.insert(txn_id, snapshot_seq);
+        guard.active_branch_txns.insert(txn_id, branch.to_string());
         Ok(Transaction {
             id: txn_id,
             isolation,
@@ -816,6 +878,7 @@ impl Transaction {
             self.finished = true;
             if let Ok(mut guard) = self.inner.lock() {
                 guard.active_snapshots.remove(&self.id);
+                guard.active_branch_txns.remove(&self.id);
                 if !guard.ssi.is_empty() {
                     guard.ssi.release_unfinished(self.id);
                     let safe_seq = guard
@@ -1361,6 +1424,7 @@ impl Transaction {
                     .lock()
                     .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
                 guard.active_snapshots.remove(&self.id);
+                guard.active_branch_txns.remove(&self.id);
                 let empty_ws = SsiWriteSet {
                     keys: &[],
                     index_keys: &[],
@@ -1394,6 +1458,7 @@ impl Transaction {
             .lock()
             .map_err(|_| VartaError::internal("transaction coordinator lock poisoned"))?;
         guard.active_snapshots.remove(&self.id);
+        guard.active_branch_txns.remove(&self.id);
         let res = self.commit_locked(&mut guard);
         if res.is_err() {
             guard.ssi.release_unfinished(self.id);

@@ -302,6 +302,7 @@ fn main() {
                     .checkpoint(&CheckpointState {
                         seq: total_committed_seq,
                         collections: BTreeMap::new(),
+                        branches: Vec::new(),
                     })
                     .unwrap();
                 drop(journal);

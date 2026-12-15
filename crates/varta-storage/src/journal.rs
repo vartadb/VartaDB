@@ -176,11 +176,25 @@ pub struct CheckpointCollection {
     pub docs_canonical_json: Vec<String>,
 }
 
+/// Consistent point-in-time Copy-on-Write branch snapshot (`M14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointBranch {
+    pub name: String,
+    pub parent: String,
+    pub base_seq: u64,
+    pub created_at_ns: u64,
+    pub delta_bytes: usize,
+    pub overlay_puts: Vec<(String, String, String)>,
+    pub overlay_deletes: Vec<(String, String)>,
+}
+
 /// Consistent point-in-time checkpoint state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointState {
     pub seq: u64,
     pub collections: BTreeMap<String, CheckpointCollection>,
+    #[serde(default)]
+    pub branches: Vec<CheckpointBranch>,
 }
 
 /// State recovered on [`DiskJournal::open`].
