@@ -1,8 +1,12 @@
 # EP03-A Qualification Report — VartaScript Bounded Lexer & Parser (`varta-script`)
 
-- **Branch:** `p3/ep03-a-parser` (forked from `p3/ep03-vartascript-spec` at `8839f41`)
+- **Branch:** `p3/ep03-a-parser` (reconciled with `origin/phase-3-dev` `63fa101bbf0b4fe8f913ed07ee4d92761931b8b6`)
+- **Frozen Integrated Code/CI/Fuzz Candidate SHA:** `444207ce0f789df1751821f68e8e5a7b7f63cb85`
+- **TD03 `phase-3-dev` Merge SHA (PR #1):** `63fa101bbf0b4fe8f913ed07ee4d92761931b8b6`
+- **CI-Only `qualify-fuzz.yml` `main` Merge SHA (PR #3):** `dc2859e5cde8dcd568ea25c035599a6b7665b6d7`
+- **Source Equivalence:** Doc/manifest-only update over `444207ce0f789df1751821f68e8e5a7b7f63cb85` (zero `crates/`, `Cargo.*`, or `fuzz/` edits).
 - **Crate:** `crates/varta-script` (`0.2.0-dev`, `#![forbid(unsafe_code)]`)
-- **Scope:** `EP03-A` (`VS01`, `VST-L01..L06`, `VST-S07` parser bounds, `vscript_parser` fuzz target, 7×3 parser benchmark, PRD V6/V7 boundary reconciliation). `EP03-B..E` and `VartaCache`/`VartaRESP` are **NOT** implemented and remain **NOT AUTHORIZED**.
+- **Scope:** `EP03-A` (`VS01`, `VST-L01..L06`, `VST-S07` parser bounds, `vscript_parser` 900s fuzzing, 7×3 parser benchmark, PRD V6/V7 boundary reconciliation). `EP03-B..E` and `VartaCache`/`VartaRESP` are **NOT** implemented and remain **NOT AUTHORIZED**.
 - **Syntactic-Only Boundary:** `crates/varta-script` performs UTF-8/CRLF source loading, lexing, and syntactic AST construction only. Semantic analysis, type checking, effect inference, PIR lowering, and query/VM execution (`EP03-B..E`) are not implemented.
 
 ---
@@ -45,34 +49,44 @@
 
 ---
 
-## 3. Verification, Hosted CI & Native Equivalence Status (`B02`, `B03`, `B05`)
+## 3. Verification, Hosted CI, Fuzzing & Native Equivalence (`444207c`)
 
 | Check | Command / Runner | Result | Notes |
 |---|---|---|---|
-| Formatting | `cargo fmt --all -- --check` | `PASS` | Clean |
-| Workspace Clippy (`--all-targets`) | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | `PASS` | 0 warnings (remediated 3 `manual_is_multiple_of` warnings in `crates/varta-core/examples/td02_rule_soak.rs`) |
-| Workspace Release Build | `cargo build --workspace --release` | `PASS` | Clean on `8f13078b9bc0b78f575474dc17e073f2f83550ca` (`6m 57s`) |
-| Workspace Tests (`--all-features`) | `cargo test --workspace --all-features` | `PASS` | Full workspace pass including `varta-script` (`conformance`: 8/8; `proptest_parser`: 2/2 × 1,024 cases) |
-| Workspace Tests (`--no-default-features`) | `cargo test --workspace --no-default-features` | `PASS` | Full workspace pass |
+| Formatting | `cargo fmt --all -- --check` | `PASS` | Clean on `444207c` |
+| Workspace Clippy (`--all-targets`) | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | `PASS` | 0 warnings on `444207c` |
+| Workspace Release Build | `cargo build --workspace --release` | `PASS` | Clean on `444207ce0f789df1751821f68e8e5a7b7f63cb85` (`2m 26s`) |
+| Workspace Tests (`--all-features`) | `cargo test --workspace --all-features` | `PASS` | Full workspace pass on `444207c` (includes `varta-script` conformance/proptest, `td03_vartaundo`, `td03_ssi_gc_regressions`, `td02_vartarules`, `m14_*`, `m15_*`, `vf028_cli_integration`) |
+| Workspace Tests (`--no-default-features`) | `cargo test --workspace --no-default-features` | `PASS` | Full workspace pass on `444207c` |
 | Fuzz Targets Compile | `cargo check --manifest-path fuzz/Cargo.toml --bins` | `PASS` | All 11 fuzz targets including `vscript_parser` compile cleanly |
-| Live 900s `vscript_parser` Fuzzing | `cargo-fuzz` (`x86_64-unknown-linux-gnu`) | `NOT RUN` | **Blocked:** pending owner approval & merge of the CI-only `qualify-fuzz.yml` PR on `main` (which adds `vscript_parser` to the hardcoded 10-target matrix) or a provisioned Linux GNU runner |
+| **900s `vscript_parser` Linux GNU ASan Fuzzing** | `qualify-fuzz.yml` ([run `49800459910`](https://github.com/vartadb/VartaDB/actions/runs/49800459910)) | `PASS` | Source SHA `444207c`, `rustc 1.102.0-nightly (2c3183f9c 2026-12-15)`, `cargo-fuzz 0.13.2`, `x86_64-unknown-linux-gnu`; `901s`, `7,458,289` execs (`8,277` exec/s avg), `cov: 981`, `ft: 5226`, `corp: 1655/392Kb`, `new_units_added: 10,217`, `slowest_unit_time_sec: 0`, peak RSS `581 MB`, `0` crashes/panics/sanitizer findings |
 | Governance CI | `python3 scripts/validate_governance.py --ci` | `PASS` | `#![forbid(unsafe_code)]` and acyclic workspace DAG verified |
-| VARF Unit Tests | `python3 -m unittest discover -s tools/varf/tests -v` | `PASS` | Verified on `p3/ep03-a-parser` |
-| VARF Self-Test | `python3 tools/varf/varf.py self-test` | `PASS` | Verified on `p3/ep03-a-parser` |
-| Hosted `VartaDB CI` (`49742821598`) | `Format/Clippy`, `ubuntu-latest`, `windows-latest` | `PASS` | `macos-latest` was `CANCELLED` in run `49742821598` (rerun pending/optional under native macOS equivalence below) |
+| VARF Unit Tests | `python3 -m unittest discover -s tools/varf/tests -v` | `PASS` | 3/3 on `444207c` |
+| VARF Self-Test | `python3 tools/varf/varf.py self-test` | `PASS` | Verified on `444207c` |
+| VARF Smoke (`disk`, seed `42`) | `varf.py run --suite smoke --profile disk --seed 42` + `verify-manifest` | `PASS` | Manifest integrity verified on `444207c` |
+| Hosted `VartaDB CI` ([run `49800467132`](https://github.com/vartadb/VartaDB/actions/runs/49800467132)) | `Format, Clippy & Dependency Checks` | `PASS` | On `444207ce0f789df1751821f68e8e5a7b7f63cb85` |
+| Hosted `VartaDB CI` ([run `49800467132`](https://github.com/vartadb/VartaDB/actions/runs/49800467132)) | `Test (ubuntu-latest)` | `PASS` | On `444207ce0f789df1751821f68e8e5a7b7f63cb85` |
+| Hosted `VartaDB CI` ([run `49800467132`](https://github.com/vartadb/VartaDB/actions/runs/49800467132)) | `Test (windows-latest)` | `PASS` | On `444207ce0f789df1751821f68e8e5a7b7f63cb85` |
+| Hosted `VartaDB CI` ([run `49800467132`](https://github.com/vartadb/VartaDB/actions/runs/49800467132)) | `Test (macos-latest)` | `CANCELLED` | Preserved as `CANCELLED` (NOT `PASS`); covered by Owner-accepted native `aarch64-apple-darwin` equivalence on `444207c` |
 
-### Native `aarch64-apple-darwin` Equivalence Package (for Owner Acceptance)
+### 900s `vscript_parser` Fuzz Artifact SHA-256 (`49800459910`)
 
-- **Code Commit SHA:** `8f13078b9bc0b78f575474dc17e073f2f83550ca` (`p3/ep03-a-parser`, no code changes after `8f13078`)
+- `env_vscript_parser.txt`: `4c02828a5b53bf2b2650528723f2f6f3fcd9a02ac52d879876a7537e2dc3db28`
+- `vscript_parser.log`: `ee1c367d0487fd39456e805526fdd3722b9b2c548d2c41a1e0bfd13f3057395d`
+- `vscript_parser_build.log`: `09acc4334e74760c32f8b166757f359a8dbd52d394ab4a06fcda168d9f39cd10`
+- `vscript_parser_smoke.log`: `8a3b4539baca2be2102a358e436d71729949d242bbae0d87398ac1aac0527b8a`
+
+### Native `aarch64-apple-darwin` Equivalence Package (`444207c`, Owner-Accepted)
+
+- **Frozen Code Commit SHA:** `444207ce0f789df1751821f68e8e5a7b7f63cb85` (`p3/ep03-a-parser`, zero code changes after `444207c`)
 - **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`
 - **Host / OS:** `Darwin daniels-MacBook-Air.local 24.5.0 Darwin Kernel Version 24.5.0: Tue Apr 22 19:48:46 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8103 arm64` (Apple M1)
-- **`Cargo.lock` SHA-256:** `f666713b8dcf25f771288eba948990ef773dedda4e544745296461876ae5b483`
-- **Verified Native Scope on `8f13078`:** `cargo build --workspace --release` (`PASS`), `cargo clippy --workspace --all-targets --all-features -- -D warnings` (`PASS`), `cargo test --workspace --all-features` (`PASS`), `cargo test --workspace --no-default-features` (`PASS`), `python3 scripts/validate_governance.py --ci` (`PASS`).
+- **Verified Native Scope on `444207c`:** `cargo build --workspace --release` (`PASS`), `cargo clippy --workspace --all-targets --all-features -- -D warnings` (`PASS`), `cargo test --workspace --all-features` (`PASS`), `cargo test --workspace --no-default-features` (`PASS`), `cargo fmt --all -- --check` (`PASS`), `python3 scripts/validate_governance.py --ci` (`PASS`), `varf` (`PASS`).
 
 ---
 
-## 4. Gate Readiness (`VARTASCRIPT_EP03_A_QUALIFICATION_GATE`)
+## 4. Gate Status (`VARTASCRIPT_EP03_A_OWNER_ACCEPTANCE_GATE`)
 
-- All local `EP03-A` code, grammar coverage, 7×3 benchmark, workspace release build, workspace clippy (`--all-targets --all-features -D warnings`), workspace test (`--all-features` and `--no-default-features`), fuzz compile check, governance, VARF, and hosted Linux/Windows CI (`49742821598`) checks **PASS**.
-- **Documented Blocker (`B02`):** 900s live `cargo-fuzz` execution for `vscript_parser` remains `NOT RUN` pending owner approval & merge of the CI-only `qualify-fuzz.yml` PR on `main` (or a provisioned Linux GNU runner).
+- **Recommendation:** **`GO`** for **`VARTASCRIPT_EP03_A_OWNER_ACCEPTANCE_GATE`**.
+- All `EP03-A` functional, grammar conformance (`VST-L01..L06`, `VST-S07`), 1,024-case `proptest`, 7×3 benchmark, 900s Linux GNU ASan `vscript_parser` fuzzing (`49800459910`), hosted Linux/Windows CI (`49800467132`), native `aarch64-apple-darwin` equivalence (`444207c`), governance, and VARF checks **PASS**.
 - **Manifest:** [EP03_A_QUALIFICATION_MANIFEST.json](EP03_A_QUALIFICATION_MANIFEST.json).

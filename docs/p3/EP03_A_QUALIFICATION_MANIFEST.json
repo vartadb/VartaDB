@@ -1,8 +1,13 @@
 {
   "schema_version": "1.0",
   "milestone": "EP03-A",
-  "gate_id": "VARTASCRIPT_EP03_A_QUALIFICATION_GATE",
+  "gate_id": "VARTASCRIPT_EP03_A_OWNER_ACCEPTANCE_GATE",
+  "gate_recommendation": "GO",
   "branch": "p3/ep03-a-parser",
+  "frozen_code_commit": "444207ce0f789df1751821f68e8e5a7b7f63cb85",
+  "td03_phase_3_dev_merge_commit": "63fa101bbf0b4fe8f913ed07ee4d92761931b8b6",
+  "qualify_fuzz_main_merge_commit": "dc2859e5cde8dcd568ea25c035599a6b7665b6d7",
+  "source_equivalence": "Doc/manifest-only update over frozen candidate 444207ce0f789df1751821f68e8e5a7b7f63cb85 (zero crates/, Cargo.*, or fuzz/ edits).",
   "crate": "crates/varta-script",
   "crate_version": "0.2.0-dev",
   "scope": [
@@ -33,23 +38,43 @@
     "validate_governance_ci": "PASS",
     "varf_unittest": "PASS",
     "varf_self_test": "PASS",
+    "varf_smoke_disk_seed42": "PASS",
     "parser_bench_7x3": "PASS",
-    "hosted_ci_49742821598_format_clippy": "PASS",
-    "hosted_ci_49742821598_ubuntu_latest": "PASS",
-    "hosted_ci_49742821598_windows_latest": "PASS",
-    "hosted_ci_49742821598_macos_latest": "CANCELLED",
-    "fuzz_vscript_parser_900s": "NOT_RUN"
+    "hosted_ci_49800467132_format_clippy": "PASS",
+    "hosted_ci_49800467132_ubuntu_latest": "PASS",
+    "hosted_ci_49800467132_windows_latest": "PASS",
+    "hosted_ci_49800467132_macos_latest": "CANCELLED",
+    "fuzz_vscript_parser_900s": "PASS"
+  },
+  "fuzz_run": {
+    "target": "vscript_parser",
+    "run_id": 49800459910,
+    "url": "https://github.com/vartadb/VartaDB/actions/runs/49800459910",
+    "source_sha": "444207ce0f789df1751821f68e8e5a7b7f63cb85",
+    "toolchain": "rustc 1.102.0-nightly (2c3183f9c 2026-12-15), cargo-fuzz 0.13.2, x86_64-unknown-linux-gnu",
+    "runtime_seconds": 901,
+    "total_executions": 7458289,
+    "execs_per_sec_avg": 8277,
+    "cov": 981,
+    "ft": 5226,
+    "corpus": "1655/392Kb",
+    "new_units_added": 10217,
+    "slowest_unit_time_sec": 0,
+    "peak_rss_mb": 581,
+    "crashes": 0,
+    "artifact_sha256": {
+      "env_vscript_parser.txt": "4c02828a5b53bf2b2650528723f2f6f3fcd9a02ac52d879876a7537e2dc3db28",
+      "vscript_parser.log": "ee1c367d0487fd39456e805526fdd3722b9b2c548d2c41a1e0bfd13f3057395d",
+      "vscript_parser_build.log": "09acc4334e74760c32f8b166757f359a8dbd52d394ab4a06fcda168d9f39cd10",
+      "vscript_parser_smoke.log": "8a3b4539baca2be2102a358e436d71729949d242bbae0d87398ac1aac0527b8a"
+    }
   },
   "native_macos_equivalence": {
-    "code_commit": "8f13078b9bc0b78f575474dc17e073f2f83550ca",
+    "code_commit": "444207ce0f789df1751821f68e8e5a7b7f63cb85",
     "rustc": "1.100.1 (20ddd0171 2026-11-25)",
     "cargo": "1.100.1 (3acc79c0c 2026-11-05)",
     "os": "Darwin 24.5.0 arm64 (Apple M1)",
-    "cargo_lock_sha256": "f666713b8dcf25f771288eba948990ef773dedda4e544745296461876ae5b483"
-  },
-  "fuzz_blocker": {
-    "target": "vscript_parser",
-    "reason": "NOT RUN: pending owner approval and merge of the CI-only qualify-fuzz.yml PR on main (adding vscript_parser to the hardcoded 10-target matrix) or a provisioned x86_64-unknown-linux-gnu runner."
+    "owner_accepted": true
   },
   "artifacts": [
     "docs/p3/EP03_A_QUALIFICATION_REPORT.md",
