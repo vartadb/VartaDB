@@ -1,0 +1,12 @@
+compile profile=1_small_~512B rep=1 bytes=402 iters=500 p50_us=19.33 p95_us=21.17 p99_us=82.08 throughput_mib_s=18.56
+compile profile=3_16KiB rep=1 bytes=16280 iters=100 p50_us=627.71 p95_us=773.54 p99_us=1235.00 throughput_mib_s=23.48
+compile profile=5_near_max_~255KiB rep=1 bytes=261099 iters=10 p50_us=11969.58 p95_us=16661.58 p99_us=16661.58 throughput_mib_s=19.46
+vm profile=sum_loop_1000 rep=1 iters=200 fuel_used=10009 p50_us=292.71 p95_us=310.29 p99_us=415.04
+compile profile=1_small_~512B rep=2 bytes=402 iters=500 p50_us=14.83 p95_us=15.58 p99_us=15.92 throughput_mib_s=25.24
+compile profile=3_16KiB rep=2 bytes=16280 iters=100 p50_us=619.04 p95_us=720.08 p99_us=868.08 throughput_mib_s=24.16
+compile profile=5_near_max_~255KiB rep=2 bytes=261099 iters=10 p50_us=11158.71 p95_us=11790.88 p99_us=11790.88 throughput_mib_s=21.86
+vm profile=sum_loop_1000 rep=2 iters=200 fuel_used=10009 p50_us=295.83 p95_us=321.96 p99_us=416.04
+compile profile=1_small_~512B rep=3 bytes=402 iters=500 p50_us=14.83 p95_us=15.96 p99_us=21.83 throughput_mib_s=24.72
+compile profile=3_16KiB rep=3 bytes=16280 iters=100 p50_us=615.92 p95_us=882.50 p99_us=3650.79 throughput_mib_s=22.27
+compile profile=5_near_max_~255KiB rep=3 bytes=261099 iters=10 p50_us=11497.21 p95_us=13250.46 p99_us=13250.46 throughput_mib_s=21.00
+vm profile=sum_loop_1000 rep=3 iters=200 fuel_used=10009 p50_us=314.38 p95_us=762.50 p99_us=1630.96

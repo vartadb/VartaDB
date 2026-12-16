@@ -67,17 +67,20 @@ pub enum RoundingMode {
     HalfEven,
     HalfUp,
     Floor,
+    /// Truncate toward zero (never increases magnitude).
+    Down,
 }
 
 impl RoundingMode {
-    /// Parses a canonical VartaQL rounding mode string (`"half_even"`, `"half_up"`, `"floor"`).
+    /// Parses a canonical VartaQL rounding mode string (`"half_even"`, `"half_up"`, `"floor"`, `"down"`).
     pub fn parse(input: &str) -> Result<Self> {
         match input {
             "half_even" => Ok(Self::HalfEven),
             "half_up" => Ok(Self::HalfUp),
             "floor" => Ok(Self::Floor),
+            "down" => Ok(Self::Down),
             other => Err(VartaError::invalid_query(format!(
-                "unsupported rounding mode '{other}' (expected half_even, half_up, floor)"
+                "unsupported rounding mode '{other}' (expected half_even, half_up, floor, down)"
             ))),
         }
     }
@@ -371,6 +374,7 @@ fn round_increment_words(
     }
     match mode {
         RoundingMode::Floor => neg,
+        RoundingMode::Down => false,
         RoundingMode::HalfUp => {
             let twice_rem = u384_shl1(rem);
             twice_rem.unwrap_or([u64::MAX; 6]) >= den
