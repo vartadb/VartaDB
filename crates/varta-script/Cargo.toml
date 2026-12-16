@@ -1,0 +1,18 @@
+[package]
+name = "varta-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+proptest = { workspace = true }

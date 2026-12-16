@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/varta-types",
+    "crates/varta-script",
     "crates/varta-catalog",
     "crates/varta-storage",
     "crates/varta-txn",

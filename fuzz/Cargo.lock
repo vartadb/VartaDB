@@ -709,9 +709,11 @@ dependencies = [
  "serde_json",
  "varta-core",
  "varta-protocol",
+ "varta-script",
  "varta-security",
  "varta-sql",
  "varta-storage",
+ "varta-txn",
  "varta-types",
  "varta-vql",
 ]
@@ -750,6 +752,15 @@ dependencies = [
  "varta-txn",
  "varta-types",
  "varta-vql",
+]
+
+[[package]]
+name = "varta-script"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "thiserror",
+ "varta-types",
 ]
 
 [[package]]
