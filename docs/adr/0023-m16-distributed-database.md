@@ -3,7 +3,7 @@
 - **Status:** `PROPOSED` (Architecture Preparation — no `M16` production code authorized)
 - **Date:** 2026-12-16
 - **Milestone:** `M16` (`P3C` Distributed Consensus & Sharding; prerequisite to `P3-FMC` `FMC04–FMC06`)
-- **Baseline:** `phase-3-dev` (`63fa101bbf0b4fe8f913ed07ee4d92761931b8b6`), workspace `0.2.0-dev`, immutable `v0.2.0-alpha.1`, `KL-02 = TARGET_MET`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`, `Independent Human Reviewer = PENDING`
+- **Baseline:** `phase-3-dev` (`bfd62972d784ce280a625a9e2dda6aa39cf15d2c`, includes `EP03-A` PR #2 and `TD03` PR #1), workspace `0.2.0-dev`, immutable `v0.2.0-alpha.1`, `KL-02 = TARGET_MET`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`, `Independent Human Reviewer = PENDING`
 - **Companions:** [ADR-0012](0012-fmc-shared-nothing-consensus-topology.md), [ADR-0018](0018-serializable-snapshot-isolation.md), [ADR-0019](0019-temporal-snapshots-and-cow-branches.md), [ADR-0020](0020-td02-vartarules-cross-record-invariants.md), [ADR-0021](0021-td03-vartaundo-selective-compensation.md), [M16_ARCHITECTURE_PACKAGE.md](../p3/M16_ARCHITECTURE_PACKAGE.md)
 
 ---
@@ -37,9 +37,10 @@ This ADR establishes the concrete `M16` distributed database architecture extend
 - **Snapshot Reads (`M14` `as_of`):** Point-in-time `as_of(hlc_ts)` reads execute deterministically against retained MVCC versions pinned above `min_retained_hlc` across participating shards.
 
 ### D4. Coordination Boundaries (`M15` SSI, `TD02` VartaRules, `M14` CoW Branches, `TD03` VartaUndo)
-- **Single-Shard Fast Path (`M16-C`):** Transactions touching keys within a single shard run `M15` `SsiTracker` (`SIREAD` predicate locks), `TD02` `RuleDef` evaluation, `M14` CoW branch overlays, and `ADR-0015` FK checks locally on the shard leader before appending a single `WalMutation` batch to the shard's Raft log.
+- **Explicit Serializability Boundary:** **Single-node `M15` SSI does NOT automatically provide distributed strict serializability across shards or across unsynchronized Raft leaders.** Each shard's `SsiTracker` only observes local read/write/SIREAD predicate sets.
+- **Single-Shard Fast Path (`M16-C`):** Transactions touching keys within a single shard run `M15` `SsiTracker` (`SIREAD` predicate locks), `TD02` `RuleDef` evaluation, `M14` CoW branch overlays, and `ADR-0015` FK checks locally on the fenced shard leader before appending a single `WalMutation` batch to the shard's Raft log. Linearizable `ReadIndex` + leader fencing ensures single-shard strict serializability.
 - **Cross-Shard Transactions (`M16-D`):**
-  - Cross-shard `M15` SSI requires coordinated `2PC + Raft` prepare/commit validation (preserving `SIREAD` locks across `Prepared` state and validating commit-HLC ordering to prevent distributed write-skew).
+  - Cross-shard `M15` SSI requires coordinated `2PC + Raft` prepare/commit validation (preserving `SIREAD` locks across `Prepared` state and validating commit-HLC ordering to prevent distributed write-skew and external-consistency inversions).
   - Cross-shard `TD02` `VartaRules` (rules whose `scope_collections` span multiple shards) are **explicitly rejected (`UNSUPPORTED_FEATURE`)** in `M16-A..C` and enabled only in `M16-D` once cross-shard `2PC + Raft` SSI validation is qualified.
   - `M14` CoW branches are scoped per-database/shard-group; cross-shard branch merge requires `M16-D` `2PC + Raft`.
   - `TD03` `VartaUndo` compensation remains gated on `TD03` owner acceptance; single-shard compensation replicates as normal forward `WalRecord`s, while cross-shard compensation requires `M16-D`.
