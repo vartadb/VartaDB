@@ -1,0 +1,18 @@
+   Compiling m16_consensus_spike v0.1.0 (/Users/daniel/DEV/VartaDB-wt-m16a/tools/m16_consensus_spike)
+    Finished `release` profile [optimized] target(s) in 3.80s
+     Running `/Users/daniel/DEV/target-m16a/release/m16_consensus_spike`
+=== M16-A0 Formal Model Checker & 3-Voter Consensus Spike ===
+ModelConfig: max_term=2 max_log_len=2 max_crashes=1 max_dups=1 max_drops=2 max_inflight=6 max_states=250000
+ModelCheckResult: status=PASS states_explored=250000 transitions_explored=3428800 max_depth=8 elections_observed=204642 commits_observed=1704 acks_observed=120 crashes_observed=384357 elapsed_ms=73248
+
+=== 3-Voter Fault-Injection Simulation Suite ===
+[PASS] S1_normal_quorum_commit_and_apply_ordering -> leader=0 commit_idx=1 applied_idx=1
+[PASS] S2_partition_minority_fail_closed_and_stale_leader_fencing -> old_leader_role=Follower new_leader=1 term=2 synced_val=Some(20)
+[PASS] S3_read_index_enforced_and_fails_closed_on_partition -> healthy=Ok(1) partitioned=Err(QuorumUnavailable) follower=Err(NotLeader)
+[PASS] S4_duplicate_and_idempotency_replay -> retry=Ok(1) conflict=Err(IdempotencyConflict) applied_len=1 dups=1
+[PASS] S5_crash_recovery_durable_log_and_applied_index -> recovered_applied_idx=2 history_len=2
+[PASS] S6_rolling_crashes_preserve_acknowledged_commits -> all_nodes_applied_idx=[3,3,3]
+[PASS] S7_atomic_snapshot_install_and_corruption_rejection -> node2_snapshot_idx=3 node2_applied_idx=3 kv_len=3
+[PASS] S8_overload_backpressure_budget_enforcement -> third=Err(Overloaded) after_apply=Ok(3)
+
+ALL_CHECKS_PASSED

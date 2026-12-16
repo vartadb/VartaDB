@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/varta-types",
+    "crates/varta-consensus",
     "crates/varta-script",
     "crates/varta-catalog",
     "crates/varta-storage",
@@ -46,6 +47,7 @@ chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 hyper = { version = "1.6", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+openraft = { version = "=0.9.26", features = ["serde", "storage-v2"] }
 proptest = "1.5"
 rand = "0.8"
 rcgen = "0.13"

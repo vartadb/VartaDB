@@ -1,0 +1,6 @@
+   Compiling varta-consensus v0.2.0-dev (/Users/daniel/DEV/VartaDB-wt-m16a-impl/crates/varta-consensus)
+    Finished `release` profile [optimized] target(s) in 16.13s
+     Running `/Users/daniel/DEV/target-m16a-impl/release/examples/m16_a_soak`
+read_linearizable error at seq=20480: not leader; current known leader: None
+soak_secs=3600 elapsed_s=3600.15 commits=21930 reads=21929 errors=1
+Error: "soak completed with 1 errors"
