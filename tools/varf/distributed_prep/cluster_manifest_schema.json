@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vartadb.local/schemas/varf/cluster_manifest_schema.json",
+  "title": "VartaDB M16 Test Cluster Manifest (2/2/1 Shared-Nothing)",
+  "description": "Test-only cluster manifest schema for M16 distributed qualification preparation. Zero production engine dependencies.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "cluster_id",
+    "topology",
+    "profile",
+    "seed",
+    "durability",
+    "hlc",
+    "nodes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "cluster_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "topology": {
+      "type": "string",
+      "const": "2/2/1"
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["sim", "cluster", "soak-24h", "soak-72h"]
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "durability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fsync", "aead_enabled", "audit_durable_segments", "cdc_durable_segments"],
+      "properties": {
+        "fsync": { "type": "boolean" },
+        "aead_enabled": { "type": "boolean" },
+        "audit_durable_segments": { "type": "boolean" },
+        "cdc_durable_segments": { "type": "boolean" }
+      }
+    },
+    "hlc": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_offset_ms"],
+      "properties": {
+        "max_offset_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60000
+        }
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 5,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["node_id", "site", "role", "host", "raft_port", "client_port", "data_dir"],
+        "properties": {
+          "node_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "site": {
+            "type": "string",
+            "enum": ["site-a", "site-b", "site-c"]
+          },
+          "role": {
+            "type": "string",
+            "const": "durable_voter"
+          },
+          "host": {
+            "type": "string",
+            "enum": ["127.0.0.1", "localhost", "::1"]
+          },
+          "raft_port": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535
+          },
+          "client_port": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535
+          },
+          "data_dir": {
+            "type": "string",
+            "minLength": 2
+          }
+        }
+      }
+    }
+  }
+}
