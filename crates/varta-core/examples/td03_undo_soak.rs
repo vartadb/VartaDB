@@ -45,6 +45,30 @@ fn extract_rows(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
     }
 }
 
+fn record_unexpected(
+    site: &str,
+    err: Option<&varta_types::VartaError>,
+    elapsed_s: u64,
+    ue: &AtomicU64,
+    samples: &std::sync::Mutex<Vec<String>>,
+    code_counts: &std::sync::Mutex<BTreeMap<String, u64>>,
+) {
+    ue.fetch_add(1, Ordering::Relaxed);
+    let code_key = err.map_or_else(|| "UnexpectedOk".to_string(), |e| format!("{:?}", e.code));
+    if let Ok(mut cc) = code_counts.lock() {
+        *cc.entry(format!("{site}:{code_key}")).or_insert(0) += 1;
+    }
+    if let Ok(mut s) = samples.lock() {
+        if s.len() < 20 {
+            let msg = err.map_or_else(
+                || "unexpected Ok".to_string(),
+                |e| e.message.chars().take(160).collect(),
+            );
+            s.push(format!("[{elapsed_s}s] {site} {code_key}: {msg}"));
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let soak_secs: u64 = std::env::var("TD03_SOAK_SECS")
@@ -167,6 +191,9 @@ async fn main() {
     let retries = Arc::new(AtomicU64::new(0));
     let undo_conflicts = Arc::new(AtomicU64::new(0));
     let unexpected_errors = Arc::new(AtomicU64::new(0));
+    let error_samples = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let error_code_counts = Arc::new(std::sync::Mutex::new(BTreeMap::<String, u64>::new()));
+    let start_instant = Instant::now();
     let per_worker_commits = Arc::new([
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -192,6 +219,9 @@ async fn main() {
         let rt = Arc::clone(&retries);
         let ucf = Arc::clone(&undo_conflicts);
         let ue = Arc::clone(&unexpected_errors);
+        let es = Arc::clone(&error_samples);
+        let ecc = Arc::clone(&error_code_counts);
+        let si = start_instant;
         let pwc = Arc::clone(&per_worker_commits);
         let lui = Arc::clone(&last_undo_info);
         let ls = Arc::clone(&lat_samples);
@@ -258,8 +288,15 @@ async fn main() {
                                                 {
                                                     ucf.fetch_add(1, Ordering::Relaxed);
                                                 }
-                                                Err(_) => {
-                                                    ue.fetch_add(1, Ordering::Relaxed);
+                                                Err(e) => {
+                                                    record_unexpected(
+                                                        "execute_undo",
+                                                        Some(&e),
+                                                        si.elapsed().as_secs(),
+                                                        &ue,
+                                                        &es,
+                                                        &ecc,
+                                                    );
                                                 }
                                             }
                                         }
@@ -272,8 +309,15 @@ async fn main() {
                                     {
                                         ucf.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    Err(_) => {
-                                        ue.fetch_add(1, Ordering::Relaxed);
+                                    Err(e) => {
+                                        record_unexpected(
+                                            "preview_undo",
+                                            Some(&e),
+                                            si.elapsed().as_secs(),
+                                            &ue,
+                                            &es,
+                                            &ecc,
+                                        );
                                     }
                                 }
                             } else {
@@ -302,8 +346,25 @@ async fn main() {
                         Err(e) if e.code == ErrorCode::Conflict => {
                             sa.fetch_add(1, Ordering::Relaxed);
                         }
-                        _ => {
-                            ue.fetch_add(1, Ordering::Relaxed);
+                        Err(e) => {
+                            record_unexpected(
+                                "rule_rejection_query",
+                                Some(&e),
+                                si.elapsed().as_secs(),
+                                &ue,
+                                &es,
+                                &ecc,
+                            );
+                        }
+                        Ok(_) => {
+                            record_unexpected(
+                                "rule_rejection_query",
+                                None,
+                                si.elapsed().as_secs(),
+                                &ue,
+                                &es,
+                                &ecc,
+                            );
                         }
                     }
                 } else if step.is_multiple_of(7) {
@@ -328,8 +389,15 @@ async fn main() {
                         Err(e) if matches!(e.code, ErrorCode::Conflict | ErrorCode::NotFound) => {
                             sa.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(_) => {
-                            ue.fetch_add(1, Ordering::Relaxed);
+                        Err(e) => {
+                            record_unexpected(
+                                "branch_write",
+                                Some(&e),
+                                si.elapsed().as_secs(),
+                                &ue,
+                                &es,
+                                &ecc,
+                            );
                         }
                     }
                 } else {
@@ -341,37 +409,55 @@ async fn main() {
                         if attempt > 0 {
                             rt.fetch_add(1, Ordering::Relaxed);
                         }
-                        if let Ok(mut tx) =
-                            s.begin_with_isolation(IsolationLevel::Serializable).await
-                        {
-                            if tx
-                                .query_with_language(
-                                    &format!(
-                                        "UPDATE accounts SET bal = {bal} WHERE _id = '{key_id}';"
-                                    ),
-                                    Params::new(),
-                                    QueryLanguage::Sql,
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                match tx.commit().await {
-                                    Ok(_) => {
-                                        nc.fetch_add(1, Ordering::Relaxed);
-                                        pwc[worker].fetch_add(1, Ordering::Relaxed);
-                                        break;
+                        match s.begin_with_isolation(IsolationLevel::Serializable).await {
+                            Ok(mut tx) => {
+                                if tx
+                                    .query_with_language(
+                                        &format!(
+                                            "UPDATE accounts SET bal = {bal} WHERE _id = '{key_id}';"
+                                        ),
+                                        Params::new(),
+                                        QueryLanguage::Sql,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    match tx.commit().await {
+                                        Ok(_) => {
+                                            nc.fetch_add(1, Ordering::Relaxed);
+                                            pwc[worker].fetch_add(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                        Err(e) if e.code == ErrorCode::Conflict => {
+                                            sa.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(e) => {
+                                            record_unexpected(
+                                                "normal_commit",
+                                                Some(&e),
+                                                si.elapsed().as_secs(),
+                                                &ue,
+                                                &es,
+                                                &ecc,
+                                            );
+                                            break;
+                                        }
                                     }
-                                    Err(e) if e.code == ErrorCode::Conflict => {
-                                        sa.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    Err(_) => {
-                                        ue.fetch_add(1, Ordering::Relaxed);
-                                        break;
-                                    }
+                                } else {
+                                    tx.rollback();
+                                    sa.fetch_add(1, Ordering::Relaxed);
                                 }
-                            } else {
-                                tx.rollback();
-                                sa.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                record_unexpected(
+                                    "normal_begin",
+                                    Some(&e),
+                                    si.elapsed().as_secs(),
+                                    &ue,
+                                    &es,
+                                    &ecc,
+                                );
+                                break;
                             }
                         }
                     }
@@ -412,8 +498,31 @@ async fn main() {
                     *g = next_name;
                     prev
                 };
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = owner.drop_branch(&old);
+                let mut dropped = false;
+                for _ in 0..20 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    match owner.drop_branch(&old) {
+                        Ok(()) => {
+                            dropped = true;
+                            break;
+                        }
+                        Err(e) if e.code == ErrorCode::Conflict => continue,
+                        Err(e) => {
+                            record_unexpected(
+                                "drop_branch",
+                                Some(&e),
+                                start.elapsed().as_secs(),
+                                &unexpected_errors,
+                                &error_samples,
+                                &error_code_counts,
+                            );
+                            break;
+                        }
+                    }
+                }
+                if !dropped {
+                    println!("TD03_SOAK_WARN failed to drop rotated branch {old} after retries");
+                }
                 branch_gen = next_gen;
             }
         }
@@ -425,8 +534,12 @@ async fn main() {
         }
         if elapsed >= next_progress {
             next_progress += 300;
+            let ecc_snap = error_code_counts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             println!(
-                "TD03_SOAK_PROGRESS elapsed_s={elapsed} normal_commits={} undo_commits={} undo_conflicts={} rule_rejections={} serialization_aborts={} unexpected_errors={} gc_reclaimed={gc_reclaimed} peak_rss_kib={}",
+                "TD03_SOAK_PROGRESS elapsed_s={elapsed} normal_commits={} undo_commits={} undo_conflicts={} rule_rejections={} serialization_aborts={} unexpected_errors={} error_codes={ecc_snap:?} gc_reclaimed={gc_reclaimed} peak_rss_kib={}",
                 normal_commits.load(Ordering::Relaxed),
                 undo_commits.load(Ordering::Relaxed),
                 undo_conflicts.load(Ordering::Relaxed),
@@ -435,6 +548,11 @@ async fn main() {
                 unexpected_errors.load(Ordering::Relaxed),
                 peak_rss.load(Ordering::Relaxed),
             );
+            if let Ok(samples) = error_samples.lock() {
+                for line in samples.iter() {
+                    println!("  UNEXPECTED_ERR_SAMPLE: {line}");
+                }
+            }
         }
     }
 
@@ -528,8 +646,17 @@ async fn main() {
         .map(|a| a.load(Ordering::Relaxed))
         .collect();
 
+    let ecc_final = error_code_counts
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Ok(samples) = error_samples.lock() {
+        for line in samples.iter() {
+            println!("  UNEXPECTED_ERR_SAMPLE: {line}");
+        }
+    }
     println!(
-        "TD03_SOAK_COMPLETE duration_s={elapsed_s:.2} logical_ops={} tx_attempts={} normal_commits={nc} undo_commits={uc} undo_conflicts={} rule_rejections={} serialization_aborts={} retries={} unexpected_errors={ue} throughput_ops_s={:.1} p50_us={} p95_us={} p99_us={} peak_rss_kib={} gc_reclaimed={gc_reclaimed} total_bal={total_bal} audit_before={audit_before} audit_after={audit_after} cdc_before={cdc_before} cdc_after={cdc_after} reopen_ms={reopen_ms} post_recovery_idem={post_recovery_idem_ok} worker_commits={w_commits:?}",
+        "TD03_SOAK_COMPLETE duration_s={elapsed_s:.2} logical_ops={} tx_attempts={} normal_commits={nc} undo_commits={uc} undo_conflicts={} rule_rejections={} serialization_aborts={} retries={} unexpected_errors={ue} error_codes={ecc_final:?} throughput_ops_s={:.1} p50_us={} p95_us={} p99_us={} peak_rss_kib={} gc_reclaimed={gc_reclaimed} total_bal={total_bal} audit_before={audit_before} audit_after={audit_after} cdc_before={cdc_before} cdc_after={cdc_after} reopen_ms={reopen_ms} post_recovery_idem={post_recovery_idem_ok} worker_commits={w_commits:?}",
         logical_ops.load(Ordering::Relaxed),
         tx_attempts.load(Ordering::Relaxed),
         undo_conflicts.load(Ordering::Relaxed),

@@ -1144,12 +1144,13 @@ impl TransactionManager {
     /// Reclaims superseded MVCC versions that are no longer visible to any active snapshot.
     pub fn gc_versions(&self) -> Result<usize> {
         let mut guard = self.lock_inner()?;
-        let mut safe_seq = guard
+        let min_active_snapshot = guard
             .active_snapshots
             .values()
             .copied()
             .min()
             .unwrap_or(guard.latest_seq);
+        let mut safe_seq = min_active_snapshot;
         if let Some(pin_min) = guard.temporal_pins.values().copied().min() {
             safe_seq = safe_seq.min(pin_min);
         }
@@ -1173,7 +1174,9 @@ impl TransactionManager {
             let min_ret = guard.min_retained_seq;
             guard.seq_timestamps.retain(|s, _| *s >= min_ret);
         }
-        guard.ssi.prune(safe_seq);
+        // SSI rw-antidependency history only needs transactions newer than the oldest
+        // active snapshot, never pinned by CoW branches or temporal retention windows.
+        guard.ssi.prune(min_active_snapshot);
         Ok(reclaimed)
     }
 

@@ -1283,3 +1283,59 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
     );
     assert_eq!(main_rows[0].get("val"), Some(&Value::Int(200)));
 }
+
+#[tokio::test]
+async fn td03_long_lived_branch_does_not_pin_ssi_history() {
+    let cfg = EngineConfig {
+        txn_config: varta_txn::TxnConfig {
+            max_ssi_history_txns: 256,
+            ..varta_txn::TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (eng, owner, approver) = open_with_approver(cfg).await;
+    owner
+        .query_with_language(
+            "CREATE TABLE ssi_pin (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO ssi_pin (_id, val) VALUES ('k1', 1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Keep a CoW branch open while running >2x max_ssi_history_txns Serializable transactions.
+    owner.create_branch("long_lived_br", None).unwrap();
+    let mut last_seq = 0u64;
+    for i in 2..600i64 {
+        let mut tx = owner
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .await
+            .unwrap();
+        tx.query_with_language(
+            &format!("UPDATE ssi_pin SET val = {i} WHERE _id = 'k1';"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        last_seq = tx.commit().await.unwrap();
+        if i % 64 == 0 {
+            let _ = eng.gc_versions();
+        }
+    }
+
+    let prv = owner.preview_undo(last_seq, None, None, 1_000).unwrap();
+    approver.approve_undo(&prv.undo_preview_id, 1_010).unwrap();
+    owner
+        .execute_undo(&prv.undo_preview_id, "ssi-pin-undo", 1_020)
+        .unwrap();
+    owner.drop_branch("long_lived_br").unwrap();
+}
