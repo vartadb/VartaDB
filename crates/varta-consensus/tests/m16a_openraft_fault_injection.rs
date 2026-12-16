@@ -16,10 +16,10 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 fn test_budgets() -> ConsensusBudgets {
     ConsensusBudgets {
-        heartbeat_interval_ms: 60,
-        election_timeout_min_ms: 300,
-        election_timeout_max_ms: 550,
-        read_index_timeout_ms: 1000,
+        heartbeat_interval_ms: 80,
+        election_timeout_min_ms: 400,
+        election_timeout_max_ms: 700,
+        read_index_timeout_ms: 1500,
         ..ConsensusBudgets::default()
     }
 }
@@ -91,8 +91,13 @@ impl TestCluster {
             for &id in candidates {
                 if let Some(node) = self.nodes.get(&id) {
                     let m = node.metrics();
-                    if m.current_leader == Some(id) && m.state == openraft::ServerState::Leader {
-                        return Ok(id);
+                    if m.current_leader == Some(id)
+                        && m.state == openraft::ServerState::Leader
+                        && m.last_applied.is_some()
+                    {
+                        if node.read_linearizable("__leader_probe__").await.is_ok() {
+                            return Ok(id);
+                        }
                     }
                 }
             }
@@ -327,7 +332,13 @@ async fn t06_stale_leader_proposals() -> TestResult {
 
     // Heal partition: l1 must step down and adopt >= l2_term.
     cluster.router.heal_all();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..40 {
+        let m = l1_node.metrics();
+        if m.current_term >= l2_term && m.state != openraft::ServerState::Leader {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let l1_metrics = l1_node.metrics();
     assert!(l1_metrics.current_term >= l2_term);
     assert_ne!(l1_metrics.state, openraft::ServerState::Leader);
