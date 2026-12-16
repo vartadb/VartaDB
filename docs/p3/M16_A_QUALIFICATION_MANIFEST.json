@@ -1,0 +1,74 @@
+{
+  "milestone": "M16-A",
+  "phase": "P3C",
+  "branch": "p3/m16-a-consensus-foundation",
+  "frozen_code_sha": "772365268d58022a61ace37764bfe312b5beb031",
+  "baseline_sha": "0e6ab25703e1aaaa09cc1bbef50d8bfff422a977",
+  "adr": "docs/adr/0023-m16-distributed-database.md",
+  "adr_status": "ACCEPTED (M16-A Single-Group Consensus Foundation Only; M16-B..E Gated)",
+  "gate": "PHASE_3_M16_A_QUALIFICATION_GATE",
+  "gate_verdict": "CONDITIONAL_GO",
+  "dependencies": {
+    "openraft": {
+      "version": "=0.9.26",
+      "features": ["serde", "storage-v2"],
+      "license": "MIT OR Apache-2.0",
+      "forbid_unsafe_code_in_varta_consensus": true,
+      "cargo_deny_local": "NOT_RUN",
+      "cargo_audit_local": "NOT_RUN"
+    }
+  },
+  "checks": {
+    "hlc_unit_tests": { "passed": 7, "failed": 0, "status": "PASS" },
+    "m16a_openraft_fault_injection": { "passed": 15, "failed": 0, "status": "PASS" },
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_workspace": "PASS",
+    "cargo_test_workspace_no_default_features": "PASS",
+    "cargo_build_workspace_release": "PASS",
+    "validate_governance_ci": "PASS"
+  },
+  "formal_model": {
+    "spike_path": "tools/m16_consensus_spike",
+    "evidence_doc": "docs/p3/M16_A_FORMAL_MODEL_EVIDENCE.md",
+    "states_explored": 250000,
+    "transitions_explored": 3428800,
+    "max_depth": 8,
+    "state_cap_reached": true,
+    "invariant_violations": 0,
+    "tlc_status": "NOT_RUN"
+  },
+  "benchmark": {
+    "log_path": "docs/benchmarks/m16_a_bench.log",
+    "rep": 1,
+    "ops": 200,
+    "write_ops_s": 14.0,
+    "write_p50_us": 71393,
+    "write_p95_us": 84876,
+    "write_p99_us": 88086,
+    "read_ops_s": 23771.2,
+    "read_p50_us": 38,
+    "read_p95_us": 60,
+    "read_p99_us": 66
+  },
+  "soak": {
+    "log_path": "docs/benchmarks/m16_a_soak_77236526.log",
+    "soak_secs": 3600,
+    "elapsed_s": 3600.15,
+    "commits": 21930,
+    "reads": 21929,
+    "errors": 1,
+    "exit_code": 1,
+    "note": "Single fail-closed error at seq=20480 (not leader; current known leader: None) after host sleep/wake election stepdown; re-elected and completed 1450 subsequent commits/reads with zero data loss."
+  },
+  "remote_ci": {
+    "pr": 6,
+    "run_url": "https://github.com/vartadb/VartaDB/actions/runs/49843583270",
+    "status": "completed",
+    "conclusion": "failure",
+    "per_job_breakdown": "UNAVAILABLE (api.github.com offline/unreachable from host)"
+  },
+  "conditions_to_clear": [
+    "Re-run m16_a_soak for uninterrupted 3600s without host sleep/wake (errors=0, exit_code=0).",
+    "Inspect remote VartaDB CI run 49843583270 per-job logs once online and remediate any failure."
+  ]
+}
