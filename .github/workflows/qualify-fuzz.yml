@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      only_vscript_pir_decode:
+        description: "Run only vscript_pir_decode target (EP03-B+ candidates)"
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [qualify-run-phase-2.6, qualify-run-fuzz]
 
@@ -43,6 +48,7 @@ jobs:
         env:
           INCLUDE_VSCRIPT: ${{ github.event.inputs.include_vscript_parser || 'false' }}
           ONLY_VSCRIPT: ${{ github.event.inputs.only_vscript_parser || 'false' }}
+          ONLY_VSCRIPT_PIR: ${{ github.event.inputs.only_vscript_pir_decode || 'false' }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -59,7 +65,9 @@ jobs:
               "checkpoint_branch_decode",
               "branch_storage_op_decode",
           ]
-          if os.environ.get("ONLY_VSCRIPT") == "true":
+          if os.environ.get("ONLY_VSCRIPT_PIR") == "true":
+              targets = ["vscript_pir_decode"]
+          elif os.environ.get("ONLY_VSCRIPT") == "true":
               targets = ["vscript_parser"]
           elif os.environ.get("INCLUDE_VSCRIPT") == "true":
               targets = base + ["vscript_parser"]
