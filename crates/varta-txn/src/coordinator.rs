@@ -85,6 +85,16 @@ pub struct WalRecord {
     pub mutations: Vec<WalMutation>,
 }
 
+/// Historical record change discovered for a target commit sequence (`TD03`, `ADR-0021`).
+#[derive(Debug, Clone)]
+pub struct UndoTargetRecord {
+    pub collection: String,
+    pub id: RecordId,
+    pub before_doc: Option<Document>,
+    pub after_doc: Option<Document>,
+    pub latest_seq: CommitSeq,
+}
+
 /// Metadata for a Copy-on-Write branch (`M14-B`, `ADR-0019`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BranchMeta {
@@ -627,6 +637,142 @@ impl TransactionManager {
         Ok(coll.export_all_versions())
     }
 
+    fn resolve_branch_parent_doc(
+        guard: &CoordinatorInner,
+        branch: &str,
+        coll_name: &str,
+        id: &RecordId,
+    ) -> Option<Document> {
+        let meta = guard.branches.get(branch)?;
+        let mut cur = meta.parent.as_str();
+        let mut seq_bound = meta.base_seq;
+        while cur != "main" {
+            if let Some(bc) = guard
+                .branch_stores
+                .get(cur)
+                .and_then(|s| s.collections.get(coll_name))
+            {
+                if bc.has_version_at(id, seq_bound) {
+                    return bc.visible_at(id, seq_bound).cloned();
+                }
+            }
+            let pmeta = guard.branches.get(cur)?;
+            seq_bound = seq_bound.min(pmeta.base_seq);
+            cur = pmeta.parent.as_str();
+        }
+        guard
+            .store
+            .collections
+            .get(coll_name)
+            .and_then(|c| c.visible_at(id, seq_bound).cloned())
+    }
+
+    /// Inspects retained MVCC history at `target_seq` (on `main` or `branch`) for selective
+    /// compensating undo (`TD03`, `ADR-0021`). Fails closed if history has expired.
+    pub fn inspect_commit_for_undo(
+        &self,
+        target_seq: CommitSeq,
+        branch: Option<&str>,
+        collections_filter: Option<&[String]>,
+    ) -> Result<Vec<UndoTargetRecord>> {
+        if target_seq == 0 {
+            return Err(VartaError::invalid_query("cannot undo commit sequence 0"));
+        }
+        let guard = self.lock_inner()?;
+        if target_seq > guard.latest_seq {
+            return Err(VartaError::not_found(format!(
+                "commit sequence {target_seq} not found"
+            )));
+        }
+        if guard.min_retained_seq > 0 && target_seq <= guard.min_retained_seq {
+            return Err(VartaError::snapshot_expired(format!(
+                "history for commit sequence {target_seq} expired (min_retained_seq={})",
+                guard.min_retained_seq
+            )));
+        }
+
+        let mut records = Vec::new();
+        match branch {
+            None => {
+                for (coll_name, coll) in &guard.store.collections {
+                    if let Some(filter) = collections_filter {
+                        if !filter.iter().any(|c| c == coll_name) {
+                            continue;
+                        }
+                    }
+                    for slice in coll.collect_versions_at_seq(target_seq) {
+                        records.push(UndoTargetRecord {
+                            collection: coll_name.clone(),
+                            id: slice.id,
+                            before_doc: slice.before_doc,
+                            after_doc: slice.after_doc,
+                            latest_seq: slice.latest_seq,
+                        });
+                    }
+                }
+            }
+            Some(bname) => {
+                let meta = guard
+                    .branches
+                    .get(bname)
+                    .ok_or_else(|| VartaError::not_found(format!("branch '{bname}' not found")))?;
+                let b_store = guard.branch_stores.get(bname).ok_or_else(|| {
+                    VartaError::not_found(format!("branch '{bname}' store not found"))
+                })?;
+                if target_seq <= meta.base_seq {
+                    for (coll_name, coll) in &guard.store.collections {
+                        if let Some(filter) = collections_filter {
+                            if !filter.iter().any(|c| c == coll_name) {
+                                continue;
+                            }
+                        }
+                        for slice in coll.collect_versions_at_seq(target_seq) {
+                            let branch_latest = b_store
+                                .collections
+                                .get(coll_name)
+                                .map_or(0, |bc| bc.latest_seq(&slice.id));
+                            records.push(UndoTargetRecord {
+                                collection: coll_name.clone(),
+                                id: slice.id,
+                                before_doc: slice.before_doc,
+                                after_doc: slice.after_doc,
+                                latest_seq: slice.latest_seq.max(branch_latest),
+                            });
+                        }
+                    }
+                } else {
+                    for (coll_name, coll) in &b_store.collections {
+                        if let Some(filter) = collections_filter {
+                            if !filter.iter().any(|c| c == coll_name) {
+                                continue;
+                            }
+                        }
+                        for slice in coll.collect_versions_at_seq(target_seq) {
+                            let before_doc = if slice.has_prior_in_store {
+                                slice.before_doc
+                            } else {
+                                Self::resolve_branch_parent_doc(&guard, bname, coll_name, &slice.id)
+                            };
+                            records.push(UndoTargetRecord {
+                                collection: coll_name.clone(),
+                                id: slice.id,
+                                before_doc,
+                                after_doc: slice.after_doc,
+                                latest_seq: slice.latest_seq,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if records.is_empty() {
+            return Err(VartaError::not_found(format!(
+                "no retained mutations found at commit sequence {target_seq}"
+            )));
+        }
+        Ok(records)
+    }
+
     /// Restores a bounded batch of retained MVCC versions/tombstones with their exact original
     /// `CommitSeq`s (`M14` historical visibility preservation).
     pub fn restore_checkpoint_versions(
@@ -998,12 +1144,13 @@ impl TransactionManager {
     /// Reclaims superseded MVCC versions that are no longer visible to any active snapshot.
     pub fn gc_versions(&self) -> Result<usize> {
         let mut guard = self.lock_inner()?;
-        let mut safe_seq = guard
+        let min_active_snapshot = guard
             .active_snapshots
             .values()
             .copied()
             .min()
             .unwrap_or(guard.latest_seq);
+        let mut safe_seq = min_active_snapshot;
         if let Some(pin_min) = guard.temporal_pins.values().copied().min() {
             safe_seq = safe_seq.min(pin_min);
         }
@@ -1027,7 +1174,9 @@ impl TransactionManager {
             let min_ret = guard.min_retained_seq;
             guard.seq_timestamps.retain(|s, _| *s >= min_ret);
         }
-        guard.ssi.prune(safe_seq);
+        // SSI rw-antidependency history only needs transactions newer than the oldest
+        // active snapshot, never pinned by CoW branches or temporal retention windows.
+        guard.ssi.prune(min_active_snapshot);
         Ok(reclaimed)
     }
 

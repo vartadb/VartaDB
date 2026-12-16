@@ -6,6 +6,7 @@ pub mod cdc;
 pub mod contracts;
 pub mod guarded_mutations;
 mod info_schema;
+pub mod varta_undo;
 
 pub use cdc::{
     decode_cdc_offsets_bytes, decode_cdc_segment_bytes, CdcBackpressurePolicy, CdcConfig,
@@ -21,6 +22,7 @@ pub use guarded_mutations::{
     parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
     PreviewDiffItem, PreviewResult,
 };
+pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoPreview};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -362,6 +364,7 @@ struct EngineInner {
     oidc_role_grants: Mutex<HashMap<String, BTreeMap<String, BTreeSet<Permission>>>>,
     contract_registry: Mutex<contracts::ContractRegistry>,
     guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
+    undo_registry: Mutex<varta_undo::UndoRegistry>,
     shutting_down: std::sync::atomic::AtomicBool,
 }
 
@@ -527,6 +530,7 @@ impl Engine {
                         guarded_registry: Mutex::new(
                             guarded_mutations::GuardedMutationRegistry::default(),
                         ),
+                        undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
                         shutting_down: std::sync::atomic::AtomicBool::new(false),
                     }),
                 })
@@ -915,6 +919,7 @@ impl Engine {
                         guarded_registry: Mutex::new(
                             guarded_mutations::GuardedMutationRegistry::default(),
                         ),
+                        undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
                         shutting_down: std::sync::atomic::AtomicBool::new(false),
                     }),
                 })

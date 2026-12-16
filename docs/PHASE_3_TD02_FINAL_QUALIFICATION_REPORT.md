@@ -49,6 +49,7 @@ Executed on `aarch64-apple-darwin` (`--release`, encrypted disk WAL + `AuditDura
 - **Branch Lifecycle & GC:** `branches_created = 21`, `branches_dropped = 20`, `gc_reclaimed = 641,804`
 - **Latency & Memory:** `p50 = 4,608 us`, `p95 = 20,153 us`, `p99 = 27,177 us`, `peak_rss_kib = 28,304` (~27.6 MiB)
 - **Integrity & Recovery:** `total_bal = 20,480 >= 10,000` (0 negative rows, **0 committed business invariant violations**), `active_rules = 2`, `audit_before = true`, `audit_after = true`, `cdc_before = 790,269`, `cdc_after = 790,269`, encrypted reopen = `345 ms`.
+- **60-Outcome Reconciliation:** `committed_total (790,248) + rule_rejections (132,335) + serialization_aborts (1,563,556) = 2,486,139`, which equals `tx_attempts (2,486,079)` from the 4 worker loops **plus** the exact `60` maintenance-loop guarded mutations (`3,600s / 60s = 60` cycles in `td02_rule_soak.rs`) that incremented `committed_main`/`serialization_aborts` outside worker `tx_attempts`.
 
 ---
 
