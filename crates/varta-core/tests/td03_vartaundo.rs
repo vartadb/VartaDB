@@ -1147,5 +1147,139 @@ async fn td03_profile_b_resource_exhaustion() {
         .execute_undo(&prv.undo_preview_id, "pb-ok", 1_020)
         .unwrap();
 
+    // Preview registry capacity bound (MAX_UNDO_PREVIEWS = 256):
+    // generating >256 previews evicts oldest entries cleanly without leaking or blocking fresh undo.
+    let mut tx_b = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx_b.query_with_language(
+        "UPDATE pb SET val = 42 WHERE _id = 'p1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let seq_b = tx_b.commit().await.unwrap();
+    let mut last_prv_id = String::new();
+    for i in 0..270u64 {
+        let p = owner.preview_undo(seq_b, None, None, 2_000 + i).unwrap();
+        last_prv_id = p.undo_preview_id;
+    }
+    approver.approve_undo(&last_prv_id, 2_300).unwrap();
+    owner
+        .execute_undo(&last_prv_id, "pb-bounded-ok", 2_310)
+        .unwrap();
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    owner
+        .query_with_language(
+            "CREATE TABLE t_data (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    eng.set_collection_tenant("t_data", "tenant_a").unwrap();
+
+    owner
+        .query_with_language(
+            "INSERT INTO t_data (_id, val) VALUES ('k1', 100);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    let mut tx = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx.query_with_language(
+        "UPDATE t_data SET val = 200 WHERE _id = 'k1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let seq_main = tx.commit().await.unwrap();
+
+    // Cross-tenant user with Read+Write grant on t_data but in tenant_b MUST be denied preview_undo
+    let b_pass = SecretString::new("TenantBUserPass#2026!");
+    let mut b_grants = BTreeMap::new();
+    b_grants.insert(
+        "t_data".to_string(),
+        [Permission::Read, Permission::Write].into_iter().collect(),
+    );
+    owner.create_user("user_b", &b_pass, b_grants).unwrap();
+    eng.assign_user_tenant_and_roles("user_b", "tenant_b", std::collections::BTreeSet::new())
+        .unwrap();
+    let user_b = eng
+        .authenticate(Credentials {
+            username: "user_b".to_string(),
+            password: b_pass,
+        })
+        .await
+        .unwrap();
+    let err = user_b
+        .preview_undo(seq_main, None, None, 1_000)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+
+    // Branch-scoped undo: commit on branch "dev", preview/approve/execute with branch=Some("dev")
+    owner.create_branch("dev", None).unwrap();
+    let mut b_tx = owner
+        .begin_on_branch("dev", IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    b_tx.query_with_language(
+        "UPDATE t_data SET val = 999 WHERE _id = 'k1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let seq_dev = b_tx.commit().await.unwrap();
+
+    let prv_dev = owner
+        .preview_undo(seq_dev, Some("dev"), None, 2_000)
+        .unwrap();
+    assert_eq!(prv_dev.branch.as_deref(), Some("dev"));
+    assert!(prv_dev.conflicts.is_empty());
+    approver
+        .approve_undo(&prv_dev.undo_preview_id, 2_010)
+        .unwrap();
+    owner
+        .execute_undo(&prv_dev.undo_preview_id, "undo-dev-branch-1", 2_020)
+        .unwrap();
+
+    let dev_rows = extract_rows(
+        owner
+            .query_on_branch(
+                "dev",
+                "SELECT val FROM t_data WHERE _id = 'k1';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(dev_rows[0].get("val"), Some(&Value::Int(200)));
+
+    let main_rows = extract_rows(
+        owner
+            .query_with_language(
+                "SELECT val FROM t_data WHERE _id = 'k1';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(main_rows[0].get("val"), Some(&Value::Int(200)));
 }

@@ -637,6 +637,36 @@ impl TransactionManager {
         Ok(coll.export_all_versions())
     }
 
+    fn resolve_branch_parent_doc(
+        guard: &CoordinatorInner,
+        branch: &str,
+        coll_name: &str,
+        id: &RecordId,
+    ) -> Option<Document> {
+        let meta = guard.branches.get(branch)?;
+        let mut cur = meta.parent.as_str();
+        let mut seq_bound = meta.base_seq;
+        while cur != "main" {
+            if let Some(bc) = guard
+                .branch_stores
+                .get(cur)
+                .and_then(|s| s.collections.get(coll_name))
+            {
+                if bc.has_version_at(id, seq_bound) {
+                    return bc.visible_at(id, seq_bound).cloned();
+                }
+            }
+            let pmeta = guard.branches.get(cur)?;
+            seq_bound = seq_bound.min(pmeta.base_seq);
+            cur = pmeta.parent.as_str();
+        }
+        guard
+            .store
+            .collections
+            .get(coll_name)
+            .and_then(|c| c.visible_at(id, seq_bound).cloned())
+    }
+
     /// Inspects retained MVCC history at `target_seq` (on `main` or `branch`) for selective
     /// compensating undo (`TD03`, `ADR-0021`). Fails closed if history has expired.
     pub fn inspect_commit_for_undo(
@@ -670,15 +700,13 @@ impl TransactionManager {
                             continue;
                         }
                     }
-                    for (id, before_doc, after_doc, latest_seq) in
-                        coll.collect_versions_at_seq(target_seq)
-                    {
+                    for slice in coll.collect_versions_at_seq(target_seq) {
                         records.push(UndoTargetRecord {
                             collection: coll_name.clone(),
-                            id,
-                            before_doc,
-                            after_doc,
-                            latest_seq,
+                            id: slice.id,
+                            before_doc: slice.before_doc,
+                            after_doc: slice.after_doc,
+                            latest_seq: slice.latest_seq,
                         });
                     }
                 }
@@ -698,19 +726,17 @@ impl TransactionManager {
                                 continue;
                             }
                         }
-                        for (id, before_doc, after_doc, main_latest) in
-                            coll.collect_versions_at_seq(target_seq)
-                        {
+                        for slice in coll.collect_versions_at_seq(target_seq) {
                             let branch_latest = b_store
                                 .collections
                                 .get(coll_name)
-                                .map_or(0, |bc| bc.latest_seq(&id));
+                                .map_or(0, |bc| bc.latest_seq(&slice.id));
                             records.push(UndoTargetRecord {
                                 collection: coll_name.clone(),
-                                id,
-                                before_doc,
-                                after_doc,
-                                latest_seq: main_latest.max(branch_latest),
+                                id: slice.id,
+                                before_doc: slice.before_doc,
+                                after_doc: slice.after_doc,
+                                latest_seq: slice.latest_seq.max(branch_latest),
                             });
                         }
                     }
@@ -721,15 +747,18 @@ impl TransactionManager {
                                 continue;
                             }
                         }
-                        for (id, before_doc, after_doc, latest_seq) in
-                            coll.collect_versions_at_seq(target_seq)
-                        {
+                        for slice in coll.collect_versions_at_seq(target_seq) {
+                            let before_doc = if slice.has_prior_in_store {
+                                slice.before_doc
+                            } else {
+                                Self::resolve_branch_parent_doc(&guard, bname, coll_name, &slice.id)
+                            };
                             records.push(UndoTargetRecord {
                                 collection: coll_name.clone(),
-                                id,
+                                id: slice.id,
                                 before_doc,
-                                after_doc,
-                                latest_seq,
+                                after_doc: slice.after_doc,
+                                latest_seq: slice.latest_seq,
                             });
                         }
                     }

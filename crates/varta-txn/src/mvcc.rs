@@ -546,24 +546,35 @@ impl MvccStore {
     }
 }
 
+pub(crate) struct SeqVersionSlice {
+    pub(crate) id: RecordId,
+    pub(crate) before_doc: Option<Document>,
+    pub(crate) after_doc: Option<Document>,
+    pub(crate) latest_seq: CommitSeq,
+    pub(crate) has_prior_in_store: bool,
+}
+
 impl MvccCollection {
-    /// Collects `(id, before_doc, after_doc, latest_seq)` for every record committed at `target_seq`.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn collect_versions_at_seq(
-        &self,
-        target_seq: CommitSeq,
-    ) -> Vec<(RecordId, Option<Document>, Option<Document>, CommitSeq)> {
+    /// Collects version slices for every record committed at `target_seq`.
+    pub(crate) fn collect_versions_at_seq(&self, target_seq: CommitSeq) -> Vec<SeqVersionSlice> {
         let mut out = Vec::new();
         for (id, chain) in &self.versions {
             if let Ok(idx) = chain.binary_search_by_key(&target_seq, |e| e.seq) {
-                let before_doc = if idx > 0 {
+                let has_prior_in_store = idx > 0;
+                let before_doc = if has_prior_in_store {
                     chain[idx - 1].doc.clone()
                 } else {
                     None
                 };
                 let after_doc = chain[idx].doc.clone();
                 let latest_seq = chain.last().map_or(0, |e| e.seq);
-                out.push((id.clone(), before_doc, after_doc, latest_seq));
+                out.push(SeqVersionSlice {
+                    id: id.clone(),
+                    before_doc,
+                    after_doc,
+                    latest_seq,
+                    has_prior_in_store,
+                });
             }
         }
         out
