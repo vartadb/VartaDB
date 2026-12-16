@@ -11,12 +11,24 @@
     "m14_recovery_remediation": "6/6 PASS",
     "m15_critical_ssi_regressions": "4/4 PASS",
     "m15_hermitage_suite": "2/2 PASS",
+    "vf028_cli_integration_3x": "PASS (4/4 x 3 reps)",
     "cargo_fmt_check": "PASS",
     "cargo_clippy": "PASS",
     "validate_governance_ci": "PASS",
     "varf_unittest": "PASS (3/3)",
     "varf_self_test": "PASS",
-    "varta_db_studio_check": "PASS"
+    "varta_db_studio_workspace_test": "PASS"
+  },
+  "source_equivalence": {
+    "baseline_sha": "9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3",
+    "engine_crates_diff_lines": 0,
+    "cargo_toml_lock_toolchain_diff_lines": 0,
+    "soak_and_fuzz_diff_lines": 0,
+    "toolchain": "1.100.1",
+    "test_only_additions": [
+      "crates/varta-core/tests/td03_ssi_gc_regressions.rs",
+      "crates/varta-cli/tests/vf028_cli_integration.rs"
+    ]
   },
   "soak_3600s": {
     "status": "PASS",

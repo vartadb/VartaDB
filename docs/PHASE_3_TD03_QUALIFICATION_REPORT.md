@@ -42,9 +42,24 @@
 | `m15_hermitage_suite` | 2/2 Hermitage isolation tests | **PASS (2/2)** |
 | `cargo fmt --all -- --check` & `clippy` | Workspace formatting & `-D warnings` | **PASS** |
 | `validate_governance.py --ci` & `VARF` (`unittest` + `self-test`) | Governance check, 3 VARF unit tests, VF-030/VF-032 canaries | **PASS** |
-| `VartaDB-Studio` (`e24ebad`) | `cargo check --workspace` | **PASS** |
+| `VartaDB-Studio` (`e24ebad`) | `cargo check --workspace` & `cargo test --workspace` (unit + `qb_p8`, `st02`–`st11`, `ux10`/`ux12`/`ux13` live E2E) | **PASS** |
+| `vf028_cli_integration` (`varta-cli`) | 4/4 tests × 3 consecutive repetitions (incl. `/v1/health` readiness polling & `vf028_cli_interactive_shell_exits_zero_after_query_error`) | **PASS (12/12 runs)** |
 | `td03_undo_soak` (3,600s, `9dc991b`) | Full-engine encrypted WAL + audit + CDC + branch rotation + GC + reopen (`task-13062`) | **PASS** |
 | Remote Workflows (`9dc991b`) | `qualify-elle.yml` (`49727618255`), `qualify-sql-diff.yml` (`49727624962`), `qualify-connectors.yml` (`49727632306`), `qualify-fuzz.yml` (`49727640852`) | **DISPATCHED** |
+
+---
+
+## 3A. Source-Equivalence Table (`9dc991b` vs Final Candidate)
+
+| Component / Artifact | Diff vs `9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3` | Notes |
+| :--- | :--- | :--- |
+| Engine crates (`varta-types`, `varta-catalog`, `varta-storage`, `varta-txn`, `varta-query`, `varta-security`, `varta-core/src`, `varta-vql`, `varta-sql`, `varta-ir`) | **0 lines changed** | Verified via `git diff 9dc991b -- ...` |
+| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | **0 lines changed** | Same dependency graph & toolchain (`1.100.1`) |
+| Build & feature flags | **Identical** | `--all-features` for tests/clippy; `--release` for soak/bench |
+| Soak & bench harnesses (`crates/varta-core/examples/td03_undo_soak.rs`, `td03_undo_bench.rs`) | **0 lines changed** | Exact binary source as `task-13062` |
+| Fuzz targets (`fuzz/`) | **0 lines changed** | Exact source as `49727640852` |
+| `crates/varta-cli/tests/vf028_cli_integration.rs` | **Test harness fix + regression test** | `spawn_test_server()` now polls `GET /v1/health` (`200 OK`) instead of bare `TcpStream::connect` + 100ms sleep (which caused `Some(3)` `StorageError` on `connect_and_login` under `ubuntu-latest` CI load in run `49741319504`), plus `vf028_cli_interactive_shell_exits_zero_after_query_error` |
+| `crates/varta-core/tests/td03_ssi_gc_regressions.rs` | **Added (8 tests, formatted)** | Cherry-picked from `ff119c4` (`p3/td03-ssi-gc-regressions`) |
 
 ---
 
