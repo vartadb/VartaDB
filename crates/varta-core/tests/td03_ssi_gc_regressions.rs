@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use varta_core::{
-    DurabilityMode, Engine, EngineConfig, IsolationLevel, QueryLanguage, Session,
-};
+use varta_core::{DurabilityMode, Engine, EngineConfig, IsolationLevel, QueryLanguage, Session};
 use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, Permission, SecretString};
 use varta_storage::DiskConfig;
@@ -308,7 +306,13 @@ async fn reg_04_temporal_visibility_across_pruning_and_checkpoint_recovery() {
             .unwrap();
 
         owner.create_branch("pin_br", None).unwrap();
-        base_seq = owner.list_branches().unwrap().into_iter().find(|b| b.name == "pin_br").unwrap().base_seq;
+        base_seq = owner
+            .list_branches()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "pin_br")
+            .unwrap()
+            .base_seq;
 
         // Advance main past max_ssi_history_txns while pruning SSI history.
         for i in 1..=60i64 {
@@ -335,7 +339,12 @@ async fn reg_04_temporal_visibility_across_pruning_and_checkpoint_recovery() {
     let (_eng2, owner2, _) = open_with_approver(cfg).await;
     let br_rows = extract_rows(
         owner2
-            .query_on_branch("pin_br", "SELECT v FROM t4 WHERE _id = 'k';", Params::new(), QueryLanguage::Sql)
+            .query_on_branch(
+                "pin_br",
+                "SELECT v FROM t4 WHERE _id = 'k';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
             .await
             .unwrap(),
     );
@@ -404,7 +413,11 @@ async fn reg_05_dangerous_ssi_dependency_structures_spanning_gc_cycles() {
         .await
         .unwrap();
     let _ = t1
-        .query_with_language("SELECT v FROM t5 WHERE _id = 'r1';", Params::new(), QueryLanguage::Sql)
+        .query_with_language(
+            "SELECT v FROM t5 WHERE _id = 'r1';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
         .await
         .unwrap();
 
@@ -413,7 +426,11 @@ async fn reg_05_dangerous_ssi_dependency_structures_spanning_gc_cycles() {
         .await
         .unwrap();
     let _ = t2
-        .query_with_language("SELECT v FROM t5 WHERE _id = 'r2';", Params::new(), QueryLanguage::Sql)
+        .query_with_language(
+            "SELECT v FROM t5 WHERE _id = 'r2';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
         .await
         .unwrap();
 
@@ -435,12 +452,20 @@ async fn reg_05_dangerous_ssi_dependency_structures_spanning_gc_cycles() {
     }
 
     // Complete write-skew cycle: T1 writes r2, T2 writes r1.
-    t1.query_with_language("UPDATE t5 SET v = 20 WHERE _id = 'r2';", Params::new(), QueryLanguage::Sql)
-        .await
-        .unwrap();
-    t2.query_with_language("UPDATE t5 SET v = 20 WHERE _id = 'r1';", Params::new(), QueryLanguage::Sql)
-        .await
-        .unwrap();
+    t1.query_with_language(
+        "UPDATE t5 SET v = 20 WHERE _id = 'r2';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    t2.query_with_language(
+        "UPDATE t5 SET v = 20 WHERE _id = 'r1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
 
     t1.commit().await.unwrap();
     let err = t2.commit().await.unwrap_err();
@@ -491,13 +516,20 @@ async fn reg_06_ssi_history_exhaustion_and_recovery() {
         .await
         .unwrap();
     let _ = pin
-        .query_with_language("SELECT v FROM t6 WHERE _id = 'pin';", Params::new(), QueryLanguage::Sql)
+        .query_with_language(
+            "SELECT v FROM t6 WHERE _id = 'pin';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
         .await
         .unwrap();
 
     let mut hit_limit = false;
     for i in 1..=30i64 {
-        match owner.begin_with_isolation(IsolationLevel::Serializable).await {
+        match owner
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .await
+        {
             Ok(mut tx) => {
                 tx.query_with_language(
                     &format!("UPDATE t6 SET v = {i} WHERE _id = 'k';"),
@@ -522,7 +554,10 @@ async fn reg_06_ssi_history_exhaustion_and_recovery() {
             Err(e) => panic!("unexpected begin error: {e:?}"),
         }
     }
-    assert!(hit_limit, "expected ResourceLimit when SSI history is pinned");
+    assert!(
+        hit_limit,
+        "expected ResourceLimit when SSI history is pinned"
+    );
 
     // Release pin, prune, and verify recovery.
     pin.rollback();
@@ -533,7 +568,11 @@ async fn reg_06_ssi_history_exhaustion_and_recovery() {
         .await
         .unwrap();
     after
-        .query_with_language("UPDATE t6 SET v = 999 WHERE _id = 'k';", Params::new(), QueryLanguage::Sql)
+        .query_with_language(
+            "UPDATE t6 SET v = 999 WHERE _id = 'k';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
         .await
         .unwrap();
     after.commit().await.unwrap();
@@ -557,7 +596,11 @@ async fn reg_07_branch_rotation_with_active_workers_and_deferred_cleanup() {
         .await
         .unwrap();
     active_br_tx
-        .query_with_language("INSERT INTO t7 (_id, v) VALUES ('b1', 1);", Params::new(), QueryLanguage::Sql)
+        .query_with_language(
+            "INSERT INTO t7 (_id, v) VALUES ('b1', 1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
         .await
         .unwrap();
 
@@ -658,7 +701,11 @@ async fn reg_08_concurrent_undo_with_ssi_pruning_and_vartarules() {
 
     let rows = extract_rows(
         owner
-            .query_with_language("SELECT bal FROM t8 WHERE _id = 'a1';", Params::new(), QueryLanguage::Sql)
+            .query_with_language(
+                "SELECT bal FROM t8 WHERE _id = 'a1';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
             .await
             .unwrap(),
     );

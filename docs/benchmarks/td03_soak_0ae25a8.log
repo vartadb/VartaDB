@@ -1,0 +1,9 @@
+   Compiling varta-core v0.2.0-dev (/Users/daniel/DEV/VartaDB-wt-td03/crates/varta-core)
+    Finished `release` profile [optimized] target(s) in 3.34s
+     Running `/Users/daniel/DEV/target-td03/release/examples/td03_undo_soak`
+TD03_SOAK_PROGRESS elapsed_s=300 normal_commits=53119 undo_commits=2317 undo_conflicts=1673 rule_rejections=7273 serialization_aborts=102909 unexpected_errors=0 gc_reclaimed=28398 peak_rss_kib=28160
+TD03_SOAK_PROGRESS elapsed_s=601 normal_commits=108255 undo_commits=4741 undo_conflicts=3537 rule_rejections=14814 serialization_aborts=209406 unexpected_errors=0 gc_reclaimed=84160 peak_rss_kib=30336
+TD03_SOAK_PROGRESS elapsed_s=902 normal_commits=158550 undo_commits=6931 undo_conflicts=5131 rule_rejections=21649 serialization_aborts=305333 unexpected_errors=1 gc_reclaimed=138283 peak_rss_kib=36784
+TD03_SOAK_PROGRESS elapsed_s=1203 normal_commits=212915 undo_commits=9215 undo_conflicts=6823 rule_rejections=29082 serialization_aborts=410473 unexpected_errors=1 gc_reclaimed=166131 peak_rss_kib=39488
+TD03_SOAK_PROGRESS elapsed_s=1504 normal_commits=257044 undo_commits=11181 undo_conflicts=8187 rule_rejections=111925 serialization_aborts=911783 unexpected_errors=746150 gc_reclaimed=223045 peak_rss_kib=41072
+TD03_SOAK_PROGRESS elapsed_s=1800 normal_commits=267628 undo_commits=11611 undo_conflicts=8570 rule_rejections=400767 serialization_aborts=2464169 unexpected_errors=3543645 gc_reclaimed=223045 peak_rss_kib=41072
