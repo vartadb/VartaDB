@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -83,21 +83,34 @@ fn spawn_test_server() -> (ServerGuard, String, PathBuf) {
         .spawn()
         .expect("spawn vartadb serve");
 
-    let guard = ServerGuard {
+    let mut guard = ServerGuard {
         child,
         dir: dir.clone(),
     };
 
-    // Wait for TCP port readiness (up to 10s).
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Wait for HTTP /health readiness (up to 15s) rather than bare TCP connect.
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect(&bind_addr).is_ok() {
-            std::thread::sleep(Duration::from_millis(100));
-            return (guard, base_url, pw_file);
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            panic!("vartadb server exited prematurely with {status}");
+        }
+        if let Ok(mut stream) = std::net::TcpStream::connect(&bind_addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            let req = format!(
+                "GET /v1/health HTTP/1.1\r\nHost: {bind_addr}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut resp = String::new();
+                let _ = stream.read_to_string(&mut resp);
+                if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+                    return (guard, base_url, pw_file);
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("vartadb server failed to bind {bind_addr}");
+    panic!("vartadb server failed to become HTTP-ready on {bind_addr}");
 }
 
 #[test]
@@ -405,9 +418,13 @@ fn vf028_cli_cross_platform_interactive_constraints_sqlstate_autocomplete() {
         writeln!(stdin, "\\quit").unwrap();
     }
     let out = shell.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "interactive shell failed: stdout={stdout:?} stderr={stderr:?}"
+    );
     assert!(stderr.contains("vartadb(default)[sql]>"));
     assert!(stderr.contains("...>"));
     assert!(stderr.contains("SQLSTATE"));
@@ -528,4 +545,45 @@ fn vf028_cli_windows_conpty_interactive_session() {
         text.contains("Canonical backslash meta-commands:"),
         "missing \\help output in ConPTY: {text}"
     );
+}
+
+#[test]
+fn vf028_cli_interactive_shell_exits_zero_after_query_error() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let (_guard, url, pw_file) = spawn_test_server();
+
+    for iter in 0..3 {
+        let mut shell = Command::new(bin)
+            .args([
+                "shell",
+                "--url",
+                &url,
+                "--username",
+                "admin",
+                "--password-file",
+                pw_file.to_str().unwrap(),
+                "--language",
+                "sql",
+                "--interactive",
+                "--no-color",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = shell.stdin.as_mut().unwrap();
+            writeln!(stdin, "SELECT * FROM missing_tbl_{iter};").unwrap();
+            writeln!(stdin, "\\quit").unwrap();
+        }
+        let out = shell.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "iter={iter} failed with stderr={stderr:?}"
+        );
+        assert!(stderr.contains("SQLSTATE"));
+    }
 }

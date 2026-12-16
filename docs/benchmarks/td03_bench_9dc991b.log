@@ -1,0 +1,33 @@
+--- repetition 1/3 ---
+profile=mem_0rule_1rec_1w durable=false rule=false recs=1 writers=1 commits=50 aborts=0 ops_per_sec=5500.8 prv_p50_us=20 app_p50_us=6 exe_p50_us=37 e2e_p50_us=66 e2e_p95_us=180 e2e_p99_us=235 e2e_p999_us=235
+profile=disk_0rule_1rec_1w durable=true rule=false recs=1 writers=1 commits=30 aborts=0 ops_per_sec=46.5 prv_p50_us=3947 app_p50_us=3985 exe_p50_us=8144 e2e_p50_us=16872 e2e_p95_us=20761 e2e_p99_us=27879 e2e_p999_us=27879
+profile=mem_rule_1rec_1w durable=false rule=true recs=1 writers=1 commits=50 aborts=0 ops_per_sec=6341.2 prv_p50_us=19 app_p50_us=6 exe_p50_us=46 e2e_p50_us=73 e2e_p95_us=106 e2e_p99_us=245 e2e_p999_us=245
+profile=disk_rule_1rec_1w durable=true rule=true recs=1 writers=1 commits=30 aborts=0 ops_per_sec=32.6 prv_p50_us=4584 app_p50_us=6020 exe_p50_us=10627 e2e_p50_us=23175 e2e_p95_us=49455 e2e_p99_us=50753 e2e_p999_us=50753
+profile=mem_rule_10rec_1w durable=false rule=true recs=10 writers=1 commits=20 aborts=0 ops_per_sec=1440.0 prv_p50_us=86 app_p50_us=8 exe_p50_us=201 e2e_p50_us=306 e2e_p95_us=476 e2e_p99_us=482 e2e_p999_us=482
+profile=mem_rule_100rec_1w durable=false rule=true recs=100 writers=1 commits=10 aborts=0 ops_per_sec=210.8 prv_p50_us=601 app_p50_us=10 exe_p50_us=1663 e2e_p50_us=2346 e2e_p95_us=2716 e2e_p99_us=2716 e2e_p999_us=2716
+profile=mem_rule_1000rec_1w durable=false rule=true recs=1000 writers=1 commits=3 aborts=0 ops_per_sec=20.9 prv_p50_us=6845 app_p50_us=17 exe_p50_us=16534 e2e_p50_us=23516 e2e_p95_us=24521 e2e_p99_us=24521 e2e_p999_us=24521
+profile=mem_rule_1rec_4w durable=false rule=true recs=1 writers=4 commits=23 aborts=77 ops_per_sec=3524.8 prv_p50_us=37 app_p50_us=6 exe_p50_us=118 e2e_p50_us=189 e2e_p95_us=301 e2e_p99_us=329 e2e_p999_us=329
+profile=mem_rule_1rec_8w durable=false rule=true recs=1 writers=8 commits=12 aborts=108 ops_per_sec=1463.9 prv_p50_us=34 app_p50_us=7 exe_p50_us=236 e2e_p50_us=300 e2e_p95_us=463 e2e_p99_us=470 e2e_p999_us=470
+profile=mem_rule_1rec_16w durable=false rule=true recs=1 writers=16 commits=8 aborts=152 ops_per_sec=938.0 prv_p50_us=96 app_p50_us=5 exe_p50_us=293 e2e_p50_us=425 e2e_p95_us=834 e2e_p99_us=834 e2e_p999_us=834
+--- repetition 2/3 ---
+profile=mem_0rule_1rec_1w durable=false rule=false recs=1 writers=1 commits=50 aborts=0 ops_per_sec=14279.3 prv_p50_us=11 app_p50_us=4 exe_p50_us=20 e2e_p50_us=38 e2e_p95_us=49 e2e_p99_us=60 e2e_p999_us=60
+profile=disk_0rule_1rec_1w durable=true rule=false recs=1 writers=1 commits=30 aborts=0 ops_per_sec=50.0 prv_p50_us=3894 app_p50_us=3934 exe_p50_us=8021 e2e_p50_us=16040 e2e_p95_us=20563 e2e_p99_us=20975 e2e_p999_us=20975
+profile=mem_rule_1rec_1w durable=false rule=true recs=1 writers=1 commits=50 aborts=0 ops_per_sec=13291.7 prv_p50_us=10 app_p50_us=4 exe_p50_us=24 e2e_p50_us=39 e2e_p95_us=54 e2e_p99_us=70 e2e_p999_us=70
+profile=disk_rule_1rec_1w durable=true rule=true recs=1 writers=1 commits=30 aborts=0 ops_per_sec=52.1 prv_p50_us=3527 app_p50_us=3849 exe_p50_us=7959 e2e_p50_us=15001 e2e_p95_us=17541 e2e_p99_us=17967 e2e_p999_us=17967
+profile=mem_rule_10rec_1w durable=false rule=true recs=10 writers=1 commits=20 aborts=0 ops_per_sec=3680.3 prv_p50_us=40 app_p50_us=4 exe_p50_us=92 e2e_p50_us=139 e2e_p95_us=160 e2e_p99_us=181 e2e_p999_us=181
+profile=mem_rule_100rec_1w durable=false rule=true recs=100 writers=1 commits=10 aborts=0 ops_per_sec=402.7 prv_p50_us=351 app_p50_us=5 exe_p50_us=886 e2e_p50_us=1242 e2e_p95_us=1277 e2e_p99_us=1277 e2e_p999_us=1277
+profile=mem_rule_1000rec_1w durable=false rule=true recs=1000 writers=1 commits=3 aborts=0 ops_per_sec=31.8 prv_p50_us=4402 app_p50_us=7 exe_p50_us=10785 e2e_p50_us=15195 e2e_p95_us=16061 e2e_p99_us=16061 e2e_p999_us=16061
+profile=mem_rule_1rec_4w durable=false rule=true recs=1 writers=4 commits=20 aborts=80 ops_per_sec=4477.0 prv_p50_us=17 app_p50_us=5 exe_p50_us=78 e2e_p50_us=114 e2e_p95_us=181 e2e_p99_us=183 e2e_p999_us=183
+profile=mem_rule_1rec_8w durable=false rule=true recs=1 writers=8 commits=10 aborts=110 ops_per_sec=1667.6 prv_p50_us=69 app_p50_us=5 exe_p50_us=121 e2e_p50_us=232 e2e_p95_us=753 e2e_p99_us=753 e2e_p999_us=753
+profile=mem_rule_1rec_16w durable=false rule=true recs=1 writers=16 commits=12 aborts=148 ops_per_sec=1600.4 prv_p50_us=21 app_p50_us=4 exe_p50_us=367 e2e_p50_us=398 e2e_p95_us=624 e2e_p99_us=683 e2e_p999_us=683
+--- repetition 3/3 ---
+profile=mem_0rule_1rec_1w durable=false rule=false recs=1 writers=1 commits=50 aborts=0 ops_per_sec=14912.6 prv_p50_us=11 app_p50_us=4 exe_p50_us=18 e2e_p50_us=34 e2e_p95_us=55 e2e_p99_us=114 e2e_p999_us=114
+profile=disk_0rule_1rec_1w durable=true rule=false recs=1 writers=1 commits=30 aborts=0 ops_per_sec=17.6 prv_p50_us=10546 app_p50_us=11342 exe_p50_us=22374 e2e_p50_us=45233 e2e_p95_us=58797 e2e_p99_us=70276 e2e_p999_us=70276
+profile=mem_rule_1rec_1w durable=false rule=true recs=1 writers=1 commits=50 aborts=0 ops_per_sec=3048.1 prv_p50_us=30 app_p50_us=9 exe_p50_us=70 e2e_p50_us=115 e2e_p95_us=272 e2e_p99_us=2704 e2e_p999_us=2704
+profile=disk_rule_1rec_1w durable=true rule=true recs=1 writers=1 commits=30 aborts=0 ops_per_sec=53.5 prv_p50_us=3965 app_p50_us=3963 exe_p50_us=7135 e2e_p50_us=14905 e2e_p95_us=17213 e2e_p99_us=18524 e2e_p999_us=18524
+profile=mem_rule_10rec_1w durable=false rule=true recs=10 writers=1 commits=20 aborts=0 ops_per_sec=3947.1 prv_p50_us=37 app_p50_us=4 exe_p50_us=87 e2e_p50_us=130 e2e_p95_us=144 e2e_p99_us=178 e2e_p999_us=178
+profile=mem_rule_100rec_1w durable=false rule=true recs=100 writers=1 commits=10 aborts=0 ops_per_sec=443.5 prv_p50_us=327 app_p50_us=5 exe_p50_us=801 e2e_p50_us=1129 e2e_p95_us=1303 e2e_p99_us=1303 e2e_p999_us=1303
+profile=mem_rule_1000rec_1w durable=false rule=true recs=1000 writers=1 commits=3 aborts=0 ops_per_sec=40.2 prv_p50_us=3534 app_p50_us=8 exe_p50_us=8715 e2e_p50_us=12137 e2e_p95_us=13749 e2e_p99_us=13749 e2e_p999_us=13749
+profile=mem_rule_1rec_4w durable=false rule=true recs=1 writers=4 commits=17 aborts=83 ops_per_sec=4552.3 prv_p50_us=21 app_p50_us=4 exe_p50_us=54 e2e_p50_us=86 e2e_p95_us=139 e2e_p99_us=167 e2e_p999_us=167
+profile=mem_rule_1rec_8w durable=false rule=true recs=1 writers=8 commits=15 aborts=105 ops_per_sec=3162.6 prv_p50_us=19 app_p50_us=4 exe_p50_us=129 e2e_p50_us=164 e2e_p95_us=336 e2e_p99_us=346 e2e_p999_us=346
+profile=mem_rule_1rec_16w durable=false rule=true recs=1 writers=16 commits=8 aborts=152 ops_per_sec=1292.1 prv_p50_us=43 app_p50_us=4 exe_p50_us=277 e2e_p50_us=325 e2e_p95_us=388 e2e_p99_us=388 e2e_p999_us=388

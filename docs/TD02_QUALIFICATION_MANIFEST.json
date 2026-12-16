@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "milestone": "TD02",
+  "status": "TD02_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+  "owner_acceptance": "OWNER_APPROVED",
+  "accepted_production_engine_sha": "40bcb8efe5d7c8c92d1710b0b063d53efe3335ec",
+  "final_closure_docs_sha": "fc7197b07b2fea6aba351e328f3bd1e890ad5b49",
+  "accepted_studio_sha": "e24ebad07976106626354e5d4fe7a57656e042b6",
+  "accepted_connector_sha": "b9d27d02871976a3f15dfe9687d92d06082b2447",
+  "workspace_version": "0.2.0-dev",
+  "immutable_release_tag": "v0.2.0-alpha.1",
+  "governance_flags": {
+    "kl_02": "TARGET_MET",
+    "independent_human_reviewer": "PENDING",
+    "sqlc01": "UNRESOLVED_NORMATIVE_ACCESS"
+  },
+  "evidence": {
+    "td02_vartarules": "19/19 PASS",
+    "m14_m15_regressions": "28/28 PASS",
+    "profile_a_soak_3603_70s": {
+      "committed_total": 790248,
+      "committed_main": 641861,
+      "committed_branch": 148387,
+      "rule_rejections": 132335,
+      "serialization_aborts": 1563556,
+      "tx_attempts_workers": 2486079,
+      "maintenance_guarded_mutations": 60,
+      "outcome_reconciliation": "2486079 + 60 = 2486139 == 790248 + 132335 + 1563556",
+      "unexpected_errors": 0,
+      "invariant_violations": 0,
+      "peak_rss_kib": 28304,
+      "reopen_ms": 345
+    },
+    "profile_b_quota_exhaustion": "PASS",
+    "ci_49499421476": "4/4 PASS",
+    "elle_49499421679": "PASS",
+    "fuzz_49505291175": "10/10 x 900s PASS",
+    "sql_diff_49505298495": "PASS",
+    "connectors_49505305490": "PASS"
+  },
+  "closed_risks": ["TD02-RR-01"]
+}

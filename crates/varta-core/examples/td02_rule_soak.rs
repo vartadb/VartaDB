@@ -265,7 +265,7 @@ change gm_bump_a0:
                 lo.fetch_add(1, Ordering::Relaxed);
 
                 let op_t0 = Instant::now();
-                if step % 10 == 0 {
+                if step.is_multiple_of(10) {
                     ta.fetch_add(1, Ordering::Relaxed);
                     let key_id = format!("a{}", rng % 20);
                     let res = s
@@ -286,7 +286,7 @@ change gm_bump_a0:
                             ue.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                } else if step % 7 == 0 {
+                } else if step.is_multiple_of(7) {
                     ta.fetch_add(1, Ordering::Relaxed);
                     let branch_name = br.read().unwrap().clone();
                     let key_id = format!("a{}", rng % 20);
@@ -379,7 +379,7 @@ change gm_bump_a0:
                         }
                     }
                 }
-                if step % 25 == 0 {
+                if step.is_multiple_of(25) {
                     if let Ok(mut guard) = ls.lock() {
                         if guard.len() < 10_000 {
                             guard.push(op_t0.elapsed().as_micros());

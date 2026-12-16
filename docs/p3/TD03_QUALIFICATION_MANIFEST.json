@@ -1,0 +1,76 @@
+{
+  "gate": "PHASE_3_TD03_IMPLEMENTATION_QUALIFICATION_GATE",
+  "branch": "p3/td03-vartaundo",
+  "candidate_engine_sha": "9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3",
+  "source_equivalence_verified": true,
+  "local_checks": {
+    "td03_vartaundo": "13/13 PASS",
+    "td03_ssi_gc_regressions": "8/8 PASS",
+    "td02_vartarules": "19/19 PASS",
+    "m14_temporal_branches": "16/16 PASS",
+    "m14_recovery_remediation": "6/6 PASS",
+    "m15_critical_ssi_regressions": "4/4 PASS",
+    "m15_hermitage_suite": "2/2 PASS",
+    "vf028_cli_integration_3x": "PASS (4/4 x 3 reps)",
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy": "PASS",
+    "validate_governance_ci": "PASS",
+    "varf_unittest": "PASS (3/3)",
+    "varf_self_test": "PASS",
+    "varta_db_studio_workspace_test": "PASS"
+  },
+  "source_equivalence": {
+    "baseline_sha": "9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3",
+    "engine_crates_diff_lines": 0,
+    "cargo_toml_lock_toolchain_diff_lines": 0,
+    "soak_and_fuzz_diff_lines": 0,
+    "toolchain": "1.100.1",
+    "test_only_additions": [
+      "crates/varta-core/tests/td03_ssi_gc_regressions.rs",
+      "crates/varta-cli/tests/vf028_cli_integration.rs"
+    ]
+  },
+  "soak_3600s": {
+    "status": "PASS",
+    "commit_sha": "9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3",
+    "log_path": "docs/benchmarks/td03_soak_9dc991b.log",
+    "failed_prior_log_path": "docs/benchmarks/td03_soak_0ae25a8.log",
+    "duration_s": 3602.79,
+    "logical_ops": 972467,
+    "tx_attempts": 1778902,
+    "normal_commits": 568333,
+    "undo_commits": 24987,
+    "total_commits": 593320,
+    "worker_commits": [148182, 147961, 149116, 148061],
+    "undo_conflicts": 17001,
+    "rule_rejections": 77357,
+    "serialization_aborts": 1091224,
+    "retries": 764447,
+    "unexpected_errors": 0,
+    "error_codes": {},
+    "throughput_ops_s": 164.7,
+    "p50_us": 12534,
+    "p95_us": 38588,
+    "p99_us": 73004,
+    "peak_rss_kib": 38704,
+    "gc_reclaimed": 495930,
+    "total_bal": 20618,
+    "audit_before": true,
+    "audit_after": true,
+    "cdc_before_commit_seq_watermark": 593342,
+    "cdc_after_commit_seq_watermark": 593342,
+    "reopen_ms": 498,
+    "post_recovery_idem": true
+  },
+  "benchmark": {
+    "log_path": "docs/benchmarks/td03_bench_9dc991b.log",
+    "profiles": 10,
+    "repetitions": 3
+  },
+  "remote_workflows": {
+    "qualify_elle": "https://github.com/vartadb/VartaDB/actions/runs/49727618255",
+    "qualify_sql_diff": "https://github.com/vartadb/VartaDB/actions/runs/49727624962",
+    "qualify_connectors": "https://github.com/vartadb/VartaDB/actions/runs/49727632306",
+    "qualify_fuzz": "https://github.com/vartadb/VartaDB/actions/runs/49727640852"
+  }
+}
