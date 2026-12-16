@@ -20,6 +20,7 @@ varta-storage = { path = "../crates/varta-storage" }
 varta-txn = { path = "../crates/varta-txn" }
 varta-types = { path = "../crates/varta-types" }
 varta-vql = { path = "../crates/varta-vql" }
+varta-script = { path = "../crates/varta-script" }
 
 [[bin]]
 name = "vql_parser"
@@ -87,6 +88,13 @@ bench = false
 [[bin]]
 name = "branch_storage_op_decode"
 path = "fuzz_targets/branch_storage_op_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vscript_parser"
+path = "fuzz_targets/vscript_parser.rs"
 test = false
 doc = false
 bench = false

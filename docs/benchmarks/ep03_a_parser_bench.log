@@ -1,0 +1,50 @@
+=== Environment ===
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+Darwin daniels-MacBook-Air.local 24.5.0 Darwin Kernel Version 24.5.0: Tue Apr 22 19:48:46 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8103 arm64
+Apple M1
+8589934592
+=== Historical da94c00 Baseline ===
+profile=small_~512B bytes=402 iters=5000 p50_us=12.29 p95_us=20.58 p99_us=26.67 throughput_mib_s=27.09
+profile=medium_~16KiB bytes=16280 iters=1000 p50_us=269.25 p95_us=310.79 p99_us=333.58 throughput_mib_s=53.20
+profile=large_~250KiB bytes=255969 iters=100 p50_us=4959.46 p95_us=5681.42 p99_us=5973.92 throughput_mib_s=45.51
+=== Controlled 7x3 Matrix ===
+profile=1_small_~512B rep=1 bytes=402 iters=3000 ok=true diag=None tokens=124 ast_nodes=55 alloc_bytes=9874 lex_p50_us=5.75 parse_p50_us=4.67 total_p50_us=12.17 total_p95_us=15.75 total_p99_us=19.54 throughput_mib_s=29.36
+profile=2_1KiB rep=1 bytes=906 iters=2000 ok=true diag=None tokens=280 ast_nodes=127 alloc_bytes=22474 lex_p50_us=12.58 parse_p50_us=10.33 total_p50_us=26.46 total_p95_us=28.21 total_p99_us=34.21 throughput_mib_s=32.11
+profile=3_16KiB rep=1 bytes=16280 iters=500 ok=true diag=None tokens=5012 ast_nodes=2311 alloc_bytes=404760 lex_p50_us=242.04 parse_p50_us=159.38 total_p50_us=459.33 total_p95_us=489.08 total_p99_us=541.21 throughput_mib_s=33.54
+profile=4_128KiB rep=1 bytes=131026 iters=100 ok=true diag=None tokens=40112 ast_nodes=18511 alloc_bytes=3241106 lex_p50_us=2332.75 parse_p50_us=1397.46 total_p50_us=4226.92 total_p95_us=11365.54 total_p99_us=13790.67 throughput_mib_s=23.48
+profile=5_near_max_~255KiB rep=1 bytes=261099 iters=50 ok=true diag=None tokens=79736 ast_nodes=36799 alloc_bytes=6443563 lex_p50_us=4704.33 parse_p50_us=2766.62 total_p50_us=8619.12 total_p95_us=11036.38 total_p99_us=13104.08 throughput_mib_s=28.26
+profile=6_deep_valid_100 rep=1 bytes=258 iters=1000 ok=true diag=None tokens=224 ast_nodes=10 alloc_bytes=11650 lex_p50_us=10.46 parse_p50_us=11.75 total_p50_us=23.21 total_p95_us=23.88 total_p99_us=24.83 throughput_mib_s=10.56
+profile=7_malformed_depth_160 rep=1 bytes=377 iters=1000 ok=false diag=Some(VS0113) tokens=342 ast_nodes=5 alloc_bytes=17113 lex_p50_us=16.50 parse_p50_us=13.83 total_p50_us=31.42 total_p95_us=31.79 total_p99_us=38.25 throughput_mib_s=11.40
+profile=1_small_~512B rep=2 bytes=402 iters=3000 ok=true diag=None tokens=124 ast_nodes=55 alloc_bytes=9874 lex_p50_us=5.71 parse_p50_us=4.71 total_p50_us=12.21 total_p95_us=12.67 total_p99_us=12.96 throughput_mib_s=31.18
+profile=2_1KiB rep=2 bytes=906 iters=2000 ok=true diag=None tokens=280 ast_nodes=127 alloc_bytes=22474 lex_p50_us=12.67 parse_p50_us=10.58 total_p50_us=26.83 total_p95_us=28.67 total_p99_us=30.04 throughput_mib_s=31.58
+profile=3_16KiB rep=2 bytes=16280 iters=500 ok=true diag=None tokens=5012 ast_nodes=2311 alloc_bytes=404760 lex_p50_us=246.58 parse_p50_us=165.96 total_p50_us=497.00 total_p95_us=526.75 total_p99_us=780.25 throughput_mib_s=30.74
+profile=4_128KiB rep=2 bytes=131026 iters=100 ok=true diag=None tokens=40112 ast_nodes=18511 alloc_bytes=3241106 lex_p50_us=2259.83 parse_p50_us=1327.00 total_p50_us=4153.00 total_p95_us=4786.12 total_p99_us=5500.17 throughput_mib_s=29.63
+profile=5_near_max_~255KiB rep=2 bytes=261099 iters=50 ok=true diag=None tokens=79736 ast_nodes=36799 alloc_bytes=6443563 lex_p50_us=4864.71 parse_p50_us=2864.29 total_p50_us=9198.58 total_p95_us=11000.50 total_p99_us=13579.54 throughput_mib_s=26.34
+profile=6_deep_valid_100 rep=2 bytes=258 iters=1000 ok=true diag=None tokens=224 ast_nodes=10 alloc_bytes=11650 lex_p50_us=10.33 parse_p50_us=11.62 total_p50_us=23.00 total_p95_us=24.08 total_p99_us=30.58 throughput_mib_s=10.53
+profile=7_malformed_depth_160 rep=2 bytes=377 iters=1000 ok=false diag=Some(VS0113) tokens=342 ast_nodes=5 alloc_bytes=17113 lex_p50_us=16.58 parse_p50_us=13.71 total_p50_us=31.42 total_p95_us=33.17 total_p99_us=40.29 throughput_mib_s=11.30
+profile=1_small_~512B rep=3 bytes=402 iters=3000 ok=true diag=None tokens=124 ast_nodes=55 alloc_bytes=9874 lex_p50_us=5.62 parse_p50_us=4.62 total_p50_us=12.08 total_p95_us=12.33 total_p99_us=19.12 throughput_mib_s=31.30
+profile=2_1KiB rep=3 bytes=906 iters=2000 ok=true diag=None tokens=280 ast_nodes=127 alloc_bytes=22474 lex_p50_us=12.54 parse_p50_us=10.50 total_p50_us=26.58 total_p95_us=27.00 total_p99_us=33.83 throughput_mib_s=32.08
+profile=3_16KiB rep=3 bytes=16280 iters=500 ok=true diag=None tokens=5012 ast_nodes=2311 alloc_bytes=404760 lex_p50_us=253.38 parse_p50_us=166.38 total_p50_us=505.67 total_p95_us=601.08 total_p99_us=743.67 throughput_mib_s=29.70
+profile=4_128KiB rep=3 bytes=131026 iters=100 ok=true diag=None tokens=40112 ast_nodes=18511 alloc_bytes=3241106 lex_p50_us=2240.38 parse_p50_us=1340.54 total_p50_us=4153.17 total_p95_us=4455.83 total_p99_us=6906.79 throughput_mib_s=29.67
+profile=5_near_max_~255KiB rep=3 bytes=261099 iters=50 ok=true diag=None tokens=79736 ast_nodes=36799 alloc_bytes=6443563 lex_p50_us=4660.83 parse_p50_us=2723.12 total_p50_us=8546.42 total_p95_us=8890.00 total_p99_us=9941.46 throughput_mib_s=28.88
+profile=6_deep_valid_100 rep=3 bytes=258 iters=1000 ok=true diag=None tokens=224 ast_nodes=10 alloc_bytes=11650 lex_p50_us=10.58 parse_p50_us=11.71 total_p50_us=23.29 total_p95_us=23.62 total_p99_us=24.75 throughput_mib_s=10.52
+profile=7_malformed_depth_160 rep=3 bytes=377 iters=1000 ok=false diag=Some(VS0113) tokens=342 ast_nodes=5 alloc_bytes=17113 lex_p50_us=16.88 parse_p50_us=13.79 total_p50_us=31.79 total_p95_us=32.38 total_p99_us=32.71 throughput_mib_s=11.30
+        4.28 real         3.56 user         0.31 sys
+            66879488  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                7956  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                2893  involuntary context switches
+         36117247415  instructions retired
+          7563357125  cycles elapsed
+            16254336  peak memory footprint
