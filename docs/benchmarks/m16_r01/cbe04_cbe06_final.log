@@ -1,0 +1,65 @@
+   Compiling m16_raft_rs_eval v0.1.0 (/Users/daniel/DEV/VartaDB-wt-m16-r01/tools/m16_raft_rs_eval)
+    Finished `release` profile [optimized] target(s) in 11.73s
+     Running tests/cbe04_equivalence.rs (/Users/daniel/DEV/target-m16-r01/release/build/m16_raft_rs_eval/2f9fbe6e71de4dbf/out/cbe04_equivalence-2f9fbe6e71de4dbf)
+
+running 17 tests
+=== scenario_07_crash_during_persistence [OpenRaft] ===
+=== scenario_04_stale_leader_writes [OpenRaft] ===
+=== scenario_03_leader_loss_before_and_after_commit [OpenRaft] ===
+=== scenario_01_leader_election [OpenRaft] ===
+=== scenario_08_torn_wal_and_corruption [OpenRaft] ===
+=== scenario_05_duplicate_requests [OpenRaft] ===
+=== scenario_06_unknown_write_reconciliation [OpenRaft] ===
+=== scenario_02_minority_majority_partitions [OpenRaft] ===
+=== scenario_01_leader_election [RaftRs] ===
+=== scenario_06_unknown_write_reconciliation [RaftRs] ===
+=== scenario_08_torn_wal_and_corruption [RaftRs] ===
+=== scenario_05_duplicate_requests [RaftRs] ===
+=== scenario_07_crash_during_persistence [RaftRs] ===
+test cbe04_01_leader_election ... ok
+=== scenario_09_applied_index_recovery [OpenRaft] ===
+test cbe04_06_unknown_write_reconciliation ... ok
+=== scenario_10_snapshot_installation [OpenRaft] ===
+test cbe04_05_duplicate_requests ... ok
+=== scenario_11_clock_rollback [OpenRaft] ===
+=== scenario_11_clock_rollback [RaftRs] ===
+test cbe04_11_clock_rollback ... ok
+=== scenario_12_membership_changes [OpenRaft] ===
+test cbe04_08_torn_wal_and_corruption ... ok
+=== scenario_13_repeated_leader_failover [OpenRaft] ===
+test cbe04_07_crash_during_persistence ... ok
+=== scenario_14_disk_full_fail_closed [OpenRaft] ===
+=== scenario_02_minority_majority_partitions [RaftRs] ===
+=== scenario_04_stale_leader_writes [RaftRs] ===
+=== scenario_14_disk_full_fail_closed [RaftRs] ===
+=== scenario_03_leader_loss_before_and_after_commit [RaftRs] ===
+=== scenario_09_applied_index_recovery [RaftRs] ===
+test cbe04_14_disk_full_fail_closed ... ok
+=== scenario_15_acked_commit_preservation [OpenRaft] ===
+=== scenario_12_membership_changes [RaftRs] ===
+test cbe04_04_stale_leader_writes ... ok
+=== scenario_10_snapshot_installation [RaftRs] ===
+test cbe04_03_leader_loss_before_and_after_commit ... ok
+test cbe04_02_minority_majority_partitions ... ok
+test cbe04_09_applied_index_recovery ... ok
+test cbe04_12_membership_changes ... ok
+test cbe04_10_snapshot_installation ... ok
+test cbe04_multiproc_3node_raftrs ... ok
+test cbe04_multiproc_3node_openraft ... ok
+=== scenario_15_acked_commit_preservation [RaftRs] ===
+test cbe04_15_acked_commit_preservation ... ok
+=== scenario_13_repeated_leader_failover [RaftRs] ===
+test cbe04_13_repeated_leader_failover ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.77s
+
+     Running tests/cbe06_banking.rs (/Users/daniel/DEV/target-m16-r01/release/build/m16_raft_rs_eval/63c74458cff3c2e1/out/cbe06_banking-63c74458cff3c2e1)
+
+running 2 tests
+=== CBE-06 Banking Workloads [OpenRaft] ===
+=== CBE-06 Banking Workloads [RaftRs] ===
+test cbe06_banking_raftrs ... ok
+test cbe06_banking_openraft ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.64s
+

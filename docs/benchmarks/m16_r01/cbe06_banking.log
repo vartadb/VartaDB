@@ -1,0 +1,12 @@
+   Compiling m16_raft_rs_eval v0.1.0 (/Users/daniel/DEV/VartaDB-wt-m16-r01/tools/m16_raft_rs_eval)
+    Finished `release` profile [optimized] target(s) in 8.93s
+     Running tests/cbe06_banking.rs (/Users/daniel/DEV/target-m16-r01/release/build/m16_raft_rs_eval/8b1dc068c3433c12/out/cbe06_banking-8b1dc068c3433c12)
+
+running 2 tests
+=== CBE-06 Banking Workloads [RaftRs] ===
+=== CBE-06 Banking Workloads [OpenRaft] ===
+test cbe06_banking_raftrs ... ok
+test cbe06_banking_openraft ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.80s
+
