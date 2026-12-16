@@ -83,7 +83,8 @@ Executed `--release` (`ep03_b_runtime_bench`, 3 repetitions):
 
 - `fuzz/fuzz_targets/vscript_pir_decode.rs` and `fuzz/fuzz_targets/vscript_pure_runtime.rs` added and registered in `fuzz/Cargo.toml` alongside `vscript_parser`.
 - `cargo check --manifest-path fuzz/Cargo.toml --bins`: `PASS`.
-- 900s Linux GNU ASan `cargo-fuzz` execution (`vscript_pir_decode`, `vscript_parser`, `vscript_pure_runtime`): triggered on CI (`qualify-fuzz.yml`).
+- **Fuzz Defect & Fix (`49826073997`):** Initial 900s `vscript_pir_decode` run (`42,739,542` execs, `67,733/s`) uncovered an OOB slot panic at `verifier.rs:874:20` when `PirOp::Query` under `verify_pir_structural` (`pure_only=false`) skipped `slot_ty` validation before `verify_definite_init`. Fixed by validating `Query` `dst` and `bindings` slots in `verify_block_types`, replacing all unchecked indexing in `verify_definite_init` and `check_call_dag` with bounds-checked `.get()`/`.get_mut()` returning `VS0402`, and adding permanent regression test `fuzz_49826073997_pir_decode_oob_slot_no_panic` in `ep03_b_resource_audit.rs`.
+- 900s Linux GNU ASan `cargo-fuzz` re-run for `vscript_pir_decode`: `PENDING_CI_RERUN` on the fixed SHA.
 
 ---
 

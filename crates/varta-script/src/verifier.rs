@@ -210,13 +210,16 @@ fn check_call_dag(routines: &[PirRoutine]) -> Result<(), Diagnostic> {
             if cursor < adj[u].len() {
                 let v = adj[u][cursor];
                 stack.push((u, cursor + 1));
-                if state[v] == 1 {
+                let Some(&st) = state.get(v) else {
+                    return Err(err(DiagnosticCode::VS0402, "Call RoutineId out of bounds"));
+                };
+                if st == 1 {
                     return Err(err(
                         DiagnosticCode::VS0302,
                         "direct or indirect recursion is disallowed",
                     ));
                 }
-                if state[v] == 0 {
+                if st == 0 {
                     state[v] = 1;
                     stack.push((v, 0));
                 }
@@ -673,12 +676,16 @@ fn verify_block_types(
                 }
             }
             PirOp::FuelCheck | PirOp::LoopReset { .. } | PirOp::LoopTick { .. } => {}
-            PirOp::Query { .. } => {
+            PirOp::Query { dst, bindings, .. } => {
                 if pure_only {
                     return Err(err(
                         DiagnosticCode::VS0407,
                         "database Query op is disallowed in EP03-B pure PIR",
                     ));
+                }
+                let _ = slot_ty(r, *dst)?;
+                for b in bindings {
+                    let _ = slot_ty(r, *b)?;
                 }
             }
         }
@@ -851,6 +858,12 @@ fn compute_reachable_blocks(r: &PirRoutine) -> Vec<bool> {
 fn verify_definite_init(r: &PirRoutine, reachable: &[bool]) -> Result<(), Diagnostic> {
     let n_blocks = r.blocks.len();
     let n_slots = r.slots.len();
+    if n_blocks == 0 {
+        return Err(err(
+            DiagnosticCode::VS0402,
+            "routine must have at least one basic block",
+        ));
+    }
 
     // Forward must-init dataflow: None = unvisited, Some(Vec<bool>) = definitely initialized slots
     let mut in_state: Vec<Option<Vec<bool>>> = vec![None; n_blocks];
@@ -865,24 +878,33 @@ fn verify_definite_init(r: &PirRoutine, reachable: &[bool]) -> Result<(), Diagno
     let mut reads_buf = Vec::new();
 
     while let Some(b) = worklist.pop_front() {
-        let Some(mut cur) = in_state[b].clone() else {
+        let Some(mut cur) = in_state.get(b).and_then(|s| s.clone()) else {
             continue;
         };
-        for op in &r.blocks[b].ops {
+        let Some(block) = r.blocks.get(b) else {
+            return Err(err(DiagnosticCode::VS0402, "block index out of bounds"));
+        };
+        for op in &block.ops {
             op_reads(op, &mut reads_buf);
             if let Some(w) = op_write(op) {
-                cur[w.0 as usize] = true;
+                let slot = cur
+                    .get_mut(w.0 as usize)
+                    .ok_or_else(|| err(DiagnosticCode::VS0402, "write slot index out of bounds"))?;
+                *slot = true;
             }
         }
-        let succs = match &r.blocks[b].term {
+        let succs = match &block.term {
             PirTerm::Jump(t) => vec![t.0 as usize],
             PirTerm::Branch { yes, no, .. } => vec![yes.0 as usize, no.0 as usize],
             PirTerm::Return(_) | PirTerm::Raise(_) => vec![],
         };
         for s in succs {
-            let changed = match &mut in_state[s] {
+            let slot_state = in_state
+                .get_mut(s)
+                .ok_or_else(|| err(DiagnosticCode::VS0402, "successor block out of bounds"))?;
+            let changed = match slot_state {
                 None => {
-                    in_state[s] = Some(cur.clone());
+                    *slot_state = Some(cur.clone());
                     true
                 }
                 Some(existing) => {
@@ -902,15 +924,21 @@ fn verify_definite_init(r: &PirRoutine, reachable: &[bool]) -> Result<(), Diagno
         }
 
         // Propagate try-block entry state + err_slot to exception handler
-        if let Some(entry_s) = in_state[b].clone() {
+        if let Some(entry_s) = in_state.get(b).and_then(|s| s.clone()) {
             for er in &r.exception_regions {
                 if er.try_blocks.iter().any(|tb| tb.0 as usize == b) {
                     let h = er.handler_block.0 as usize;
                     let mut propagated = entry_s.clone();
-                    propagated[er.err_slot.0 as usize] = true;
-                    let changed = match &mut in_state[h] {
+                    let err_slot = propagated.get_mut(er.err_slot.0 as usize).ok_or_else(|| {
+                        err(DiagnosticCode::VS0402, "exception err_slot out of bounds")
+                    })?;
+                    *err_slot = true;
+                    let h_state = in_state.get_mut(h).ok_or_else(|| {
+                        err(DiagnosticCode::VS0402, "handler block out of bounds")
+                    })?;
+                    let changed = match h_state {
                         None => {
-                            in_state[h] = Some(propagated);
+                            *h_state = Some(propagated);
                             true
                         }
                         Some(existing) => {
@@ -934,16 +962,20 @@ fn verify_definite_init(r: &PirRoutine, reachable: &[bool]) -> Result<(), Diagno
 
     // Final check: verify every read in every reachable block is definitely initialized
     for (b, block) in r.blocks.iter().enumerate() {
-        if !reachable[b] {
+        if !reachable.get(b).copied().unwrap_or(false) {
             continue;
         }
-        let Some(mut cur) = in_state[b].clone() else {
+        let Some(mut cur) = in_state.get(b).and_then(|s| s.clone()) else {
             continue;
         };
         for op in &block.ops {
             op_reads(op, &mut reads_buf);
             for rs in &reads_buf {
-                if !cur[rs.0 as usize] {
+                let is_init = cur
+                    .get(rs.0 as usize)
+                    .copied()
+                    .ok_or_else(|| err(DiagnosticCode::VS0402, "read slot index out of bounds"))?;
+                if !is_init {
                     return Err(err(
                         DiagnosticCode::VS0404,
                         format!("use of uninitialized slot {} in block {}", rs.0, b),
@@ -951,23 +983,36 @@ fn verify_definite_init(r: &PirRoutine, reachable: &[bool]) -> Result<(), Diagno
                 }
             }
             if let Some(w) = op_write(op) {
-                cur[w.0 as usize] = true;
+                let slot = cur
+                    .get_mut(w.0 as usize)
+                    .ok_or_else(|| err(DiagnosticCode::VS0402, "write slot index out of bounds"))?;
+                *slot = true;
             }
         }
         match &block.term {
             PirTerm::Branch { cond, .. } => {
-                if !cur[cond.0 as usize] {
+                let is_init = cur
+                    .get(cond.0 as usize)
+                    .copied()
+                    .ok_or_else(|| err(DiagnosticCode::VS0402, "branch cond slot out of bounds"))?;
+                if !is_init {
                     return Err(err(
                         DiagnosticCode::VS0404,
                         format!("branch on uninitialized slot {} in block {}", cond.0, b),
                     ));
                 }
             }
-            PirTerm::Return(Some(s)) if !cur[s.0 as usize] => {
-                return Err(err(
-                    DiagnosticCode::VS0404,
-                    format!("return of uninitialized slot {} in block {}", s.0, b),
-                ));
+            PirTerm::Return(Some(s)) => {
+                let is_init = cur
+                    .get(s.0 as usize)
+                    .copied()
+                    .ok_or_else(|| err(DiagnosticCode::VS0402, "return slot out of bounds"))?;
+                if !is_init {
+                    return Err(err(
+                        DiagnosticCode::VS0404,
+                        format!("return of uninitialized slot {} in block {}", s.0, b),
+                    ));
+                }
             }
             _ => {}
         }

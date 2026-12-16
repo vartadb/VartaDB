@@ -1,0 +1,65 @@
+   Compiling rand_core v0.10.1
+   Compiling getrandom v0.4.4
+   Compiling serde_core v1.0.229
+   Compiling rustix v1.1.6
+   Compiling errno v0.3.15
+   Compiling serde_json v1.0.157
+   Compiling bitflags v2.13.2
+   Compiling syn v3.0.10
+   Compiling autocfg v1.5.1
+   Compiling once_cell v1.21.4
+   Compiling memchr v2.8.4
+   Compiling num-traits v0.2.19
+   Compiling fastrand v2.5.0
+   Compiling wait-timeout v0.2.1
+   Compiling bit-vec v0.10.2
+   Compiling quick-error v1.2.3
+   Compiling rand_xorshift v0.5.0
+   Compiling chacha20 v0.10.2
+   Compiling regex-syntax v0.8.12
+   Compiling rand v0.10.4
+   Compiling bit-set v0.11.1
+   Compiling core_detect v1.0.0
+   Compiling unarray v0.1.4
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_derive v1.0.229
+   Compiling tempfile v3.27.0
+   Compiling rusty-fork v0.3.1
+   Compiling thiserror v2.0.21
+   Compiling uuid v1.29.3
+   Compiling proptest v1.12.0
+   Compiling serde v1.0.229
+   Compiling varta-types v0.2.0-dev (/Users/daniel/DEV/VartaDB-wt-ep03b/crates/varta-types)
+   Compiling varta-script v0.2.0-dev (/Users/daniel/DEV/VartaDB-wt-ep03b/crates/varta-script)
+    Finished `release` profile [optimized] target(s) in 17.97s
+     Running `/Users/daniel/DEV/target-ep03b/release/examples/ep03_b_soak`
+soak_progress elapsed_s=30.0 compile_ops=13609 exec_ops=1360894 resource_rejects=1360894 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=4000 peak_rss_kib=4000
+soak_progress elapsed_s=60.0 compile_ops=27277 exec_ops=2727622 resource_rejects=2727622 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3984 peak_rss_kib=4000
+soak_progress elapsed_s=90.0 compile_ops=40595 exec_ops=4059490 resource_rejects=4059490 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=120.0 compile_ops=54082 exec_ops=5408144 resource_rejects=5408144 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=150.0 compile_ops=67370 exec_ops=6736992 resource_rejects=6736992 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=180.0 compile_ops=80646 exec_ops=8064536 resource_rejects=8064536 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3968 peak_rss_kib=4000
+soak_progress elapsed_s=210.0 compile_ops=93726 exec_ops=9372566 resource_rejects=9372566 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=240.0 compile_ops=105875 exec_ops=10587444 resource_rejects=10587444 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3968 peak_rss_kib=4000
+soak_progress elapsed_s=270.0 compile_ops=118633 exec_ops=11863232 resource_rejects=11863232 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=4000 peak_rss_kib=4000
+soak_progress elapsed_s=300.0 compile_ops=131276 exec_ops=13127532 resource_rejects=13127532 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=330.0 compile_ops=143972 exec_ops=14397116 resource_rejects=14397116 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=360.0 compile_ops=156690 exec_ops=15668932 resource_rejects=15668932 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=390.0 compile_ops=169523 exec_ops=16952218 resource_rejects=16952218 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=420.0 compile_ops=182125 exec_ops=18212430 resource_rejects=18212430 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=450.0 compile_ops=195597 exec_ops=19559610 resource_rejects=19559610 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3808 peak_rss_kib=4000
+soak_progress elapsed_s=480.0 compile_ops=208416 exec_ops=20841574 resource_rejects=20841574 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=510.0 compile_ops=221159 exec_ops=22115802 resource_rejects=22115802 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=540.0 compile_ops=233534 exec_ops=23353308 resource_rejects=23353308 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3920 peak_rss_kib=4000
+soak_progress elapsed_s=570.0 compile_ops=245280 exec_ops=24527952 resource_rejects=24527952 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3920 peak_rss_kib=4000
+soak_progress elapsed_s=600.0 compile_ops=257277 exec_ops=25727628 resource_rejects=25727628 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3904 peak_rss_kib=4000
+soak_progress elapsed_s=630.0 compile_ops=269455 exec_ops=26945412 resource_rejects=26945412 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=660.0 compile_ops=281679 exec_ops=28167858 resource_rejects=28167858 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3872 peak_rss_kib=4000
+soak_progress elapsed_s=690.0 compile_ops=293893 exec_ops=29389254 resource_rejects=29389254 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3920 peak_rss_kib=4000
+soak_progress elapsed_s=720.0 compile_ops=306380 exec_ops=30637922 resource_rejects=30637922 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=750.0 compile_ops=318799 exec_ops=31879848 resource_rejects=31879848 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=780.0 compile_ops=331161 exec_ops=33116016 resource_rejects=33116016 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_progress elapsed_s=810.0 compile_ops=343489 exec_ops=34348890 resource_rejects=34348890 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3872 peak_rss_kib=4000
+soak_progress elapsed_s=840.0 compile_ops=355795 exec_ops=35579464 resource_rejects=35579464 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3952 peak_rss_kib=4000
+soak_progress elapsed_s=870.0 compile_ops=368371 exec_ops=36837088 resource_rejects=36837088 unexpected_errors=0 max_vm_mem_bytes=2784 rss_kib=3936 peak_rss_kib=4000
+soak_summary elapsed_s=900.01 compile_ops=379345 compile_mib_s=0.24 exec_ops=37934468 exec_ops_s=42148.95 fuel_total=10545782104 fuel_per_s=11717408 resource_rejects=37934468 unexpected_errors=0 max_vm_mem_bytes=2784 initial_rss_kib=1840 final_rss_kib=3904 peak_rss_kib=4000

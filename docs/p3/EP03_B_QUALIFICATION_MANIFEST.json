@@ -53,6 +53,7 @@
     "varf_smoke_memory": "PASS",
     "varf_correctness_memory": "PASS",
     "fuzz_bins_check": "PASS",
-    "fuzz_vscript_pir_decode_900s_asan": "PENDING_CI_RUN"
+    "fuzz_vscript_pir_decode_defect_49826073997": "FIXED_AND_REGRESSION_TESTED",
+    "fuzz_vscript_pir_decode_900s_asan": "PENDING_CI_RERUN"
   }
 }
