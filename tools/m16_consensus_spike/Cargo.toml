@@ -1,0 +1,10 @@
+[package]
+name = "m16_consensus_spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+# Intentionally standalone: NOT part of root VartaDB workspace Cargo.toml.
+
+[dependencies]
