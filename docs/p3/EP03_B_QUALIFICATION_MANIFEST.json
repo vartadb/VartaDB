@@ -3,8 +3,9 @@
   "profile": "VS-CORE",
   "branch": "p3/ep03-b-compiler-runtime",
   "baseline_commit": "0e6ab25703e1aaaa09cc1bbef50d8bfff422a977",
-  "gate": "VARTASCRIPT_EP03_B_IMPLEMENTATION_QUALIFICATION_GATE",
-  "status": "LOCAL_QUALIFICATION_PASS",
+  "frozen_code_commit": "9b6afddde6c40e51740832767eae59cdd44db3a0",
+  "gate": "VARTASCRIPT_EP03_B_OWNER_ACCEPTANCE_GATE",
+  "status": "QUALIFICATION_PASS_AWAITING_OWNER_ACCEPTANCE",
   "unsafe_code": "forbid",
   "prd_v6_requirements": [
     "VS01",
@@ -31,7 +32,8 @@
     ],
     "benchmark_source": "crates/varta-script/examples/ep03_b_runtime_bench.rs",
     "benchmark_log": "docs/benchmarks/ep03_b_runtime_bench.log",
-    "soak_source": "crates/varta-script/examples/ep03_b_soak.rs"
+    "soak_source": "crates/varta-script/examples/ep03_b_soak.rs",
+    "soak_log": "docs/benchmarks/ep03_b_soak_7933d715.log"
   },
   "runtime_limits": {
     "max_fuel": 1000000,
@@ -54,6 +56,51 @@
     "varf_correctness_memory": "PASS",
     "fuzz_bins_check": "PASS",
     "fuzz_vscript_pir_decode_defect_49826073997": "FIXED_AND_REGRESSION_TESTED",
-    "fuzz_vscript_pir_decode_900s_asan": "PENDING_CI_RERUN"
+    "fuzz_vscript_pir_decode_900s_asan": {
+      "status": "PASS",
+      "run_url": "https://github.com/vartadb/VartaDB/actions/runs/49831272805",
+      "commit": "9b6afddde6c40e51740832767eae59cdd44db3a0",
+      "runs": 51680471,
+      "duration_s": 901,
+      "exec_per_s": 57359,
+      "cov": 1403,
+      "ft": 4766,
+      "corpus": "1013/212Kb",
+      "new_units_added": 4858,
+      "peak_rss_mb": 168,
+      "crashes": 0,
+      "sha256_prefixes": {
+        "env": "cff398a0",
+        "log": "46b27427",
+        "build": "c6a3003e",
+        "smoke": "b96ab62d"
+      }
+    },
+    "fuzz_vscript_parser_900s_asan": {
+      "status": "PASS",
+      "run_url": "https://github.com/vartadb/VartaDB/actions/runs/49826081078",
+      "commit": "7933d715cd66873f8d5b0c93e351bd5ddbabce86"
+    },
+    "ci_pr_5": {
+      "run_url": "https://github.com/vartadb/VartaDB/actions/runs/49831229628",
+      "commit": "9b6afddde6c40e51740832767eae59cdd44db3a0",
+      "format_clippy": "PASS",
+      "ubuntu_latest": "PASS",
+      "windows_latest": "PASS",
+      "macos_latest": "CANCELLED_COVERED_BY_LOCAL_AARCH64_DARWIN"
+    },
+    "soak_15min": {
+      "status": "PASS",
+      "commit": "7933d715cd66873f8d5b0c93e351bd5ddbabce86",
+      "log": "docs/benchmarks/ep03_b_soak_7933d715.log",
+      "duration_s": 900.01,
+      "compile_ops": 379345,
+      "exec_ops": 37934468,
+      "exec_per_s": 42148.95,
+      "resource_rejects": 37934468,
+      "unexpected_errors": 0,
+      "max_vm_mem_bytes": 2784,
+      "peak_rss_kib": 4000
+    }
   }
 }

@@ -1,10 +1,10 @@
 # EP03-B Qualification Report — VartaScript Semantic Compiler & Pure Runtime
 
 - **Milestone:** `EP03-B` (`VS-CORE`: semantic compiler, typed PIR + verifier, bounded pure interpreter)
-- **Branch:** `p3/ep03-b-compiler-runtime` (baseline `0e6ab25703e1aaaa09cc1bbef50d8bfff422a977`)
+- **Branch:** `p3/ep03-b-compiler-runtime` (baseline `0e6ab25703e1aaaa09cc1bbef50d8bfff422a977`, frozen code SHA `9b6afddde6c40e51740832767eae59cdd44db3a0`)
 - **Date:** 2026-12-16
-- **Gate:** `VARTASCRIPT_EP03_B_IMPLEMENTATION_QUALIFICATION_GATE`
-- **Status:** `LOCAL_QUALIFICATION_PASS` (`vscript_pir_decode` 900s Linux GNU ASan fuzzing `PENDING_CI_RUN`)
+- **Gate:** `VARTASCRIPT_EP03_B_OWNER_ACCEPTANCE_GATE`
+- **Status:** `QUALIFICATION_PASS_AWAITING_OWNER_ACCEPTANCE`
 
 ---
 
@@ -79,12 +79,14 @@ Executed `--release` (`ep03_b_runtime_bench`, 3 repetitions):
 
 ---
 
-## 6. Fuzzing Evidence Status
+## 6. Fuzzing & Sustained Soak Evidence
 
 - `fuzz/fuzz_targets/vscript_pir_decode.rs` and `fuzz/fuzz_targets/vscript_pure_runtime.rs` added and registered in `fuzz/Cargo.toml` alongside `vscript_parser`.
 - `cargo check --manifest-path fuzz/Cargo.toml --bins`: `PASS`.
-- **Fuzz Defect & Fix (`49826073997`):** Initial 900s `vscript_pir_decode` run (`42,739,542` execs, `67,733/s`) uncovered an OOB slot panic at `verifier.rs:874:20` when `PirOp::Query` under `verify_pir_structural` (`pure_only=false`) skipped `slot_ty` validation before `verify_definite_init`. Fixed by validating `Query` `dst` and `bindings` slots in `verify_block_types`, replacing all unchecked indexing in `verify_definite_init` and `check_call_dag` with bounds-checked `.get()`/`.get_mut()` returning `VS0402`, and adding permanent regression test `fuzz_49826073997_pir_decode_oob_slot_no_panic` in `ep03_b_resource_audit.rs`.
-- 900s Linux GNU ASan `cargo-fuzz` re-run for `vscript_pir_decode`: `PENDING_CI_RERUN` on the fixed SHA.
+- **Fuzz Defect & Fix (`49826073997`):** Initial 900s `vscript_pir_decode` run (`42,739,542` execs, `67,733/s`) uncovered an OOB slot panic at `verifier.rs:874:20` when `PirOp::Query` under `verify_pir_structural` (`pure_only=false`) skipped `slot_ty` validation before `verify_definite_init`. Fixed at `9b6afdd` by validating `Query` `dst` and `bindings` slots in `verify_block_types`, replacing all unchecked indexing in `verify_definite_init` and `check_call_dag` with bounds-checked `.get()`/`.get_mut()` returning `VS0402`, and adding permanent regression test `fuzz_49826073997_pir_decode_oob_slot_no_panic` in `ep03_b_resource_audit.rs`.
+- **`vscript_pir_decode` 900s Linux GNU ASan (`https://github.com/vartadb/VartaDB/actions/runs/49831272805` on `9b6afddde6c40e51740832767eae59cdd44db3a0`):** `PASS` (`51,680,471` runs in `901s`, `57,359` exec/s, `cov: 1403`, `ft: 4766`, `corp: 1013/212Kb`, `new_units_added: 4,858`, `peak_rss: 168 MB`, `0` crashes; SHA-256: `env=cff398a0...`, `log=46b27427...`, `build=c6a3003e...`, `smoke=b96ab62d...`).
+- **`vscript_parser` 900s Linux GNU ASan (`https://github.com/vartadb/VartaDB/actions/runs/49826081078` on `7933d715`):** `PASS`.
+- **`ep03_b_soak` 15-min (`7933d715`, `docs/benchmarks/ep03_b_soak_7933d715.log`):** `PASS` (`duration_s=900.01`, `compile_ops=379,345`, `exec_ops=37,934,468` = `42,148.95` exec/s, `resource_rejects=37,934,468`, `unexpected_errors=0`, `max_vm_mem_bytes=2,784`, `peak_rss_kib=4,000`).
 
 ---
 
@@ -109,5 +111,6 @@ Executed `--release` (`ep03_b_runtime_bench`, 3 repetitions):
   - `python3 tools/varf/varf.py self-test`: `PASS`
   - `python3 tools/varf/varf.py run --suite smoke --profile memory`: `PASS`
   - `python3 tools/varf/varf.py run --suite correctness --profile memory`: `PASS`
+- **`VartaDB CI` PR #5 (`https://github.com/vartadb/VartaDB/actions/runs/49831229628` on `9b6afdd`):** `Format/Clippy` `PASS`, `ubuntu-latest` `PASS`, `windows-latest` `PASS`, `macos-latest` `CANCELLED` (covered by native `aarch64-apple-darwin` equivalence on `9b6afdd`: `--all-features`, `--no-default-features`, `--release`, `fmt`, `clippy`, `varf`, `validate_governance.py --ci` all `PASS`).
 
-**Gate Stop:** `VARTASCRIPT_EP03_B_IMPLEMENTATION_QUALIFICATION_GATE` — awaiting CI fuzzing (`vscript_pir_decode`) and owner approval before `EP03-C` or merge.
+**Gate Stop:** `VARTASCRIPT_EP03_B_OWNER_ACCEPTANCE_GATE` — awaiting owner acceptance before merging PR #5 or starting `EP03-C`.
