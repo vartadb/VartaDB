@@ -314,6 +314,89 @@ mod tests {
     }
 
     #[test]
+    fn decimal_rounding_mode_down_toward_zero() {
+        // Positive and negative truncation toward zero vs Floor
+        let neg_one = Decimal::parse("-1.00").unwrap();
+        let pos_one = Decimal::parse("1.00").unwrap();
+        let eight = Decimal::parse("8.00").unwrap();
+
+        assert_eq!(
+            pos_one.checked_div(eight, 2, RoundingMode::Down).unwrap(),
+            Decimal::parse("0.12").unwrap()
+        );
+        assert_eq!(
+            neg_one.checked_div(eight, 2, RoundingMode::Down).unwrap(),
+            Decimal::parse("-0.12").unwrap()
+        );
+        assert_eq!(
+            neg_one.checked_div(eight, 2, RoundingMode::Floor).unwrap(),
+            Decimal::parse("-0.13").unwrap()
+        );
+
+        // Ties (exact .005) under Down never round away from zero
+        assert_eq!(
+            Decimal::parse("1.005")
+                .unwrap()
+                .round(2, RoundingMode::Down)
+                .unwrap(),
+            Decimal::parse("1.00").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("-1.005")
+                .unwrap()
+                .round(2, RoundingMode::Down)
+                .unwrap(),
+            Decimal::parse("-1.00").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("-1.009")
+                .unwrap()
+                .round(2, RoundingMode::Down)
+                .unwrap(),
+            Decimal::parse("-1.00").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("-1.009")
+                .unwrap()
+                .round(2, RoundingMode::Floor)
+                .unwrap(),
+            Decimal::parse("-1.01").unwrap()
+        );
+
+        // Scale 0 and scale 38 boundaries + div-by-zero + overflow
+        assert_eq!(
+            Decimal::parse("-9.999")
+                .unwrap()
+                .round(0, RoundingMode::Down)
+                .unwrap(),
+            Decimal::parse("-9").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("0.123456789")
+                .unwrap()
+                .round(38, RoundingMode::Down)
+                .unwrap(),
+            Decimal::parse("0.123456789").unwrap()
+        );
+        assert_eq!(
+            Decimal::parse("1")
+                .unwrap()
+                .round(39, RoundingMode::Down)
+                .unwrap_err()
+                .code,
+            ErrorCode::NumericOverflow
+        );
+        assert_eq!(
+            neg_one
+                .checked_div(Decimal::parse("0").unwrap(), 2, RoundingMode::Down)
+                .unwrap_err()
+                .code,
+            ErrorCode::NumericOverflow
+        );
+        assert_eq!(RoundingMode::parse("down").unwrap(), RoundingMode::Down);
+    }
+
+    #[test]
     fn vql04_vl26_010_date_timestamp_and_feature_gates() {
         assert_eq!(
             Date::parse_iso("2025-02-29").unwrap_err().code,

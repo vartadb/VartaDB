@@ -1,0 +1,53 @@
+{
+  "milestone": "EP03-B",
+  "profile": "VS-CORE",
+  "branch": "p3/ep03-b-compiler-runtime",
+  "baseline_commit": "0e6ab25703e1aaaa09cc1bbef50d8bfff422a977",
+  "gate": "VARTASCRIPT_EP03_B_IMPLEMENTATION_QUALIFICATION_GATE",
+  "status": "LOCAL_QUALIFICATION_PASS",
+  "unsafe_code": "forbid",
+  "prd_v6_requirements": [
+    "VS01",
+    "VS02",
+    "VS03",
+    "VS04",
+    "VS05",
+    "VS06",
+    "VS10",
+    "VS12",
+    "VS16",
+    "VS17"
+  ],
+  "deliverables": {
+    "reconciliation_doc": "docs/p3/EP03_B_SPEC_RECONCILIATION.md",
+    "decimal_rounding_down": "crates/varta-types/src/value.rs",
+    "compiler_and_runtime_crate": "crates/varta-script/src/",
+    "conformance_tests": "crates/varta-script/tests/ep03_b_conformance.rs",
+    "differential_proptest": "crates/varta-script/tests/differential_proptest.rs",
+    "fuzz_target": "fuzz/fuzz_targets/vscript_pir_decode.rs",
+    "benchmark_source": "crates/varta-script/examples/ep03_b_runtime_bench.rs",
+    "benchmark_log": "docs/benchmarks/ep03_b_runtime_bench.log"
+  },
+  "runtime_limits": {
+    "max_fuel": 1000000,
+    "max_memory_bytes": 16777216,
+    "max_call_depth": 32,
+    "max_loop_iterations": 10000,
+    "max_list_len": 10000,
+    "max_string_bytes": 262144,
+    "max_deadline_ms": 5000
+  },
+  "checks": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_all_targets": "PASS",
+    "cargo_test_all_features": "PASS",
+    "cargo_test_no_default_features": "PASS",
+    "cargo_build_release": "PASS",
+    "validate_governance_ci": "PASS",
+    "varf_self_test": "PASS",
+    "varf_smoke_memory": "PASS",
+    "varf_correctness_memory": "PASS",
+    "fuzz_bins_check": "PASS",
+    "fuzz_vscript_pir_decode_900s_asan": "PENDING_CI_RUN"
+  }
+}

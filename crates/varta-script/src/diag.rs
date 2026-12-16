@@ -55,7 +55,7 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
-/// Stable `VS01xx` diagnostic codes for `EP03-A` source loading, lexing, and parsing.
+/// Stable `VS01xx`–`VS05xx` diagnostic codes for `EP03-A`/`EP03-B`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DiagnosticCode {
     /// Source exceeds `max_source_bytes`.
@@ -92,6 +92,60 @@ pub enum DiagnosticCode {
     VS0116,
     /// Diagnostic limit reached; additional errors suppressed.
     VS0199,
+
+    // --- EP03-B Semantic / Type / Scope (`VS02xx`) ---
+    /// Duplicate top-level declaration, field, parameter, or local redeclaration.
+    VS0201,
+    /// Undeclared symbol, type, record, field, or routine.
+    VS0202,
+    /// Recursive record field cycle.
+    VS0203,
+    /// Type mismatch or missing contextual type (`None`, `[]`, record literal).
+    VS0204,
+    /// Invalid assignment target (immutable `let`, parameter, loop var, or field).
+    VS0205,
+    /// Definite initialization violation (read before assignment).
+    VS0206,
+    /// Unsupported operator or operand types (e.g. `Decimal /`, `List`/`Record` equality, `Text` indexing).
+    VS0207,
+    /// Invalid record literal (missing/extra/duplicate fields).
+    VS0208,
+    /// Invalid intrinsic call (arity, type argument, or constant argument).
+    VS0209,
+    /// Invalid `raise error(code, msg)` or `except` clause.
+    VS0210,
+    /// Invalid integer or decimal literal range/precision/scale.
+    VS0211,
+
+    // --- EP03-B Effects / Control Flow / DAG (`VS03xx`) ---
+    /// Effect lattice violation (`PURE` calling `READ`/`WRITE`, `READ` calling `WRITE`).
+    VS0301,
+    /// Direct or indirect recursion in call graph.
+    VS0302,
+    /// `try ... except UserError` is allowed only in `PURE` routines.
+    VS0303,
+    /// `READ`/`WRITE` routine or database intrinsic is unsupported in `EP03-B` pure runtime.
+    VS0304,
+    /// Non-`Unit` routine does not return on all reachable paths, or `Unit` returns a value.
+    VS0305,
+    /// `break`/`continue` outside loop, or invalid `while ... limit` bound.
+    VS0306,
+
+    // --- EP03-B PIR Verifier & Decoder (`VS04xx`) ---
+    /// Malformed, truncated, or unsupported PIR encoding/version.
+    VS0401,
+    /// Invalid PIR block, slot, type, constant, routine, or error handle.
+    VS0402,
+    /// PIR slot type mismatch.
+    VS0403,
+    /// PIR uninitialized slot read along a control-flow path.
+    VS0404,
+    /// PIR effect or `UserError` region invariant violation.
+    VS0405,
+    /// PIR loop cycle missing `LoopTick` or `FuelCheck`.
+    VS0406,
+    /// PIR contains database `Query` operation rejected by `EP03-B` pure verifier.
+    VS0407,
 }
 
 impl DiagnosticCode {
@@ -116,6 +170,30 @@ impl DiagnosticCode {
             Self::VS0115 => "VS0115",
             Self::VS0116 => "VS0116",
             Self::VS0199 => "VS0199",
+            Self::VS0201 => "VS0201",
+            Self::VS0202 => "VS0202",
+            Self::VS0203 => "VS0203",
+            Self::VS0204 => "VS0204",
+            Self::VS0205 => "VS0205",
+            Self::VS0206 => "VS0206",
+            Self::VS0207 => "VS0207",
+            Self::VS0208 => "VS0208",
+            Self::VS0209 => "VS0209",
+            Self::VS0210 => "VS0210",
+            Self::VS0211 => "VS0211",
+            Self::VS0301 => "VS0301",
+            Self::VS0302 => "VS0302",
+            Self::VS0303 => "VS0303",
+            Self::VS0304 => "VS0304",
+            Self::VS0305 => "VS0305",
+            Self::VS0306 => "VS0306",
+            Self::VS0401 => "VS0401",
+            Self::VS0402 => "VS0402",
+            Self::VS0403 => "VS0403",
+            Self::VS0404 => "VS0404",
+            Self::VS0405 => "VS0405",
+            Self::VS0406 => "VS0406",
+            Self::VS0407 => "VS0407",
         }
     }
 }
