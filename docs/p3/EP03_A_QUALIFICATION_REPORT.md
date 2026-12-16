@@ -45,24 +45,34 @@
 
 ---
 
-## 3. Verification & Fuzzing Status (`B02`, `B03`, `B05`)
+## 3. Verification, Hosted CI & Native Equivalence Status (`B02`, `B03`, `B05`)
 
-| Check | Command | Result | Notes |
+| Check | Command / Runner | Result | Notes |
 |---|---|---|---|
 | Formatting | `cargo fmt --all -- --check` | `PASS` | Clean |
 | Workspace Clippy (`--all-targets`) | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | `PASS` | 0 warnings (remediated 3 `manual_is_multiple_of` warnings in `crates/varta-core/examples/td02_rule_soak.rs`) |
+| Workspace Release Build | `cargo build --workspace --release` | `PASS` | Clean on `8f13078b9bc0b78f575474dc17e073f2f83550ca` (`6m 57s`) |
 | Workspace Tests (`--all-features`) | `cargo test --workspace --all-features` | `PASS` | Full workspace pass including `varta-script` (`conformance`: 8/8; `proptest_parser`: 2/2 × 1,024 cases) |
 | Workspace Tests (`--no-default-features`) | `cargo test --workspace --no-default-features` | `PASS` | Full workspace pass |
 | Fuzz Targets Compile | `cargo check --manifest-path fuzz/Cargo.toml --bins` | `PASS` | All 11 fuzz targets including `vscript_parser` compile cleanly |
-| Live 900s `vscript_parser` Fuzzing | `cargo-fuzz` (`x86_64-unknown-linux-gnu`) | `NOT RUN` | **Blocked:** `qualify-fuzz.yml` on `main` has a hardcoded 10-target matrix that does not yet include `vscript_parser` (requires explicit CI workflow authorization on `main` or a provisioned Linux GNU runner) |
+| Live 900s `vscript_parser` Fuzzing | `cargo-fuzz` (`x86_64-unknown-linux-gnu`) | `NOT RUN` | **Blocked:** pending owner approval & merge of the CI-only `qualify-fuzz.yml` PR on `main` (which adds `vscript_parser` to the hardcoded 10-target matrix) or a provisioned Linux GNU runner |
 | Governance CI | `python3 scripts/validate_governance.py --ci` | `PASS` | `#![forbid(unsafe_code)]` and acyclic workspace DAG verified |
 | VARF Unit Tests | `python3 -m unittest discover -s tools/varf/tests -v` | `PASS` | Verified on `p3/ep03-a-parser` |
 | VARF Self-Test | `python3 tools/varf/varf.py self-test` | `PASS` | Verified on `p3/ep03-a-parser` |
+| Hosted `VartaDB CI` (`49742821598`) | `Format/Clippy`, `ubuntu-latest`, `windows-latest` | `PASS` | `macos-latest` was `CANCELLED` in run `49742821598` (rerun pending/optional under native macOS equivalence below) |
+
+### Native `aarch64-apple-darwin` Equivalence Package (for Owner Acceptance)
+
+- **Code Commit SHA:** `8f13078b9bc0b78f575474dc17e073f2f83550ca` (`p3/ep03-a-parser`, no code changes after `8f13078`)
+- **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+- **Host / OS:** `Darwin daniels-MacBook-Air.local 24.5.0 Darwin Kernel Version 24.5.0: Tue Apr 22 19:48:46 PDT 2025; root:xnu-11417.121.6~2/RELEASE_ARM64_T8103 arm64` (Apple M1)
+- **`Cargo.lock` SHA-256:** `f666713b8dcf25f771288eba948990ef773dedda4e544745296461876ae5b483`
+- **Verified Native Scope on `8f13078`:** `cargo build --workspace --release` (`PASS`), `cargo clippy --workspace --all-targets --all-features -- -D warnings` (`PASS`), `cargo test --workspace --all-features` (`PASS`), `cargo test --workspace --no-default-features` (`PASS`), `python3 scripts/validate_governance.py --ci` (`PASS`).
 
 ---
 
 ## 4. Gate Readiness (`VARTASCRIPT_EP03_A_QUALIFICATION_GATE`)
 
-- All local `EP03-A` code, grammar coverage, 7×3 benchmark, workspace clippy (`--all-targets --all-features -D warnings`), workspace test (`--all-features` and `--no-default-features`), fuzz compile check, governance, and VARF checks **PASS**.
-- **Documented Blocker (`B02`):** 900s live `cargo-fuzz` execution for `vscript_parser` remains `NOT RUN` until `qualify-fuzz.yml` on `main` is authorized to add `vscript_parser` or a Linux GNU runner is provisioned.
+- All local `EP03-A` code, grammar coverage, 7×3 benchmark, workspace release build, workspace clippy (`--all-targets --all-features -D warnings`), workspace test (`--all-features` and `--no-default-features`), fuzz compile check, governance, VARF, and hosted Linux/Windows CI (`49742821598`) checks **PASS**.
+- **Documented Blocker (`B02`):** 900s live `cargo-fuzz` execution for `vscript_parser` remains `NOT RUN` pending owner approval & merge of the CI-only `qualify-fuzz.yml` PR on `main` (or a provisioned Linux GNU runner).
 - **Manifest:** [EP03_A_QUALIFICATION_MANIFEST.json](EP03_A_QUALIFICATION_MANIFEST.json).

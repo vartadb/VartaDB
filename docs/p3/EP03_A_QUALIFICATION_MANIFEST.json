@@ -25,6 +25,7 @@
   ],
   "checks": {
     "cargo_fmt": "PASS",
+    "cargo_build_workspace_release": "PASS",
     "cargo_clippy_workspace_all_targets": "PASS",
     "cargo_test_workspace_all_features": "PASS",
     "cargo_test_workspace_no_default_features": "PASS",
@@ -33,11 +34,22 @@
     "varf_unittest": "PASS",
     "varf_self_test": "PASS",
     "parser_bench_7x3": "PASS",
+    "hosted_ci_49742821598_format_clippy": "PASS",
+    "hosted_ci_49742821598_ubuntu_latest": "PASS",
+    "hosted_ci_49742821598_windows_latest": "PASS",
+    "hosted_ci_49742821598_macos_latest": "CANCELLED",
     "fuzz_vscript_parser_900s": "NOT_RUN"
+  },
+  "native_macos_equivalence": {
+    "code_commit": "8f13078b9bc0b78f575474dc17e073f2f83550ca",
+    "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "1.100.1 (3acc79c0c 2026-11-05)",
+    "os": "Darwin 24.5.0 arm64 (Apple M1)",
+    "cargo_lock_sha256": "f666713b8dcf25f771288eba948990ef773dedda4e544745296461876ae5b483"
   },
   "fuzz_blocker": {
     "target": "vscript_parser",
-    "reason": "qualify-fuzz.yml on main has a hardcoded 10-target matrix and does not yet include vscript_parser; requires explicit CI-only workflow authorization on main or a provisioned x86_64-unknown-linux-gnu runner."
+    "reason": "NOT RUN: pending owner approval and merge of the CI-only qualify-fuzz.yml PR on main (adding vscript_parser to the hardcoded 10-target matrix) or a provisioned x86_64-unknown-linux-gnu runner."
   },
   "artifacts": [
     "docs/p3/EP03_A_QUALIFICATION_REPORT.md",
