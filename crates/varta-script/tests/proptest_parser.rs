@@ -7,7 +7,8 @@ fn valid_ident() -> impl Strategy<Value = String> {
         prop::collection::vec(prop::char::range('a', 'z'), 1..8),
     )
         .prop_map(|(first, rest)| {
-            let mut s = String::with_capacity(1 + rest.len());
+            let mut s = String::with_capacity(3 + rest.len());
+            s.push_str("v_");
             s.push(first);
             for ch in rest {
                 s.push(ch);

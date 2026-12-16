@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "milestone": "EP03-A",
+  "gate_id": "VARTASCRIPT_EP03_A_QUALIFICATION_GATE",
+  "branch": "p3/ep03-a-parser",
+  "crate": "crates/varta-script",
+  "crate_version": "0.2.0-dev",
+  "scope": [
+    "VS01",
+    "VST-L01",
+    "VST-L02",
+    "VST-L03",
+    "VST-L04",
+    "VST-L05",
+    "VST-L06",
+    "VST-S07"
+  ],
+  "excluded_unauthorized": [
+    "EP03-B",
+    "EP03-C",
+    "EP03-D",
+    "EP03-E",
+    "VartaCache",
+    "VartaRESP"
+  ],
+  "checks": {
+    "cargo_fmt": "PASS",
+    "cargo_clippy_workspace_all_targets": "PASS",
+    "cargo_test_workspace_all_features": "PASS",
+    "cargo_test_workspace_no_default_features": "PASS",
+    "cargo_check_fuzz_bins": "PASS",
+    "validate_governance_ci": "PASS",
+    "varf_unittest": "PASS",
+    "varf_self_test": "PASS",
+    "parser_bench_7x3": "PASS",
+    "fuzz_vscript_parser_900s": "NOT_RUN"
+  },
+  "fuzz_blocker": {
+    "target": "vscript_parser",
+    "reason": "qualify-fuzz.yml on main has a hardcoded 10-target matrix and does not yet include vscript_parser; requires explicit CI-only workflow authorization on main or a provisioned x86_64-unknown-linux-gnu runner."
+  },
+  "artifacts": [
+    "docs/p3/EP03_A_QUALIFICATION_REPORT.md",
+    "docs/benchmarks/ep03_a_parser_bench.log",
+    "fuzz/fuzz_targets/vscript_parser.rs"
+  ]
+}
