@@ -24,6 +24,7 @@
 - **`EP04` (`VS-TRIGGER`) & `EP05` (`VS-ASYNC`):** Synchronous row triggers (`OLD`/`NEW` bounded context) and durable `AFTER COMMIT` transactional outbox/scheduler remain separate milestones.
 - **`TD02` (`VartaRules`) & `TD03` (`VartaUndo`):** `TD02` (`40bcb8e`) enforces commit-time invariants on all `EP03-D` writes. `TD03` (`p3/td03-vartaundo`) remains gated until owner acceptance.
 - **`VartaDB-Connector` & `VartaDB-Studio`:** Opt-in capability negotiation and diagnostics only after `EP03-E` engine qualification; existing SQL/VartaQL clients remain unaffected.
+- **Proposed PRD V7 `VartaCache` / `VartaRESP` Boundary (`NOT AUTHORIZED`):** Future `VartaCache` / `VartaRESP` cache-tier and RESP3 protocol proposals in `PRD V7` are **NOT authorized** in `EP03`. `crates/varta-script` maintains a clean forward-compatible boundary by staying transport- and cache-agnostic (no RESP/cache dependencies, no `varta-server`/`varta-protocol` coupling), ensuring `EP03-A`..`E` neither depends on nor prematurely exposes `VartaCache`/`VartaRESP`.
 
 ---
 

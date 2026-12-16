@@ -258,6 +258,7 @@ All capabilities and dependency rules from PRD V5 Sections 10, 10A (`EP01–06`,
    - **`EP04` (`VS-TRIGGER`) & `EP05` (`VS-ASYNC`):** Synchronous `BEFORE`/`AFTER` row triggers (`EP04`) and durable `AFTER COMMIT` transactional outbox/scheduler (`EP05`) remain separately gated milestones; neither is authorized in `EP03`.
    - **`TD02` & `TD03`:** `TD02` (`VartaRules`, `OWNER_APPROVED` at `40bcb8e`) governs all `VS-DB` write procedures at commit; `TD03` (`VartaUndo`, currently in local qualification on `p3/td03-vartaundo`) remains gated on `TD03` acceptance (`VST-X10` cannot pass until `TD03` is accepted).
    - **`VartaDB-Connector` & `VartaDB-Studio`:** Protocol/SDK/Studio capability negotiation, syntax lint, and diagnostics are opt-in and gated behind `EP03-E`/`EP06` approval without breaking existing SQL/VartaQL clients.
+   - **Proposed PRD V7 `VartaCache` / `VartaRESP` Forward-Compatibility Boundary (`NOT AUTHORIZED`):** Any future `PRD V7` `VartaCache` / `VartaRESP` (RESP3 in-memory cache/protocol) roadmap remains **strictly `PROPOSED` and `NOT AUTHORIZED`** in `EP03`. VartaScript (`varta-script`) preserves forward compatibility by keeping its compiler/AST/PIR decoupled from transport protocols and cache engines (relying solely on `varta-types` and narrow `ScriptHost` traits in later slices), and no `VartaCache` or `VartaRESP` code, protocol handler, or capability flag is authorized or implemented in `EP03-A`.
 
 ---
 
