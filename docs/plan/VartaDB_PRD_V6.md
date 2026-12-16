@@ -19,6 +19,7 @@
 - [VartaDB_CLI_Technical_Specification.md](VartaDB_CLI_Technical_Specification.md)
 - [VartaDB_Testing_Knowledge_Base_V2.md](VartaDB_Testing_Knowledge_Base_V2.md) & [VartaDB_Testing_Implementation_Plan_V2.md](VartaDB_Testing_Implementation_Plan_V2.md)
 - [VartaDB_V6_Traceability_Matrix.md](VartaDB_V6_Traceability_Matrix.md) & [VartaDB_V6_Change_Log_and_Approval.md](VartaDB_V6_Change_Log_and_Approval.md)
+- **Proposed `EP03` VartaScript Package (`PLAN_AND_DRAFT`, `ADR-0022`):** [VartaScript_Language_Specification_V1.md](VartaScript_Language_Specification_V1.md), [VartaScript_Compiler_Architecture.md](VartaScript_Compiler_Architecture.md), [VartaScript_Conformance_and_Testing_Specification.md](VartaScript_Conformance_and_Testing_Specification.md), [EP03_VARTASCRIPT_IMPLEMENTATION_PLAN.md](../p3/EP03_VARTASCRIPT_IMPLEMENTATION_PLAN.md), [VARTASCRIPT_TRACEABILITY_AND_VARF_PLAN.md](../p3/VARTASCRIPT_TRACEABILITY_AND_VARF_PLAN.md)
 
 ---
 
@@ -35,6 +36,11 @@
   2. **Unified `vartadb` CLI Specification (`CLI01–10`)** in Section 8 & `VQL13` (REPL parser-completeness, backslash meta-commands, capability introspection, machine JSON/CSV/table output, secret-safe auth).
   3. **Permanent VARF Validation Framework (`T00–13`, `VF-001–032`)** across P0–P5 in Sections 2, 3, and 13 (adding `VF-028..032`, strict evidence schema, runner isolation, and independent oracle rules).
   4. **Updated Repository Baseline (`511edc75` + local `VQL01–VQL15` qualification)** in Section 0 without altering any prior IDs, budgets, or Phase 3 gates.
+- **Revision 1.8-draft (PRD V6 VartaScript Addendum, 2026-12-16, `p3/ep03-vartascript-spec`):** Proposed `EP03` integration (no production code authorized):
+  1. **VartaScript Subordinate Requirements (`VS01–VS20`)** integrated under `EP03` in Section 10C, preserving all existing `M0–M21`, `S01–S12`, `VQL01–15`, `SQLC01–10`, `CLI01–10`, `EP01–06`, `TD01–07`, `AI01–05`, `UP01–04`, `RD01–05`, `FMC01–10`, and `VF-001–032` (`T00–13`) IDs without renumbering.
+  2. **Explicit Cross-Milestone Boundaries:** Defines `EP03` staged delivery (`EP03-A..E`) and hard boundaries with `EP04` (`VS-TRIGGER`), `EP05` (`VS-ASYNC`), `EP06` (`VS-DEPLOY`), `TD02` (`VartaRules`), `TD03` (`VartaUndo`, gated on `TD03` owner acceptance), `VartaDB-Connector`, and `VartaDB-Studio`.
+  3. **Architecture & VARF Alignment:** Links proposed `ADR-0022` (typed PIR + budgeted Rust interpreter over shared `varta-ir` and `varta-types`) and maps all `62` `VST-*` conformance test groups (`G01–G06` fixtures) into `VF-001–032`.
+  4. **Reconciled Baseline Note:** Preserves `§0` historical P2.6 baseline while noting Phase 3 development progression (`M15` SSI, `M14` CoW branches, and `TD02` VartaRules `OWNER_APPROVED` at `40bcb8e`/`fc7197b`; `TD03` in local qualification on `p3/td03-vartaundo`; `v0.2.0-alpha.1` immutable; `0.2.0-dev` workspace; `SQLC01` and `Independent Human Reviewer` unchanged).
 
 ---
 
@@ -237,6 +243,22 @@ All 12 mandatory security requirements (`SEC-01` TLS 1.3, `SEC-02` Argon2id/no d
 
 All capabilities and dependency rules from PRD V5 Sections 10, 10A (`EP01–06`, `TD01–07`, `AI01–05`, `UP01–04`, `RD01–05`), and 10B (`FMC01–10`, `2/2/1` shared-nothing Raft, `3/5` majority, `5k` sustained / `15k` peak / `30k` stress PoC budgets, `p99 <= 20ms`, zero BI-FAST certification claim) are preserved verbatim in scope and gating.
 
+### 10C. EP03 — VartaScript Language, Compiler & Bounded Runtime (`VS01–VS20`, Proposed)
+
+> **Status:** `PROPOSED` (`PLAN_AND_DRAFT` on `p3/ep03-vartascript-spec`, [ADR-0022](../adr/0022-ep03-vartascript-compiler-and-runtime.md)). No production VartaScript compiler, runtime, or DDL deployment is authorized prior to explicit owner architecture approval and antecedent milestone gates.
+
+1. **Product Vision & Architecture Invariant:** VartaScript (`.vts`, language ID `vartascript` `1.0`) is a statically typed, Python-inspired procedural database language compiled in safe Rust (`#![forbid(unsafe_code)]`) to a verified typed Procedural IR (PIR) and executed by a bounded, fuel- and deadline-metered interpreter. It is **not** a CPython runtime, Python package ecosystem, or Oracle PL/SQL clone. Every `sql.*` and `vartaql.*` data access lowers through the existing `varta-sql`/`varta-vql` frontends and shared `varta-ir` semantic binder into the single `varta-query`/`varta-txn`/`varta-security` engine—never a second query evaluator or storage bypass.
+2. **Subordinate Requirements (`VS01–VS20`):**
+   - **Language & Type System (`VS01–VS06`):** Four-space indentation, ASCII identifiers, strict `Bool`, checked `Int` (`i64`), exact base-10 `Decimal` (reconciled with `varta-types::Decimal`, max 38 digits, explicit `decimal.from_int` and `decimal.divide` with explicit rounding, no implicit `Float` coercion), `Text`, `Bytes`, `Date`, `Timestamp`, `List[T]`, `Option[T]` (explicit `core.require`/`core.or_else`; SQL `NULL` -> `None`, VartaQL `Missing` rejected unless normalized), nominal `record`, `Unit`, `Error`, explicit `limit` on `while`, bounded `range`, and non-recursive call DAG.
+   - **Query Bridge, Transactions & Errors (`VS07–VS10`):** Static query templates only (`sql.query[T]`, `sql.exec`, `vartaql.query[T]`, `vartaql.exec`) with token-aware parameter binding (translating `:name` template bindings to `varta-ir`/`varta-sql` `$1..$n` positional or named parameters without string interpolation); effect lattice `PURE < READ < WRITE`; caller transaction/tenant/branch inheritance (no nested `COMMIT`/`ROLLBACK`); `TD02` `VartaRules` + `M15` SSI + `FK`/`CHECK`/`UNIQUE` commit-time enforcement; `UserError` catchable only in `PURE` routines; all engine/resource/security/transaction errors noncatchable and rollback-forcing.
+   - **Security, Durability, Budgets & Qualification (`VS11–VS20`):** Security-invoker-only execution (`SEC-03`/`SEC-04` RBAC, tenant isolation, field masking without hidden-data oracle); default compile/runtime caps (`256 KiB` source, `50k` AST nodes, `128` parse depth, `32` call depth, `10k` loop/list bound, `1M` fuel, `16 MiB` live VM values, `1k` rows / `4 MiB` result bytes, `100` query calls, `5s` deadline); `ADR-0016` audit & `ADR-0017` committed-only CDC; deterministic replay without re-executing procedural side effects; and `62` `VST-*` conformance test groups mapped into `VARF` (`VF-001–032`).
+3. **Staged Delivery & Cross-Milestone Boundaries (`EP03-A..E`, `EP04–EP06`, `TD02–03`, Ecosystem):**
+   - **`EP03-A`..`EP03-E`:** Staged vertical slices (`EP03-A` ADR/grammar/lexer/parser -> `EP03-B` type/effect/PIR/pure VM -> `EP03-C` read-only SQL/VartaQL bridge -> `EP03-D` write procedures + SSI/rules/durability -> `EP03-E` full VARF/soak/ecosystem qualification).
+   - **`EP06` (`VS-DEPLOY`):** Persistent module catalog objects, `CREATE/ALTER/DROP/CALL` lifecycle, `EXECUTE` grants, dependency invalidation, and checkpoint/backup format migration belong to `EP06` and require separate authorization before production persistent module exposure.
+   - **`EP04` (`VS-TRIGGER`) & `EP05` (`VS-ASYNC`):** Synchronous `BEFORE`/`AFTER` row triggers (`EP04`) and durable `AFTER COMMIT` transactional outbox/scheduler (`EP05`) remain separately gated milestones; neither is authorized in `EP03`.
+   - **`TD02` & `TD03`:** `TD02` (`VartaRules`, `OWNER_APPROVED` at `40bcb8e`) governs all `VS-DB` write procedures at commit; `TD03` (`VartaUndo`, currently in local qualification on `p3/td03-vartaundo`) remains gated on `TD03` acceptance (`VST-X10` cannot pass until `TD03` is accepted).
+   - **`VartaDB-Connector` & `VartaDB-Studio`:** Protocol/SDK/Studio capability negotiation, syntax lint, and diagnostics are opt-in and gated behind `EP03-E`/`EP06` approval without breaking existing SQL/VartaQL clients.
+
 ---
 
 ## 11 & 12. Performance, Portability, Observability & Operations (Preserved)
@@ -273,6 +295,7 @@ All coding agent rules in `AGENTS.md` and PRD V5 §14 remain mandatory. Open own
 | §0 Baseline | §0 | Updated with `511edc75` + `VQL01–VQL15` local status (`SQLC`/`CLI`/`VARF` marked `PLANNED`) |
 | §1–§6 Mission, Release, Arch, Model, Txn, Storage | §1–§6 | Preserved; §2 adds `P2.6` SQLC/CLI/VARF scope; §3 adds separate `VARF` control-plane diagram |
 | §7, §7A, §7B (`L01–24`, `LS01–18`, `VQL01–15`, `SQL-01–07`) | §7, §7A, §7B | Preserved 100%; §7A adds `SQLC01–10` ISO:2023 alignment & `VF-029` |
+| §10A `EP03` (VartaScript) | §10C (`VS01–VS20`, `EP03-A..E`) | Extended in Rev 1.8-draft with `VS01–VS20`, `EP04`/`EP05`/`EP06` boundaries, `ADR-0022`, `62` `VST-*` groups |
 | §8 Interfaces & CLI | §8 | Preserved `/v1` & embedded APIs; integrates `CLI01–10` & `VF-028` |
 | §9, §10, §10A, §10B, §11, §12 | §9–§12 | Preserved 100% (`SEC-01..12`, `EP/TD/AI/UP/RD`, `FMC01–10`, PRD budgets) |
 | §13–§15 Milestones, Agents, Decisions | §13–§15 | Preserved `M0–M21`; integrates `T00–13` & `VF-001–032` evidence contract |
