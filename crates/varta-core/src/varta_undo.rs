@@ -86,6 +86,7 @@ struct UndoPreviewState {
     state_digest: String,
     expires_at_ms: u64,
     approved_by: Option<String>,
+    in_flight: bool,
     consumed: bool,
 }
 
@@ -281,6 +282,7 @@ impl Engine {
                     state_digest: state_digest.clone(),
                     expires_at_ms,
                     approved_by: None,
+                    in_flight: false,
                     consumed: false,
                 },
             );
@@ -381,7 +383,8 @@ impl Engine {
         }
         let (actor_tenant, _) = self.user_tenant_and_roles(principal)?;
 
-        // Idempotency fast-path: return prior outcome for same actor + request_id.
+        // Idempotency fast-path: return prior outcome for same actor + request_id,
+        // rejecting mismatched undo_preview_id reuse.
         {
             let reg = self
                 .inner
@@ -392,145 +395,188 @@ impl Engine {
                 .outcomes
                 .get(&(principal.username.clone(), request_id.to_string()))
             {
+                if prev.undo_preview_id != undo_preview_id {
+                    return Err(VartaError::conflict(
+                        "request_id already used for a different undo preview",
+                    ));
+                }
                 return Ok(prev.clone());
             }
         }
 
+        // Durable WAL idempotency check across restarts / crash after commit.
+        if let Some(comp_seq) = self.lookup_request_id(request_id)? {
+            return Ok(UndoOutcome {
+                undo_preview_id: undo_preview_id.to_string(),
+                target_seq: 0,
+                compensating_commit_seq: comp_seq,
+                affected: 0,
+                audit_fingerprint: sha256_hex(
+                    format!("durable-replay|{undo_preview_id}|{comp_seq}|{request_id}").as_bytes(),
+                ),
+                external_side_effects_notice:
+                    "VartaUndo executes forward compensating writes only and does not automatically reverse external side effects."
+                        .to_string(),
+            });
+        }
+
         let snapshot = {
-            let reg = self
+            let mut reg = self
                 .inner
                 .undo_registry
                 .lock()
                 .map_err(|_| VartaError::internal("undo_registry lock poisoned"))?;
-            reg.previews.get(undo_preview_id).cloned().ok_or_else(|| {
+            let state = reg.previews.get_mut(undo_preview_id).ok_or_else(|| {
                 VartaError::not_found(format!("undo preview '{undo_preview_id}' not found"))
-            })?
+            })?;
+            if state.requester != principal.username {
+                return Err(opaque_forbidden());
+            }
+            if state.consumed {
+                return Err(VartaError::conflict(
+                    "undo preview has already been consumed",
+                ));
+            }
+            if state.in_flight {
+                return Err(VartaError::conflict(
+                    "undo preview execution already in progress",
+                ));
+            }
+            if now_ms > state.expires_at_ms {
+                return Err(VartaError::deadline_exceeded("undo preview has expired"));
+            }
+            if state.approved_by.is_none() {
+                return Err(VartaError::forbidden(
+                    "undo preview requires admin approval before execution",
+                ));
+            }
+            state.in_flight = true;
+            state.clone()
         };
 
-        if snapshot.requester != principal.username {
-            return Err(opaque_forbidden());
-        }
-        if snapshot.consumed {
-            return Err(VartaError::conflict(
-                "undo preview has already been consumed",
-            ));
-        }
-        if now_ms > snapshot.expires_at_ms {
-            return Err(VartaError::deadline_exceeded("undo preview has expired"));
-        }
+        let clear_in_flight = || {
+            if let Ok(mut reg) = self.inner.undo_registry.lock() {
+                if let Some(st) = reg.previews.get_mut(undo_preview_id) {
+                    st.in_flight = false;
+                }
+            }
+        };
+
         let approver = snapshot.approved_by.as_ref().ok_or_else(|| {
+            clear_in_flight();
             VartaError::forbidden("undo preview requires admin approval before execution")
         })?;
 
-        let _tenant_guard = match self.inner.tenant_mgr.acquire_query_slot(&actor_tenant) {
-            Ok(g) => Some(g),
-            Err(e) if e.code == varta_types::ErrorCode::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        self.authorize_undo_collections(principal, &snapshot.collections, &actor_tenant, true)?;
+        let exec_result: Result<UndoOutcome> = (|| {
+            let _tenant_guard = match self.inner.tenant_mgr.acquire_query_slot(&actor_tenant) {
+                Ok(g) => Some(g),
+                Err(e) if e.code == varta_types::ErrorCode::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            self.authorize_undo_collections(principal, &snapshot.collections, &actor_tenant, true)?;
 
-        // Revalidate target records & state_digest to defeat preview-to-execution races.
-        let records = self.inner.txn_mgr.inspect_commit_for_undo(
-            snapshot.target_seq,
-            snapshot.branch.as_deref(),
-            snapshot.collections_filter.as_deref(),
-        )?;
-        let current_digest =
-            compute_state_digest(snapshot.target_seq, snapshot.branch.as_deref(), &records);
-        if current_digest != snapshot.state_digest {
-            return Err(VartaError::conflict(
-                "stale undo preview: underlying record state changed since preview",
-            ));
-        }
-        for rec in &records {
-            if rec.latest_seq > snapshot.target_seq {
-                return Err(VartaError::conflict(format!(
-                    "undo conflict on '{}.{}': record modified at seq {} after target_seq {}",
-                    rec.collection,
-                    rec.id.as_str(),
-                    rec.latest_seq,
-                    snapshot.target_seq
-                )));
+            // Revalidate target records & state_digest to defeat preview-to-execution races.
+            let records = self.inner.txn_mgr.inspect_commit_for_undo(
+                snapshot.target_seq,
+                snapshot.branch.as_deref(),
+                snapshot.collections_filter.as_deref(),
+            )?;
+            let current_digest =
+                compute_state_digest(snapshot.target_seq, snapshot.branch.as_deref(), &records);
+            if current_digest != snapshot.state_digest {
+                return Err(VartaError::conflict(
+                    "stale undo preview: underlying record state changed since preview",
+                ));
             }
-        }
+            for rec in &records {
+                if rec.latest_seq > snapshot.target_seq {
+                    return Err(VartaError::conflict(format!(
+                        "undo conflict on '{}.{}': record modified at seq {} after target_seq {}",
+                        rec.collection,
+                        rec.id.as_str(),
+                        rec.latest_seq,
+                        snapshot.target_seq
+                    )));
+                }
+            }
 
-        let mut tx = match snapshot.branch.as_deref() {
-            Some(b) => self
-                .inner
-                .txn_mgr
-                .begin_on_branch(b, IsolationLevel::Serializable)?,
-            None => self
-                .inner
-                .txn_mgr
-                .begin_with_isolation(IsolationLevel::Serializable)?,
-        };
-        tx.set_request_id(request_id.to_string());
+            let mut tx = match snapshot.branch.as_deref() {
+                Some(b) => self
+                    .inner
+                    .txn_mgr
+                    .begin_on_branch(b, IsolationLevel::Serializable)?,
+                None => self
+                    .inner
+                    .txn_mgr
+                    .begin_with_isolation(IsolationLevel::Serializable)?,
+            };
+            tx.set_request_id(request_id.to_string());
 
-        for rec in &records {
-            if let Some(ref before_doc) = rec.before_doc {
-                // Re-validate schema & CHECK constraints on restored document.
-                {
-                    let cat = self
-                        .inner
-                        .catalog
-                        .lock()
-                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-                    let coll_def = cat.get_collection(&rec.collection)?;
-                    if let Some(ref schema) = coll_def.schema {
-                        schema.validate_document(before_doc)?;
-                        for check_raw in &schema.check_expressions {
-                            let ast = varta_sql::parse_sql_check_expr(
-                                check_raw,
-                                &self.inner.config.vql_limits,
-                            )?;
-                            let bound = varta_query::planner::bind_expr(
-                                &ast,
-                                &varta_query::Params::new(),
-                                &self.inner.config.limits,
-                            )?;
-                            if !eval_row_check(&before_doc.fields, &bound)? {
-                                tx.rollback();
-                                return Err(VartaError::constraint_violation(format!(
-                                    "CHECK constraint violated during undo on '{}'",
-                                    rec.collection
-                                )));
+            for rec in &records {
+                if let Some(ref before_doc) = rec.before_doc {
+                    // Re-validate schema & CHECK constraints on restored document.
+                    {
+                        let cat = self
+                            .inner
+                            .catalog
+                            .lock()
+                            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                        let coll_def = cat.get_collection(&rec.collection)?;
+                        if let Some(ref schema) = coll_def.schema {
+                            schema.validate_document(before_doc)?;
+                            for check_raw in &schema.check_expressions {
+                                let ast = varta_sql::parse_sql_check_expr(
+                                    check_raw,
+                                    &self.inner.config.vql_limits,
+                                )?;
+                                let bound = varta_query::planner::bind_expr(
+                                    &ast,
+                                    &varta_query::Params::new(),
+                                    &self.inner.config.limits,
+                                )?;
+                                if !eval_row_check(&before_doc.fields, &bound)? {
+                                    tx.rollback();
+                                    return Err(VartaError::constraint_violation(format!(
+                                        "CHECK constraint violated during undo on '{}'",
+                                        rec.collection
+                                    )));
+                                }
                             }
                         }
                     }
-                }
-                if rec.after_doc.is_some() {
-                    let mut patch = before_doc.fields.clone();
-                    patch.remove("_id");
-                    if let Err(e) = tx.update(&rec.collection, &rec.id, patch) {
+                    if rec.after_doc.is_some() {
+                        let mut patch = before_doc.fields.clone();
+                        patch.remove("_id");
+                        if let Err(e) = tx.update(&rec.collection, &rec.id, patch) {
+                            tx.rollback();
+                            return Err(e);
+                        }
+                    } else if let Err(e) = tx.insert(&rec.collection, before_doc.clone()) {
                         tx.rollback();
                         return Err(e);
                     }
-                } else if let Err(e) = tx.insert(&rec.collection, before_doc.clone()) {
+                } else if let Err(e) = tx.delete(&rec.collection, &rec.id) {
                     tx.rollback();
                     return Err(e);
                 }
-            } else if let Err(e) = tx.delete(&rec.collection, &rec.id) {
+            }
+
+            // Enforce TD02 VartaRules atomically before commit (never bypass!).
+            if let Err(e) = self.enforce_rules_before_commit(principal, &mut tx) {
                 tx.rollback();
                 return Err(e);
             }
-        }
 
-        // Enforce TD02 VartaRules atomically before commit (never bypass!).
-        if let Err(e) = self.enforce_rules_before_commit(principal, &mut tx) {
-            tx.rollback();
-            return Err(e);
-        }
-
-        let commit_seq = tx.commit()?;
-        let affected = records.len();
-        let audit_fingerprint = sha256_hex(
+            let commit_seq = tx.commit()?;
+            let affected = records.len();
+            let audit_fingerprint = sha256_hex(
             format!(
                 "{undo_preview_id}|target={}|comp={commit_seq}|actor={}|approver={approver}|req={request_id}",
                 snapshot.target_seq, principal.username
             )
             .as_bytes(),
         );
-        let outcome = UndoOutcome {
+            let outcome = UndoOutcome {
             undo_preview_id: undo_preview_id.to_string(),
             target_seq: snapshot.target_seq,
             compensating_commit_seq: commit_seq,
@@ -541,40 +587,47 @@ impl Engine {
                     .to_string(),
         };
 
-        {
-            let mut reg = self
-                .inner
-                .undo_registry
-                .lock()
-                .map_err(|_| VartaError::internal("undo_registry lock poisoned"))?;
-            if let Some(st) = reg.previews.get_mut(undo_preview_id) {
-                st.consumed = true;
-            }
-            if reg.outcomes.len() >= MAX_UNDO_OUTCOMES {
-                if let Some(oldest_k) = reg.outcomes.keys().next().cloned() {
-                    reg.outcomes.remove(&oldest_k);
+            {
+                let mut reg = self
+                    .inner
+                    .undo_registry
+                    .lock()
+                    .map_err(|_| VartaError::internal("undo_registry lock poisoned"))?;
+                if let Some(st) = reg.previews.get_mut(undo_preview_id) {
+                    st.in_flight = false;
+                    st.consumed = true;
                 }
+                if reg.outcomes.len() >= MAX_UNDO_OUTCOMES {
+                    if let Some(oldest_k) = reg.outcomes.keys().next().cloned() {
+                        reg.outcomes.remove(&oldest_k);
+                    }
+                }
+                reg.outcomes.insert(
+                    (principal.username.clone(), request_id.to_string()),
+                    outcome.clone(),
+                );
             }
-            reg.outcomes.insert(
-                (principal.username.clone(), request_id.to_string()),
-                outcome.clone(),
+
+            let _ = self.inner.chained_audit.append(
+                &principal.username,
+                &actor_tenant,
+                "undo_execute",
+                Some(format!(
+                    "target_seq={}|comp_seq={commit_seq}|id={undo_preview_id}",
+                    snapshot.target_seq
+                )),
+                "allow",
+                request_id,
+                &outcome.audit_fingerprint,
             );
+
+            Ok(outcome)
+        })();
+
+        if exec_result.is_err() {
+            clear_in_flight();
         }
-
-        let _ = self.inner.chained_audit.append(
-            &principal.username,
-            &actor_tenant,
-            "undo_execute",
-            Some(format!(
-                "target_seq={}|comp_seq={commit_seq}|id={undo_preview_id}",
-                snapshot.target_seq
-            )),
-            "allow",
-            request_id,
-            &outcome.audit_fingerprint,
-        );
-
-        Ok(outcome)
+        exec_result
     }
 }
 

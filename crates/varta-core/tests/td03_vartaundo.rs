@@ -735,3 +735,417 @@ async fn td03_branch_scope_and_encrypted_wal_checkpoint_recovery() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn td03_r01_durable_idempotency_crash_replay_and_payload_mismatch() {
+    let dir = temp_dir("td03_r01_durable");
+    let key = EncryptionKey::from_bytes([0x77u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        ..EngineConfig::default()
+    };
+
+    let comp_seq;
+    let prv1_id;
+    let prv2_id;
+    {
+        let (eng, owner, approver) = open_with_approver(cfg.clone()).await;
+        owner
+            .query_with_language(
+                "CREATE TABLE r01 (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "INSERT INTO r01 (_id, val) VALUES ('a', 10);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+
+        let mut tx1 = owner
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .await
+            .unwrap();
+        tx1.query_with_language(
+            "UPDATE r01 SET val = 20 WHERE _id = 'a';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        let seq1 = tx1.commit().await.unwrap();
+
+        let mut tx2 = owner
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .await
+            .unwrap();
+        tx2.query_with_language(
+            "INSERT INTO r01 (_id, val) VALUES ('b', 99);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        let seq2 = tx2.commit().await.unwrap();
+
+        let prv1 = owner.preview_undo(seq1, None, None, 1_000).unwrap();
+        let prv2 = owner.preview_undo(seq2, None, None, 1_000).unwrap();
+        prv1_id = prv1.undo_preview_id.clone();
+        prv2_id = prv2.undo_preview_id.clone();
+        approver.approve_undo(&prv1_id, 1_010).unwrap();
+        approver.approve_undo(&prv2_id, 1_010).unwrap();
+
+        let cdc_before = eng.cdc_stats().unwrap().latest_seq;
+        let out = owner.execute_undo(&prv1_id, "r01-req-1", 1_020).unwrap();
+        comp_seq = out.compensating_commit_seq;
+        assert_eq!(eng.cdc_stats().unwrap().latest_seq, cdc_before + 1);
+
+        // Reusing same request_id with DIFFERENT undo_preview_id MUST fail with Conflict
+        let mismatch = owner
+            .execute_undo(&prv2_id, "r01-req-1", 1_030)
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::Conflict);
+    }
+
+    // Reopen from encrypted WAL (crash/restart) and replay same request_id
+    let (reopened, r_owner, _) = open_with_approver(cfg).await;
+    let cdc_after_reopen = reopened.cdc_stats().unwrap().latest_seq;
+    let replay = r_owner.execute_undo(&prv1_id, "r01-req-1", 2_000).unwrap();
+    assert_eq!(replay.compensating_commit_seq, comp_seq);
+    assert_eq!(reopened.cdc_stats().unwrap().latest_seq, cdc_after_reopen);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn td03_r02_approval_security_barriers_and_rule_change() {
+    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    owner
+        .query_with_language(
+            "CREATE TABLE r02 (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO r02 (_id, bal) VALUES ('a1', 100);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    let mut tx = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx.query_with_language(
+        "UPDATE r02 SET bal = 600 WHERE _id = 'a1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let seq_up = tx.commit().await.unwrap();
+
+    // 1. Expired approval TTL rejected
+    let prv_exp = owner.preview_undo(seq_up, None, None, 1_000).unwrap();
+    approver
+        .approve_undo(&prv_exp.undo_preview_id, 1_010)
+        .unwrap();
+    let exp_err = owner
+        .execute_undo(&prv_exp.undo_preview_id, "r02-exp", 100_000)
+        .unwrap_err();
+    assert_eq!(exp_err.code, ErrorCode::DeadlineExceeded);
+
+    // 2. VartaRule activated AFTER approval and BEFORE execution blocks compensation
+    let prv_rule = owner.preview_undo(seq_up, None, None, 2_000).unwrap();
+    approver
+        .approve_undo(&prv_rule.undo_preview_id, 2_010)
+        .unwrap();
+    owner
+        .create_rule("r02_min_500", "SELECT FALSE FROM r02 HAVING SUM(bal) < 500")
+        .unwrap();
+    let rule_err = owner
+        .execute_undo(&prv_rule.undo_preview_id, "r02-rule", 2_020)
+        .unwrap_err();
+    assert_eq!(rule_err.code, ErrorCode::ConstraintViolation);
+    owner.drop_rule("r02_min_500", false).unwrap();
+
+    // 3. Concurrent duplicate execution barrier: exactly 1 succeeds, 1 conflicts or replays cleanly
+    let prv_conc = owner.preview_undo(seq_up, None, None, 3_000).unwrap();
+    approver
+        .approve_undo(&prv_conc.undo_preview_id, 3_010)
+        .unwrap();
+    let owner_arc = Arc::new(owner);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for idx in 0..2 {
+        let s = Arc::clone(&owner_arc);
+        let b = Arc::clone(&barrier);
+        let pid = prv_conc.undo_preview_id.clone();
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            s.execute_undo(&pid, &format!("r02-conc-{idx}"), 3_020)
+        }));
+    }
+    let r0 = handles.remove(0).await.unwrap();
+    let r1 = handles.remove(0).await.unwrap();
+    assert!(
+        (r0.is_ok() && r1.is_err()) || (r1.is_ok() && r0.is_err()),
+        "exactly one concurrent undo with distinct request_id should succeed: r0={r0:?}, r1={r1:?}"
+    );
+}
+
+#[tokio::test]
+async fn td03_r03_retention_boundary_reinsert_compensation_of_compensation_and_nested_branch() {
+    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    owner
+        .query_with_language(
+            "CREATE TABLE r03_a (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "CREATE TABLE r03_b (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    owner
+        .query_with_language(
+            "INSERT INTO r03_a (_id, val) VALUES ('k', 1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Delete & reinsert same record
+    let mut tx_del = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx_del
+        .query_with_language(
+            "DELETE FROM r03_a WHERE _id = 'k';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let seq_del = tx_del.commit().await.unwrap();
+
+    let mut tx_reins = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx_reins
+        .query_with_language(
+            "INSERT INTO r03_a (_id, val) VALUES ('k', 2);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let seq_reins = tx_reins.commit().await.unwrap();
+
+    // Earlier delete has conflict because reinsert happened later
+    let prv_old_del = owner.preview_undo(seq_del, None, None, 1_000).unwrap();
+    assert!(!prv_old_del.conflicts.is_empty());
+
+    // Multi-collection update -> undo -> undo of compensation!
+    owner
+        .query_with_language(
+            "INSERT INTO r03_b (_id, val) VALUES ('m', 10);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let mut tx_multi = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx_multi
+        .query_with_language(
+            "UPDATE r03_a SET val = 50 WHERE _id = 'k';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    tx_multi
+        .query_with_language(
+            "UPDATE r03_b SET val = 60 WHERE _id = 'm';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let seq_multi = tx_multi.commit().await.unwrap();
+
+    let prv_m = owner.preview_undo(seq_multi, None, None, 2_000).unwrap();
+    assert_eq!(prv_m.ops.len(), 2);
+    approver
+        .approve_undo(&prv_m.undo_preview_id, 2_010)
+        .unwrap();
+    let comp_out = owner
+        .execute_undo(&prv_m.undo_preview_id, "r03-multi", 2_020)
+        .unwrap();
+
+    // Compensate the compensation transaction itself -> restores (50, 60)!
+    let prv_comp = owner
+        .preview_undo(comp_out.compensating_commit_seq, None, None, 3_000)
+        .unwrap();
+    approver
+        .approve_undo(&prv_comp.undo_preview_id, 3_010)
+        .unwrap();
+    owner
+        .execute_undo(&prv_comp.undo_preview_id, "r03-comp-of-comp", 3_020)
+        .unwrap();
+
+    let a_rows = extract_rows(
+        owner
+            .query_with_language(
+                "SELECT val FROM r03_a WHERE _id = 'k';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(a_rows[0].get("val"), Some(&Value::Int(50)));
+
+    // Nested branch isolation
+    owner.create_branch("b_parent", None).unwrap();
+    owner.create_branch("b_child", Some("b_parent")).unwrap();
+    owner
+        .query_on_branch(
+            "b_child",
+            "UPDATE r03_a SET val = 888 WHERE _id = 'k';",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let p_rows = extract_rows(
+        owner
+            .query_on_branch(
+                "b_parent",
+                "SELECT val FROM r03_a WHERE _id = 'k';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(p_rows[0].get("val"), Some(&Value::Int(50)));
+    assert!(seq_reins > seq_del);
+}
+
+#[tokio::test]
+async fn td03_profile_b_resource_exhaustion() {
+    let dir = temp_dir("td03_profile_b");
+    let key = EncryptionKey::from_bytes([0x88u8; 32]);
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key),
+                ..DiskConfig::default()
+            },
+        },
+        txn_config: varta_txn::TxnConfig {
+            max_branch_bytes: 16 * 1024,
+            ..varta_txn::TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+
+    let (_eng, owner, approver) = open_with_approver(cfg).await;
+    owner
+        .query_with_language(
+            "CREATE TABLE pb (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "INSERT INTO pb (_id, val) VALUES ('p1', 1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let mut tx = owner
+        .begin_with_isolation(IsolationLevel::Serializable)
+        .await
+        .unwrap();
+    tx.query_with_language(
+        "UPDATE pb SET val = 2 WHERE _id = 'p1';",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let seq_u = tx.commit().await.unwrap();
+
+    // Unapproved execution denied
+    let prv = owner.preview_undo(seq_u, None, None, 1_000).unwrap();
+    assert_eq!(
+        owner
+            .execute_undo(&prv.undo_preview_id, "pb-unapproved", 1_005)
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
+
+    // Branch quota exhaustion fails closed without corrupting main or undo
+    owner.create_branch("pb_br", None).unwrap();
+    let mut hit_quota = false;
+    for i in 0..200 {
+        if let Err(e) = owner
+            .query_on_branch(
+                "pb_br",
+                &format!("UPDATE pb SET val = {i} WHERE _id = 'p1';"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+        {
+            assert_eq!(e.code, ErrorCode::ResourceLimit);
+            hit_quota = true;
+            break;
+        }
+    }
+    assert!(hit_quota);
+    owner.drop_branch("pb_br").unwrap();
+
+    approver.approve_undo(&prv.undo_preview_id, 1_010).unwrap();
+    owner
+        .execute_undo(&prv.undo_preview_id, "pb-ok", 1_020)
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
