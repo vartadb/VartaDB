@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "branch": "phase-3-dev",
+  "post_merge_baseline_sha": "bfd62972d784ce280a625a9e2dda6aa39cf15d2c",
+  "source_equivalence_code_sha": "444207c",
+  "immutable_release_tag": "v0.2.0-alpha.1",
+  "workspace_version": "0.2.0-dev",
+  "governance": {
+    "kl_02": "TARGET_MET",
+    "sqlc01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "independent_human_reviewer": "PENDING"
+  },
+  "milestones": {
+    "M15": {
+      "status": "M15_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+      "sha": "cab81fe"
+    },
+    "M14": {
+      "status": "M14_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+      "sha": "310b1fb / 9668af4",
+      "report": "docs/PHASE_3_M14_FINAL_QUALIFICATION_REPORT.md"
+    },
+    "TD02": {
+      "status": "TD02_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+      "sha": "40bcb8e",
+      "manifest": "docs/TD02_QUALIFICATION_MANIFEST.json"
+    },
+    "TD03": {
+      "status": "TD03_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+      "pr": 1,
+      "merge_sha": "63fa101bbf0b4fe8f913ed07ee4d92761931b8b6",
+      "source_equivalent_soak_sha": "9dc991b658c977a3b24ddb12aa9a5684b5bb3fd3",
+      "report": "docs/PHASE_3_TD03_QUALIFICATION_REPORT.md",
+      "manifest": "docs/p3/TD03_QUALIFICATION_MANIFEST.json"
+    },
+    "EP03-A": {
+      "status": "EP03_A_QUALIFIED_FOR_PHASE_3_DEVELOPMENT",
+      "pr": 2,
+      "merge_sha": "bfd62972d784ce280a625a9e2dda6aa39cf15d2c",
+      "code_sha": "444207c",
+      "fuzz_vscript_parser_run": "https://github.com/vartadb/VartaDB/actions/runs/49800459910",
+      "ci_run": "https://github.com/vartadb/VartaDB/actions/runs/49800467132",
+      "ci_notes": "ubuntu-latest, windows-latest, and lint-and-audit PASS; hosted macos-latest CANCELLED; native aarch64-apple-darwin equivalence PASS; varf correctness PASS"
+    }
+  }
+}
