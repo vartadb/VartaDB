@@ -398,6 +398,24 @@ fn get_slot(frame: &Frame, idx: usize) -> Result<&Value, RuntimeErrorKind> {
         .ok_or_else(|| RuntimeErrorKind::InvalidInvocation(format!("uninitialized slot {idx}")))
 }
 
+fn check_memory_headroom(
+    frame: &Frame,
+    dst: usize,
+    add_bytes: usize,
+    live_bytes: usize,
+    limits: &RuntimeLimits,
+) -> Result<(), RuntimeErrorKind> {
+    let old_sz = frame.slot_sizes[dst];
+    let next = live_bytes
+        .saturating_sub(old_sz)
+        .checked_add(add_bytes)
+        .ok_or(RuntimeErrorKind::MemoryLimitExceeded)?;
+    if next > limits.max_memory_bytes {
+        return Err(RuntimeErrorKind::MemoryLimitExceeded);
+    }
+    Ok(())
+}
+
 fn set_slot(
     frame: &mut Frame,
     idx: usize,
@@ -433,7 +451,12 @@ fn exec_op(
     let f_idx = frames.len() - 1;
     match op {
         PirOp::Const { dst, const_id } => {
-            let val = match &module.consts[const_id.0 as usize] {
+            let c = &module.consts[const_id.0 as usize];
+            if let PirConst::Text(s) = c {
+                let est = std::mem::size_of::<Value>().saturating_add(s.len());
+                check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
+            }
+            let val = match c {
                 PirConst::Bool(b) => Value::Bool(*b),
                 PirConst::Int(i) => Value::Int(*i),
                 PirConst::Decimal(d) => Value::Decimal(*d),
@@ -450,7 +473,10 @@ fn exec_op(
             )
         }
         PirOp::Copy { dst, src } => {
-            let val = get_slot(&frames[f_idx], src.0 as usize)?.clone();
+            let src_ref = get_slot(&frames[f_idx], src.0 as usize)?;
+            let est = src_ref.deep_byte_size();
+            check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
+            let val = src_ref.clone();
             set_slot(
                 &mut frames[f_idx],
                 dst.0 as usize,
@@ -496,6 +522,25 @@ fn exec_op(
         PirOp::CheckedBin { dst, op, lhs, rhs } => {
             let l = get_slot(&frames[f_idx], lhs.0 as usize)?;
             let r = get_slot(&frames[f_idx], rhs.0 as usize)?;
+            if *op == BinOp::Add {
+                if let (Value::Text(a), Value::Text(b)) = (l, r) {
+                    let total = a
+                        .len()
+                        .checked_add(b.len())
+                        .ok_or(RuntimeErrorKind::StringLimitExceeded)?;
+                    if total > limits.max_string_bytes {
+                        return Err(RuntimeErrorKind::StringLimitExceeded);
+                    }
+                    let est = std::mem::size_of::<Value>().saturating_add(total);
+                    check_memory_headroom(
+                        &frames[f_idx],
+                        dst.0 as usize,
+                        est,
+                        *live_bytes,
+                        limits,
+                    )?;
+                }
+            }
             let val = eval_bin(*op, l, r, limits)?;
             set_slot(
                 &mut frames[f_idx],
@@ -510,6 +555,13 @@ fn exec_op(
             if items.len() > limits.max_list_len {
                 return Err(RuntimeErrorKind::ListLimitExceeded);
             }
+            let mut est = std::mem::size_of::<Value>()
+                .saturating_add(items.len().saturating_mul(std::mem::size_of::<Value>()));
+            for s in items {
+                let item_ref = get_slot(&frames[f_idx], s.0 as usize)?;
+                est = est.saturating_add(item_ref.deep_byte_size());
+            }
+            check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
             let mut vec = Vec::with_capacity(items.len());
             for s in items {
                 vec.push(get_slot(&frames[f_idx], s.0 as usize)?.clone());
@@ -549,10 +601,10 @@ fn exec_op(
                 return Err(RuntimeErrorKind::IndexOutOfBounds);
             }
             let u = *idx as usize;
-            let elem = items
-                .get(u)
-                .ok_or(RuntimeErrorKind::IndexOutOfBounds)?
-                .clone();
+            let elem_ref = items.get(u).ok_or(RuntimeErrorKind::IndexOutOfBounds)?;
+            let est = elem_ref.deep_byte_size();
+            check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
+            let elem = elem_ref.clone();
             set_slot(
                 &mut frames[f_idx],
                 dst.0 as usize,
@@ -592,6 +644,10 @@ fn exec_op(
                     return Err(RuntimeErrorKind::ListLimitExceeded);
                 }
                 let n = count as usize;
+                let est = std::mem::size_of::<Value>().saturating_add(
+                    n.saturating_mul(2usize.saturating_mul(std::mem::size_of::<Value>())),
+                );
+                check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
                 let mut v = Vec::with_capacity(n);
                 for offset in 0..n {
                     v.push(Value::Int(*s + offset as i64));
@@ -612,6 +668,12 @@ fn exec_op(
             record_id,
             fields,
         } => {
+            let mut est = std::mem::size_of::<Value>()
+                .saturating_add(fields.len().saturating_mul(std::mem::size_of::<Value>()));
+            for s in fields {
+                est = est.saturating_add(get_slot(&frames[f_idx], s.0 as usize)?.deep_byte_size());
+            }
+            check_memory_headroom(&frames[f_idx], dst.0 as usize, est, *live_bytes, limits)?;
             let mut vals = Vec::with_capacity(fields.len());
             for s in fields {
                 vals.push(get_slot(&frames[f_idx], s.0 as usize)?.clone());
@@ -792,6 +854,19 @@ fn exec_op(
                 return Err(RuntimeErrorKind::CallDepthExceeded);
             }
             let callee = &module.routines[routine.0 as usize];
+            let mut total_arg_bytes = 0usize;
+            for arg_slot in args {
+                let sz = get_slot(&frames[f_idx], arg_slot.0 as usize)?.deep_byte_size();
+                total_arg_bytes = total_arg_bytes
+                    .checked_add(sz)
+                    .ok_or(RuntimeErrorKind::MemoryLimitExceeded)?;
+            }
+            let next_live = live_bytes
+                .checked_add(total_arg_bytes)
+                .ok_or(RuntimeErrorKind::MemoryLimitExceeded)?;
+            if next_live > limits.max_memory_bytes {
+                return Err(RuntimeErrorKind::MemoryLimitExceeded);
+            }
             let mut callee_slots = vec![None; callee.slots.len()];
             let mut callee_sizes = vec![0usize; callee.slots.len()];
             for (i, arg_slot) in args.iter().enumerate() {

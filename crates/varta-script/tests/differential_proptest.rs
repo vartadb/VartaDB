@@ -441,3 +441,52 @@ def entry(a: Int, b: Int, n: Int, flag: Bool) -> Int:
         prop_assert_eq!(&vm_opt, &ref_res);
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    #[test]
+    fn vst_c08_generative_2048_pure_runtime_no_panics(
+        x in -100_000i64..=100_000i64,
+        y in -50i64..=50i64,
+        n in 0i64..=30i64,
+        mode_idx in 0usize..3usize,
+        text_len in 0usize..20usize,
+    ) {
+        let modes = ["HALF_EVEN", "HALF_UP", "DOWN"];
+        let mode = modes[mode_idx];
+        let src = format!(
+            r#"
+module gen2048
+
+record Pair:
+    a: Int
+    b: Decimal
+
+def calc(x: Int, y: Int, n: Int, s: Text) -> Pair:
+    var total = 0
+    for i in range(0, n):
+        total = total + i
+    let d1 = decimal.from_int(x)
+    let d2 = decimal.from_int(y)
+    var q = 0.00
+    if y != 0:
+        q = decimal.divide(d1, d2, 2, "{mode}")
+    return {{a: total + core.len(s), b: q}}
+"#
+        );
+        let compiled = compile_str(&src, &CompileOptions::default());
+        prop_assert!(compiled.is_ok());
+        let Some(pir) = compiled.pir else {
+            return Err(TestCaseError::fail("missing pir"));
+        };
+        let args = vec![
+            Value::Int(x),
+            Value::Int(y),
+            Value::Int(n),
+            Value::Text("é".repeat(text_len)),
+        ];
+        let res = execute_pure(&pir, "calc", args, &RuntimeLimits::default(), None);
+        prop_assert!(res.is_ok(), "unexpected error: {:?}", res);
+    }
+}

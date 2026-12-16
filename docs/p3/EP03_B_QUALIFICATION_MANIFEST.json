@@ -23,10 +23,15 @@
     "decimal_rounding_down": "crates/varta-types/src/value.rs",
     "compiler_and_runtime_crate": "crates/varta-script/src/",
     "conformance_tests": "crates/varta-script/tests/ep03_b_conformance.rs",
+    "resource_audit_tests": "crates/varta-script/tests/ep03_b_resource_audit.rs",
     "differential_proptest": "crates/varta-script/tests/differential_proptest.rs",
-    "fuzz_target": "fuzz/fuzz_targets/vscript_pir_decode.rs",
+    "fuzz_targets": [
+      "fuzz/fuzz_targets/vscript_pir_decode.rs",
+      "fuzz/fuzz_targets/vscript_pure_runtime.rs"
+    ],
     "benchmark_source": "crates/varta-script/examples/ep03_b_runtime_bench.rs",
-    "benchmark_log": "docs/benchmarks/ep03_b_runtime_bench.log"
+    "benchmark_log": "docs/benchmarks/ep03_b_runtime_bench.log",
+    "soak_source": "crates/varta-script/examples/ep03_b_soak.rs"
   },
   "runtime_limits": {
     "max_fuel": 1000000,

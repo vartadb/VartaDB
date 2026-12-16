@@ -51,14 +51,18 @@ All `crates/varta-script` suites pass (`8` parser conformance + `2` parser propt
 | `vst_c07_pir_verifier_and_binary_codec_negative_cases` | `VS17` | `PASS` | Binary encode/decode roundtrip, truncated PIR rejection, missing `LoopTick`/`FuelCheck` (`VS0406`), uninit slot (`VS0404`), `Query` op (`VS0407`) |
 | `vst_s05_sandbox_prohibits_ambient_host_access` | `VS13` | `PASS` | Rejects `os.*` / `clock.*` ambient host calls (`VS0202`) |
 | `vst_c08_differential_ref_vs_unopt_and_opt_pir` | `VS17` | `PASS` | 1,024 `proptest` cases: independent AST reference evaluator == unoptimized PIR VM == constant-folded PIR VM |
+| `vst_c08_generative_2048_pure_runtime_no_panics` | `VS17` | `PASS` | 2,048 randomized pure-runtime executions (`decimal.from_int`, `decimal.divide`, `range`, `record`, Unicode `Text`) |
+| `ep03_b_resource_audit` (`audit_01`..`audit_11`) | `VS14` | `PASS` | 11 resource-audit regressions: pre-materialization string/list/clone/nested/capacity checks, leak-free reuse, cycles, 1M fuel, 32 depth, 10k loop, cancel/deadline |
 
 ---
 
-## 4. Runtime Memory & Fuel Accounting (`B05`)
+## 4. Runtime Memory & Fuel Accounting (`B05` / `B03` Audit)
 
 - **Defaults (`RuntimeLimits`):** `max_fuel = 1_000_000`, `max_memory_bytes = 16 MiB`, `max_call_depth = 32`, `max_loop_iterations = 10_000`, `max_list_len = 10_000`, `max_string_bytes = 256 KiB`, `max_deadline_ms = 5_000`.
 - **Fuel:** 1 fuel charged per PIR op and per terminator across all nested calls and loops (never reset).
-- **Live VM Memory:** Iterative `Value::deep_byte_size()` accounts for `Value` frame slots, `String::capacity()`, `Vec::capacity()`, `Box`, and nested containers before committing slot writes.
+- **Logical VM Memory Budget vs. Process RSS:**
+  - **Logical VM Memory (`16 MiB`):** Enforced **before materialization** via `check_memory_headroom` in `vm.rs` (`Const`, `Copy`, `CheckedBin` `Text` `+`, `MakeList`, `ListGet`, `Range`, `MakeRecord`, `Call`) and `Value::deep_byte_size()`, which iteratively accounts for frame slots, `String::capacity()`, `Vec::capacity()`, `Box`, and nested composite values.
+  - **Process RSS:** OS resident set size includes Rust allocator arena retention, thread stacks, and shared binary pages; it is measured separately from the logical `16 MiB` VM budget (e.g., via `ps -o rss=` in `crates/varta-script/examples/ep03_b_soak.rs`).
 
 ---
 
@@ -77,9 +81,9 @@ Executed `--release` (`ep03_b_runtime_bench`, 3 repetitions):
 
 ## 6. Fuzzing Evidence Status
 
-- `fuzz/fuzz_targets/vscript_pir_decode.rs` added and registered in `fuzz/Cargo.toml` alongside `vscript_parser`.
+- `fuzz/fuzz_targets/vscript_pir_decode.rs` and `fuzz/fuzz_targets/vscript_pure_runtime.rs` added and registered in `fuzz/Cargo.toml` alongside `vscript_parser`.
 - `cargo check --manifest-path fuzz/Cargo.toml --bins`: `PASS`.
-- 900s Linux GNU ASan `cargo-fuzz` execution for `vscript_pir_decode`: `PENDING_CI_RUN` (local macOS check is compilation only, not fuzz execution).
+- 900s Linux GNU ASan `cargo-fuzz` execution (`vscript_pir_decode`, `vscript_parser`, `vscript_pure_runtime`): triggered on CI (`qualify-fuzz.yml`).
 
 ---
 
