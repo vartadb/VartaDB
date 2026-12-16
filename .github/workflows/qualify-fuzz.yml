@@ -18,12 +18,59 @@ on:
         description: "Max fuzzing seconds per target (900s = 15m)"
         required: false
         default: "900"
+      include_vscript_parser:
+        description: "Include vscript_parser target (EP03-A+ candidates)"
+        type: boolean
+        required: false
+        default: false
+      only_vscript_parser:
+        description: "Run only vscript_parser target (EP03-A+ candidates)"
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [qualify-run-phase-2.6, qualify-run-fuzz]
 
 jobs:
+  prepare:
+    name: Resolve Fuzz Target Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.set_targets.outputs.targets }}
+    steps:
+      - name: Select fuzz targets
+        id: set_targets
+        env:
+          INCLUDE_VSCRIPT: ${{ github.event.inputs.include_vscript_parser || 'false' }}
+          ONLY_VSCRIPT: ${{ github.event.inputs.only_vscript_parser || 'false' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          base = [
+              "vql_parser",
+              "sql_parser",
+              "expr_eval",
+              "protocol_decode",
+              "wal_storage_decode",
+              "audit_segment_decode",
+              "cdc_segment_decode",
+              "cdc_offsets_decode",
+              "checkpoint_branch_decode",
+              "branch_storage_op_decode",
+          ]
+          if os.environ.get("ONLY_VSCRIPT") == "true":
+              targets = ["vscript_parser"]
+          elif os.environ.get("INCLUDE_VSCRIPT") == "true":
+              targets = base + ["vscript_parser"]
+          else:
+              targets = base
+          print("targets=" + json.dumps(targets))
+          PY
+
   fuzz:
     name: Cargo-Fuzz (${{ matrix.target }})
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
@@ -31,17 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - vql_parser
-          - sql_parser
-          - expr_eval
-          - protocol_decode
-          - wal_storage_decode
-          - audit_segment_decode
-          - cdc_segment_decode
-          - cdc_offsets_decode
-          - checkpoint_branch_decode
-          - branch_storage_op_decode
+        target: ${{ fromJson(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@v4
         with:
