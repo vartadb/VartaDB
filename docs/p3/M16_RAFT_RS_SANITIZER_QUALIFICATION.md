@@ -17,3 +17,11 @@
 ## 2. Target Coverage Scope & Documented Limitation
 
 All 9 `raft_*` fuzz targets (`raft_message_decode`, `raft_snapshot_decode`, `raft_log_entry_decode`, `raft_hardstate_decode`, `raft_membership_decode`, `raft_transport_frame_decode`, `raft_sm_command_decode`, `raft_hlc_decode`, `raft_event_sequence`) exercise stateless `codec::decode_*` boundaries. Stateful fuzzing of `BankingStateMachine::apply` and `EncryptedRaftStorage::open` recovery is documented as a follow-on hardening item for `M16-B` prep.
+
+---
+
+## Final Candidate Re-Qualification (`0ae07a9e46ff0bf3d5704e37cf09e54763e3d100`)
+
+- **Run ID:** `50176984119` (`https://github.com/vartadb/VartaDB/actions/runs/50176984119`)
+- **Result:** **PASS (9/9 `raft_*` targets `completed / success`)** on `x86_64-unknown-linux-gnu` (`nightly`, ASan, `900s` per target):
+  - `raft_message_decode`, `raft_snapshot_decode`, `raft_log_entry_decode`, `raft_hardstate_decode`, `raft_membership_decode`, `raft_transport_frame_decode`, `raft_sm_command_decode`, `raft_hlc_decode`, `raft_event_sequence`: all 9 completed cleanly (~18–20m total wall-clock per job including toolchain/build + 900s fuzzing, **0 crashes**, **0 timeouts**).
