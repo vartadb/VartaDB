@@ -1,0 +1,167 @@
+{
+  "schema_version": "1.0",
+  "program": "VartaDB Wave 1 Parallel Governance & Expansion",
+  "generated_at": "2026-12-17",
+  "baseline": {
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "consensus_backend": "raft-rs",
+    "openraft_status": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "kl_02": "TARGET_MET",
+    "sqlc01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "independent_human_reviewer": "PENDING"
+  },
+  "host_constraints": {
+    "arch": "aarch64-apple-darwin",
+    "cpu_cores": 8,
+    "ram_gib": 8,
+    "free_disk_gib": 6.8,
+    "max_concurrent_cargo_targets": 1,
+    "cargo_build_allowed_in_p3_parallel": false
+  },
+  "tracks": [
+    {
+      "id": "A",
+      "name": "M16-A Raft-rs Consensus Foundation & Evidence Hardening",
+      "branches": ["p3/m16-a-raft-rs-foundation", "p3/m16-a-evidence-hardening"],
+      "depends_on": ["M14", "M15", "S09"],
+      "blocks": ["B_impl", "J_scale"],
+      "wave": "Wave 0 (Isolated Active)",
+      "status": "IN_PROGRESS_ISOLATED",
+      "recommendation": "CONDITIONAL_GO",
+      "touch_allowed": false
+    },
+    {
+      "id": "B",
+      "name": "M16-B Multi-Raft Architecture & Fault-Injection Review",
+      "branches": ["p3/arch-m16b-enterprise-prep", "p3/parallel-prep"],
+      "depends_on": ["A"],
+      "blocks": ["J_distributed", "K_cluster_mgmt"],
+      "wave": "Wave 0 (Docs) -> Wave 2 (Impl)",
+      "status": "PREPARATION_COMPLETE",
+      "recommendation": "GO",
+      "touch_allowed": false
+    },
+    {
+      "id": "C",
+      "name": "EP03-B PR #5 Reconciliation & EP03-C DB Architecture",
+      "branches": ["p3/ep03-b-compiler-runtime", "p3/ep03-c-db-architecture-prep", "p3/parallel-prep"],
+      "depends_on": ["EP03-A", "M15", "S05"],
+      "blocks": ["EP03-D", "EP03-E"],
+      "wave": "Wave 1A (PR #5) -> Wave 1B (EP03-C)",
+      "status": "EP03B_AWAITING_OWNER_EP03C_PREP_COMPLETE",
+      "recommendation": "GO",
+      "touch_allowed": false
+    },
+    {
+      "id": "D",
+      "name": "Advanced SQL Expansion (SQLC08, EP01 Views, EP02 Windows/CTEs)",
+      "branches": ["p3/parallel-sql-expansion"],
+      "depends_on": ["S03", "S04", "M15"],
+      "blocks": ["F_full_orm", "G_full_dialect"],
+      "wave": "Wave 1B",
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS", "Host build slot"]
+    },
+    {
+      "id": "E",
+      "name": "Cost-Based Query Optimizer, Stats, Plan Cache & EXPLAIN ANALYZE",
+      "branches": ["p3/parallel-query-optimizer"],
+      "depends_on": ["S04", "VQL12"],
+      "blocks": ["J_perf_parity"],
+      "wave": "Wave 1B",
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "Host build slot"]
+    },
+    {
+      "id": "F",
+      "name": "PostgreSQL Wire Compatibility (M17 / varta-pgwire)",
+      "branches": ["p3/parallel-pg-compat"],
+      "depends_on": ["S03", "S05", "S10", "M15"],
+      "blocks": ["G", "I_pg_live", "J_pg_drivers"],
+      "wave": "Wave 2",
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "ADR-0020 approval", "Host build slot"]
+    },
+    {
+      "id": "G",
+      "name": "MySQL Wire Compatibility (varta-mysqlwire)",
+      "branches": ["p3/parallel-mysql-compat"],
+      "depends_on": ["F", "D"],
+      "blocks": ["J_mysql_drivers"],
+      "wave": "Wave 2",
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner PRD-EXP-01 approval", "M17 pattern stabilization"]
+    },
+    {
+      "id": "H",
+      "name": "VartaCache (RESP2/RESP3 Ephemeral Cache Service)",
+      "branches": ["p3/parallel-vartacache"],
+      "depends_on": ["S05"],
+      "blocks": ["J_cache_sdks"],
+      "wave": "Wave 3",
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner PRD-EXP-02 approval", "Strict DB-cache separation ADR", "Host build slot"]
+    },
+    {
+      "id": "I",
+      "name": "VartaMigrate (PG/MySQL/SQLite Discovery & Resumable Import)",
+      "branches": ["p3/parallel-vartamigrate"],
+      "depends_on": ["S03", "S10", "M11"],
+      "blocks": [],
+      "wave": "Wave 2",
+      "status": "PLANNED",
+      "recommendation": "GO",
+      "blockers": ["Live external DB tests require external test fixtures"]
+    },
+    {
+      "id": "J",
+      "name": "VARF Large-Scale Qualification (1 GB - 1 PB) & Connector/Studio Sync",
+      "branches": ["p3/parallel-varf-scale", "p3/m15-connector-ssi", "p3/m15-studio-ssi"],
+      "depends_on": ["A", "B", "E", "F"],
+      "blocks": ["Enterprise_Scale_Claims"],
+      "wave": "Wave 3 (Ecosystem) -> Wave 4 (Cloud Scale)",
+      "status": "BLOCKED_ON_HARDWARE",
+      "recommendation": "NO_GO",
+      "blockers": ["6.8 GiB free disk blocks >=10 GB physical runs", "8 GiB RAM blocks large working sets", "Studio .agg -> .aggregate alignment"]
+    },
+    {
+      "id": "K",
+      "name": "Enterprise Services Architecture (Lifecycle, License, Shield, Vault, Sentinel, Key, Sovereign)",
+      "branches": ["p3/arch-m16b-enterprise-prep", "p3/parallel-prep"],
+      "depends_on": ["S05", "M14", "M15", "B"],
+      "blocks": ["Enterprise_Release"],
+      "wave": "Wave 0 (ADRs) -> Wave 3 (Impl)",
+      "status": "PROPOSED_ARCHITECTURE_COMPLETE",
+      "recommendation": "GO",
+      "blockers": ["ADR-0026 & service ADR approvals", "Independent Human Reviewer = PENDING"]
+    },
+    {
+      "id": "L",
+      "name": "Resource & CI Scheduling + Governance Closure (Human Review & SQLC01)",
+      "branches": ["p3/parallel-prep"],
+      "depends_on": [],
+      "blocks": ["Enterprise_Release", "SQL_2023_Conformance_Claim"],
+      "wave": "Wave 0 (Plan) -> Wave 4 (Closure)",
+      "status": "BLOCKED_FOR_CERTIFICATION",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Independent Human Reviewer = PENDING", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS", "Cloud runner provisioning"]
+    },
+    {
+      "id": "M",
+      "name": "Open-Core Product Edition Architecture & Feature Matrix",
+      "branches": ["p3/parallel-prep"],
+      "depends_on": ["K"],
+      "blocks": ["Commercial_Packaging"],
+      "wave": "Wave 0 (Proposal)",
+      "status": "PROPOSED_NON_DESTRUCTIVE",
+      "recommendation": "GO",
+      "blockers": ["Owner commercial/edition sign-off (no license mutation authorized)"]
+    }
+  ]
+}
