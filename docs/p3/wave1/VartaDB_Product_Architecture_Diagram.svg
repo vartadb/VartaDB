@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 920" width="1280" height="920" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 940" width="1280" height="940" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
@@ -13,149 +13,154 @@
   </defs>
 
   <!-- Background -->
-  <rect width="1280" height="920" fill="#f8fafc"/>
+  <rect width="1280" height="940" fill="#f8fafc"/>
 
   <!-- Header -->
   <rect x="20" y="16" width="1240" height="68" rx="10" fill="#0f172a"/>
-  <text x="40" y="46" fill="#ffffff" font-size="20" font-weight="700">VartaDB Product &amp; Module Architecture (Wave 1)</text>
-  <text x="40" y="68" fill="#cbd5e1" font-size="12">Baseline: v0.2.0-alpha.1 / 0.2.0-dev | Consensus: raft-rs (sole backend) | #![forbid(unsafe_code)] | Single varta-ir Engine</text>
+  <text x="40" y="46" fill="#ffffff" font-size="20" font-weight="700">VartaDB Product &amp; Module Architecture (Wave 2)</text>
+  <text x="40" y="68" fill="#cbd5e1" font-size="12">Baseline: v0.2.0-alpha.1 / 0.2.0-dev | Consensus: raft-rs (sole backend) | #![forbid(unsafe_code)] | Apache-2.0 Core</text>
 
   <!-- Legend -->
-  <rect x="760" y="24" width="484" height="52" rx="6" fill="#1e293b" stroke="#334155"/>
-  <text x="774" y="42" fill="#e2e8f0" font-size="11" font-weight="700">STATUS &amp; EDITION LEGEND</text>
-  <circle cx="782" cy="59" r="5" fill="#10b981"/><text x="792" y="63" fill="#e2e8f0" font-size="10">Implemented</text>
-  <circle cx="868" cy="59" r="5" fill="#0ea5e9"/><text x="878" y="63" fill="#e2e8f0" font-size="10">Qualified</text>
-  <circle cx="936" cy="59" r="5" fill="#f59e0b"/><text x="946" y="63" fill="#e2e8f0" font-size="10">Experimental</text>
-  <circle cx="1024" cy="59" r="5" fill="#94a3b8"/><text x="1034" y="63" fill="#e2e8f0" font-size="10">Planned</text>
-  <rect x="1090" y="51" width="44" height="16" rx="3" fill="#dcfce7"/><text x="1112" y="63" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
-  <rect x="1140" y="51" width="48" height="16" rx="3" fill="#dbeafe"/><text x="1164" y="63" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
-  <rect x="1194" y="51" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="1215" y="63" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
+  <rect x="700" y="24" width="544" height="52" rx="6" fill="#1e293b" stroke="#334155"/>
+  <text x="714" y="42" fill="#e2e8f0" font-size="11" font-weight="700">MATURITY &amp; EDITION LEGEND</text>
+  <circle cx="722" cy="59" r="5" fill="#10b981"/><text x="732" y="63" fill="#e2e8f0" font-size="10">Implemented</text>
+  <circle cx="804" cy="59" r="5" fill="#0ea5e9"/><text x="814" y="63" fill="#e2e8f0" font-size="10">Qualified</text>
+  <circle cx="870" cy="59" r="5" fill="#f59e0b"/><text x="880" y="63" fill="#e2e8f0" font-size="10">Experimental</text>
+  <circle cx="954" cy="59" r="5" fill="#94a3b8"/><text x="964" y="63" fill="#e2e8f0" font-size="10">Planned</text>
+  <rect x="1014" y="51" width="38" height="16" rx="3" fill="#dcfce7"/><text x="1033" y="63" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="1058" y="51" width="46" height="16" rx="3" fill="#dbeafe"/><text x="1081" y="63" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
+  <rect x="1110" y="51" width="38" height="16" rx="3" fill="#f3e8ff"/><text x="1129" y="63" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
+  <rect x="1154" y="51" width="76" height="16" rx="3" fill="#fee2e2"/><text x="1192" y="63" text-anchor="middle" fill="#991b1b" font-size="9" font-weight="700">SOVEREIGN</text>
 
-  <!-- Layer 1: Clients & Hybrid Ecosystem -->
-  <rect x="20" y="100" width="900" height="118" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="122" fill="#334155" font-size="12" font-weight="700">1. CLIENTS, TOOLS &amp; HYBRID PRODUCTS</text>
+  <!-- Layer 1: Clients, SDKs & Hybrid Ecosystem -->
+  <rect x="20" y="100" width="900" height="122" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
+  <text x="36" y="122" fill="#334155" font-size="12" font-weight="700">1. NATIVE CLIENTS, 6-SDK ECOSYSTEM &amp; HYBRID PRODUCTS</text>
 
-  <!-- Boxes in Layer 1 -->
-  <rect x="36" y="134" width="160" height="68" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <rect x="36" y="134" width="164" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
   <circle cx="48" cy="148" r="4" fill="#10b981"/>
-  <text x="58" y="152" fill="#0f172a" font-size="12" font-weight="700">varta-cli / client</text>
-  <text x="48" y="170" fill="#475569" font-size="10">REPL, SDKs, Connector</text>
-  <rect x="148" y="178" width="38" height="16" rx="3" fill="#dcfce7"/><text x="167" y="189" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <text x="58" y="152" fill="#0f172a" font-size="12" font-weight="700">varta-cli / Connector</text>
+  <text x="48" y="168" fill="#475569" font-size="10">Rust, Py, Go, Java, PHP, TS</text>
+  <text x="48" y="182" fill="#475569" font-size="9">M15 40001 Retry (Live E2E: NOT_RUN)</text>
+  <rect x="152" y="186" width="38" height="16" rx="3" fill="#dcfce7"/><text x="171" y="197" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="210" y="134" width="160" height="68" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
-  <circle cx="222" cy="148" r="4" fill="#10b981"/>
-  <text x="232" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaDB-Studio</text>
-  <text x="222" y="170" fill="#475569" font-size="10">Explorer + Ent Admin UI</text>
-  <rect x="314" y="178" width="46" height="16" rx="3" fill="#dbeafe"/><text x="337" y="189" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
+  <rect x="212" y="134" width="162" height="72" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+  <circle cx="224" cy="148" r="4" fill="#10b981"/>
+  <text x="234" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaDB-Studio</text>
+  <text x="224" y="168" fill="#475569" font-size="10">.aggregate() Synced; TD02/M14</text>
+  <text x="224" y="182" fill="#475569" font-size="9">Ent Sentinel/Vault UI (Plan)</text>
+  <rect x="318" y="186" width="46" height="16" rx="3" fill="#dbeafe"/><text x="341" y="197" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
 
-  <rect x="384" y="134" width="165" height="68" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
-  <circle cx="396" cy="148" r="4" fill="#94a3b8"/>
-  <text x="406" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaMigrate</text>
-  <text x="396" y="170" fill="#475569" font-size="10">PG/MySQL/SQLite Import</text>
-  <rect x="493" y="178" width="46" height="16" rx="3" fill="#dbeafe"/><text x="516" y="189" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
+  <rect x="386" y="134" width="162" height="72" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-dasharray="4 2"/>
+  <circle cx="398" cy="148" r="4" fill="#94a3b8"/>
+  <text x="408" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaMigrate</text>
+  <text x="398" y="168" fill="#475569" font-size="10">PG/MySQL/SQLite Import</text>
+  <text x="398" y="182" fill="#475569" font-size="9">Read-Only Src + SHA-256</text>
+  <rect x="492" y="186" width="46" height="16" rx="3" fill="#dbeafe"/><text x="515" y="197" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
 
-  <rect x="563" y="134" width="165" height="68" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
-  <circle cx="575" cy="148" r="4" fill="#10b981"/>
-  <text x="585" y="152" fill="#0f172a" font-size="12" font-weight="700">VARF Harness</text>
-  <text x="575" y="170" fill="#475569" font-size="10">1GB PASS | 10GB-1PB Plan</text>
-  <rect x="672" y="178" width="46" height="16" rx="3" fill="#dbeafe"/><text x="695" y="189" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
+  <rect x="560" y="134" width="168" height="72" rx="6" fill="#eff6ff" stroke="#93c5fd"/>
+  <circle cx="572" cy="148" r="4" fill="#10b981"/>
+  <text x="582" y="152" fill="#0f172a" font-size="12" font-weight="700">VARF &amp; VartaLab</text>
+  <text x="572" y="168" fill="#475569" font-size="10">9 App Fixtures + Odoo/WP Plan</text>
+  <text x="572" y="182" fill="#475569" font-size="9">S-1G PASS | >=10G Cloud Only</text>
+  <rect x="672" y="186" width="46" height="16" rx="3" fill="#dbeafe"/><text x="695" y="197" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
 
-  <rect x="742" y="134" width="164" height="68" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-dasharray="4 2"/>
-  <circle cx="754" cy="148" r="4" fill="#94a3b8"/>
-  <text x="764" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaCache</text>
-  <text x="754" y="170" fill="#475569" font-size="10">RESP2/3 Ephemeral Only</text>
-  <rect x="850" y="178" width="46" height="16" rx="3" fill="#dbeafe"/><text x="873" y="189" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
+  <rect x="740" y="134" width="166" height="72" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-dasharray="4 2"/>
+  <circle cx="752" cy="148" r="4" fill="#94a3b8"/>
+  <text x="762" y="152" fill="#0f172a" font-size="12" font-weight="700">VartaCache</text>
+  <text x="752" y="168" fill="#475569" font-size="10">RESP2/3 Ephemeral Only</text>
+  <text x="752" y="182" fill="#991b1b" font-size="9">Zero DB WAL/Storage Coupling</text>
+  <rect x="850" y="186" width="46" height="16" rx="3" fill="#dbeafe"/><text x="873" y="197" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
 
-  <!-- Layer 2: Protocol & Language Frontends -->
-  <rect x="20" y="238" width="900" height="122" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="260" fill="#334155" font-size="12" font-weight="700">2. WIRE PROTOCOLS &amp; LANGUAGE FRONTENDS (CONVERGE ON varta-ir)</text>
+  <!-- Layer 2: Native Protocols & Compatibility Wire Interfaces -->
+  <rect x="20" y="240" width="900" height="122" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
+  <text x="36" y="262" fill="#334155" font-size="12" font-weight="700">2. NATIVE DATA PATHS &amp; COMPATIBILITY INTERFACES (CONVERGE ON varta-ir)</text>
 
-  <rect x="36" y="272" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="48" cy="286" r="4" fill="#10b981"/>
-  <text x="58" y="290" fill="#0f172a" font-size="12" font-weight="700">varta-server / proto</text>
-  <text x="48" y="308" fill="#475569" font-size="10">HTTP/JSON, TLS 1.3, mTLS</text>
-  <rect x="153" y="318" width="38" height="16" rx="3" fill="#dcfce7"/><text x="172" y="329" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="36" y="274" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="48" cy="288" r="4" fill="#10b981"/>
+  <text x="58" y="292" fill="#0f172a" font-size="12" font-weight="700">varta-server / proto</text>
+  <text x="48" y="310" fill="#475569" font-size="10">Native HTTP/JSON, TLS 1.3</text>
+  <rect x="153" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="172" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="214" y="272" width="165" height="72" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="4 2"/>
-  <circle cx="226" cy="286" r="4" fill="#94a3b8"/>
-  <text x="236" y="290" fill="#0f172a" font-size="12" font-weight="700">varta-pgwire (M17)</text>
-  <text x="226" y="308" fill="#475569" font-size="10">PG v3 Wire + varta-mysqlwire</text>
-  <rect x="331" y="318" width="38" height="16" rx="3" fill="#dcfce7"/><text x="350" y="329" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="214" y="274" width="165" height="72" rx="6" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="4 2"/>
+  <circle cx="226" cy="288" r="4" fill="#94a3b8"/>
+  <text x="236" y="292" fill="#0f172a" font-size="12" font-weight="700">PG &amp; MySQL Wire</text>
+  <text x="226" y="310" fill="#475569" font-size="10">varta-pgwire (M17) + mysqlwire</text>
+  <rect x="331" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="350" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="392" y="272" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="404" cy="286" r="4" fill="#10b981"/>
-  <text x="414" y="290" fill="#0f172a" font-size="12" font-weight="700">varta-vql (v0.4)</text>
-  <text x="404" y="308" fill="#475569" font-size="10">Pipeline Stages, Formatter</text>
-  <rect x="509" y="318" width="38" height="16" rx="3" fill="#dcfce7"/><text x="528" y="329" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="392" y="274" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="404" cy="288" r="4" fill="#10b981"/>
+  <text x="414" y="292" fill="#0f172a" font-size="12" font-weight="700">varta-vql (v0.4)</text>
+  <text x="404" y="310" fill="#475569" font-size="10">Native Pipeline, Formatter</text>
+  <rect x="509" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="528" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="570" y="272" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="582" cy="286" r="4" fill="#10b981"/>
-  <text x="592" y="290" fill="#0f172a" font-size="12" font-weight="700">varta-sql (S1/S2)</text>
-  <text x="582" y="308" fill="#475569" font-size="10">SQL S1/S2 + Plan SQLC08</text>
-  <rect x="687" y="318" width="38" height="16" rx="3" fill="#dcfce7"/><text x="706" y="329" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="570" y="274" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="582" cy="288" r="4" fill="#10b981"/>
+  <text x="592" y="292" fill="#0f172a" font-size="12" font-weight="700">varta-sql (S1/S2)</text>
+  <text x="582" y="310" fill="#475569" font-size="10">SQL S1/S2 + Plan SQLC08/EP</text>
+  <rect x="687" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="706" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="748" y="272" width="158" height="72" rx="6" fill="#f0f9ff" stroke="#7dd3fc"/>
-  <circle cx="760" cy="286" r="4" fill="#0ea5e9"/>
-  <text x="770" y="290" fill="#0f172a" font-size="12" font-weight="700">varta-script (EP03)</text>
-  <text x="760" y="308" fill="#475569" font-size="10">EP03-A/B Qual | C Plan</text>
-  <rect x="858" y="318" width="38" height="16" rx="3" fill="#dcfce7"/><text x="877" y="329" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="748" y="274" width="158" height="72" rx="6" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <circle cx="760" cy="288" r="4" fill="#0ea5e9"/>
+  <text x="770" y="292" fill="#0f172a" font-size="12" font-weight="700">varta-script (EP03)</text>
+  <text x="760" y="310" fill="#475569" font-size="10">B Qual (PR #5) | C Gate</text>
+  <rect x="858" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="877" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
   <!-- Layer 3: Single Semantic IR & Composition Root -->
-  <rect x="20" y="382" width="900" height="136" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="404" fill="#334155" font-size="12" font-weight="700">3. SINGLE ENGINE COMPOSITION ROOT, SHARED POLICY CHOKE POINT &amp; IR</text>
+  <rect x="20" y="384" width="900" height="136" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
+  <text x="36" y="406" fill="#334155" font-size="12" font-weight="700">3. SINGLE ENGINE COMPOSITION ROOT, SHARED POLICY CHOKE POINT &amp; IR</text>
 
-  <rect x="36" y="416" width="280" height="86" rx="6" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
-  <circle cx="48" cy="430" r="4" fill="#10b981"/>
-  <text x="58" y="434" fill="#0f172a" font-size="13" font-weight="700">varta-core (Composition Root)</text>
-  <text x="48" y="452" fill="#334155" font-size="10">authorize_ir_and_acquire_tenant</text>
-  <text x="48" y="468" fill="#475569" font-size="10">Contracts, Guarded Mutations, CompileBinder</text>
-  <rect x="268" y="478" width="38" height="16" rx="3" fill="#dcfce7"/><text x="287" y="489" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="36" y="418" width="280" height="86" rx="6" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.5"/>
+  <circle cx="48" cy="432" r="4" fill="#10b981"/>
+  <text x="58" y="436" fill="#0f172a" font-size="13" font-weight="700">varta-core (Composition Root)</text>
+  <text x="48" y="454" fill="#334155" font-size="10">authorize_ir_and_acquire_tenant</text>
+  <text x="48" y="470" fill="#475569" font-size="10">Contracts, Guarded Mutations, ScriptHost</text>
+  <rect x="268" y="480" width="38" height="16" rx="3" fill="#dcfce7"/><text x="287" y="491" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="334" y="416" width="275" height="86" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="346" cy="430" r="4" fill="#10b981"/>
-  <text x="356" y="434" fill="#0f172a" font-size="13" font-weight="700">varta-ir &amp; varta-catalog</text>
-  <text x="346" y="452" fill="#334155" font-size="10">Single Typed Semantic Binder (IrQuery/Stmt)</text>
-  <text x="346" y="468" fill="#475569" font-size="10">Catalog::version(), Kleene 3VL, Relations</text>
-  <rect x="561" y="478" width="38" height="16" rx="3" fill="#dcfce7"/><text x="580" y="489" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="334" y="418" width="275" height="86" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="346" cy="432" r="4" fill="#10b981"/>
+  <text x="356" y="436" fill="#0f172a" font-size="13" font-weight="700">varta-ir &amp; varta-catalog</text>
+  <text x="346" y="454" fill="#334155" font-size="10">Single Typed Semantic Binder (IrQuery/Stmt)</text>
+  <text x="346" y="470" fill="#475569" font-size="10">Catalog::version(), Kleene 3VL, Relations</text>
+  <rect x="561" y="480" width="38" height="16" rx="3" fill="#dcfce7"/><text x="580" y="491" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="627" y="416" width="279" height="86" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="639" cy="430" r="4" fill="#10b981"/>
-  <text x="649" y="434" fill="#0f172a" font-size="13" font-weight="700">varta-query &amp; varta-types</text>
-  <text x="639" y="452" fill="#334155" font-size="10">Planner, EncryptedSpillSorter, Stats (Track E)</text>
-  <text x="639" y="468" fill="#475569" font-size="10">Decimal (RoundingMode::Down), ErrorCode</text>
-  <rect x="858" y="478" width="38" height="16" rx="3" fill="#dcfce7"/><text x="877" y="489" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="627" y="418" width="279" height="86" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="639" cy="432" r="4" fill="#10b981"/>
+  <text x="649" y="436" fill="#0f172a" font-size="13" font-weight="700">varta-query &amp; varta-types</text>
+  <text x="639" y="454" fill="#334155" font-size="10">Planner, EncryptedSpillSorter, CBO (Plan)</text>
+  <text x="639" y="470" fill="#475569" font-size="10">Decimal::Down, ErrorCode, SecurityDomain</text>
+  <rect x="858" y="480" width="38" height="16" rx="3" fill="#dcfce7"/><text x="877" y="491" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
   <!-- Layer 4: Transactions, Storage & Consensus -->
-  <rect x="20" y="540" width="900" height="148" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="562" fill="#334155" font-size="12" font-weight="700">4. TRANSACTION ENGINE, ENCRYPTED STORAGE &amp; RAFT-RS CONSENSUS</text>
+  <rect x="20" y="542" width="900" height="150" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
+  <text x="36" y="564" fill="#334155" font-size="12" font-weight="700">4. TRANSACTION ENGINE, ENCRYPTED STORAGE &amp; RAFT-RS CONSENSUS</text>
 
-  <rect x="36" y="574" width="278" height="98" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="48" cy="588" r="4" fill="#10b981"/>
-  <text x="58" y="592" fill="#0f172a" font-size="13" font-weight="700">varta-txn</text>
-  <text x="48" y="610" fill="#334155" font-size="10">MVCC + M15 SSI (SQLSTATE 40001)</text>
-  <text x="48" y="626" fill="#475569" font-size="10">M14 CoW Branches, Collection Epochs</text>
-  <text x="48" y="642" fill="#475569" font-size="10">TD02 VartaRules / TD03 VartaUndo (P3)</text>
-  <rect x="266" y="650" width="38" height="16" rx="3" fill="#dcfce7"/><text x="285" y="661" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="36" y="576" width="278" height="100" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="48" cy="590" r="4" fill="#10b981"/>
+  <text x="58" y="594" fill="#0f172a" font-size="13" font-weight="700">varta-txn</text>
+  <text x="48" y="612" fill="#334155" font-size="10">MVCC + M15 SSI (SQLSTATE 40001)</text>
+  <text x="48" y="628" fill="#475569" font-size="10">M14 CoW Branches, Collection Epochs</text>
+  <text x="48" y="644" fill="#475569" font-size="10">TD02 VartaRules / TD03 VartaUndo</text>
+  <rect x="266" y="654" width="38" height="16" rx="3" fill="#dcfce7"/><text x="285" y="665" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="332" y="574" width="280" height="98" rx="6" fill="#f0fdf4" stroke="#86efac"/>
-  <circle cx="344" cy="588" r="4" fill="#10b981"/>
-  <text x="354" y="592" fill="#0f172a" font-size="13" font-weight="700">varta-storage</text>
-  <text x="344" y="610" fill="#334155" font-size="10">VDBS v2 Segments, WAL, GroupCommitter</text>
-  <text x="344" y="626" fill="#475569" font-size="10">XChaCha20-Poly1305 AEAD, HybridBlockCache</text>
-  <text x="344" y="642" fill="#475569" font-size="10">Strict fsync Durability &amp; PITR</text>
-  <rect x="564" y="650" width="38" height="16" rx="3" fill="#dcfce7"/><text x="583" y="661" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="332" y="576" width="280" height="100" rx="6" fill="#f0fdf4" stroke="#86efac"/>
+  <circle cx="344" cy="590" r="4" fill="#10b981"/>
+  <text x="354" y="594" fill="#0f172a" font-size="13" font-weight="700">varta-storage</text>
+  <text x="344" y="612" fill="#334155" font-size="10">VDBS v2 Segments, WAL, GroupCommitter</text>
+  <text x="344" y="628" fill="#475569" font-size="10">XChaCha20-Poly1305 AEAD, HybridBlockCache</text>
+  <text x="344" y="644" fill="#475569" font-size="10">License-Independent Format &amp; PITR</text>
+  <rect x="564" y="654" width="38" height="16" rx="3" fill="#dcfce7"/><text x="583" y="665" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
 
-  <rect x="630" y="574" width="276" height="98" rx="6" fill="#fffbeb" stroke="#fcd34d"/>
-  <circle cx="642" cy="588" r="4" fill="#f59e0b"/>
-  <text x="652" y="592" fill="#0f172a" font-size="13" font-weight="700">varta-consensus (raft-rs)</text>
-  <text x="642" y="610" fill="#334155" font-size="10">M16-A Single-Group (Active Isolated)</text>
-  <text x="642" y="626" fill="#475569" font-size="10">M16-B Multi-Raft Sharded RawNode (Plan)</text>
-  <text x="642" y="642" fill="#475569" font-size="10">Shared mTLS Mux + Metadata Group 0</text>
-  <rect x="808" y="650" width="40" height="16" rx="3" fill="#dcfce7"/><text x="828" y="661" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
-  <rect x="854" y="650" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="875" y="661" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
+  <rect x="630" y="576" width="276" height="100" rx="6" fill="#fffbeb" stroke="#fcd34d"/>
+  <circle cx="642" cy="590" r="4" fill="#f59e0b"/>
+  <text x="652" y="594" fill="#0f172a" font-size="13" font-weight="700">varta-consensus (raft-rs)</text>
+  <text x="642" y="612" fill="#334155" font-size="10">M16-A Single-Group (Isolated Active)</text>
+  <text x="642" y="628" fill="#475569" font-size="10">M16-B Multi-Raft Sharded (ADR-0025)</text>
+  <text x="642" y="644" fill="#475569" font-size="10">WAL Compaction + Bounded In-Flight</text>
+  <rect x="808" y="654" width="40" height="16" rx="3" fill="#dcfce7"/><text x="828" y="665" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="854" y="654" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="875" y="665" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
 
   <!-- Right Column: Cross-Cutting Security & Enterprise Services -->
-  <rect x="940" y="100" width="320" height="588" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="940" y="100" width="320" height="592" rx="8" fill="#ffffff" stroke="#d8b4fe" stroke-width="1.5" filter="url(#shadow)"/>
   <text x="956" y="122" fill="#6b21a8" font-size="12" font-weight="700">5. CROSS-CUTTING SECURITY &amp; ENTERPRISE</text>
 
   <rect x="956" y="136" width="288" height="84" rx="6" fill="#f0fdf4" stroke="#86efac"/>
@@ -190,61 +195,64 @@
   <text x="968" y="498" fill="#475569" font-size="10">Always Preserved; Zero Phone-Home</text>
   <rect x="1192" y="498" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="1213" y="509" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
 
-  <rect x="956" y="530" width="288" height="76" rx="6" fill="#faf5ff" stroke="#d8b4fe" stroke-dasharray="4 2"/>
+  <rect x="956" y="530" width="288" height="76" rx="6" fill="#fef2f2" stroke="#fca5a5" stroke-dasharray="4 2"/>
   <circle cx="968" cy="544" r="4" fill="#94a3b8"/>
   <text x="978" y="548" fill="#0f172a" font-size="12" font-weight="700">Sovereign Enterprise</text>
   <text x="968" y="566" fill="#475569" font-size="10">Air-Gap (Zero Egress), Offline PKI/CRL</text>
   <text x="968" y="580" fill="#475569" font-size="10">MAC SecurityDomain Dominance Rules</text>
-  <rect x="1192" y="584" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="1213" y="595" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
+  <rect x="1164" y="584" width="70" height="16" rx="3" fill="#fee2e2"/><text x="1199" y="595" text-anchor="middle" fill="#991b1b" font-size="9" font-weight="700">SOVEREIGN</text>
 
-  <rect x="956" y="616" width="288" height="58" rx="6" fill="#fef2f2" stroke="#fca5a5"/>
-  <text x="968" y="636" fill="#991b1b" font-size="11" font-weight="700">HARD INVARIANT</text>
-  <text x="968" y="652" fill="#7f1d1d" font-size="10">VartaCache never shares WAL/storage.</text>
-  <text x="968" y="665" fill="#7f1d1d" font-size="10">VDBS format is license-independent.</text>
+  <rect x="956" y="616" width="288" height="60" rx="6" fill="#fef2f2" stroke="#fca5a5"/>
+  <text x="968" y="636" fill="#991b1b" font-size="11" font-weight="700">PRODUCTION BOUNDARY</text>
+  <text x="968" y="652" fill="#7f1d1d" font-size="10">No enterprise check in storage/txn.</text>
+  <text x="968" y="665" fill="#7f1d1d" font-size="10">No M16-B cross-shard txn until M16-C.</text>
 
   <!-- Data Path Arrows -->
-  <line x1="116" y1="202" x2="116" y2="270" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="290" y1="202" x2="290" y2="270" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="466" y1="202" x2="466" y2="270" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="118" y1="344" x2="160" y2="414" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="296" y1="344" x2="240" y2="414" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="474" y1="344" x2="474" y2="414" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="652" y1="344" x2="540" y2="414" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="827" y1="344" x2="318" y2="430" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="118" y1="206" x2="118" y2="272" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="293" y1="206" x2="293" y2="272" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="467" y1="206" x2="467" y2="272" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="118" y1="346" x2="160" y2="416" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="296" y1="346" x2="240" y2="416" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="474" y1="346" x2="474" y2="416" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="652" y1="346" x2="540" y2="416" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="827" y1="346" x2="318" y2="432" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
 
-  <line x1="176" y1="502" x2="176" y2="572" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="472" y1="502" x2="472" y2="572" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="766" y1="502" x2="766" y2="572" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
-  <line x1="612" y1="623" x2="628" y2="623" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="176" y1="504" x2="176" y2="574" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="472" y1="504" x2="472" y2="574" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="766" y1="504" x2="766" y2="574" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="612" y1="626" x2="628" y2="626" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
 
   <!-- Cross-cutting Policy Arrow -->
-  <line x1="956" y1="178" x2="318" y2="452" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arrow-sec)"/>
+  <line x1="956" y1="178" x2="318" y2="454" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arrow-sec)"/>
 
-  <!-- Footer: Governance & Scale Separation -->
-  <rect x="20" y="706" width="1240" height="194" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="730" fill="#334155" font-size="12" font-weight="700">6. WAVE 1 GOVERNANCE, RESOURCE &amp; QUALIFICATION BOUNDARIES</text>
+  <!-- Footer: Wave 2 Governance, Resource & Qualification Boundaries -->
+  <rect x="20" y="710" width="1240" height="210" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
+  <text x="36" y="734" fill="#334155" font-size="12" font-weight="700">6. WAVE 2 GOVERNANCE, HOST PREFLIGHT &amp; PRODUCTION BOUNDARIES</text>
 
-  <rect x="36" y="746" width="390" height="136" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="50" y="768" fill="#0f172a" font-size="12" font-weight="700">Local Host Preflight (MacBook 8c / 8 GiB / 6.8 GiB Free)</text>
-  <text x="50" y="788" fill="#475569" font-size="11">• Max 1 Cargo target dir (target-m16a-raftrs owned by M16-A)</text>
-  <text x="50" y="806" fill="#475569" font-size="11">• Zero Cargo builds in VartaDB-p3-parallel</text>
-  <text x="50" y="824" fill="#475569" font-size="11">• S-1G (1 GB) physical baseline PASS (s08_raw_results.log)</text>
-  <text x="50" y="842" fill="#b91c1c" font-size="11" font-weight="600">• S-10G..S-1T (&gt;=10 GB): NO_GO / BLOCKED locally</text>
-  <text x="50" y="860" fill="#475569" font-size="11">• S-10T..S-1P: SIMULATED + ANALYTICAL only</text>
+  <rect x="36" y="750" width="390" height="152" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="50" y="772" fill="#0f172a" font-size="12" font-weight="700">Fresh Host Preflight (8c / 8 GiB RAM / 2.6 GiB Free)</text>
+  <text x="50" y="792" fill="#b91c1c" font-size="11" font-weight="600">• 2.6 GiB free disk: ZERO cargo build/test in p3/parallel-prep</text>
+  <text x="50" y="810" fill="#475569" font-size="11">• Missing: psql, mysql, redis-cli, go, php, node</text>
+  <text x="50" y="828" fill="#475569" font-size="11">• Present: python3, java, cargo (M16-A owns target-m16a-raftrs)</text>
+  <text x="50" y="846" fill="#b91c1c" font-size="11" font-weight="600">• S-10G..S-1T, 24h/72h, 6-SDK E2E: NO_GO locally (cloud runners)</text>
+  <text x="50" y="864" fill="#475569" font-size="11">• Physical vs Simulated vs Analytical strictly separated</text>
+  <text x="50" y="882" fill="#475569" font-size="11">• Zero paid cloud infrastructure provisioned in Wave 2</text>
 
-  <rect x="444" y="746" width="390" height="136" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="458" y="768" fill="#0f172a" font-size="12" font-weight="700">Preserved Gates &amp; Architecture Decisions</text>
-  <text x="458" y="788" fill="#475569" font-size="11">• Raft-rs sole consensus backend; OpenRaft SUPERSEDED</text>
-  <text x="458" y="806" fill="#475569" font-size="11">• KL-02 = TARGET_MET</text>
-  <text x="458" y="824" fill="#b45309" font-size="11" font-weight="600">• SQLC01 = UNRESOLVED_NORMATIVE_ACCESS</text>
-  <text x="458" y="842" fill="#b45309" font-size="11" font-weight="600">• Independent Human Reviewer = PENDING</text>
-  <text x="458" y="860" fill="#475569" font-size="11">• PR #5 (EP03-B) awaiting owner merge to phase-3-dev</text>
+  <rect x="444" y="750" width="390" height="152" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="458" y="772" fill="#0f172a" font-size="12" font-weight="700">Preserved Gates &amp; Architecture Decisions</text>
+  <text x="458" y="792" fill="#475569" font-size="11">• raft-rs sole backend; OpenRaft SUPERSEDED</text>
+  <text x="458" y="810" fill="#475569" font-size="11">• Baseline: v0.2.0-alpha.1 / 0.2.0-dev; KL-02 = TARGET_MET</text>
+  <text x="458" y="828" fill="#b45309" font-size="11" font-weight="600">• SQLC01 = UNRESOLVED_NORMATIVE_ACCESS</text>
+  <text x="458" y="846" fill="#b45309" font-size="11" font-weight="600">• Independent Human Reviewer = PENDING</text>
+  <text x="458" y="864" fill="#475569" font-size="11">• PR #5 (EP03-B) GO for merge; EP03-C stopped at gate</text>
+  <text x="458" y="882" fill="#475569" font-size="11">• ADR-0025 (M16-B) &amp; ADR-0026 (Ent) awaiting owner approval</text>
 
-  <rect x="852" y="746" width="392" height="136" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="866" y="768" fill="#0f172a" font-size="12" font-weight="700">Non-Negotiable Engineering Invariants</text>
-  <text x="866" y="788" fill="#475569" font-size="11">• Single Rust engine + single varta-ir semantic binder</text>
-  <text x="866" y="806" fill="#475569" font-size="11">• Shared RBAC / RowFieldPolicy / Audit / CDC choke point</text>
-  <text x="866" y="824" fill="#475569" font-size="11">• #![forbid(unsafe_code)] across all first-party crates</text>
-  <text x="866" y="842" fill="#475569" font-size="11">• Never block Tokio reactor or hold locks across .await</text>
-  <text x="866" y="860" fill="#475569" font-size="11">• Apache-2.0 workspace &amp; PRD V6 untouched</text>
+  <rect x="852" y="750" width="392" height="152" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="866" y="772" fill="#0f172a" font-size="12" font-weight="700">Non-Negotiable Engineering Invariants</text>
+  <text x="866" y="792" fill="#475569" font-size="11">• Single Rust engine + single varta-ir semantic binder</text>
+  <text x="866" y="810" fill="#475569" font-size="11">• Shared RBAC / RowFieldPolicy / Audit / CDC choke point</text>
+  <text x="866" y="828" fill="#475569" font-size="11">• #![forbid(unsafe_code)] across all first-party crates</text>
+  <text x="866" y="846" fill="#475569" font-size="11">• Never block Tokio reactor or hold locks across .await</text>
+  <text x="866" y="864" fill="#475569" font-size="11">• Apache-2.0 workspace &amp; canonical PRDs untouched</text>
+  <text x="866" y="882" fill="#475569" font-size="11">• Compile-only never reported as full E2E pass</text>
 </svg>
