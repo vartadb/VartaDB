@@ -17,20 +17,20 @@
 
   <!-- Header -->
   <rect x="20" y="16" width="1240" height="68" rx="10" fill="#0f172a"/>
-  <text x="40" y="46" fill="#ffffff" font-size="20" font-weight="700">VartaDB Product &amp; Module Architecture (Wave 2)</text>
+  <text x="40" y="46" fill="#ffffff" font-size="20" font-weight="700">VartaDB Product &amp; Module Architecture (Wave 3)</text>
   <text x="40" y="68" fill="#cbd5e1" font-size="12">Baseline: v0.2.0-alpha.1 / 0.2.0-dev | Consensus: raft-rs (sole backend) | #![forbid(unsafe_code)] | Apache-2.0 Core</text>
 
   <!-- Legend -->
-  <rect x="700" y="24" width="544" height="52" rx="6" fill="#1e293b" stroke="#334155"/>
-  <text x="714" y="42" fill="#e2e8f0" font-size="11" font-weight="700">MATURITY &amp; EDITION LEGEND</text>
-  <circle cx="722" cy="59" r="5" fill="#10b981"/><text x="732" y="63" fill="#e2e8f0" font-size="10">Implemented</text>
-  <circle cx="804" cy="59" r="5" fill="#0ea5e9"/><text x="814" y="63" fill="#e2e8f0" font-size="10">Qualified</text>
-  <circle cx="870" cy="59" r="5" fill="#f59e0b"/><text x="880" y="63" fill="#e2e8f0" font-size="10">Experimental</text>
-  <circle cx="954" cy="59" r="5" fill="#94a3b8"/><text x="964" y="63" fill="#e2e8f0" font-size="10">Planned</text>
-  <rect x="1014" y="51" width="38" height="16" rx="3" fill="#dcfce7"/><text x="1033" y="63" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
-  <rect x="1058" y="51" width="46" height="16" rx="3" fill="#dbeafe"/><text x="1081" y="63" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID</text>
-  <rect x="1110" y="51" width="38" height="16" rx="3" fill="#f3e8ff"/><text x="1129" y="63" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
-  <rect x="1154" y="51" width="76" height="16" rx="3" fill="#fee2e2"/><text x="1192" y="63" text-anchor="middle" fill="#991b1b" font-size="9" font-weight="700">SOVEREIGN</text>
+  <rect x="620" y="22" width="624" height="56" rx="6" fill="#1e293b" stroke="#334155"/>
+  <text x="632" y="38" fill="#e2e8f0" font-size="10" font-weight="700">6-CATEGORY TAXONOMY &amp; MATURITY LEGEND (WAVE 3)</text>
+  <rect x="632" y="48" width="68" height="18" rx="3" fill="#dcfce7"/><text x="666" y="60" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS (Core)</text>
+  <rect x="706" y="48" width="84" height="18" rx="3" fill="#e0f2fe"/><text x="748" y="60" text-anchor="middle" fill="#0369a1" font-size="9" font-weight="700">OSS-EXT (Plan)</text>
+  <rect x="796" y="48" width="76" height="18" rx="3" fill="#fef3c7"/><text x="834" y="60" text-anchor="middle" fill="#92400e" font-size="9" font-weight="700">EXP (M16-A)</text>
+  <rect x="878" y="48" width="72" height="18" rx="3" fill="#dbeafe"/><text x="914" y="60" text-anchor="middle" fill="#1e40af" font-size="9" font-weight="700">HYBRID (Plan)</text>
+  <rect x="956" y="48" width="88" height="18" rx="3" fill="#f3e8ff"/><text x="1000" y="60" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT (ADR-0026)</text>
+  <rect x="1050" y="48" width="104" height="18" rx="3" fill="#fee2e2"/><text x="1102" y="60" text-anchor="middle" fill="#991b1b" font-size="9" font-weight="700">SOVEREIGN (Air-Gap)</text>
+  <circle cx="1166" cy="57" r="4" fill="#10b981"/><text x="1174" y="60" fill="#e2e8f0" font-size="9">Impl</text>
+  <circle cx="1202" cy="57" r="4" fill="#f59e0b"/><text x="1210" y="60" fill="#e2e8f0" font-size="9">Exp</text>
 
   <!-- Layer 1: Clients, SDKs & Hybrid Ecosystem -->
   <rect x="20" y="100" width="900" height="122" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
@@ -85,7 +85,7 @@
   <circle cx="226" cy="288" r="4" fill="#94a3b8"/>
   <text x="236" y="292" fill="#0f172a" font-size="12" font-weight="700">PG &amp; MySQL Wire</text>
   <text x="226" y="310" fill="#475569" font-size="10">varta-pgwire (M17) + mysqlwire</text>
-  <rect x="331" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="350" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="315" y="320" width="54" height="16" rx="3" fill="#e0f2fe"/><text x="342" y="331" text-anchor="middle" fill="#0369a1" font-size="9" font-weight="700">OSS-EXT</text>
 
   <rect x="392" y="274" width="165" height="72" rx="6" fill="#f0fdf4" stroke="#86efac"/>
   <circle cx="404" cy="288" r="4" fill="#10b981"/>
@@ -103,7 +103,7 @@
   <circle cx="760" cy="288" r="4" fill="#0ea5e9"/>
   <text x="770" y="292" fill="#0f172a" font-size="12" font-weight="700">varta-script (EP03)</text>
   <text x="760" y="310" fill="#475569" font-size="10">B Qual (PR #5) | C Gate</text>
-  <rect x="858" y="320" width="38" height="16" rx="3" fill="#dcfce7"/><text x="877" y="331" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="842" y="320" width="54" height="16" rx="3" fill="#e0f2fe"/><text x="869" y="331" text-anchor="middle" fill="#0369a1" font-size="9" font-weight="700">OSS-EXT</text>
 
   <!-- Layer 3: Single Semantic IR & Composition Root -->
   <rect x="20" y="384" width="900" height="136" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
@@ -156,7 +156,7 @@
   <text x="642" y="612" fill="#334155" font-size="10">M16-A Single-Group (Isolated Active)</text>
   <text x="642" y="628" fill="#475569" font-size="10">M16-B Multi-Raft Sharded (ADR-0025)</text>
   <text x="642" y="644" fill="#475569" font-size="10">WAL Compaction + Bounded In-Flight</text>
-  <rect x="808" y="654" width="40" height="16" rx="3" fill="#dcfce7"/><text x="828" y="665" text-anchor="middle" fill="#166534" font-size="9" font-weight="700">OSS</text>
+  <rect x="808" y="654" width="40" height="16" rx="3" fill="#fef3c7"/><text x="828" y="665" text-anchor="middle" fill="#92400e" font-size="9" font-weight="700">EXP</text>
   <rect x="854" y="654" width="42" height="16" rx="3" fill="#f3e8ff"/><text x="875" y="665" text-anchor="middle" fill="#6b21a8" font-size="9" font-weight="700">ENT</text>
 
   <!-- Right Column: Cross-Cutting Security & Enterprise Services -->
@@ -225,18 +225,18 @@
   <!-- Cross-cutting Policy Arrow -->
   <line x1="956" y1="178" x2="318" y2="454" stroke="#b45309" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#arrow-sec)"/>
 
-  <!-- Footer: Wave 2 Governance, Resource & Qualification Boundaries -->
+  <!-- Footer: Wave 3 Governance, Resource & Qualification Boundaries -->
   <rect x="20" y="710" width="1240" height="210" rx="8" fill="#ffffff" stroke="#cbd5e1" filter="url(#shadow)"/>
-  <text x="36" y="734" fill="#334155" font-size="12" font-weight="700">6. WAVE 2 GOVERNANCE, HOST PREFLIGHT &amp; PRODUCTION BOUNDARIES</text>
+  <text x="36" y="734" fill="#334155" font-size="12" font-weight="700">6. WAVE 3 GOVERNANCE, HOST PREFLIGHT &amp; PRODUCTION BOUNDARIES</text>
 
   <rect x="36" y="750" width="390" height="152" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
-  <text x="50" y="772" fill="#0f172a" font-size="12" font-weight="700">Fresh Host Preflight (8c / 8 GiB RAM / 2.6 GiB Free)</text>
-  <text x="50" y="792" fill="#b91c1c" font-size="11" font-weight="600">• 2.6 GiB free disk: ZERO cargo build/test in p3/parallel-prep</text>
-  <text x="50" y="810" fill="#475569" font-size="11">• Missing: psql, mysql, redis-cli, go, php, node</text>
-  <text x="50" y="828" fill="#475569" font-size="11">• Present: python3, java, cargo (M16-A owns target-m16a-raftrs)</text>
-  <text x="50" y="846" fill="#b91c1c" font-size="11" font-weight="600">• S-10G..S-1T, 24h/72h, 6-SDK E2E: NO_GO locally (cloud runners)</text>
+  <text x="50" y="772" fill="#0f172a" font-size="12" font-weight="700">Host Preflight (8c / 8 GiB RAM / ~2.3-2.4 GiB Free)</text>
+  <text x="50" y="792" fill="#b91c1c" font-size="11" font-weight="600">• 2.3-2.4 GiB free: ZERO cargo build/test in p3/parallel-prep</text>
+  <text x="50" y="810" fill="#475569" font-size="11">• Missing: psql, mysql, redis-cli, go, php, node (all NOT_RUN)</text>
+  <text x="50" y="828" fill="#475569" font-size="11">• M16-A owns target-m16a-raftrs (2.5G) — UNTOUCHED</text>
+  <text x="50" y="846" fill="#b91c1c" font-size="11" font-weight="600">• S-10G..S-1T, 24h/72h, 6-SDK E2E offloaded to Remote CI</text>
   <text x="50" y="864" fill="#475569" font-size="11">• Physical vs Simulated vs Analytical strictly separated</text>
-  <text x="50" y="882" fill="#475569" font-size="11">• Zero paid cloud infrastructure provisioned in Wave 2</text>
+  <text x="50" y="882" fill="#475569" font-size="11">• Zero paid cloud infrastructure provisioned in Wave 3</text>
 
   <rect x="444" y="750" width="390" height="152" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
   <text x="458" y="772" fill="#0f172a" font-size="12" font-weight="700">Preserved Gates &amp; Architecture Decisions</text>

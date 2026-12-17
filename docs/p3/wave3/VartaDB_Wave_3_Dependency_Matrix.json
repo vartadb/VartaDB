@@ -1,0 +1,146 @@
+{
+  "schema_version": "3.0",
+  "program": "VartaDB Wave 3 Architecture, Governance & Remote CI Qualification",
+  "generated_at": "2026-12-17",
+  "branch": "p3/parallel-prep",
+  "preserved_invariants": {
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING",
+    "license": "Apache-2.0"
+  },
+  "tracks": [
+    {
+      "id": "B",
+      "name": "Development Resource Recovery & Disk Protection (P0)",
+      "depends_on": [],
+      "blocks": ["D_impl", "F_impl", "G_impl", "H_impl", "I_impl", "J_heavy", "M_impl"],
+      "deliverable": "docs/p3/wave3/VartaDB_Development_Resource_Recovery_Report.md",
+      "status": "RESOURCE_PLAN_COMPLETE",
+      "recommendation": "GO"
+    },
+    {
+      "id": "C",
+      "name": "Single-Engine Integration Contract",
+      "depends_on": ["S03", "S04", "S05", "M14", "M15"],
+      "blocks": ["D", "F", "G", "H", "I", "L", "N"],
+      "deliverable": "docs/p3/wave3/VartaDB_Engine_Integration_Contract.md",
+      "status": "CONTRACT_COMPLETE",
+      "recommendation": "GO"
+    },
+    {
+      "id": "D",
+      "name": "Advanced SQL Implementation Spec (EP02 / SQLC08)",
+      "depends_on": ["C", "S03", "S04", "M15"],
+      "blocks": ["F_orm_parity", "J_odoo_profile"],
+      "deliverable": "docs/p3/wave3/VartaDB_Advanced_SQL_Implementation_Report.md",
+      "status": "DESIGN_SPEC_ONLY",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS", "Track B / Remote CI build slot"]
+    },
+    {
+      "id": "F_G_H_K",
+      "name": "Real Client Compatibility & Studio/Connector Sync",
+      "depends_on": ["C", "D", "M15", "Q"],
+      "blocks": ["J_full_stack"],
+      "deliverable": "docs/p3/wave3/VartaDB_Real_Client_Compatibility_Report.md",
+      "status": "AUDIT_COMPLETE_E2E_NOT_RUN",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["psql/mysql/redis-cli/go/php/node NOT_INSTALLED locally", "varta-pgwire/mysqlwire/cache PLANNED", "Remote CI runner"]
+    },
+    {
+      "id": "I",
+      "name": "VartaMigrate Real Database Qualification",
+      "depends_on": ["C", "S03", "S10", "M11", "Q"],
+      "blocks": ["P_migration_cutover"],
+      "deliverable": "docs/p3/wave3/VartaMigrate_Real_Database_Qualification_Report.md",
+      "status": "DESIGN_SPEC_ONLY",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Live PG/MySQL fixtures require Remote CI", "varta-migrate crate not yet implemented"]
+    },
+    {
+      "id": "J",
+      "name": "VartaLab Compatibility Farm (9 Profiles + Odoo/WordPress)",
+      "depends_on": ["C", "F_G_H_K", "Q"],
+      "blocks": ["Release_Qualification"],
+      "deliverable": "docs/p3/wave3/VartaLab_Compatibility_Farm_Report.md",
+      "status": "SPECIFICATION_COMPLETE",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": [">=10 GB NO_GO locally (2.3-2.4 GiB free)", "Odoo/WP require M17/MySQLwire + EP01/EP02"]
+    },
+    {
+      "id": "L",
+      "name": "VartaScript EP03-B Acceptance & EP03-C Gate Closure",
+      "depends_on": ["C", "EP03-A", "M15", "S05"],
+      "blocks": ["EP03-D", "EP03-E"],
+      "deliverable": "docs/p3/wave3/Track_L_M_EP03C_and_M16B_Closure.md",
+      "status": "AT_VARTASCRIPT_EP03_C_ARCHITECTURE_APPROVAL_GATE",
+      "recommendation": "GO",
+      "blockers": ["Owner merge of PR #5 (EP03-B @ fbb4ed6)", "Owner approval of VARTASCRIPT_EP03_C_ARCHITECTURE_APPROVAL_GATE"]
+    },
+    {
+      "id": "M",
+      "name": "M16-B Multi-Raft Closure (ADR-0025 & MRFT-01..14)",
+      "depends_on": ["M16-A", "M14", "M15"],
+      "blocks": ["P_cluster_deploy", "Q_S1T_24h_72h"],
+      "deliverable": "docs/p3/wave3/Track_L_M_EP03C_and_M16B_Closure.md",
+      "status": "DESIGN_AND_TEST_SPEC_COMPLETE",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["M16-A owner closure", "ADR-0025 approval", "Remote CI for S-1T/MRFT"]
+    },
+    {
+      "id": "N",
+      "name": "Enterprise Shared Foundation (ADR-0026 & ENT-01..10)",
+      "depends_on": ["C", "S05", "S07", "M14", "M15"],
+      "blocks": ["Commercial_Enterprise_Release", "Sovereign_Enterprise_Release"],
+      "deliverable": "docs/p3/wave3/VartaDB_Enterprise_Shared_Foundation.md",
+      "status": "AT_VARTADB_ENTERPRISE_EXPANSION_ARCHITECTURE_REVIEW_GATE",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["VARTADB_ENTERPRISE_EXPANSION_ARCHITECTURE_REVIEW_GATE", "Independent Human Reviewer = PENDING"]
+    },
+    {
+      "id": "O",
+      "name": "Observability & Admin Telemetry Architecture",
+      "depends_on": ["S08", "M15", "M16-B_design"],
+      "blocks": ["P_monitoring", "Q_soak_telemetry"],
+      "deliverable": "docs/p3/wave3/VartaDB_Observability_Architecture.md",
+      "status": "DESIGN_SPEC_COMPLETE",
+      "recommendation": "GO"
+    },
+    {
+      "id": "P",
+      "name": "Deployment Engineering Plan",
+      "depends_on": ["M", "N", "O"],
+      "blocks": ["Production_Rollout"],
+      "deliverable": "docs/p3/wave3/VartaDB_Deployment_Engineering_Plan.md",
+      "status": "DESIGN_SPEC_COMPLETE",
+      "recommendation": "GO"
+    },
+    {
+      "id": "Q",
+      "name": "Remote CI & Scale Qualification Plan",
+      "depends_on": ["B"],
+      "blocks": ["F_G_H_K_live_e2e", "I_live_e2e", "J_scale", "M_scale"],
+      "deliverable": "docs/p3/wave3/VartaDB_Remote_CI_Qualification_Plan.md",
+      "status": "REMOTE_PLAN_COMPLETE_PAID_INFRA_NOT_PROVISIONED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner approval for ephemeral cloud/CI runner budget (zero paid infra provisioned)"]
+    },
+    {
+      "id": "R",
+      "name": "Product Edition & Architecture Diagram Update",
+      "depends_on": ["N", "C", "M"],
+      "blocks": [],
+      "deliverable": [
+        "docs/p3/wave3/Track_R_Product_Edition_Update.md",
+        "docs/p3/wave1/VartaDB_Product_Architecture_Diagram.svg"
+      ],
+      "status": "PROPOSED_NON_DESTRUCTIVE",
+      "recommendation": "GO"
+    }
+  ]
+}
