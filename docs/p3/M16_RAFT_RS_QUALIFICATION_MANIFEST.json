@@ -28,5 +28,68 @@
     "bench_matrix_27_runs": "PASS (0 errors, peak 1053.40 TPS, ReadIndex 1285.72 mean TPS)",
     "soak_3600s_stable": "PASS (11987 committed_unique, 0 retries, per_account_oracle_match=true, audit=11997, cdc=11997)",
     "soak_900s_disrupted": "PARTIAL_HARNESS_MISMATCH (ran full 900s, per_account_oracle_match=true, audit 5915 vs 5913 due to 2 Noop quorum-loss probes)"
+  },
+  "candidate_sha": "6886159ee622fa6974544c4de00f1b90e231cbca",
+  "closure_sprint": {
+    "candidate_sha": "6886159ee622fa6974544c4de00f1b90e231cbca",
+    "varta_consensus_tests": "40/40 PASS (5 banking, 11 matrix, 8 mutation, 13 safety_audit, 3 scenario_closure)",
+    "scenario_coverage": "321/321 applicable mandatory M16-A PASS_EXECUTED (47 deferred, 2 registry)",
+    "multi_os_ci_run_id": 50076878189,
+    "multi_os_ci_summary": "lint/audit PASS; ubuntu PASS; windows PASS (including 30/30 windows-election-30x); macos-latest cancelled (native aarch64-apple-darwin PASS)",
+    "fuzz_asan_run_id": 50077014497,
+    "fuzz_asan_summary": "10/10 legacy targets PASS on 6886159ee6; 50028101291 9/9 raft_* targets PASS (1,216,763,903 runs, 0 crashes, codec.rs & fuzz/ unchanged)",
+    "ubsan_status": "NOT_RUN (unsupported by cargo-fuzz; #![forbid(unsafe_code)] + overflow-checks)",
+    "soaks_log_sha256": "781aa95a6f32b9781f024ced0265310257988b39958f17f5ac0903a1e1301677",
+    "disrupted_soaks": [
+      {
+        "seed": 101,
+        "elapsed_s": 900.21,
+        "committed_unique": 5282,
+        "failovers": 30,
+        "quorum_loss_events": 10,
+        "audit_count": 5292,
+        "cdc_count": 5292,
+        "diagnostic_audit_count": 4,
+        "exit_code": 0
+      },
+      {
+        "seed": 202,
+        "elapsed_s": 900.09,
+        "committed_unique": 5086,
+        "failovers": 30,
+        "quorum_loss_events": 10,
+        "audit_count": 5096,
+        "cdc_count": 5096,
+        "diagnostic_audit_count": 2,
+        "exit_code": 0
+      },
+      {
+        "seed": 303,
+        "elapsed_s": 900.14,
+        "committed_unique": 4815,
+        "failovers": 30,
+        "quorum_loss_events": 10,
+        "audit_count": 4825,
+        "cdc_count": 4825,
+        "diagnostic_audit_count": 5,
+        "exit_code": 0
+      }
+    ],
+    "stable_soak": {
+      "seed": 42,
+      "elapsed_s": 3600.6,
+      "committed_unique": 8558,
+      "audit_count": 8568,
+      "cdc_count": 8568,
+      "diagnostic_audit_count": 0,
+      "exit_code": 0
+    },
+    "track_g_1c_tps": [
+      17.11,
+      15.68,
+      15.75
+    ],
+    "independent_human_reviewer": "PENDING",
+    "recommendation": "CONDITIONAL_GO"
   }
 }

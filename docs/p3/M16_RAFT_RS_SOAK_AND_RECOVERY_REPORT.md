@@ -32,3 +32,13 @@
 - **Duration Executed:** Full 900 seconds (`15m`) with continuous leader crash/restart failovers and quorum-loss/restoration cycles.
 - **Ledger & Balance Checks:** `assert_eq!(barrier.total_balance, 1,000,000.00)` **PASS**; `assert_eq!(barrier.balances, oracle_balances)` (`per_account_oracle_match`) **PASS** (`5,903` unique committed transfers, zero lost or duplicated transfers).
 - **Exit 101 Cause (`m16a_bench_soak.rs:457`):** `barrier.audit_count == 5,915` vs `10 + committed_unique == 5,913` (`+2` difference). During minority quorum-loss probes, `CommandOp::Noop` probe requests were appended on `nodes[0]` and `2` of them committed when quorum was restored, incrementing `audit_seq` and `cdc_seq` by `2` without affecting any account balance.
+
+---
+
+## Closure Sprint Re-Execution (`6886159ee622fa6974544c4de00f1b90e231cbca`)
+
+- **Log SHA-256:** `781aa95a6f32b9781f024ced0265310257988b39958f17f5ac0903a1e1301677` (`artifacts/m16a_qual/closure_soak.log`)
+- **Disrupted Soak `seed=101` (`900.21s`):** `committed_unique=5282`, `failovers=30`, `quorum_loss_events=10`, `audit_count=5292`, `cdc_count=5292`, `diagnostic_audit_count=4`, `per_account_oracle_match=true`, `rss_kib=241856`, **exit 0**.
+- **Disrupted Soak `seed=202` (`900.09s`):** `committed_unique=5086`, `failovers=30`, `quorum_loss_events=10`, `audit_count=5096`, `cdc_count=5096`, `diagnostic_audit_count=2`, `per_account_oracle_match=true`, `rss_kib=241808`, **exit 0**.
+- **Disrupted Soak `seed=303` (`900.14s`):** `committed_unique=4815`, `failovers=30`, `quorum_loss_events=10`, `audit_count=4825`, `cdc_count=4825`, `diagnostic_audit_count=5`, `per_account_oracle_match=true`, `rss_kib=133056`, **exit 0**.
+- **Stable Soak `seed=42` (`3600.60s`):** `committed_unique=8558`, `failovers=0`, `quorum_loss_events=0`, `audit_count=8568`, `cdc_count=8568`, `diagnostic_audit_count=0`, `per_account_oracle_match=true`, `rss_kib=398080`, **exit 0**.

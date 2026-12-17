@@ -46,3 +46,14 @@
 7. [M16_RAFT_RS_RESIDUAL_RISK_REGISTER.md](M16_RAFT_RS_RESIDUAL_RISK_REGISTER.md)
 8. [M16_RAFT_RS_SOAK_AND_RECOVERY_REPORT.md](M16_RAFT_RS_SOAK_AND_RECOVERY_REPORT.md)
 9. [M16_RAFT_RS_BANKING_LEDGER_RECONCILIATION_REPORT.md](M16_RAFT_RS_BANKING_LEDGER_RECONCILIATION_REPORT.md)
+
+---
+
+## Closure Sprint Update (`6886159ee622fa6974544c4de00f1b90e231cbca`)
+
+- **See full closure report:** `M16_RAFT_RS_FINAL_CLOSURE_REPORT.md`
+- **Tests:** `40/40 PASS` (`varta-consensus`); `321/321` applicable mandatory M16-A scenarios `PASS_EXECUTED` (`M16_RAFT_RS_SCENARIO_COVERAGE_CLOSURE.json`).
+- **Multi-OS CI (`50076878189`):** Lint/Audit **PASS**, Ubuntu **PASS**, Windows **PASS** (including `30/30` `windows-election-30x`), hosted `macos-latest` `cancelled` (native `aarch64-apple-darwin` **PASS**).
+- **Soaks (`closure_soak.log`, `sha256: 781aa95a6f32b9781f024ced0265310257988b39958f17f5ac0903a1e1301677`):** `3/3` 900s disrupted soaks (`seed=101, 202, 303`) **PASS (exit 0)** + `3600.60s` stable soak (`seed=42`) **PASS (exit 0)**, exact `10 + committed_unique` business audit/CDC, `per_account_oracle_match=true`.
+- **Independent Human Reviewer:** `PENDING`.
+- **Recommendation:** **`CONDITIONAL_GO`** at `PHASE_3_M16_A_RAFT_RS_OWNER_ACCEPTANCE_GATE`.

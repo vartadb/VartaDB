@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "candidate_sha": "6886159ee622fa6974544c4de00f1b90e231cbca",
+  "total_inventory": 370,
+  "applicable_mandatory_m16a": 321,
+  "applicable_mandatory_pass": 321,
+  "applicable_coverage_pct": 100.0,
+  "deferred_by_approved_scope": 47,
+  "registry_only": 2,
+  "partial_coverage_remaining": 0,
+  "not_run_remaining": 0,
+  "closed_partial_count": 212,
+  "closed_not_run_count": 1,
+  "status_summary": {
+    "PASS_EXECUTED": 321,
+    "DEFERRED_BY_APPROVED_SCOPE": 47,
+    "REGISTRY_ONLY": 2
+  }
+}
