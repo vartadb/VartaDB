@@ -443,6 +443,9 @@ impl EncryptedRaftStorage {
                 .write()
                 .map_err(|_| ConsensusError::Internal("storage lock poisoned".into()))?;
             let meta = snap.metadata.clone().unwrap_or_default();
+            if g.hard_state.commit < meta.index {
+                g.hard_state.commit = meta.index;
+            }
             if is_install {
                 if let Some(cs) = meta.conf_state {
                     g.conf_state = cs;
@@ -495,6 +498,9 @@ impl EncryptedRaftStorage {
                 .write()
                 .map_err(|_| ConsensusError::Internal("storage lock poisoned".into()))?;
             g.applied_index = applied_index;
+            if g.hard_state.commit < applied_index {
+                g.hard_state.commit = applied_index;
+            }
             g.sm_state_bytes = sm_state_bytes;
         }
         self.persist_meta_locked()

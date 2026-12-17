@@ -18,6 +18,8 @@ struct SerializableState {
     applied_ops: Vec<(String, String, CommandOp)>,
     audit_seq: u64,
     cdc_seq: u64,
+    #[serde(default)]
+    evicted_before_hlc_ms: u64,
 }
 
 /// Deterministic replicated state machine with exact `Decimal128` double-entry accounting,
@@ -33,6 +35,7 @@ pub struct BankingStateMachine {
     pub applied_ops: BTreeMap<(String, String), CommandOp>,
     pub audit_seq: u64,
     pub cdc_seq: u64,
+    pub evicted_before_hlc_ms: u64,
     pub max_dedup_entries: usize,
     #[cfg(feature = "mutation_test")]
     pub mutations: crate::types::MutationFlags,
@@ -80,6 +83,7 @@ impl BankingStateMachine {
                 .collect(),
             audit_seq: self.audit_seq,
             cdc_seq: self.cdc_seq,
+            evicted_before_hlc_ms: self.evicted_before_hlc_ms,
         };
         serde_json::to_vec(&snap)
             .map_err(|e| ConsensusError::Internal(format!("serialize SM state: {e}")))
@@ -114,6 +118,7 @@ impl BankingStateMachine {
         }
         sm.audit_seq = snap.audit_seq;
         sm.cdc_seq = snap.cdc_seq;
+        sm.evicted_before_hlc_ms = snap.evicted_before_hlc_ms;
         Ok(sm)
     }
 
@@ -173,6 +178,19 @@ impl BankingStateMachine {
                     });
                 }
                 return Ok(prev_resp.clone());
+            }
+            if self.evicted_before_hlc_ms > 0
+                && cmd.hlc_ts.physical_ms <= self.evicted_before_hlc_ms
+            {
+                return Ok(ConsensusResponse {
+                    index,
+                    term,
+                    outcome: ApplyOutcome::RetentionWindowExpired,
+                    hlc_ts: cmd.hlc_ts,
+                    balances: BTreeMap::new(),
+                    audit_seq: self.audit_seq,
+                    cdc_seq: self.cdc_seq,
+                });
             }
         }
 
@@ -404,10 +422,15 @@ impl BankingStateMachine {
             cdc_seq: self.cdc_seq,
         };
 
-        // DEF-05(c): Bound dedup table deterministically via FIFO eviction.
+        // DEF-05(c): Bound dedup table deterministically via FIFO eviction and advance
+        // the retention watermark so evicted requests cannot silently execute as new txns.
         while self.dedup.len() >= self.max_dedup_entries {
             if let Some(oldest_key) = self.dedup_order.pop_front() {
-                self.dedup.remove(&oldest_key);
+                if let Some((_, evicted_resp)) = self.dedup.remove(&oldest_key) {
+                    self.evicted_before_hlc_ms = self
+                        .evicted_before_hlc_ms
+                        .max(evicted_resp.hlc_ts.physical_ms);
+                }
             } else {
                 break;
             }

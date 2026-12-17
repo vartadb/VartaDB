@@ -621,3 +621,178 @@ fn safety_u16_hlc_exact_skew_boundary() {
         Err(ConsensusError::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn def05a_impersonated_from_node_rejected_despite_valid_cluster_ca() {
+    use prost::Message as ProstMessage;
+    use tokio::io::AsyncWriteExt;
+    use varta_consensus::codec::{encode_transport_frame, TransportFrame, TRANSPORT_VERSION};
+
+    let dir = tempfile::tempdir().unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let mut addrs = BTreeMap::new();
+    addrs.insert(1u64, format!("127.0.0.1:{port}"));
+
+    let cfg = make_node_config(dir.path(), 1, vec![1], addrs);
+    let node = RaftRsConsensusNode::open(cfg, Arc::new(DiskFaultController::default()))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(m) = node.status().await {
+            if m.role == NodeRole::Leader {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Node 2 has a valid cluster-CA cert (CN=varta-node-2), but attempts to spoof from_node=3!
+    let (_, node2_client_cfg) = build_mtls_configs(&[0x42u8; 32], 1001, 1, 2).unwrap();
+    let connector = TlsConnector::from(node2_client_cfg);
+    let tcp = TcpStream::connect(format!("127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = connector.connect(sni, tcp).await.unwrap();
+
+    let spoofed_msg = raft::eraftpb::Message {
+        msg_type: raft::eraftpb::MessageType::MsgRequestVote as i32,
+        to: 1,
+        from: 3,
+        term: 999,
+        ..Default::default()
+    };
+    let frame = TransportFrame {
+        version: TRANSPORT_VERSION,
+        cluster_id: 1001,
+        group_id: 1,
+        epoch: 1,
+        from_node: 3, // spoofed!
+        to_node: 1,
+        raft_message_bytes: spoofed_msg.encode_to_vec(),
+    };
+    let encoded = encode_transport_frame(&frame).unwrap();
+    tls.write_all(&(encoded.len() as u32).to_le_bytes())
+        .await
+        .unwrap();
+    tls.write_all(&encoded).await.unwrap();
+    tls.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Node 1's term MUST NOT jump to 999!
+    let st = node.status().await.unwrap();
+    assert!(st.term < 999);
+    node.shutdown().await.unwrap();
+}
+
+#[test]
+fn def05c_evicted_request_outside_retention_window_rejected() {
+    use varta_consensus::state_machine::BankingStateMachine;
+    use varta_consensus::types::ConsensusCommand;
+
+    let mut sm = BankingStateMachine::new(2);
+    let faults = DiskFaultController::default();
+
+    let mk = |req: &str, ms: u64| ConsensusCommand {
+        request_id: req.into(),
+        tenant_id: "t1".into(),
+        principal: PrincipalRole::Admin,
+        hlc_ts: HlcTimestamp {
+            physical_ms: ms,
+            logical: 0,
+        },
+        op: CommandOp::FundAccount {
+            account: "A".into(),
+            amount: Decimal128::from_cents(100_00),
+        },
+    };
+
+    assert_eq!(
+        sm.apply(1, 1, &mk("r1", 1000), &faults).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        sm.apply(2, 1, &mk("r2", 2000), &faults).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+    // r3 evicts r1, advancing evicted_before_hlc_ms = 1000
+    assert_eq!(
+        sm.apply(3, 1, &mk("r3", 3000), &faults).unwrap().outcome,
+        ApplyOutcome::Applied
+    );
+
+    // Replaying evicted r1 (hlc_ts=1000 <= 1000) MUST NOT silently execute as a new txn!
+    let replay = sm.apply(4, 1, &mk("r1", 1000), &faults).unwrap();
+    assert_eq!(replay.outcome, ApplyOutcome::RetentionWindowExpired);
+    assert_eq!(sm.tenant_sum("t1"), Decimal128::from_cents(300_00));
+}
+
+#[tokio::test]
+async fn track_b_snapshot_install_and_log_truncation_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let mut addrs = BTreeMap::new();
+    addrs.insert(1u64, format!("127.0.0.1:{port}"));
+
+    let mut cfg = make_node_config(dir.path(), 1, vec![1], addrs);
+    cfg.budgets.snapshot_threshold_entries = 5;
+    cfg.budgets.compaction_keep_trailing = 2;
+
+    let node = RaftRsConsensusNode::open(cfg.clone(), Arc::new(DiskFaultController::default()))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(m) = node.status().await {
+            if m.role == NodeRole::Leader {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    for i in 0..10 {
+        let r = node
+            .propose(make_cmd(
+                "snap",
+                &format!("s-{i}"),
+                PrincipalRole::Admin,
+                CommandOp::FundAccount {
+                    account: "A".into(),
+                    amount: Decimal128::from_cents(10_00),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, ApplyOutcome::Applied);
+    }
+    let st = node.status().await.unwrap();
+    assert!(st.snapshot_index >= 5);
+    node.shutdown().await.unwrap();
+
+    // Reopen from compacted snapshot + trailing WAL
+    let reopened = RaftRsConsensusNode::open(cfg, Arc::new(DiskFaultController::default()))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(m) = reopened.status().await {
+            if m.role == NodeRole::Leader {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let b = reopened
+        .read_index(ReadContext {
+            tenant_id: "snap".into(),
+            principal: PrincipalRole::Auditor,
+            request_id: "r-snap".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(b.total_balance, Decimal128::from_cents(100_00));
+    reopened.shutdown().await.unwrap();
+}

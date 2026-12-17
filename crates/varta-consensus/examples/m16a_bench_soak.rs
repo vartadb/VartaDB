@@ -4,13 +4,13 @@
     clippy::inconsistent_digit_grouping
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use varta_consensus::types::{
-    ApplyOutcome, CommandOp, ConsensusBudgets, ConsensusCommand, Decimal128, DiskFaultController,
-    HlcTimestamp, NodeRole, PrincipalRole, ReadContext,
+    ApplyOutcome, CommandOp, ConsensusBudgets, ConsensusCommand, ConsensusError, Decimal128,
+    DiskFaultController, HlcTimestamp, NodeRole, PrincipalRole, ReadContext, ReconciliationStatus,
 };
 use varta_consensus::{ConsensusNodeConfig, RaftRsConsensusNode, VartaConsensus};
 
@@ -38,13 +38,13 @@ fn make_cfg(
     }
 }
 
-fn make_cmd(tenant: &str, req: &str, op: CommandOp) -> ConsensusCommand {
+fn make_cmd(tenant: &str, req: &str, seq: u64, op: CommandOp) -> ConsensusCommand {
     ConsensusCommand {
         request_id: req.to_string(),
         tenant_id: tenant.to_string(),
         principal: PrincipalRole::Admin,
         hlc_ts: HlcTimestamp {
-            physical_ms: 1_700_000_000_000,
+            physical_ms: 1_700_000_000_000 + seq,
             logical: 0,
         },
         op,
@@ -97,7 +97,7 @@ async fn start_cluster(
 }
 
 async fn wait_leader(nodes: &[(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultController>)]) -> usize {
-    for _ in 0..200 {
+    for _ in 0..600 {
         for (i, (_, n, _)) in nodes.iter().enumerate() {
             if let Ok(m) = n.status().await {
                 if m.role == NodeRole::Leader {
@@ -122,6 +122,7 @@ async fn run_bench_profile(voters: u64, clients: usize, ops_per_client: usize, w
             .propose(make_cmd(
                 "bench",
                 &format!("seed-{a}"),
+                a as u64,
                 CommandOp::FundAccount {
                     account: format!("acct-{a}"),
                     amount: Decimal128::from_cents(100_000_00),
@@ -166,6 +167,7 @@ async fn run_bench_profile(voters: u64, clients: usize, ops_per_client: usize, w
                         .propose(make_cmd(
                             "bench",
                             &format!("w-{c}-{k}"),
+                            100 + (c * ops_per_client + k) as u64,
                             CommandOp::Transfer {
                                 from,
                                 to,
@@ -273,29 +275,41 @@ async fn main() {
     let (voters_vec, addrs, mut nodes) = start_cluster(dir.path(), voters).await;
     let mut leader_idx = wait_leader(&nodes).await;
 
+    // Independent per-account LedgerOracle
+    let mut oracle_balances: BTreeMap<String, Decimal128> = BTreeMap::new();
+    let mut applied_ids: BTreeSet<String> = BTreeSet::new();
+
     for a in 0..10 {
+        let acct = format!("acct-{a}");
         let r = nodes[leader_idx]
             .1
             .propose(make_cmd(
                 "bench",
                 &format!("seed-{a}"),
+                a as u64,
                 CommandOp::FundAccount {
-                    account: format!("acct-{a}"),
+                    account: acct.clone(),
                     amount: Decimal128::from_cents(100_000_00),
                 },
             ))
             .await
             .unwrap();
         assert_eq!(r.outcome, ApplyOutcome::Applied);
+        oracle_balances.insert(acct, Decimal128::from_cents(100_000_00));
+        applied_ids.insert(format!("seed-{a}"));
     }
 
     let start = Instant::now();
     let target = Duration::from_secs(duration_secs);
     let mut seq = 0u64;
-    let mut committed = 0u64;
-    let mut unknown_or_retry = 0u64;
+    let mut proposal_attempts = 0u64;
+    let mut committed_unique = 0u64;
+    let mut duplicate_replays = 0u64;
+    let mut unknown_reconciled = 0u64;
     let mut failovers = 0u64;
+    let mut quorum_loss_events = 0u64;
     let mut next_disrupt = Duration::from_secs(15);
+    let mut next_quorum_loss = Duration::from_secs(45);
 
     while start.elapsed() < target {
         if disrupt && start.elapsed() >= next_disrupt && nodes.len() == voters_vec.len() {
@@ -317,25 +331,105 @@ async fn main() {
             next_disrupt += Duration::from_secs(30);
         }
 
+        if disrupt && start.elapsed() >= next_quorum_loss && nodes.len() == 3 {
+            // Induce temporary quorum loss by shutting down 2 nodes, verify reject, then restore!
+            let n_a = nodes.pop().unwrap();
+            let n_b = nodes.pop().unwrap();
+            n_a.1.shutdown().await.unwrap();
+            n_b.1.shutdown().await.unwrap();
+
+            let probe_res = nodes[0]
+                .1
+                .propose(make_cmd(
+                    "bench",
+                    &format!("quorum-probe-{quorum_loss_events}"),
+                    9_000_000 + quorum_loss_events,
+                    CommandOp::Noop,
+                ))
+                .await;
+            assert!(
+                matches!(
+                    probe_res,
+                    Err(ConsensusError::NotLeader { .. })
+                        | Err(ConsensusError::UnknownCommit)
+                        | Err(ConsensusError::ProposalTimeout)
+                ),
+                "quorum loss must fail closed, got {probe_res:?}"
+            );
+
+            for (nid, _, _) in [n_a, n_b] {
+                let faults = Arc::new(DiskFaultController::default());
+                let restored = Arc::new(
+                    RaftRsConsensusNode::open(
+                        make_cfg(dir.path(), nid, voters_vec.clone(), addrs.clone()),
+                        Arc::clone(&faults),
+                    )
+                    .await
+                    .unwrap(),
+                );
+                nodes.push((nid, restored, faults));
+            }
+            leader_idx = wait_leader(&nodes).await;
+            quorum_loss_events += 1;
+            next_quorum_loss += Duration::from_secs(90);
+        }
+
         seq += 1;
         let req_id = format!("soak-{seq}");
+        let from = format!("acct-{}", seq % 10);
+        let to = format!("acct-{}", (seq + 1) % 10);
+        let amt = Decimal128::from_cents(1_00);
         let cmd = make_cmd(
             "bench",
             &req_id,
+            100 + seq,
             CommandOp::Transfer {
-                from: format!("acct-{}", seq % 10),
-                to: format!("acct-{}", (seq + 1) % 10),
-                amount: Decimal128::from_cents(1_00),
+                from: from.clone(),
+                to: to.clone(),
+                amount: amt,
                 fee_account: None,
                 fee_amount: Decimal128::ZERO,
             },
         );
-        match nodes[leader_idx].1.propose(cmd).await {
-            Ok(r) if r.outcome == ApplyOutcome::Applied => committed += 1,
-            Ok(other) => panic!("unexpected soak apply outcome: {other:?}"),
-            Err(_) => {
-                unknown_or_retry += 1;
-                leader_idx = wait_leader(&nodes).await;
+
+        let mut done = false;
+        while !done {
+            proposal_attempts += 1;
+            match nodes[leader_idx].1.propose(cmd.clone()).await {
+                Ok(r) if r.outcome == ApplyOutcome::Applied => {
+                    if applied_ids.insert(req_id.clone()) {
+                        committed_unique += 1;
+                        *oracle_balances.get_mut(&from).unwrap() =
+                            oracle_balances[&from].checked_sub(amt).unwrap();
+                        *oracle_balances.get_mut(&to).unwrap() =
+                            oracle_balances[&to].checked_add(amt).unwrap();
+                    } else {
+                        duplicate_replays += 1;
+                    }
+                    done = true;
+                }
+                Ok(other) => panic!("unexpected soak apply outcome: {other:?}"),
+                Err(ConsensusError::UnknownCommit)
+                | Err(ConsensusError::NotLeader { .. })
+                | Err(ConsensusError::ProposalTimeout) => {
+                    leader_idx = wait_leader(&nodes).await;
+                    if let Ok(ReconciliationStatus::Committed(_)) = nodes[leader_idx]
+                        .1
+                        .reconcile("bench".into(), req_id.clone())
+                        .await
+                    {
+                        unknown_reconciled += 1;
+                        if applied_ids.insert(req_id.clone()) {
+                            committed_unique += 1;
+                            *oracle_balances.get_mut(&from).unwrap() =
+                                oracle_balances[&from].checked_sub(amt).unwrap();
+                            *oracle_balances.get_mut(&to).unwrap() =
+                                oracle_balances[&to].checked_add(amt).unwrap();
+                        }
+                        done = true;
+                    }
+                }
+                Err(e) => panic!("unexpected error during soak: {e:?}"),
             }
         }
     }
@@ -350,8 +444,15 @@ async fn main() {
         .await
         .unwrap();
     assert_eq!(barrier.total_balance, Decimal128::from_cents(1_000_000_00));
+    assert_eq!(
+        barrier.balances, oracle_balances,
+        "per-account LedgerOracle mismatch!"
+    );
+    assert_eq!(barrier.audit_count, 10 + committed_unique);
+    assert_eq!(barrier.cdc_count, 10 + committed_unique);
+
     println!(
-        "M16A_SOAK voters={voters} disrupt={disrupt} elapsed_s={:.2} committed={committed} retries={unknown_or_retry} failovers={failovers} total_balance_raw={} audit_count={} cdc_count={} rss_kib={}",
+        "M16A_SOAK voters={voters} disrupt={disrupt} elapsed_s={:.2} logical_requests={seq} proposal_attempts={proposal_attempts} committed_unique={committed_unique} duplicate_replays={duplicate_replays} unknown_reconciled={unknown_reconciled} failovers={failovers} quorum_loss_events={quorum_loss_events} total_balance_raw={} per_account_oracle_match=true audit_count={} cdc_count={} rss_kib={}",
         start.elapsed().as_secs_f64(),
         barrier.total_balance.0,
         barrier.audit_count,

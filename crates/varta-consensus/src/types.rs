@@ -275,6 +275,9 @@ pub enum ApplyOutcome {
     Unauthorized,
     /// Target account or original transaction not found.
     NotFound,
+    /// Request timestamp is at or below the evicted deduplication retention watermark
+    /// and cannot safely be replayed or reconciled without risk of duplicate execution.
+    RetentionWindowExpired,
 }
 
 /// Response returned after quorum commit + deterministic state-machine application.
