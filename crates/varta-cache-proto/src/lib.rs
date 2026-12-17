@@ -161,4 +161,155 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn malformed_resp2_negative_tests() {
+        // Parser-level negative cases
+        assert!(parse_resp2(b"@unknown\r\n", 1024, 64).is_err());
+        assert!(parse_resp2(b":not_an_int\r\n", 1024, 64).is_err());
+        assert!(parse_resp2(b"*-5\r\n", 1024, 64).is_err());
+        assert!(parse_resp2(b"$5\r\nabc\r\n", 1024, 64).is_err()); // truncated bulk
+        assert!(parse_resp2(b"+OK\n", 1024, 64).is_err()); // missing \r
+
+        // Loopback TCP server rejects malformed RESP2 cleanly without crashing
+        let cache = Arc::new(Mutex::new(VartaCache::new(64 * 1024)));
+        let (addr, handle) = spawn_loopback_server(Arc::clone(&cache))
+            .await
+            .expect("server");
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(b"@bad_prefix\r\n").await.expect("write");
+        s.flush().await.expect("flush");
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).await.unwrap_or(0);
+        // Either -ERR response or clean connection close
+        if n > 0 {
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with('-'));
+        }
+
+        // Server remains healthy for valid clients
+        let mut s2 = TcpStream::connect(addr).await.expect("connect 2");
+        s2.write_all(&cmd(&["PING"])).await.expect("ping");
+        let n2 = s2.read(&mut buf).await.expect("read 2");
+        assert!(String::from_utf8_lossy(&buf[..n2]).starts_with("+PONG"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_under_load() {
+        let mut cache = VartaCache::new(4 * 1024 * 1024);
+        for i in 0..250 {
+            cache
+                .set(format!("short:{i}"), b"v".to_vec(), Some(25))
+                .expect("set short");
+            cache
+                .set(format!("long:{i}"), b"v".to_vec(), Some(60_000))
+                .expect("set long");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        for i in 0..250 {
+            assert_eq!(cache.get(&format!("short:{i}")), None);
+            assert_eq!(cache.get(&format!("long:{i}")), Some(b"v".to_vec()));
+        }
+    }
+
+    #[test]
+    fn bounded_memory_lru_eviction_pressure() {
+        let mut cache = VartaCache::new(1024);
+        for i in 0..200 {
+            cache
+                .set(format!("k:{i:03}"), vec![b'a'; 16], None)
+                .expect("set under pressure");
+            assert!(cache.used_bytes() <= 1024);
+        }
+        // Most recent key must still be present; earliest must have been evicted
+        assert!(cache.get("k:199").is_some());
+        assert!(cache.get("k:000").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_task_tcp_access() {
+        let cache = Arc::new(Mutex::new(VartaCache::new(1024 * 1024)));
+        let (addr, handle) = spawn_loopback_server(Arc::clone(&cache))
+            .await
+            .expect("server");
+
+        let mut tasks = Vec::new();
+        for t_id in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                let mut stream = TcpStream::connect(addr).await.expect("connect");
+                let mut buf = [0u8; 512];
+                for iter in 0..10 {
+                    let key = format!("t{t_id}:k{iter}");
+                    stream
+                        .write_all(&cmd(&["SET", &key, "ok"]))
+                        .await
+                        .expect("set");
+                    let n = stream.read(&mut buf).await.expect("r1");
+                    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("+OK"));
+
+                    stream.write_all(&cmd(&["GET", &key])).await.expect("get");
+                    let n = stream.read(&mut buf).await.expect("r2");
+                    assert!(String::from_utf8_lossy(&buf[..n]).contains("ok"));
+
+                    stream
+                        .write_all(&cmd(&["INCR", "shared_seq"]))
+                        .await
+                        .expect("incr");
+                    let n = stream.read(&mut buf).await.expect("r3");
+                    assert!(String::from_utf8_lossy(&buf[..n]).starts_with(':'));
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.expect("task join");
+        }
+        assert_eq!(cache.lock().await.get("shared_seq"), Some(b"80".to_vec()));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_restart_recovery_over_tcp() {
+        let dir = std::env::temp_dir().join(format!("varta_cache_tcp_snap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let snap_path = dir.join("restart.json");
+
+        // Phase 1: populate and snapshot
+        {
+            let cache = Arc::new(Mutex::new(VartaCache::new(1024 * 1024)));
+            let (addr, handle) = spawn_loopback_server(Arc::clone(&cache))
+                .await
+                .expect("server 1");
+            let mut s = TcpStream::connect(addr).await.expect("c1");
+            let mut buf = [0u8; 256];
+            s.write_all(&cmd(&["SET", "session:1", "active", "EX", "120"]))
+                .await
+                .expect("set");
+            let _ = s.read(&mut buf).await.expect("r");
+            cache.lock().await.save_snapshot(&snap_path).expect("save");
+            handle.abort();
+        }
+
+        // Phase 2: restart from snapshot on a new TCP server
+        {
+            let reloaded = VartaCache::load_snapshot(&snap_path, 1024 * 1024).expect("load");
+            let cache2 = Arc::new(Mutex::new(reloaded));
+            let (addr2, handle2) = spawn_loopback_server(Arc::clone(&cache2))
+                .await
+                .expect("server 2");
+            let mut s2 = TcpStream::connect(addr2).await.expect("c2");
+            let mut buf = [0u8; 256];
+            s2.write_all(&cmd(&["GET", "session:1"]))
+                .await
+                .expect("get");
+            let n = s2.read(&mut buf).await.expect("r2");
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("active"));
+
+            s2.write_all(&cmd(&["DBSIZE"])).await.expect("dbsize");
+            let n = s2.read(&mut buf).await.expect("r3");
+            assert_eq!(&buf[..n], b":1\r\n");
+            handle2.abort();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

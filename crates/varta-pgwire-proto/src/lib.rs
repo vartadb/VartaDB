@@ -225,4 +225,205 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn concurrent_tcp_clients_isolated_sessions_and_tx_states() {
+        let (addr, _cancels, handle) = spawn_loopback_server(PgServerConfig::default())
+            .await
+            .expect("server");
+
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                let (mut stream, _, _) = connect_and_handshake(addr).await;
+                if idx % 2 == 0 {
+                    send_tagged(&mut stream, b'Q', b"BEGIN\0").await;
+                    assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+                    assert_eq!(read_backend_msg(&mut stream).await.1[0], b'T');
+
+                    send_tagged(&mut stream, b'Q', b"COMMIT\0").await;
+                    assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+                    assert_eq!(read_backend_msg(&mut stream).await.1[0], b'I');
+                } else {
+                    send_tagged(&mut stream, b'Q', b"SELECT 1\0").await;
+                    assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+                    assert_eq!(read_backend_msg(&mut stream).await.0, b'D');
+                    assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+                    assert_eq!(read_backend_msg(&mut stream).await.1[0], b'I');
+                }
+                send_tagged(&mut stream, b'X', &[]).await;
+            }));
+        }
+        for t in tasks {
+            t.await.expect("client task");
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_failure_returns_sqlstate_28p01_and_closes() {
+        let cfg = PgServerConfig {
+            require_password: Some("secret-varta-pw".to_string()),
+            ..PgServerConfig::default()
+        };
+        let (addr, _cancels, handle) = spawn_loopback_server(cfg).await.expect("server");
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, "varta", "vartadb").await;
+
+        let (tag, body) = read_backend_msg(&mut stream).await;
+        assert_eq!(tag, b'R');
+        assert_eq!(&body[..4], &3i32.to_be_bytes()); // AuthenticationCleartextPassword
+
+        // Wrong password
+        send_tagged(&mut stream, b'p', b"wrong-pw\0").await;
+        let (err_tag, err_body) = read_backend_msg(&mut stream).await;
+        assert_eq!(err_tag, b'E');
+        assert!(String::from_utf8_lossy(&err_body).contains("28P01"));
+
+        // Server closes connection after FATAL auth failure
+        let mut eof = [0u8; 4];
+        assert_eq!(stream.read(&mut eof).await.unwrap_or(0), 0);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_packets_negative_len_and_unknown_tag() {
+        let (addr, _cancels, handle) = spawn_loopback_server(PgServerConfig::default())
+            .await
+            .expect("server");
+
+        // 1. Negative startup length (< 4)
+        let mut s1 = TcpStream::connect(addr).await.expect("connect 1");
+        s1.write_all(&2i32.to_be_bytes()).await.expect("len");
+        s1.flush().await.ok();
+        let mut buf = [0u8; 8];
+        assert_eq!(s1.read(&mut buf).await.unwrap_or(0), 0);
+
+        // 2. Unknown frontend message tag after handshake
+        let (mut s2, _, _) = connect_and_handshake(addr).await;
+        send_tagged(&mut s2, b'?', b"junk").await;
+        assert_eq!(s2.read(&mut buf).await.unwrap_or(0), 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_transaction_blocks_commands_until_rollback() {
+        let (addr, _cancels, handle) = spawn_loopback_server(PgServerConfig::default())
+            .await
+            .expect("server");
+        let (mut stream, _, _) = connect_and_handshake(addr).await;
+
+        send_tagged(&mut stream, b'Q', b"BEGIN\0").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.1[0], b'T');
+
+        // Cause error in tx -> transitions to 'E'
+        send_tagged(&mut stream, b'Q', b"SELECT * FROM missing_table\0").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'E');
+        assert_eq!(read_backend_msg(&mut stream).await.1[0], b'E');
+
+        // Subsequent SELECT 1 must fail with 25P02 while in 'E'
+        send_tagged(&mut stream, b'Q', b"SELECT 1\0").await;
+        let (e_tag, e_body) = read_backend_msg(&mut stream).await;
+        assert_eq!(e_tag, b'E');
+        assert!(String::from_utf8_lossy(&e_body).contains("25P02"));
+        assert_eq!(read_backend_msg(&mut stream).await.1[0], b'E');
+
+        // ROLLBACK restores 'I'
+        send_tagged(&mut stream, b'Q', b"ROLLBACK\0").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.1[0], b'I');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn sqlstate_mapping_for_unsupported_feature_and_syntax_error() {
+        let (addr, _cancels, handle) = spawn_loopback_server(PgServerConfig::default())
+            .await
+            .expect("server");
+        let (mut stream, _, _) = connect_and_handshake(addr).await;
+
+        send_tagged(&mut stream, b'Q', b"CREATE EXTENSION pgcrypto\0").await;
+        let (e1, b1) = read_backend_msg(&mut stream).await;
+        assert_eq!(e1, b'E');
+        assert!(String::from_utf8_lossy(&b1).contains("0A000"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_tagged(&mut stream, b'Q', b"GARBAGE SYNTAX\0").await;
+        let (e2, b2) = read_backend_msg(&mut stream).await;
+        assert_eq!(e2, b'E');
+        assert!(String::from_utf8_lossy(&b2).contains("42601"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pg_catalog_metadata_queries_supported() {
+        let (addr, _cancels, handle) = spawn_loopback_server(PgServerConfig::default())
+            .await
+            .expect("server");
+        let (mut stream, _, _) = connect_and_handshake(addr).await;
+
+        // pg_namespace
+        send_tagged(
+            &mut stream,
+            b'Q',
+            b"SELECT oid, nspname FROM pg_catalog.pg_namespace\0",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let mut rows = 0;
+        loop {
+            let (t, _) = read_backend_msg(&mut stream).await;
+            if t == b'D' {
+                rows += 1;
+            } else {
+                assert_eq!(t, b'C');
+                break;
+            }
+        }
+        assert_eq!(rows, 3);
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // pg_type
+        send_tagged(
+            &mut stream,
+            b'Q',
+            b"SELECT oid, typname FROM pg_catalog.pg_type\0",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let mut type_rows = 0;
+        loop {
+            let (t, _) = read_backend_msg(&mut stream).await;
+            if t == b'D' {
+                type_rows += 1;
+            } else {
+                assert_eq!(t, b'C');
+                break;
+            }
+        }
+        assert_eq!(type_rows, 9);
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // SELECT VERSION() and SHOW server_version
+        send_tagged(&mut stream, b'Q', b"SELECT version()\0").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (_, ver_body) = read_backend_msg(&mut stream).await;
+        assert!(String::from_utf8_lossy(&ver_body).contains("VartaDB"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_tagged(&mut stream, b'Q', b"SHOW server_version\0").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (_, sv_body) = read_backend_msg(&mut stream).await;
+        assert!(String::from_utf8_lossy(&sv_body).contains("16.0-varta-proto"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
 }

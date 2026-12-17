@@ -140,6 +140,167 @@ impl SessionState {
         if upper.starts_with("SET ") {
             return vec![BackendMessage::CommandComplete("SET".to_string())];
         }
+        if upper == "SHOW SERVER_VERSION" {
+            return vec![
+                BackendMessage::RowDescription(vec![ColumnDesc {
+                    name: "server_version".to_string(),
+                    table_oid: 0,
+                    attr_num: 0,
+                    type_oid: PgTypeOid::Text,
+                    format_code: 0,
+                }]),
+                BackendMessage::DataRow(vec![Some(b"16.0-varta-proto".to_vec())]),
+                BackendMessage::CommandComplete("SHOW".to_string()),
+            ];
+        }
+        if upper == "SELECT VERSION()" {
+            return vec![
+                BackendMessage::RowDescription(vec![ColumnDesc {
+                    name: "version".to_string(),
+                    table_oid: 0,
+                    attr_num: 0,
+                    type_oid: PgTypeOid::Text,
+                    format_code: 0,
+                }]),
+                BackendMessage::DataRow(vec![Some(
+                    b"PostgreSQL 16.0 (VartaDB pgwire-proto)".to_vec(),
+                )]),
+                BackendMessage::CommandComplete("SELECT 1".to_string()),
+            ];
+        }
+        if upper == "SELECT CURRENT_DATABASE()" {
+            return vec![
+                BackendMessage::RowDescription(vec![ColumnDesc {
+                    name: "current_database".to_string(),
+                    table_oid: 0,
+                    attr_num: 0,
+                    type_oid: PgTypeOid::Text,
+                    format_code: 0,
+                }]),
+                BackendMessage::DataRow(vec![Some(b"vartadb".to_vec())]),
+                BackendMessage::CommandComplete("SELECT 1".to_string()),
+            ];
+        }
+        if upper.contains("PG_CATALOG.PG_NAMESPACE") || upper.contains("FROM PG_NAMESPACE") {
+            return vec![
+                BackendMessage::RowDescription(vec![
+                    ColumnDesc {
+                        name: "oid".to_string(),
+                        table_oid: 2615,
+                        attr_num: 1,
+                        type_oid: PgTypeOid::Int4,
+                        format_code: 0,
+                    },
+                    ColumnDesc {
+                        name: "nspname".to_string(),
+                        table_oid: 2615,
+                        attr_num: 2,
+                        type_oid: PgTypeOid::Text,
+                        format_code: 0,
+                    },
+                ]),
+                BackendMessage::DataRow(vec![Some(b"11".to_vec()), Some(b"pg_catalog".to_vec())]),
+                BackendMessage::DataRow(vec![Some(b"2200".to_vec()), Some(b"public".to_vec())]),
+                BackendMessage::DataRow(vec![
+                    Some(b"13000".to_vec()),
+                    Some(b"information_schema".to_vec()),
+                ]),
+                BackendMessage::CommandComplete("SELECT 3".to_string()),
+            ];
+        }
+        if upper.contains("PG_CATALOG.PG_TYPE") || upper.contains("FROM PG_TYPE") {
+            let types = [
+                ("16", "bool"),
+                ("23", "int4"),
+                ("20", "int8"),
+                ("701", "float8"),
+                ("25", "text"),
+                ("1700", "numeric"),
+                ("17", "bytea"),
+                ("1114", "timestamp"),
+                ("1082", "date"),
+            ];
+            let mut msgs = vec![BackendMessage::RowDescription(vec![
+                ColumnDesc {
+                    name: "oid".to_string(),
+                    table_oid: 1247,
+                    attr_num: 1,
+                    type_oid: PgTypeOid::Int4,
+                    format_code: 0,
+                },
+                ColumnDesc {
+                    name: "typname".to_string(),
+                    table_oid: 1247,
+                    attr_num: 2,
+                    type_oid: PgTypeOid::Text,
+                    format_code: 0,
+                },
+            ])];
+            for (oid, name) in types {
+                msgs.push(BackendMessage::DataRow(vec![
+                    Some(oid.as_bytes().to_vec()),
+                    Some(name.as_bytes().to_vec()),
+                ]));
+            }
+            msgs.push(BackendMessage::CommandComplete(format!(
+                "SELECT {}",
+                types.len()
+            )));
+            return msgs;
+        }
+        if upper.contains("PG_CATALOG.PG_CLASS") || upper.contains("FROM PG_CLASS") {
+            return vec![
+                BackendMessage::RowDescription(vec![
+                    ColumnDesc {
+                        name: "oid".to_string(),
+                        table_oid: 1259,
+                        attr_num: 1,
+                        type_oid: PgTypeOid::Int4,
+                        format_code: 0,
+                    },
+                    ColumnDesc {
+                        name: "relname".to_string(),
+                        table_oid: 1259,
+                        attr_num: 2,
+                        type_oid: PgTypeOid::Text,
+                        format_code: 0,
+                    },
+                    ColumnDesc {
+                        name: "relkind".to_string(),
+                        table_oid: 1259,
+                        attr_num: 3,
+                        type_oid: PgTypeOid::Text,
+                        format_code: 0,
+                    },
+                ]),
+                BackendMessage::DataRow(vec![
+                    Some(b"1247".to_vec()),
+                    Some(b"pg_type".to_vec()),
+                    Some(b"r".to_vec()),
+                ]),
+                BackendMessage::DataRow(vec![
+                    Some(b"1259".to_vec()),
+                    Some(b"pg_class".to_vec()),
+                    Some(b"r".to_vec()),
+                ]),
+                BackendMessage::DataRow(vec![
+                    Some(b"2615".to_vec()),
+                    Some(b"pg_namespace".to_vec()),
+                    Some(b"r".to_vec()),
+                ]),
+                BackendMessage::CommandComplete("SELECT 3".to_string()),
+            ];
+        }
+        if upper.starts_with("CREATE EXTENSION") || upper.starts_with("LOCK TABLE") {
+            if self.tx_status == TxStatus::InTransaction {
+                self.tx_status = TxStatus::FailedTransaction;
+            }
+            return vec![BackendMessage::ErrorResponse {
+                severity: "ERROR".to_string(),
+                sqlstate: "0A000".to_string(),
+                message: format!("unsupported PostgreSQL feature: {trimmed}"),
+            }];
+        }
         if upper == "SELECT 1" {
             return vec![
                 BackendMessage::RowDescription(vec![ColumnDesc {

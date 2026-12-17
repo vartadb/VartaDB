@@ -68,6 +68,7 @@ impl SourceCatalogReader for SyntheticPgSource {
 #[derive(Debug, Default)]
 pub struct VartaTargetSink {
     pub tables: HashMap<String, Vec<LogicalRow>>,
+    applied_offsets: std::collections::HashSet<(String, usize)>,
 }
 
 impl VartaTargetSink {
@@ -80,6 +81,78 @@ impl VartaTargetSink {
             .entry(table.to_string())
             .or_default()
             .extend(batch);
+    }
+
+    /// Idempotent, constraint-checked batch append:
+    /// - Duplicate `(table, offset)` batches are ignored (`Ok(false)`).
+    /// - `NOT NULL` and `PRIMARY KEY` violations fail atomically without mutating `tables` (rollback).
+    pub fn append_batch_idempotent(
+        &mut self,
+        table: &str,
+        offset: usize,
+        batch: Vec<LogicalRow>,
+        schema: Option<&PgTable>,
+    ) -> Result<bool, MigrateError> {
+        let key = (table.to_string(), offset);
+        if self.applied_offsets.contains(&key) {
+            return Ok(false);
+        }
+
+        if let Some(tbl) = schema {
+            let existing = self.tables.get(table).map(Vec::as_slice).unwrap_or(&[]);
+            let mut seen_pks: std::collections::HashSet<Vec<String>> =
+                std::collections::HashSet::new();
+            let pk_cols: Vec<&str> = tbl
+                .columns
+                .iter()
+                .filter(|c| c.is_primary_key)
+                .map(|c| c.name.as_str())
+                .collect();
+
+            if !pk_cols.is_empty() {
+                for row in existing {
+                    let pk_key: Vec<String> = pk_cols
+                        .iter()
+                        .map(|c| format!("{:?}", row.get(*c)))
+                        .collect();
+                    seen_pks.insert(pk_key);
+                }
+            }
+
+            for row in &batch {
+                for col in &tbl.columns {
+                    if !col.nullable {
+                        match row.get(&col.name) {
+                            None | Some(CellValue::Null) => {
+                                return Err(MigrateError::Target(format!(
+                                    "NOT NULL constraint violation on {table}.{} (batch rolled back)",
+                                    col.name
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !pk_cols.is_empty() {
+                    let pk_key: Vec<String> = pk_cols
+                        .iter()
+                        .map(|c| format!("{:?}", row.get(*c)))
+                        .collect();
+                    if !seen_pks.insert(pk_key) {
+                        return Err(MigrateError::Target(format!(
+                            "PRIMARY KEY constraint violation on {table} (batch rolled back)"
+                        )));
+                    }
+                }
+            }
+        }
+
+        self.tables
+            .entry(table.to_string())
+            .or_default()
+            .extend(batch);
+        self.applied_offsets.insert(key);
+        Ok(true)
     }
 }
 
@@ -134,6 +207,7 @@ pub fn run_batch_migration(
     let tables = source.list_tables()?;
 
     for table in tables {
+        let table_schema = source.describe_table(&table)?;
         let progress = ckpt.tables.entry(table.clone()).or_default().clone();
         if progress.completed {
             continue;
@@ -161,7 +235,7 @@ pub fn run_batch_migration(
             }
 
             let count = batch.len();
-            target.append_batch(&table, batch);
+            target.append_batch_idempotent(&table, offset, batch, Some(&table_schema))?;
             offset += count;
             batch_idx += 1;
 

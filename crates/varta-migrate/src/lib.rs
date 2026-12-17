@@ -152,4 +152,92 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn duplicate_batch_idempotency_prevents_double_insert() {
+        let src = build_fixture_pg();
+        let tbl = src.describe_table("users").expect("describe");
+        let batch0 = src.fetch_batch("users", 0, 3).expect("b0");
+        let batch1 = src.fetch_batch("users", 3, 3).expect("b1");
+
+        let mut target = VartaTargetSink::new();
+        assert!(target
+            .append_batch_idempotent("users", 0, batch0.clone(), Some(&tbl))
+            .expect("first b0"));
+        // Replay batch 0 at offset 0 -> idempotent no-op
+        assert!(!target
+            .append_batch_idempotent("users", 0, batch0, Some(&tbl))
+            .expect("dup b0"));
+        assert!(target
+            .append_batch_idempotent("users", 3, batch1, Some(&tbl))
+            .expect("first b1"));
+
+        assert_eq!(target.tables["users"].len(), 5);
+        let rec = reconcile_migration(&src, &target).expect("reconcile");
+        assert!(rec.passed);
+    }
+
+    #[test]
+    fn constraint_failure_rolls_back_entire_batch() {
+        let src = build_fixture_pg();
+        let tbl = src.describe_table("users").expect("describe");
+        let mut target = VartaTargetSink::new();
+
+        // Seed 1 valid row
+        let valid = src.fetch_batch("users", 0, 1).expect("b0");
+        target
+            .append_batch_idempotent("users", 0, valid, Some(&tbl))
+            .expect("seed");
+        assert_eq!(target.tables["users"].len(), 1);
+
+        // Batch with 1 valid row + 1 NOT NULL violation on email -> entire batch rolled back
+        let mut bad_row = LogicalRow::new();
+        bad_row.insert("id".to_string(), CellValue::Int(99));
+        bad_row.insert("email".to_string(), CellValue::Null);
+        let good_row = src.fetch_batch("users", 1, 1).expect("b1").pop().unwrap();
+        let err = target
+            .append_batch_idempotent("users", 1, vec![good_row, bad_row], Some(&tbl))
+            .expect_err("not null violation");
+        assert!(matches!(err, MigrateError::Target(_)));
+        assert_eq!(target.tables["users"].len(), 1);
+
+        // Batch with duplicate PRIMARY KEY against existing row 1 -> rolled back
+        let mut dup_pk = LogicalRow::new();
+        dup_pk.insert("id".to_string(), CellValue::Int(1));
+        dup_pk.insert(
+            "email".to_string(),
+            CellValue::Text("dup@varta.db".to_string()),
+        );
+        let err_pk = target
+            .append_batch_idempotent("users", 1, vec![dup_pk], Some(&tbl))
+            .expect_err("pk violation");
+        assert!(matches!(err_pk, MigrateError::Target(_)));
+        assert_eq!(target.tables["users"].len(), 1);
+    }
+
+    #[test]
+    fn unsupported_pg_types_rejected_and_reconciliation_report_generated() {
+        for bad_ty in ["circle", "xml", "int4[]", "tsvector"] {
+            assert!(matches!(
+                map_pg_type_to_varta(bad_ty),
+                TypeMappingOutcome::Unsupported { .. }
+            ));
+        }
+
+        let src = build_fixture_pg();
+        let mut target = VartaTargetSink::new();
+        let dir = std::env::temp_dir().join(format!("varta_migrate_rep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ckpt_path = dir.join("ckpt.json");
+
+        run_batch_migration(&src, &mut target, &ckpt_path, 2, None).expect("migrate");
+        let rec = reconcile_migration(&src, &target).expect("reconcile");
+        assert!(rec.passed);
+        assert_eq!(rec.tables.len(), 1);
+        assert_eq!(rec.tables[0].source_checksum, rec.tables[0].target_checksum);
+        let json = serde_json::to_string_pretty(&rec).expect("serialize report");
+        assert!(json.contains("\"passed\": true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
