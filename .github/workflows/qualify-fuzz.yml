@@ -33,6 +33,11 @@ on:
         type: boolean
         required: false
         default: false
+      only_raft_rs_targets:
+        description: "Run only the 9 M16-A Raft-rs fuzz targets"
+        type: boolean
+        required: false
+        default: false
   push:
     branches: [qualify-run-phase-2.6, qualify-run-fuzz]
 
@@ -49,6 +54,7 @@ jobs:
           INCLUDE_VSCRIPT: ${{ github.event.inputs.include_vscript_parser || 'false' }}
           ONLY_VSCRIPT: ${{ github.event.inputs.only_vscript_parser || 'false' }}
           ONLY_VSCRIPT_PIR: ${{ github.event.inputs.only_vscript_pir_decode || 'false' }}
+          ONLY_RAFT_RS: ${{ github.event.inputs.only_raft_rs_targets || 'false' }}
         run: |
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -65,7 +71,19 @@ jobs:
               "checkpoint_branch_decode",
               "branch_storage_op_decode",
           ]
-          if os.environ.get("ONLY_VSCRIPT_PIR") == "true":
+          if os.environ.get("ONLY_RAFT_RS") == "true":
+              targets = [
+                  "raft_message_decode",
+                  "raft_log_entry_decode",
+                  "raft_hardstate_decode",
+                  "raft_snapshot_decode",
+                  "raft_membership_decode",
+                  "raft_transport_frame_decode",
+                  "raft_sm_command_decode",
+                  "raft_hlc_decode",
+                  "raft_event_sequence",
+              ]
+          elif os.environ.get("ONLY_VSCRIPT_PIR") == "true":
               targets = ["vscript_pir_decode"]
           elif os.environ.get("ONLY_VSCRIPT") == "true":
               targets = ["vscript_parser"]
