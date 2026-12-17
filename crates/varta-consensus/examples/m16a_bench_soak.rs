@@ -107,6 +107,12 @@ async fn wait_leader(nodes: &[(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultContr
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    for (i, (id, n, _)) in nodes.iter().enumerate() {
+        eprintln!(
+            "wait_leader timeout node[{i}] id={id}: {:?}",
+            n.status().await
+        );
+    }
     panic!("leader election timed out");
 }
 

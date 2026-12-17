@@ -187,8 +187,10 @@ pub async fn start_mtls_transport(
                                 if msg.from != frame.from_node || msg.to != node_id {
                                     continue;
                                 }
-                                if tx.try_send(msg).is_err() {
-                                    // Backpressure: drop ephemeral raft message; Raft will retransmit.
+                                if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                                    tx.try_send(msg)
+                                {
+                                    break;
                                 }
                             }
                         }
@@ -227,6 +229,7 @@ pub async fn start_mtls_transport(
             if let Some(stream) = peer_conns.get_mut(&pkt.to_node) {
                 if stream.write_all(&len_prefix).await.is_ok()
                     && stream.write_all(&encoded).await.is_ok()
+                    && stream.flush().await.is_ok()
                 {
                     sent = true;
                 } else {
@@ -239,6 +242,7 @@ pub async fn start_mtls_transport(
                         if let Ok(mut tls) = connector.connect(sni, tcp).await {
                             if tls.write_all(&len_prefix).await.is_ok()
                                 && tls.write_all(&encoded).await.is_ok()
+                                && tls.flush().await.is_ok()
                             {
                                 peer_conns.insert(pkt.to_node, tls);
                             }
