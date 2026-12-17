@@ -1,0 +1,134 @@
+{
+  "schema_version": "1.0",
+  "program": "VartaDB Parallel Development Expansion Program",
+  "generated_at": "2026-12-17",
+  "host_constraints": {
+    "cpu_cores": 8,
+    "ram_gib": 8,
+    "free_disk_gib": 6.1,
+    "cargo_build_allowed_in_p3_parallel": false,
+    "max_concurrent_cargo_targets": 1
+  },
+  "tracks": [
+    {
+      "id": "A",
+      "name": "M16-A Consensus Foundation & Evidence Hardening",
+      "branches": ["p3/m16-a-raft-rs-foundation", "p3/m16-a-evidence-hardening"],
+      "depends_on": ["M14", "M15", "S09"],
+      "blocks": ["M16-B", "J_distributed"],
+      "status": "IN_PROGRESS_ISOLATED",
+      "recommendation": "CONDITIONAL_GO",
+      "touch_allowed": false
+    },
+    {
+      "id": "B",
+      "name": "M16-B Multi-Raft, Enterprise Contracts, EP03-C & M16 Qual Prep",
+      "branches": ["p3/arch-m16b-enterprise-prep", "p3/ep03-c-db-architecture-prep", "p3/m16-distributed-qualification-prep"],
+      "depends_on": ["M14", "M15"],
+      "blocks": ["M16-B_impl", "EP03-C_impl"],
+      "status": "PREPARATION_COMPLETE",
+      "recommendation": "GO",
+      "touch_allowed": false
+    },
+    {
+      "id": "C",
+      "name": "Parallel Program Governance & Expansion Specs",
+      "branches": ["p3/parallel-prep"],
+      "depends_on": [],
+      "blocks": ["D", "E", "F", "G", "H", "I", "J"],
+      "status": "IN_PROGRESS",
+      "recommendation": "GO",
+      "touch_allowed": true
+    },
+    {
+      "id": "D",
+      "name": "Advanced SQL Expansion (EP01, EP02, SQLC08)",
+      "branches": ["p3/parallel-sql-expansion"],
+      "depends_on": ["C", "S03", "S04", "M15"],
+      "blocks": ["EP03", "F_full_orm", "G_full_dialect"],
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS", "Host disk/RAM build slot"]
+    },
+    {
+      "id": "E",
+      "name": "Cost-Based Query Optimizer & EXPLAIN ANALYZE",
+      "branches": ["p3/parallel-query-optimizer"],
+      "depends_on": ["C", "S04", "VQL12"],
+      "blocks": ["J_perf_parity"],
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "Host disk/RAM build slot"]
+    },
+    {
+      "id": "F",
+      "name": "PostgreSQL Wire Compatibility (M17 / varta-pgwire)",
+      "branches": ["p3/parallel-pg-compat"],
+      "depends_on": ["C", "S03", "S05", "S10", "M15"],
+      "blocks": ["K_pg_drivers", "I_pg_live_target"],
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner Phase 3 GO", "ADR-0020 approval", "Host disk/RAM build slot"]
+    },
+    {
+      "id": "G",
+      "name": "MySQL Wire Compatibility (varta-mysqlwire)",
+      "branches": ["p3/parallel-mysql-compat"],
+      "depends_on": ["C", "F", "D"],
+      "blocks": ["K_mysql_drivers"],
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner PRD expansion approval", "M17 pgwire pattern stabilization"]
+    },
+    {
+      "id": "H",
+      "name": "VartaCache (RESP2/RESP3 Cache Service)",
+      "branches": ["p3/parallel-vartacache"],
+      "depends_on": ["C", "S05"],
+      "blocks": ["K_cache_sdks"],
+      "status": "PLANNED",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Owner PRD expansion approval", "Strict DB-cache separation ADR", "Host disk/RAM build slot"]
+    },
+    {
+      "id": "I",
+      "name": "VartaMigrate (PG/MySQL/SQLite Discovery & Resumable Import)",
+      "branches": ["p3/parallel-vartamigrate"],
+      "depends_on": ["C", "S03", "S10", "M11"],
+      "blocks": [],
+      "status": "PLANNED",
+      "recommendation": "GO",
+      "blockers": ["Live PG/MySQL/SQLite integration tests require external test fixtures/disk"]
+    },
+    {
+      "id": "J",
+      "name": "VARF Large-Scale Qualification (1 GB - 1 PB)",
+      "branches": ["p3/parallel-varf-scale"],
+      "depends_on": ["C", "E", "A"],
+      "blocks": ["Enterprise_Scale_Claims"],
+      "status": "BLOCKED_ON_HARDWARE",
+      "recommendation": "NO_GO",
+      "blockers": ["6.1 GiB free disk blocks >=10 GB physical runs", "8 GiB RAM blocks large working-set benchmarks", "Dedicated cloud/bare-metal runner required"]
+    },
+    {
+      "id": "K",
+      "name": "VartaDB-Connector & VartaDB-Studio Ecosystem Sync",
+      "branches": ["p3/m15-connector-ssi", "p3/m15-studio-ssi", "p3/td02-studio-vartarules"],
+      "depends_on": ["F", "G", "H", "I"],
+      "blocks": [],
+      "status": "PARTIAL_ACTIVE",
+      "recommendation": "CONDITIONAL_GO",
+      "blockers": ["Studio .agg -> .aggregate alignment", "Tracks F/G/H/I wire readiness"]
+    },
+    {
+      "id": "L",
+      "name": "Independent Human Review & SQLC01 Normative Closure",
+      "branches": [],
+      "depends_on": [],
+      "blocks": ["Enterprise_Release", "SQL_2023_Conformance_Claim"],
+      "status": "BLOCKED",
+      "recommendation": "NO_GO",
+      "blockers": ["Independent Human Reviewer = PENDING", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS"]
+    }
+  ]
+}
