@@ -150,6 +150,13 @@ pub async fn start_mtls_transport(
             let tx = inbound_tx.clone();
             tokio::spawn(async move {
                 if let Ok(mut tls) = acc.accept(stream).await {
+                    let peer_cert_der: Vec<u8> = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|c| c.first())
+                        .map(|c| c.as_ref().to_vec())
+                        .unwrap_or_default();
                     loop {
                         let mut len_buf = [0u8; 4];
                         if tls.read_exact(&mut len_buf).await.is_err() {
@@ -166,9 +173,20 @@ pub async fn start_mtls_transport(
                         if let Ok(frame) =
                             decode_transport_frame(&buf, max_frame_bytes, cluster_id, group_id)
                         {
+                            // DEF-05(a): Bind peer cert CN (varta-node-{from_node}) + check to_node & epoch
+                            let expected_cn = format!("varta-node-{}", frame.from_node);
+                            let cn_matches = peer_cert_der
+                                .windows(expected_cn.len())
+                                .any(|w| w == expected_cn.as_bytes());
+                            if !cn_matches || frame.to_node != node_id || frame.epoch != epoch {
+                                continue;
+                            }
                             if let Ok(msg) =
                                 RaftMessage::decode(frame.raft_message_bytes.as_slice())
                             {
+                                if msg.from != frame.from_node || msg.to != node_id {
+                                    continue;
+                                }
                                 if tx.try_send(msg).is_err() {
                                     // Backpressure: drop ephemeral raft message; Raft will retransmit.
                                 }

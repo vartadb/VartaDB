@@ -309,7 +309,9 @@ fn run_raft_actor(
                 }) => {
                     let status = if let Some((_, resp)) = sm.dedup.get(&(tenant_id, request_id)) {
                         ReconciliationStatus::Committed(resp.clone())
-                    } else if raw_node.raft.state == StateRole::Leader {
+                    } else if raw_node.raft.state == StateRole::Leader
+                        && storage.applied_index() >= raw_node.raft.raft_log.committed
+                    {
                         ReconciliationStatus::NotCommitted
                     } else {
                         ReconciliationStatus::UnknownCommit
@@ -490,14 +492,18 @@ fn run_raft_actor(
             send_messages(ready.take_messages(), &outbound_tx);
 
             // 4b. Snapshot installation (if any) before entries & HardState
+            let mut snap_ok = true;
             if !ready.snapshot().is_empty() {
                 if let Err(e) = storage.apply_or_save_snapshot(ready.snapshot().clone(), true) {
                     tracing::error!(error = %e, "failed to install snapshot");
+                    snap_ok = false;
                 } else if let Ok(restored) = BankingStateMachine::from_bytes(
                     &storage.sm_state_bytes(),
                     config.budgets.max_dedup_entries,
                 ) {
                     sm = restored;
+                } else {
+                    snap_ok = false;
                 }
             }
 
@@ -575,22 +581,27 @@ fn run_raft_actor(
                 }
             }
 
-            // 4g. Advance Ready -> LightReady
-            let mut light_rd = raw_node.advance(ready);
-            send_messages(light_rd.take_messages(), &outbound_tx);
-            let light_committed = light_rd.take_committed_entries();
-            if !light_committed.is_empty() {
-                apply_committed_entries(
-                    &light_committed,
-                    &mut raw_node,
-                    &storage,
-                    &mut sm,
-                    &faults,
-                    &mut pending_proposals,
-                    &mut pending_conf_changes,
-                );
+            // 4g. Advance Ready -> LightReady ONLY if snapshot and WAL/HardState persisted cleanly (DEF-01)
+            if snap_ok && persist_ok {
+                let mut light_rd = raw_node.advance(ready);
+                send_messages(light_rd.take_messages(), &outbound_tx);
+                let light_committed = light_rd.take_committed_entries();
+                if !light_committed.is_empty() {
+                    apply_committed_entries(
+                        &light_committed,
+                        &mut raw_node,
+                        &storage,
+                        &mut sm,
+                        &faults,
+                        &mut pending_proposals,
+                        &mut pending_conf_changes,
+                    );
+                }
+                raw_node.advance_apply();
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
             }
-            raw_node.advance_apply();
 
             // 4h. Automatic snapshot & compaction threshold
             let cur_applied = storage.applied_index();
@@ -688,6 +699,8 @@ fn apply_committed_entries(
     pending_conf_changes: &mut BTreeMap<u64, PendingConfChange>,
 ) {
     let mut last_applied = storage.applied_index();
+    let mut deferred_proposal_acks: Vec<(u64, ConsensusResponse)> = Vec::new();
+    let mut deferred_conf_acks: Vec<(u64, ConfStateView)> = Vec::new();
     for entry in entries {
         if entry.index <= last_applied {
             continue;
@@ -699,9 +712,7 @@ fn apply_committed_entries(
                         let _ = storage.set_conf_state(cs.clone());
                         if let Ok(ctx) = serde_json::from_slice::<ConfChangeContext>(&entry.context)
                         {
-                            if let Some(waiter) = pending_conf_changes.remove(&ctx.proposal_id) {
-                                let _ = waiter.reply.send(Ok(conf_state_to_view(&cs)));
-                            }
+                            deferred_conf_acks.push((ctx.proposal_id, conf_state_to_view(&cs)));
                         }
                     }
                 }
@@ -713,9 +724,7 @@ fn apply_committed_entries(
                         let _ = storage.set_conf_state(cs.clone());
                         if let Ok(ctx) = serde_json::from_slice::<ConfChangeContext>(&entry.context)
                         {
-                            if let Some(waiter) = pending_conf_changes.remove(&ctx.proposal_id) {
-                                let _ = waiter.reply.send(Ok(conf_state_to_view(&cs)));
-                            }
+                            deferred_conf_acks.push((ctx.proposal_id, conf_state_to_view(&cs)));
                         }
                     }
                 }
@@ -729,9 +738,7 @@ fn apply_committed_entries(
                     match sm.apply(entry.index, entry.term, &payload.cmd, faults) {
                         Ok(resp) => {
                             last_applied = entry.index;
-                            if let Some(waiter) = pending_proposals.remove(&payload.proposal_id) {
-                                let _ = waiter.reply.send(Ok(resp));
-                            }
+                            deferred_proposal_acks.push((payload.proposal_id, resp));
                         }
                         Err(e) => {
                             #[cfg(feature = "mutation_test")]
@@ -751,9 +758,41 @@ fn apply_committed_entries(
         }
     }
 
-    if last_applied > storage.applied_index() {
-        if let Ok(sm_bytes) = sm.to_bytes() {
-            let _ = storage.set_applied_and_sm_state(last_applied, sm_bytes);
+    // DEF-05(b): Persist applied_index + SM state BEFORE acknowledging clients.
+    let persist_applied_res: Result<(), ConsensusError> = if last_applied > storage.applied_index()
+    {
+        match sm.to_bytes() {
+            Ok(sm_bytes) => storage.set_applied_and_sm_state(last_applied, sm_bytes),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(())
+    };
+
+    match persist_applied_res {
+        Ok(()) => {
+            for (pid, resp) in deferred_proposal_acks {
+                if let Some(waiter) = pending_proposals.remove(&pid) {
+                    let _ = waiter.reply.send(Ok(resp));
+                }
+            }
+            for (cid, cs) in deferred_conf_acks {
+                if let Some(waiter) = pending_conf_changes.remove(&cid) {
+                    let _ = waiter.reply.send(Ok(cs));
+                }
+            }
+        }
+        Err(e) => {
+            for (pid, _) in deferred_proposal_acks {
+                if let Some(waiter) = pending_proposals.remove(&pid) {
+                    let _ = waiter.reply.send(Err(e.clone()));
+                }
+            }
+            for (cid, _) in deferred_conf_acks {
+                if let Some(waiter) = pending_conf_changes.remove(&cid) {
+                    let _ = waiter.reply.send(Err(e.clone()));
+                }
+            }
         }
     }
 }

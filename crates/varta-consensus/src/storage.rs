@@ -259,8 +259,28 @@ impl EncryptedRaftStorage {
                 let pt = aead_decrypt(&key, &aad, frame_payload)?;
                 let entry = Entry::decode(pt.as_slice())
                     .map_err(|e| ConsensusError::CorruptData(format!("WAL entry decode: {e}")))?;
+                // DEF-02: truncate any conflicting suffix entries >= entry.index on replay
+                let stale_suffix: Vec<LogIndex> =
+                    entries.range(entry.index..).map(|(k, _)| *k).collect();
+                for k in stale_suffix {
+                    entries.remove(&k);
+                }
                 entries.insert(entry.index, entry);
                 offset += 12 + len;
+            }
+            // DEF-03: truncate incomplete trailing WAL frame on disk so subsequent appends remain valid
+            if offset < raw.len() {
+                drop(f);
+                let wal_file = OpenOptions::new()
+                    .write(true)
+                    .open(&wal_path)
+                    .map_err(|e| ConsensusError::StorageIo(e.to_string()))?;
+                wal_file
+                    .set_len(offset as u64)
+                    .map_err(|e| ConsensusError::StorageIo(e.to_string()))?;
+                wal_file
+                    .sync_all()
+                    .map_err(|e| ConsensusError::StorageIo(e.to_string()))?;
             }
         }
 

@@ -147,7 +147,96 @@ async fn safety_crash_boundaries_audit_cdc_fail_closed_and_torn_wal_tail() {
     assert_eq!(b.total_balance, Decimal128::from_cents(250_00));
     assert_eq!(b.audit_count, 2);
     assert_eq!(b.cdc_count, 2);
+
+    // DEF-03 regression: propose after torn WAL tail recovery, shutdown, and reopen a 2nd time!
+    let r3 = reopened
+        .propose(make_cmd(
+            "safe",
+            "k3",
+            PrincipalRole::Admin,
+            CommandOp::FundAccount {
+                account: "A".into(),
+                amount: Decimal128::from_cents(10_00),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r3.outcome, ApplyOutcome::Applied);
     reopened.shutdown().await.unwrap();
+
+    let cfg2 = make_node_config(dir.path(), 1, vec![1], addrs);
+    let reopened2 = RaftRsConsensusNode::open(cfg2, Arc::new(DiskFaultController::default()))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(m) = reopened2.status().await {
+            if m.role == NodeRole::Leader {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let b2 = reopened2
+        .read_index(ReadContext {
+            tenant_id: "safe".into(),
+            principal: PrincipalRole::Auditor,
+            request_id: "check-2".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(b2.total_balance, Decimal128::from_cents(260_00));
+    reopened2.shutdown().await.unwrap();
+}
+
+#[test]
+fn def02_wal_replay_truncates_conflicting_suffix() {
+    use raft::eraftpb::Entry;
+    use raft::Storage;
+    use varta_consensus::storage::EncryptedRaftStorage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Arc::new(DiskFaultController::default());
+    let key = [0x11u8; 32];
+    {
+        let st = EncryptedRaftStorage::open(
+            1,
+            1,
+            1,
+            dir.path(),
+            key,
+            &[1, 2, 3],
+            &[],
+            Arc::clone(&faults),
+        )
+        .unwrap();
+        let e1 = Entry {
+            term: 1,
+            index: 1,
+            ..Default::default()
+        };
+        let e2 = Entry {
+            term: 1,
+            index: 2,
+            ..Default::default()
+        };
+        let e3 = Entry {
+            term: 1,
+            index: 3,
+            ..Default::default()
+        };
+        st.append_and_persist(&[e1, e2, e3], None).unwrap();
+        // Overwrite from index 2 with term 2
+        let e2_new = Entry {
+            term: 2,
+            index: 2,
+            ..Default::default()
+        };
+        st.append_and_persist(&[e2_new], None).unwrap();
+    }
+    let reopened =
+        EncryptedRaftStorage::open(1, 1, 1, dir.path(), key, &[1, 2, 3], &[], faults).unwrap();
+    assert_eq!(reopened.last_index().unwrap(), 2);
+    assert_eq!(reopened.term(2).unwrap(), 2);
 }
 
 #[test]
@@ -262,7 +351,7 @@ async fn safety_u02_u08_wal_identity_binding_and_disk_fault_fail_closed() {
     // Inject WAL append, fsync, and snapshot persist failures -> must fail closed
     faults.fail_next_wal_append.store(true, Ordering::SeqCst);
     assert!(matches!(
-        storage.append_and_persist(&[entry.clone()], None),
+        storage.append_and_persist(std::slice::from_ref(&entry), None),
         Err(ConsensusError::StorageIo(_))
     ));
     faults.fail_next_fsync.store(true, Ordering::SeqCst);

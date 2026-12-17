@@ -267,7 +267,7 @@ pub fn make_node_config(
         election_tick: 10,
         heartbeat_tick: 2,
         tick_interval_ms: 20,
-        proposal_timeout_ms: 3000,
+        proposal_timeout_ms: 10000,
         budgets: ConsensusBudgets::default(),
     }
 }

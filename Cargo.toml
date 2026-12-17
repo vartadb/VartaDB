@@ -49,8 +49,8 @@ hyper = { version = "1.6", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 proptest = "1.5"
 prost = "0.14"
-raft = { git = "https://github.com/vartadb/raft-rs.git", rev = "b0ab5ee60116a8c3ebddf4a484f6316087a17e09", default-features = false, features = ["prost-codec"] }
-raft-proto = { git = "https://github.com/vartadb/raft-rs.git", rev = "b0ab5ee60116a8c3ebddf4a484f6316087a17e09", default-features = false, features = ["prost-codec"] }
+raft = { version = "0.7.0", git = "https://github.com/vartadb/raft-rs.git", rev = "b0ab5ee60116a8c3ebddf4a484f6316087a17e09", default-features = false, features = ["prost-codec"] }
+raft-proto = { version = "0.7.0", git = "https://github.com/vartadb/raft-rs.git", rev = "b0ab5ee60116a8c3ebddf4a484f6316087a17e09", default-features = false, features = ["prost-codec"] }
 rand = "0.8"
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

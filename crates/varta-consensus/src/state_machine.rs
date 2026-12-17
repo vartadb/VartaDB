@@ -5,7 +5,7 @@ use crate::types::{
     DiskFaultController, LogIndex, PrincipalRole, Term,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -27,6 +27,7 @@ pub struct BankingStateMachine {
     pub accounts: BTreeMap<(String, String), Decimal128>,
     pub kv: BTreeMap<(String, String), Vec<u8>>,
     pub dedup: BTreeMap<(String, String), (u64, ConsensusResponse)>,
+    pub dedup_order: VecDeque<(String, String)>,
     pub outflow_rules: BTreeMap<String, Decimal128>,
     pub daily_outflow: BTreeMap<(String, String), Decimal128>,
     pub applied_ops: BTreeMap<(String, String), CommandOp>,
@@ -98,7 +99,9 @@ impl BankingStateMachine {
             sm.kv.insert((t, k), v);
         }
         for (t, r, d, resp) in snap.dedup {
-            sm.dedup.insert((t, r), (d, resp));
+            let k = (t, r);
+            sm.dedup_order.push_back(k.clone());
+            sm.dedup.insert(k, (d, resp));
         }
         for (t, v) in snap.outflow_rules {
             sm.outflow_rules.insert(t, v);
@@ -401,12 +404,15 @@ impl BankingStateMachine {
             cdc_seq: self.cdc_seq,
         };
 
-        // Bound dedup table deterministically.
-        if self.dedup.len() >= self.max_dedup_entries {
-            if let Some(first_key) = self.dedup.keys().next().cloned() {
-                self.dedup.remove(&first_key);
+        // DEF-05(c): Bound dedup table deterministically via FIFO eviction.
+        while self.dedup.len() >= self.max_dedup_entries {
+            if let Some(oldest_key) = self.dedup_order.pop_front() {
+                self.dedup.remove(&oldest_key);
+            } else {
+                break;
             }
         }
+        self.dedup_order.push_back(dkey.clone());
         self.dedup.insert(dkey, (digest, resp.clone()));
         Ok(resp)
     }
