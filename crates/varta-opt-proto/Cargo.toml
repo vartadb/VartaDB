@@ -13,3 +13,8 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+varta-engine-adapter = { path = "../varta-engine-adapter" }
+
+[dev-dependencies]
+tempfile = "3.27"

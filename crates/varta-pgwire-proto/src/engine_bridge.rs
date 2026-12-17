@@ -1,0 +1,448 @@
+//! Real-engine PostgreSQL v3 wire bridge backed by `ExperimentalEngineAdapter`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+use varta_engine_adapter::{
+    AdapterQueryResult, AdapterSession, AdapterType, Credentials, ExperimentalEngineAdapter,
+    Params, SecretString, TxState, Value,
+};
+
+use crate::codec::{
+    read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
+    FrontendMessage, PgTypeOid, PgWireError, StartupPacket, TxStatus,
+};
+use crate::server::{CancelRegistry, PgServerConfig};
+
+fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
+    match ty {
+        AdapterType::Int64 => PgTypeOid::Int8,
+        AdapterType::Bool => PgTypeOid::Bool,
+        _ => PgTypeOid::Text,
+    }
+}
+
+fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { b"t".to_vec() } else { b"f".to_vec() }),
+        Value::Int(i) => Some(i.to_string().into_bytes()),
+        Value::Float(f) => Some(f.get().to_string().into_bytes()),
+        Value::Decimal(d) => Some(d.to_string().into_bytes()),
+        Value::Timestamp(t) => Some(t.as_nanos().to_string().into_bytes()),
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        Value::Bytes(b) => Some(format!("\\x{}", hex_encode(b)).into_bytes()),
+        Value::Array(_) | Value::Object(_) => Some(format!("{val:?}").into_bytes()),
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn tx_state_to_pg(state: TxState) -> TxStatus {
+    match state {
+        TxState::Idle => TxStatus::Idle,
+        TxState::InTransaction => TxStatus::InTransaction,
+        TxState::Aborted => TxStatus::FailedTransaction,
+    }
+}
+
+async fn handle_pg_engine_conn(
+    mut stream: TcpStream,
+    config: PgServerConfig,
+    adapter: ExperimentalEngineAdapter,
+    fallback_creds: Credentials,
+    cancels: Arc<CancelRegistry>,
+) -> Result<(), PgWireError> {
+    let mut database = None;
+    let mut username = None;
+
+    loop {
+        match read_startup_packet(&mut stream, config.max_packet_bytes).await? {
+            StartupPacket::SslRequest => {
+                stream.write_all(b"N").await?;
+                stream.flush().await?;
+            }
+            StartupPacket::CancelRequest { pid, secret } => {
+                let _ = cancels.cancel(pid, secret).await;
+                return Ok(());
+            }
+            StartupPacket::Startup { params, .. } => {
+                for (k, v) in params {
+                    if k == "database" && !v.is_empty() {
+                        database = Some(v);
+                    } else if k == "user" && !v.is_empty() {
+                        username = Some(v);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let creds = match username {
+        Some(u) if u == fallback_creds.username => fallback_creds.clone(),
+        Some(u) => Credentials {
+            username: u,
+            password: SecretString::new(String::new()),
+        },
+        None => fallback_creds.clone(),
+    };
+
+    let mut session = match adapter.open_session(creds, database.as_deref(), None).await {
+        Ok(s) => s,
+        Err(err) => {
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: err.sqlstate().to_string(),
+                    message: err.to_string(),
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+    };
+
+    let (pid, secret, _cancel_flag) = cancels.register().await;
+    write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
+    write_backend_message(
+        &mut stream,
+        &BackendMessage::ParameterStatus {
+            name: "server_version".to_string(),
+            value: "15.0 (VartaDB-engine-adapter)".to_string(),
+        },
+    )
+    .await?;
+    write_backend_message(&mut stream, &BackendMessage::BackendKeyData { pid, secret }).await?;
+    write_backend_message(&mut stream, &BackendMessage::ReadyForQuery(TxStatus::Idle)).await?;
+    stream.flush().await?;
+
+    loop {
+        let msg = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
+            Ok(m) => m,
+            Err(PgWireError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(e) => {
+                cancels.unregister(pid, secret).await;
+                return Err(e);
+            }
+        };
+
+        match msg {
+            FrontendMessage::Terminate => break,
+            FrontendMessage::Query(sql) => {
+                execute_sql_statement(&mut stream, &mut session, &sql).await?;
+                write_backend_message(
+                    &mut stream,
+                    &BackendMessage::ReadyForQuery(tx_state_to_pg(session.tx_state())),
+                )
+                .await?;
+                stream.flush().await?;
+            }
+            FrontendMessage::Sync => {
+                write_backend_message(
+                    &mut stream,
+                    &BackendMessage::ReadyForQuery(tx_state_to_pg(session.tx_state())),
+                )
+                .await?;
+                stream.flush().await?;
+            }
+            FrontendMessage::Flush => {
+                stream.flush().await?;
+            }
+            _ => {
+                write_backend_message(
+                    &mut stream,
+                    &BackendMessage::ErrorResponse {
+                        severity: "ERROR".to_string(),
+                        sqlstate: "0A000".to_string(),
+                        message: "extended protocol not yet wired in engine_bridge".to_string(),
+                    },
+                )
+                .await?;
+                stream.flush().await?;
+            }
+        }
+    }
+
+    cancels.unregister(pid, secret).await;
+    let _ = session.logout();
+    Ok(())
+}
+
+async fn execute_sql_statement(
+    stream: &mut TcpStream,
+    session: &mut AdapterSession,
+    raw_sql: &str,
+) -> Result<(), PgWireError> {
+    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    if trimmed.is_empty() {
+        write_backend_message(stream, &BackendMessage::EmptyQueryResponse).await?;
+        return Ok(());
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "BEGIN" || upper == "START TRANSACTION" {
+        match session.begin(None) {
+            Ok(_) => {
+                write_backend_message(
+                    stream,
+                    &BackendMessage::CommandComplete("BEGIN".to_string()),
+                )
+                .await?;
+            }
+            Err(err) => send_err(stream, err.sqlstate(), &err.to_string()).await?,
+        }
+        return Ok(());
+    }
+    if upper == "COMMIT" || upper == "END" {
+        match session.commit().await {
+            Ok(_) => {
+                write_backend_message(
+                    stream,
+                    &BackendMessage::CommandComplete("COMMIT".to_string()),
+                )
+                .await?;
+            }
+            Err(err) => send_err(stream, err.sqlstate(), &err.to_string()).await?,
+        }
+        return Ok(());
+    }
+    if upper == "ROLLBACK" {
+        match session.rollback() {
+            Ok(()) => {
+                write_backend_message(
+                    stream,
+                    &BackendMessage::CommandComplete("ROLLBACK".to_string()),
+                )
+                .await?;
+            }
+            Err(err) => send_err(stream, err.sqlstate(), &err.to_string()).await?,
+        }
+        return Ok(());
+    }
+
+    match session.execute_sql(raw_sql, Params::new()).await {
+        Ok(AdapterQueryResult::Rows {
+            columns,
+            rows,
+            total_rows,
+        }) => {
+            let descs: Vec<ColumnDesc> = columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ColumnDesc {
+                    name: c.name.clone(),
+                    table_oid: 0,
+                    attr_num: (i + 1) as i16,
+                    type_oid: map_adapter_type_to_pg_oid(c.data_type),
+                    format_code: 0,
+                })
+                .collect();
+            write_backend_message(stream, &BackendMessage::RowDescription(descs)).await?;
+            for row in rows {
+                let vals = columns
+                    .iter()
+                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
+                    .collect();
+                write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
+            }
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete(format!("SELECT {total_rows}")),
+            )
+            .await?;
+        }
+        Ok(AdapterQueryResult::Mutated { affected }) => {
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete(format!("OK {affected}")),
+            )
+            .await?;
+        }
+        Ok(AdapterQueryResult::Explain { plan }) => {
+            let descs = vec![ColumnDesc {
+                name: "QUERY PLAN".to_string(),
+                table_oid: 0,
+                attr_num: 1,
+                type_oid: PgTypeOid::Text,
+                format_code: 0,
+            }];
+            write_backend_message(stream, &BackendMessage::RowDescription(descs)).await?;
+            write_backend_message(
+                stream,
+                &BackendMessage::DataRow(vec![Some(plan.into_bytes())]),
+            )
+            .await?;
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete("EXPLAIN".to_string()),
+            )
+            .await?;
+        }
+        Err(err) => {
+            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_err(stream: &mut TcpStream, sqlstate: &str, msg: &str) -> Result<(), PgWireError> {
+    write_backend_message(
+        stream,
+        &BackendMessage::ErrorResponse {
+            severity: "ERROR".to_string(),
+            sqlstate: sqlstate.to_string(),
+            message: msg.to_string(),
+        },
+    )
+    .await
+}
+
+/// Spawns a loopback PostgreSQL v3 wire server backed by a real [`ExperimentalEngineAdapter`].
+pub async fn spawn_loopback_server_with_adapter(
+    config: PgServerConfig,
+    adapter: ExperimentalEngineAdapter,
+    default_creds: Credentials,
+) -> Result<(SocketAddr, Arc<CancelRegistry>, JoinHandle<()>), PgWireError> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let cancels = Arc::new(CancelRegistry::new());
+    let cancels_srv = Arc::clone(&cancels);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let cfg = config.clone();
+            let adp = adapter.clone();
+            let creds = default_creds.clone();
+            let reg = Arc::clone(&cancels_srv);
+            tokio::spawn(async move {
+                let _ = handle_pg_engine_conn(stream, cfg, adp, creds, reg).await;
+            });
+        }
+    });
+
+    Ok((addr, cancels, handle))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use varta_engine_adapter::EncryptionKey;
+
+    use super::*;
+    use crate::codec::PG_PROTOCOL_V3;
+
+    async fn read_backend_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.expect("header");
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).await.expect("body");
+        (hdr[0], body)
+    }
+
+    async fn send_startup(stream: &mut TcpStream, user: &str, db: &str) {
+        let mut body = Vec::new();
+        body.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
+        body.extend_from_slice(b"user\0");
+        body.extend_from_slice(user.as_bytes());
+        body.push(0);
+        body.extend_from_slice(b"database\0");
+        body.extend_from_slice(db.as_bytes());
+        body.push(0);
+        body.push(0);
+        let len = (body.len() + 4) as i32;
+        stream.write_all(&len.to_be_bytes()).await.expect("len");
+        stream.write_all(&body).await.expect("body");
+        stream.flush().await.expect("flush");
+    }
+
+    async fn send_query(stream: &mut TcpStream, sql: &str) {
+        let mut payload = sql.as_bytes().to_vec();
+        payload.push(0);
+        let len = (payload.len() + 4) as i32;
+        stream.write_all(b"Q").await.expect("tag");
+        stream.write_all(&len.to_be_bytes()).await.expect("len");
+        stream.write_all(&payload).await.expect("payload");
+        stream.flush().await.expect("flush");
+    }
+
+    #[tokio::test]
+    async fn pgwire_real_engine_crud_and_tx_status() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x42; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, "owner", "default").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'R');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'S');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'K');
+        let (z, z_body) = read_backend_msg(&mut stream).await;
+        assert_eq!((z, z_body[0]), (b'Z', b'I'));
+
+        // CREATE TABLE + BEGIN + INSERT + COMMIT + SELECT
+        send_query(
+            &mut stream,
+            "CREATE TABLE pg_t (_id TEXT PRIMARY KEY, v BIGINT);",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_query(&mut stream, "BEGIN;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        let (_, z_tx) = read_backend_msg(&mut stream).await;
+        assert_eq!(z_tx[0], b'T');
+
+        send_query(&mut stream, "INSERT INTO pg_t (_id, v) VALUES ('k1', 42);").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_query(&mut stream, "COMMIT;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        let (_, z_idle) = read_backend_msg(&mut stream).await;
+        assert_eq!(z_idle[0], b'I');
+
+        send_query(&mut stream, "SELECT _id, v FROM pg_t;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (d_tag, d_body) = read_backend_msg(&mut stream).await;
+        assert_eq!(d_tag, b'D');
+        assert!(String::from_utf8_lossy(&d_body).contains("42"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+}

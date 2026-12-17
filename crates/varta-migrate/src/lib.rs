@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 //! Track I isolated prototype: VartaMigrate PostgreSQL-first migration & reconciliation MVP.
 
+pub mod engine_bridge;
 pub mod pipeline;
 pub mod schema;
+
+pub use engine_bridge::migrate_source_to_engine;
 
 pub use pipeline::{
     logical_rows_checksum, reconcile_migration, run_batch_migration, MigrationCheckpoint,

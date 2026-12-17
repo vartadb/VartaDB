@@ -89,7 +89,10 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Compute `mysql_native_password` scramble: `SHA1(password) XOR SHA1(nonce || SHA1(SHA1(password)))`.
+/// LEGACY COMPATIBILITY EXPERIMENT ONLY: Compute `mysql_native_password` scramble:
+/// `SHA1(password) XOR SHA1(nonce || SHA1(SHA1(password)))`.
+/// Prefer `caching_sha2_password` in `engine_bridge` for new integrations.
+#[deprecated(note = "legacy compatibility experiment only; prefer caching_sha2_password")]
 pub fn mysql_native_password_scramble(nonce: &[u8; 20], password: &str) -> [u8; 20] {
     let stage1 = sha1_digest(password.as_bytes());
     let stage2 = sha1_digest(&stage1);
@@ -209,6 +212,7 @@ pub async fn serve_connection(
     if let Some(ref expected_pw) = config.require_password {
         let has_secure_caps = (resp.capability_flags & CLIENT_PROTOCOL_41) != 0
             && (resp.capability_flags & CLIENT_SECURE_CONNECTION) != 0;
+        #[allow(deprecated)]
         let expected_scramble = mysql_native_password_scramble(&nonce, expected_pw);
         if !has_secure_caps
             || resp.auth_response.is_empty()

@@ -312,4 +312,15 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cache_remains_strictly_isolated_from_authoritative_records() {
+        let policy = CacheIsolationPolicy::default();
+        assert!(!policy.authoritative);
+        assert_eq!(policy.origin, CacheOrigin::EphemeralCache);
+
+        let cache = VartaCache::new(4096);
+        assert!(!cache.policy.authoritative);
+        assert_eq!(cache.policy.origin, CacheOrigin::EphemeralCache);
+    }
 }

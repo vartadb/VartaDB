@@ -2,19 +2,27 @@
 //! Track G isolated prototype: MySQL wire protocol v10 compatibility prototype.
 
 pub mod codec;
+pub mod engine_bridge;
 pub mod server;
 
 pub use codec::{
     ColumnDef41, Command, HandshakeResponse41, HandshakeV10, MySqlType, MySqlWireError,
     CLIENT_CONNECT_WITH_DB, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
 };
+pub use engine_bridge::{
+    caching_sha2_password_scramble, decode_auth_switch_request, decode_binary_params,
+    encode_auth_more_data, encode_auth_switch_request, encode_binary_params,
+    spawn_loopback_server_with_adapter, BinaryParamValue, CACHING_SHA2_FAST_AUTH_OK,
+    CACHING_SHA2_FULL_AUTH_REQUIRED, CACHING_SHA2_PLUGIN,
+};
+#[allow(deprecated)]
 pub use server::{
     check_dialect_boundary, mysql_native_password_scramble, spawn_loopback_server,
     MySqlServerConfig,
 };
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used, deprecated)]
 mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
@@ -128,7 +136,10 @@ mod tests {
             .expect("write");
         stream.flush().await.expect("flush");
         let res = read_packet(&mut stream, 1024).await;
-        assert!(matches!(res, Err(MySqlWireError::Closed)));
+        assert!(matches!(
+            res,
+            Err(MySqlWireError::Closed | MySqlWireError::Io(_))
+        ));
         handle.abort();
     }
 

@@ -2207,6 +2207,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "varta-cache-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "varta-catalog"
 version = "0.2.0-dev"
 dependencies = [
@@ -2289,12 +2299,80 @@ dependencies = [
 ]
 
 [[package]]
+name = "varta-engine-adapter"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+ "varta-core",
+ "varta-query",
+ "varta-security",
+ "varta-storage",
+ "varta-txn",
+ "varta-types",
+]
+
+[[package]]
 name = "varta-ir"
 version = "0.2.0-dev"
 dependencies = [
  "varta-catalog",
  "varta-types",
  "varta-vql",
+]
+
+[[package]]
+name = "varta-migrate"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-engine-adapter",
+]
+
+[[package]]
+name = "varta-mysqlwire-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-engine-adapter",
+]
+
+[[package]]
+name = "varta-observability-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "varta-opt-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-engine-adapter",
+]
+
+[[package]]
+name = "varta-pgwire-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-engine-adapter",
 ]
 
 [[package]]
@@ -2443,6 +2521,20 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "varta-types",
+]
+
+[[package]]
+name = "vartalab"
+version = "0.2.0-dev"
+dependencies = [
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-cache-proto",
+ "varta-engine-adapter",
 ]
 
 [[package]]

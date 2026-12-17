@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 //! Track E isolated prototype: experimental cost-based query optimizer.
 
+pub mod engine_bridge;
 pub mod exec;
 pub mod optimizer;
 pub mod plan;
 pub mod stats;
+
+pub use engine_bridge::{execute_sql_with_cost_explain, BridgeError, OptimizedEngineExecution};
 
 pub use exec::{eval_logical_reference, execute_with_explain, ExplainNode, MemoryDatabase, Row};
 pub use optimizer::{estimate_selectivity, Optimizer, OptimizerConfig, PlanCache};

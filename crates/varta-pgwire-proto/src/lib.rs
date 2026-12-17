@@ -2,11 +2,13 @@
 //! Track F isolated prototype: PostgreSQL wire protocol v3 compatibility MVP.
 
 pub mod codec;
+pub mod engine_bridge;
 pub mod server;
 
 pub use codec::{
     BackendMessage, ColumnDesc, FrontendMessage, PgTypeOid, PgWireError, StartupPacket, TxStatus,
 };
+pub use engine_bridge::spawn_loopback_server_with_adapter;
 pub use server::{spawn_loopback_server, CancelRegistry, PgServerConfig};
 
 #[cfg(test)]

@@ -21,6 +21,9 @@ members = [
     "crates/varta-mysqlwire-proto",
     "crates/varta-cache-proto",
     "crates/varta-migrate",
+    "crates/varta-engine-adapter",
+    "crates/vartalab",
+    "crates/varta-observability-proto",
     "examples/varta-admin",
     "examples/varta-cms",
 ]
