@@ -2,9 +2,22 @@
 
 - **Document ID:** `M16-RAFT-RS-SAFETY-AUDIT`
 - **Branch / Worktree:** `p3/m16-a-evidence-hardening` (`/Users/daniel/DEV/VartaDB-wt-m16a-evidence-hardening`)
-- **Audited Candidate SHA:** `1242b28923bce36b10af8f5ae7015fd82b8a100b`
+- **Historical Audited Candidate SHA:** `1242b28923bce36b10af8f5ae7015fd82b8a100b` (superseded)
+- **Current Consolidated Candidate SHA:** `fc91351d3b63a01cf38b137a22d7f0b9f3780354` (`p3/m16-a-raft-rs-foundation`, PR #7)
 - **Audited Sources:** `crates/varta-consensus/src/{node,storage,state_machine,transport,codec,types,lib}.rs`
-- **Overall Verdict:** `CONDITIONAL_PASS_WITH_CONFIRMED_DEFECTS` (5 confirmed production defects identified below; `M16-A` core happy-path and single-fault tests pass, but `DEF-01`..`DEF-05` must be remediated before `M16-B` / production promotion).
+- **Overall Verdict:**
+  - **On `1242b28` (historical):** `CONDITIONAL_PASS_WITH_CONFIRMED_DEFECTS` (`DEF-01`..`DEF-05` confirmed).
+  - **On `fc91351` (consolidated):** `DEF-01`..`DEF-05C` **CLOSED** and verified by `cargo test -p varta-consensus --all-features --tests` (**35/35 PASS**: 5 `m16a_banking_tests`, 11 `m16a_matrix_tests`, 8 `m16a_mutation_tests` killing `MUT-01..08`, 11 `m16a_safety_audit_tests`), plus `storage.rs` snapshot `hard_state.commit >= snapshot_index` / `applied_index` floor and `transport.rs` `flush().await` + `TrySendError::Closed` reader-socket shutdown fix.
+
+> [!NOTE]
+> **Consolidation Closure (`fc91351d3b63a01cf38b137a22d7f0b9f3780354`):**
+> - `DEF-01` (`node.rs`): `advance`/`advance_apply` and `light_rd` committed entry application are strictly gated on `persist_ok` and durable snapshot installation.
+> - `DEF-02` (`storage.rs`): `EncryptedRaftStorage::open()` truncates conflicting suffix entries (`>= entry.index`) on WAL replay and enforces `hard_state.commit >= snapshot_index` / `applied_index`.
+> - `DEF-03` (`storage.rs`): `EncryptedRaftStorage::open()` truncates torn trailing WAL frames on disk before subsequent appends.
+> - `DEF-04` (`node.rs`): `ActorReq::Reconcile` executes a `ReadIndex` barrier / applied-index check before returning `NotCommitted`.
+> - `DEF-05A` (`transport.rs`): mTLS binds peer cert CN (`varta-node-{id}`) to `frame.from_node`/`msg.from`, checks `frame.to_node == node_id` and `frame.epoch`, and flushes writes + breaks on `TrySendError::Closed`.
+> - `DEF-05B` (`node.rs` / `storage.rs`): `set_applied_and_sm_state` errors fail closed prior to client acknowledgement.
+> - `DEF-05C` (`types.rs` / `state_machine.rs`): `dedup` tracks `evicted_before_hlc_ms` retention watermark and returns `ApplyOutcome::RetentionWindowExpired` for expired request IDs instead of silently re-executing.
 
 ---
 
