@@ -1,55 +1,99 @@
 {
   "schema_version": 1,
   "from_sha": "fc91351d3b63a01cf38b137a22d7f0b9f3780354",
-  "to_sha": "6886159ee622fa6974544c4de00f1b90e231cbca",
+  "to_sha": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
   "changes": [
     {
       "file": "crates/varta-consensus/src/transport.rs",
       "category": "production_security_and_liveness",
       "summary": "Per-peer bounded outbound mpsc workers + 250ms/500ms connect/TLS timeouts; exact DER-length-prefixed CN binding",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci", "windows_30x", "soaks", "fuzzing"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci",
+        "windows_30x",
+        "soaks",
+        "fuzzing"
+      ]
     },
     {
       "file": "crates/varta-consensus/src/state_machine.rs",
       "category": "production_audit_cdc_and_dedup",
       "summary": "CommandOp::Noop increments diagnostic_audit_seq only (not business audit_seq/cdc_seq); persist dedup_order in SerializableState",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci", "disrupted_soak_3x", "stable_soak_3600s", "fuzzing"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci",
+        "disrupted_soak_3x",
+        "stable_soak_3600s",
+        "fuzzing"
+      ]
     },
     {
       "file": "crates/varta-consensus/src/node.rs",
       "category": "production_safety_and_reconciliation",
       "summary": "Route reconcile() through ReadIndex barrier; auto-snapshot term via storage.term(cur_applied); reject ConfChange node_id==0; expose diagnostic_audit_count",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci", "disrupted_soak_3x", "stable_soak_3600s", "fuzzing"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci",
+        "disrupted_soak_3x",
+        "stable_soak_3600s",
+        "fuzzing"
+      ]
     },
     {
       "file": "crates/varta-consensus/src/storage.rs",
       "category": "production_durability",
       "summary": "Atomic rollback on set_applied_and_sm_state persist failure; fail-closed compact() bounds check (compact_idx <= applied_index && <= snapshot_index)",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci", "soaks", "fuzzing"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci",
+        "soaks",
+        "fuzzing"
+      ]
     },
     {
       "file": "crates/varta-consensus/src/types.rs",
       "category": "production_metrics",
       "summary": "Add diagnostic_audit_count to ConsensusMetrics",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci"
+      ]
     },
     {
       "file": ".github/workflows/ci.yml",
       "category": "ci_only",
       "summary": "Split test-matrix into test-all-features and test-no-default-and-varf with 30m timeouts; add windows-election-30x job",
-      "requalification_required": ["multi_os_ci"]
+      "requalification_required": [
+        "multi_os_ci"
+      ]
     },
     {
       "file": "crates/varta-consensus/examples/m16a_bench_soak.rs",
       "category": "test_harness",
       "summary": "Add --seed <u64> parameter and print diagnostic_audit_count + seed in M16A_SOAK summary",
-      "requalification_required": ["disrupted_soak_3x", "stable_soak_3600s", "track_g_profiling"]
+      "requalification_required": [
+        "disrupted_soak_3x",
+        "stable_soak_3600s",
+        "track_g_profiling"
+      ]
     },
     {
       "file": "crates/varta-consensus/tests/*",
       "category": "tests_only",
       "summary": "Add m16a_scenario_closure_tests.rs (212 scenarios), safety_rft_u03_15_bounded_bfs_election_safety_250k, safety_track_c_noop_diagnostic_vs_business_audit_cdc, LedgerOracle Noop alignment, mut_02 poll",
-      "requalification_required": ["unit_integration_tests", "multi_os_ci"]
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci"
+      ]
+    },
+    {
+      "file": "crates/varta-consensus/tests/m16a_transport_backpressure_tests.rs",
+      "category": "tests_only",
+      "summary": "Track A3 transport backpressure, slow-peer TLS timeout isolation, try_send saturation, snapshot catchup & quorum restoration test",
+      "requalification_required": [
+        "unit_integration_tests",
+        "multi_os_ci"
+      ]
     }
   ]
 }
