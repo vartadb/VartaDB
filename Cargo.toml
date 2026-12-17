@@ -16,6 +16,11 @@ members = [
     "crates/varta-server",
     "crates/varta-client",
     "crates/varta-cli",
+    "crates/varta-opt-proto",
+    "crates/varta-pgwire-proto",
+    "crates/varta-mysqlwire-proto",
+    "crates/varta-cache-proto",
+    "crates/varta-migrate",
     "examples/varta-admin",
     "examples/varta-cms",
 ]
