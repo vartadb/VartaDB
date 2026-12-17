@@ -1,0 +1,33 @@
+{
+  "gate": "PHASE_3_M16_A_RAFT_RS_OWNER_ACCEPTANCE_GATE",
+  "branch": "p3/m16-a-raft-rs-foundation",
+  "base_phase_3_dev": "0e6ab25703e1aaaa09cc1bbef50d8bfff422a977",
+  "raft_rs_upstream_sha": "b7a2521ac2fb5a68fab382eb62145f29ae1f4163",
+  "raft_rs_fork_repo": "https://github.com/vartadb/raft-rs.git",
+  "raft_rs_fork_branch": "varta-b7a2521-security-patch",
+  "raft_rs_fork_sha": "b0ab5ee60116a8c3ebddf4a484f6316087a17e09",
+  "cargo_lock_sha256": "10da7993d1baed651d9778bd5262ac52fb3536a0d4034eaa273d6decc49a4993",
+  "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "environment": "Darwin arm64",
+  "checks": {
+    "upstream_raft_rs_before_patch": "PASS (284/284)",
+    "upstream_raft_rs_after_patch": "PASS (284/284)",
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_workspace_all_targets_d_warnings": "PASS",
+    "cargo_test_workspace_no_default_features": "PASS",
+    "cargo_test_workspace_all_features": "PASS",
+    "cargo_build_workspace_release": "PASS",
+    "validate_governance_ci": "PASS",
+    "varta_consensus_matrix_tests": "PASS (11/11; 295 executable + 45 deferred = 340 IDs)",
+    "varta_consensus_banking_tests": "PASS (5/5; BNK-001..018 + 2 deferred)",
+    "varta_consensus_mutation_tests": "PASS (7/7; MUT-01..08)",
+    "fuzz_targets_compile_check": "PASS (20 bins including 9 raft_*.rs targets)",
+    "m16a_release_bench_3_reps": "PASS (13.84 / 13.92 / 13.13 TPS; p50 65.87-70.39ms)",
+    "m16a_soak_smoke_15s_stable_15s_disrupt": "PASS (221 + 199 committed, 1 failover, exact balance)",
+    "cargo_audit_local": "NOT_RUN",
+    "cargo_deny_local": "NOT_RUN",
+    "linux_asan_ubsan_900s_fuzz_9_targets": "NOT_RUN",
+    "full_3600s_stable_900s_disrupt_soaks": "NOT_RUN",
+    "multi_os_github_ci": "NOT_RUN"
+  }
+}

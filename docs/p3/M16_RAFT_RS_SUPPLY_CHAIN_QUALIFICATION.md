@@ -1,7 +1,7 @@
 # M16-R01 Track A — Raft-rs Dependency Security & Supply Chain Qualification (`A01`–`A03`)
 
 - **Branch / Worktree:** `p3/m16-a-raft-rs-foundation` (`/Users/daniel/DEV/VartaDB-wt-m16a-raftrs`)
-- **Governance:** Assessment & supply-chain qualification only; **no production `Raft-rs` adapter implemented**. `cargo-audit` and `cargo-deny` binaries are not installed locally (`NOT RUN`), so vulnerability and license checks below reflect verified `cargo tree` / `Cargo.lock` / `cargo metadata` inspection plus RustSec advisory research (`RUSTSEC-2024-0437`, `RUSTSEC-2025-0057`).
+- **Governance:** Stage 0 Dependency Security Closure complete (`2026-12-17`). Upstream `tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163` forked to `vartadb/raft-rs` (`varta-b7a2521-security-patch` @ `b0ab5ee60116a8c3ebddf4a484f6316087a17e09`) with a minimal 4-line `fxhash -> rustc-hash 1.1.0` patch. Local `cargo-audit` / `cargo-deny` binaries are not installed on macOS (`NOT RUN` locally; mandatory in Linux `VartaDB CI` `.github/workflows/ci.yml`).
 
 ---
 
@@ -30,12 +30,14 @@
   - `cargo tree -i protobuf` confirms **`protobuf` is completely absent** from both runtime and build graphs.
   - Build-time uses `prost-build v0.14.6` + `protobuf-src v1.1.0+21.5` (`Apache-2.0`, build-only C++ `protoc` compilation; not linked into runtime binary).
 
-### 2.2 `RUSTSEC-2025-0057` (`fxhash v0.2.1` Unmaintained)
-- **Observed in `cargo tree -i fxhash`:** `fxhash v0.2.1` (`Apache-2.0/MIT`) remains a direct runtime dependency of `raft` even on `b7a2521` + `prost-codec`.
-- **Reachability & Risk Assessment:** `fxhash` is a non-cryptographic `Hasher` (`byteorder` dep, no memory-corruption/RCE CVE; unmaintained advisory only), used internally by `raft` for `NodeId` (`u64`) maps (`ProgressTracker`, `votes`). It is **not** exposed to untrusted external string keys.
-- **Remediation Plan (Mandatory Before Banking Production):**
-  1. **Preferred:** Submit/apply a minimal patch replacing `fxhash` with `rustc-hash` (drop-in `FxHashMap`/`FxHashSet` replacement) on a pinned audited fork/upstream PR, requiring separate Owner authorization before production adoption.
-  2. **Temporary Dev Exception (if authorized):** Explicit Owner + Independent Reviewer exception with `deny.toml` allowance scoped strictly to `RUSTSEC-2025-0057` and a target remediation deadline before `M16-A` production merge.
+### 2.2 `RUSTSEC-2025-0057` (`fxhash v0.2.1` Unmaintained) — **RESOLVED**
+- **Upstream `b7a2521`:** `fxhash v0.2.1` (`Apache-2.0/MIT`) was a direct dependency used solely for `u64` `NodeId` maps (`DefaultHashBuilder` in `src/lib.rs:597` and `harness/tests/integration_cases/test_raft.rs:32`).
+- **Hash Key Exposure Review:** All keys hashed via `DefaultHashBuilder` are internal `u64` Raft `NodeId`s (`ProgressTracker`, `votes`, `MajorityConfig`). Untrusted peer messages are authenticated by mTLS (`rustls`) and only configured cluster member `u64` IDs enter `ProgressTracker`.
+- **Applied Minimal Patch (`vartadb/raft-rs` branch `varta-b7a2521-security-patch`, commit `b0ab5ee60116a8c3ebddf4a484f6316087a17e09`):**
+  - Replaced `fxhash = "0.2.1"` with `rustc-hash = "1.1.0"` (`Apache-2.0/MIT`, actively maintained `FxHasher`) across `Cargo.toml`, `src/lib.rs`, `harness/Cargo.toml`, and `harness/tests/integration_cases/test_raft.rs` (4 lines total; zero Raft protocol changes).
+  - **Upstream Test Verification BEFORE Patch (`b7a2521`, `prost-codec,default-logger`):** `209` integration + `50` unit + `2` `prost_codec` + `7` `datadriven` + `16` doctests = **`284 passed, 0 failed`**.
+  - **Patched Fork Test Verification AFTER Patch (`b0ab5ee`, `prost-codec,default-logger`):** `209` integration + `50` unit + `2` `prost_codec` + `7` `datadriven` + `16` doctests = **`284 passed, 0 failed`**.
+  - **`cargo tree --no-default-features --features "prost-codec"`:** Confirmed **`0` `fxhash`** and **`0` `protobuf` v2** in both runtime and build graphs.
 
 ---
 
@@ -43,4 +45,4 @@
 
 - **Locked SBOM & License Inventory:** Generated from actual `cargo metadata` on `b7a2521` + `prost-codec` in [M16_RAFT_RS_SBOM_AND_DEPS.json](M16_RAFT_RS_SBOM_AND_DEPS.json) (`73` locked packages; all `Apache-2.0`, `MIT`, `BSD-2-Clause`, `Unlicense`, `Zlib`, `Unicode-3.0`, or `MPL-2.0 OR MIT OR Apache-2.0` (`slog`) — zero GPL/AGPL copyleft dependencies).
 - **`cargo-audit` & `cargo-deny`:** **`NOT RUN`** locally (tools not installed in environment; mandatory in `VartaDB CI` `.github/workflows/ci.yml` on Linux runner prior to any `phase-3-dev` merge).
-- **Update & Pinning Policy:** Pin exact 40-char git `rev` (`b7a2521ac2fb5a68fab382eb62145f29ae1f4163`) + verified `Cargo.lock`; never use `branch = "master"`. Re-run `cargo-audit`, `cargo-deny`, `M16-A` fault injection, and fuzzing on any bump.
+- **Update & Pinning Policy:** Pin exact 40-char git `rev` (`b0ab5ee60116a8c3ebddf4a484f6316087a17e09` on `https://github.com/vartadb/raft-rs.git`, `default-features = false, features = ["prost-codec"]`) + verified `Cargo.lock`; `deny.toml` explicitly allows only `https://github.com/vartadb/raft-rs.git` under `allow-git`. Never use `branch = "master"`. Re-run `cargo-audit`, `cargo-deny`, `M16-A` fault injection, and fuzzing on any bump.

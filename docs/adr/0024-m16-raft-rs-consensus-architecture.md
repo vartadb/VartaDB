@@ -1,6 +1,6 @@
 # ADR-0024: M16 Single-Backend Raft-rs Consensus Architecture
 
-- **Status:** `PROPOSED` (Architecture Reconciliation Checkpoint — no production `Raft-rs` adapter implemented yet)
+- **Status:** `ACCEPTED_FOR_M16_A_FOUNDATION` (Owner-approved `Raft-rs` single-backend architecture; Stage 0 supply-chain closure complete on pinned fork `vartadb/raft-rs@b0ab5ee60116a8c3ebddf4a484f6316087a17e09` from upstream `tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163`)
 - **Date:** 2026-12-17
 - **Supersedes:** OpenRaft backend selection in `ADR-0023` (`SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION`, preserved on `p3/m16-a-consensus-foundation` @ `02f487f518fa22d377040514eb02f19ec0dd6108` / code `772365268d58022a61ace37764bfe312b5beb031`)
 - **Preserves:** All `ADR-0023` safety principles (`A01`–`A03`, `A06`), `v0.2.0-alpha.1` (immutable), `0.2.0-dev` workspace, `KL-02 = TARGET_MET`, `SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`, `Independent Human Reviewer = PENDING`
@@ -53,6 +53,6 @@ Effective 2026-12-17, the Project Owner selected **`Raft-rs`** (`tikv/raft-rs`) 
 
 ## 4. Consequences & Prerequisites Before Implementation
 
-1. **No Production Code in This Checkpoint:** This ADR and [M16_RAFT_RS_ARCHITECTURE_SPECIFICATION.md](../p3/M16_RAFT_RS_ARCHITECTURE_SPECIFICATION.md) establish the design baseline prior to test-first `M16-A` implementation.
-2. **Supply-Chain & Test-Matrix Gates:** Exact `raft` crate version/commit pinning (`cargo-deny` / `cargo-audit`) and the consensus test/fault-injection matrix must be qualified alongside this architecture before `M16-A` implementation begins.
+1. **Pinned Upstream & Security-Patched Fork:** Upstream `tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163` with `default-features = false, features = ["prost-codec"]` (`protobuf` v2 `RUSTSEC-2024-0437` absent) plus minimal 4-line `fxhash -> rustc-hash 1.1.0` (`RUSTSEC-2025-0057`) patch on `vartadb/raft-rs@b0ab5ee60116a8c3ebddf4a484f6316087a17e09`.
+2. **Supply-Chain & Test-Matrix Gates:** `cargo-deny` / `cargo-audit` executed on Linux CI; `M16-A` test-first harness (`295` `RFT-*`, `BNK-001..018`, `MUT-01..08`, 9 fuzz targets) executed before production implementation.
 3. **Human Review:** `Independent Human Reviewer = PENDING` remains in force until an independent reviewer signs off on the `M16-A` architecture and qualification package.

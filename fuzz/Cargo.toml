@@ -19,6 +19,7 @@ varta-sql = { path = "../crates/varta-sql" }
 varta-storage = { path = "../crates/varta-storage" }
 varta-txn = { path = "../crates/varta-txn" }
 varta-types = { path = "../crates/varta-types" }
+varta-consensus = { path = "../crates/varta-consensus" }
 varta-vql = { path = "../crates/varta-vql" }
 varta-script = { path = "../crates/varta-script" }
 
@@ -95,6 +96,69 @@ bench = false
 [[bin]]
 name = "vscript_parser"
 path = "fuzz_targets/vscript_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_message_decode"
+path = "fuzz_targets/raft_message_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_log_entry_decode"
+path = "fuzz_targets/raft_log_entry_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_hardstate_decode"
+path = "fuzz_targets/raft_hardstate_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_snapshot_decode"
+path = "fuzz_targets/raft_snapshot_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_membership_decode"
+path = "fuzz_targets/raft_membership_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_transport_frame_decode"
+path = "fuzz_targets/raft_transport_frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_sm_command_decode"
+path = "fuzz_targets/raft_sm_command_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_hlc_decode"
+path = "fuzz_targets/raft_hlc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raft_event_sequence"
+path = "fuzz_targets/raft_event_sequence.rs"
 test = false
 doc = false
 bench = false

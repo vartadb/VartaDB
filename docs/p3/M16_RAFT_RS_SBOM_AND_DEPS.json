@@ -1,5 +1,7 @@
 {
-  "candidate": "tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163",
+  "candidate": "vartadb/raft-rs@b0ab5ee60116a8c3ebddf4a484f6316087a17e09",
+  "upstream_base": "tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163",
+  "security_patch": "4-line fxhash -> rustc-hash 1.1.0 replacement (eliminates RUSTSEC-2025-0057)",
   "features": [
     "prost-codec"
   ],

@@ -1,6 +1,6 @@
 # M16-A Raft-rs Consensus Architecture Specification
 
-- **Status:** `PROPOSED` (Architecture Specification — no production `Raft-rs` adapter implemented yet)
+- **Status:** `ACCEPTED_FOR_M16_A` (Stage 0 complete; pinned `vartadb/raft-rs@b0ab5ee60116a8c3ebddf4a484f6316087a17e09` from `tikv/raft-rs@b7a2521ac2fb5a68fab382eb62145f29ae1f4163`)
 - **Date:** 2026-12-17
 - **Milestone Scope:** `M16-A` (Single-Group Consensus Foundation)
 - **Governing ADR:** [ADR-0024: M16 Single-Backend Raft-rs Consensus Architecture](../adr/0024-m16-raft-rs-consensus-architecture.md) (reconciled with `ADR-0023` safety principles `A01`–`A03`, `A06`)
