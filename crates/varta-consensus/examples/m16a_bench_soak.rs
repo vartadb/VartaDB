@@ -30,9 +30,9 @@ fn make_cfg(
         data_dir: base.join(format!("node-{node_id}")),
         encryption_key: [0x77u8; 32],
         peer_addrs: addrs,
-        election_tick: 10,
-        heartbeat_tick: 2,
-        tick_interval_ms: 20,
+        election_tick: 20,
+        heartbeat_tick: 3,
+        tick_interval_ms: 50,
         proposal_timeout_ms: 10000,
         budgets: ConsensusBudgets::default(),
     }

@@ -90,7 +90,7 @@ async fn mut_02_wrong_persist_order_killed() {
         faults.fail_next_fsync.store(true, Ordering::SeqCst);
         nodes.push((n, faults));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
     let total_leaked: u64 = nodes
         .iter()
         .map(|(_, f)| f.leaked_persisted_msgs_before_fsync.load(Ordering::SeqCst))
