@@ -135,7 +135,7 @@ pub async fn start_mtls_transport(
     max_frame_bytes: usize,
     inbound_tx: mpsc::Sender<RaftMessage>,
     mut outbound_rx: mpsc::Receiver<OutboundPacket>,
-) -> Result<tokio::task::JoinHandle<()>, ConsensusError> {
+) -> Result<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>), ConsensusError> {
     let (server_cfg, client_cfg) =
         build_mtls_configs(&encryption_key, cluster_id, group_id, node_id)?;
     let listener = TcpListener::bind(&listen_addr)
@@ -229,8 +229,7 @@ pub async fn start_mtls_transport(
                 }
             }
         }
-        accept_handle.abort();
     });
 
-    Ok(outbound_handle)
+    Ok((accept_handle, outbound_handle))
 }

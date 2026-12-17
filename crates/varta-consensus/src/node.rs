@@ -84,7 +84,8 @@ struct PendingRead {
 pub struct RaftRsConsensusNode {
     req_tx: mpsc::Sender<ActorReq>,
     shutdown_flag: Arc<AtomicBool>,
-    _transport_handle: tokio::task::JoinHandle<()>,
+    accept_handle: tokio::task::JoinHandle<()>,
+    transport_handle: tokio::task::JoinHandle<()>,
 }
 
 impl RaftRsConsensusNode {
@@ -150,7 +151,7 @@ impl RaftRsConsensusNode {
         let (inbound_tx, inbound_rx) = mpsc::channel::<RaftMessage>(2048);
         let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundPacket>(2048);
 
-        let transport_handle = start_mtls_transport(
+        let (accept_handle, transport_handle) = start_mtls_transport(
             listen_addr,
             config.cluster_id,
             config.group_id,
@@ -195,7 +196,8 @@ impl RaftRsConsensusNode {
         Ok(Self {
             req_tx,
             shutdown_flag,
-            _transport_handle: transport_handle,
+            accept_handle,
+            transport_handle,
         })
     }
 }
@@ -319,7 +321,11 @@ fn run_raft_actor(
                         let _ = reply.send(Err(e));
                         continue;
                     }
-                    if raw_node.raft.state != StateRole::Leader {
+                    #[cfg(feature = "mutation_test")]
+                    let bypass_leader = mutations.mut03_stale_leader;
+                    #[cfg(not(feature = "mutation_test"))]
+                    let bypass_leader = false;
+                    if !bypass_leader && raw_node.raft.state != StateRole::Leader {
                         let leader = if raw_node.raft.leader_id == 0 {
                             None
                         } else {
@@ -401,7 +407,11 @@ fn run_raft_actor(
                         }));
                         continue;
                     }
-                    if raw_node.raft.state != StateRole::Leader {
+                    #[cfg(feature = "mutation_test")]
+                    let bypass_leader = mutations.mut03_stale_leader;
+                    #[cfg(not(feature = "mutation_test"))]
+                    let bypass_leader = false;
+                    if !bypass_leader && raw_node.raft.state != StateRole::Leader {
                         let leader = if raw_node.raft.leader_id == 0 {
                             None
                         } else {
@@ -430,7 +440,11 @@ fn run_raft_actor(
                     });
                 }
                 Ok(ActorReq::ConfChange { change, reply }) => {
-                    if raw_node.raft.state != StateRole::Leader {
+                    #[cfg(feature = "mutation_test")]
+                    let bypass_leader = mutations.mut03_stale_leader;
+                    #[cfg(not(feature = "mutation_test"))]
+                    let bypass_leader = false;
+                    if !bypass_leader && raw_node.raft.state != StateRole::Leader {
                         let leader = if raw_node.raft.leader_id == 0 {
                             None
                         } else {
@@ -490,32 +504,53 @@ fn run_raft_actor(
             // 4c. Persist entries + HardState with fsync BEFORE persisted_messages
             #[cfg(feature = "mutation_test")]
             if mutations.mut02_wrong_persist_order {
-                send_messages(ready.take_persisted_messages(), &outbound_tx);
+                let msgs = ready.take_persisted_messages();
+                if !msgs.is_empty() {
+                    faults
+                        .leaked_persisted_msgs_before_fsync
+                        .fetch_add(msgs.len() as u64, Ordering::SeqCst);
+                    send_messages(msgs, &outbound_tx);
+                }
             }
-            if let Err(e) = storage.append_and_persist(ready.entries(), ready.hs()) {
-                tracing::error!(error = %e, "WAL/HardState persist failed");
-            } else {
-                persisted_ready_count += 1;
-            }
+            let persist_t0 = Instant::now();
+            let persist_ok = match storage.append_and_persist(ready.entries(), ready.hs()) {
+                Err(e) => {
+                    tracing::error!(error = %e, "WAL/HardState persist failed");
+                    false
+                }
+                Ok(()) => {
+                    persisted_ready_count += 1;
+                    true
+                }
+            };
+            faults
+                .wal_persist_us_total
+                .fetch_add(persist_t0.elapsed().as_micros() as u64, Ordering::SeqCst);
 
-            // 4d. Apply committed entries sequentially
-            let committed = ready.take_committed_entries();
-            apply_committed_entries(
-                &committed,
-                &mut raw_node,
-                &storage,
-                &mut sm,
-                &faults,
-                &mut pending_proposals,
-                &mut pending_conf_changes,
-            );
+            // 4d. Apply committed entries sequentially (only if persistence succeeded)
+            if persist_ok {
+                let apply_t0 = Instant::now();
+                let committed = ready.take_committed_entries();
+                apply_committed_entries(
+                    &committed,
+                    &mut raw_node,
+                    &storage,
+                    &mut sm,
+                    &faults,
+                    &mut pending_proposals,
+                    &mut pending_conf_changes,
+                );
+                faults
+                    .sm_apply_us_total
+                    .fetch_add(apply_t0.elapsed().as_micros() as u64, Ordering::SeqCst);
+            }
 
             // 4e. Send persisted_messages ONLY AFTER durable fsync
             #[cfg(feature = "mutation_test")]
             let already_sent = mutations.mut02_wrong_persist_order;
             #[cfg(not(feature = "mutation_test"))]
             let already_sent = false;
-            if !already_sent {
+            if persist_ok && !already_sent {
                 send_messages(ready.take_persisted_messages(), &outbound_tx);
             }
 
@@ -699,6 +734,10 @@ fn apply_committed_entries(
                             }
                         }
                         Err(e) => {
+                            #[cfg(feature = "mutation_test")]
+                            if sm.mutations.mut05_wrong_applied_index {
+                                last_applied = entry.index;
+                            }
                             if let Some(waiter) = pending_proposals.remove(&payload.proposal_id) {
                                 let _ = waiter.reply.send(Err(e));
                             }
@@ -874,6 +913,9 @@ impl VartaConsensus for RaftRsConsensusNode {
                 let _ = rx.await;
             }
             self.shutdown_flag.store(true, Ordering::SeqCst);
+            self.accept_handle.abort();
+            self.transport_handle.abort();
+            tokio::task::yield_now().await;
             Ok(())
         })
     }

@@ -424,6 +424,9 @@ pub struct DiskFaultController {
     pub torn_wal_tail_next: Arc<AtomicBool>,
     pub fsync_calls: Arc<AtomicU64>,
     pub wal_writes: Arc<AtomicU64>,
+    pub leaked_persisted_msgs_before_fsync: Arc<AtomicU64>,
+    pub wal_persist_us_total: Arc<AtomicU64>,
+    pub sm_apply_us_total: Arc<AtomicU64>,
 }
 
 /// Mutation flags for negative-control testing (`MUT-01`..`MUT-08`).

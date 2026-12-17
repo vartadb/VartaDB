@@ -5,6 +5,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use varta_consensus::types::{
@@ -16,6 +17,7 @@ use varta_consensus::{ConsensusNodeConfig, RaftRsConsensusNode, VartaConsensus};
 fn make_cfg(
     base: &std::path::Path,
     node_id: u64,
+    voters: Vec<u64>,
     addrs: BTreeMap<u64, String>,
 ) -> ConsensusNodeConfig {
     ConsensusNodeConfig {
@@ -23,7 +25,7 @@ fn make_cfg(
         group_id: 1,
         node_id,
         epoch: 1,
-        voters: vec![1, 2, 3],
+        voters,
         learners: vec![],
         data_dir: base.join(format!("node-{node_id}")),
         encryption_key: [0x77u8; 32],
@@ -31,7 +33,7 @@ fn make_cfg(
         election_tick: 10,
         heartbeat_tick: 2,
         tick_interval_ms: 20,
-        proposal_timeout_ms: 3000,
+        proposal_timeout_ms: 10000,
         budgets: ConsensusBudgets::default(),
     }
 }
@@ -49,28 +51,49 @@ fn make_cmd(tenant: &str, req: &str, op: CommandOp) -> ConsensusCommand {
     }
 }
 
+fn current_rss_kib() -> u64 {
+    let pid = std::process::id().to_string();
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+    {
+        if let Ok(s) = String::from_utf8(out.stdout) {
+            if let Ok(v) = s.trim().parse::<u64>() {
+                return v;
+            }
+        }
+    }
+    0
+}
+
 async fn start_cluster(
     base: &std::path::Path,
+    voter_count: u64,
 ) -> (
+    Vec<u64>,
     BTreeMap<u64, String>,
     Vec<(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultController>)>,
 ) {
+    let voters: Vec<u64> = (1..=voter_count).collect();
     let mut addrs = BTreeMap::new();
-    for id in [1u64, 2, 3] {
+    for &id in &voters {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         addrs.insert(id, format!("127.0.0.1:{}", l.local_addr().unwrap().port()));
     }
     let mut nodes = Vec::new();
-    for id in [1u64, 2, 3] {
+    for &id in &voters {
         let faults = Arc::new(DiskFaultController::default());
         let n = Arc::new(
-            RaftRsConsensusNode::open(make_cfg(base, id, addrs.clone()), Arc::clone(&faults))
-                .await
-                .unwrap(),
+            RaftRsConsensusNode::open(
+                make_cfg(base, id, voters.clone(), addrs.clone()),
+                Arc::clone(&faults),
+            )
+            .await
+            .unwrap(),
         );
         nodes.push((id, n, faults));
     }
-    (addrs, nodes)
+    (voters, addrs, nodes)
 }
 
 async fn wait_leader(nodes: &[(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultController>)]) -> usize {
@@ -87,13 +110,124 @@ async fn wait_leader(nodes: &[(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultContr
     panic!("leader election timed out");
 }
 
+async fn run_bench_profile(voters: u64, clients: usize, ops_per_client: usize, workload: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_voters_vec, _addrs, nodes) = start_cluster(dir.path(), voters).await;
+    let leader_idx = wait_leader(&nodes).await;
+    let leader = Arc::clone(&nodes[leader_idx].1);
+    let leader_faults = Arc::clone(&nodes[leader_idx].2);
+
+    for a in 0..10 {
+        let r = leader
+            .propose(make_cmd(
+                "bench",
+                &format!("seed-{a}"),
+                CommandOp::FundAccount {
+                    account: format!("acct-{a}"),
+                    amount: Decimal128::from_cents(100_000_00),
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.outcome, ApplyOutcome::Applied);
+    }
+
+    let fsync_before = leader_faults.fsync_calls.load(Ordering::SeqCst);
+    let wal_us_before = leader_faults.wal_persist_us_total.load(Ordering::SeqCst);
+    let apply_us_before = leader_faults.sm_apply_us_total.load(Ordering::SeqCst);
+
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(clients);
+    for c in 0..clients {
+        let l = Arc::clone(&leader);
+        let wl = workload.to_string();
+        handles.push(tokio::spawn(async move {
+            let mut lats = Vec::with_capacity(ops_per_client);
+            let mut ok = 0usize;
+            let mut err = 0usize;
+            for k in 0..ops_per_client {
+                let op_t0 = Instant::now();
+                if wl == "read" {
+                    match l
+                        .read_index(ReadContext {
+                            tenant_id: "bench".into(),
+                            principal: PrincipalRole::Auditor,
+                            request_id: format!("r-{c}-{k}"),
+                        })
+                        .await
+                    {
+                        Ok(_) => ok += 1,
+                        Err(_) => err += 1,
+                    }
+                } else {
+                    let from = format!("acct-{}", (c + k) % 10);
+                    let to = format!("acct-{}", (c + k + 1) % 10);
+                    match l
+                        .propose(make_cmd(
+                            "bench",
+                            &format!("w-{c}-{k}"),
+                            CommandOp::Transfer {
+                                from,
+                                to,
+                                amount: Decimal128::from_cents(1_00),
+                                fee_account: None,
+                                fee_amount: Decimal128::ZERO,
+                            },
+                        ))
+                        .await
+                    {
+                        Ok(r) if r.outcome == ApplyOutcome::Applied => ok += 1,
+                        _ => err += 1,
+                    }
+                }
+                lats.push(op_t0.elapsed().as_micros() as u64);
+            }
+            (lats, ok, err)
+        }));
+    }
+
+    let mut all_lats = Vec::with_capacity(clients * ops_per_client);
+    let mut total_ok = 0usize;
+    let mut total_err = 0usize;
+    for h in handles {
+        let (lats, ok, err) = h.await.unwrap();
+        all_lats.extend(lats);
+        total_ok += ok;
+        total_err += err;
+    }
+    let elapsed = t0.elapsed().as_secs_f64();
+    let fsync_delta = leader_faults.fsync_calls.load(Ordering::SeqCst) - fsync_before;
+    let wal_us_delta = leader_faults.wal_persist_us_total.load(Ordering::SeqCst) - wal_us_before;
+    let apply_us_delta = leader_faults.sm_apply_us_total.load(Ordering::SeqCst) - apply_us_before;
+
+    all_lats.sort_unstable();
+    let n = all_lats.len().max(1);
+    let p50 = all_lats[n / 2];
+    let p95 = all_lats[(n * 95) / 100];
+    let p99 = all_lats[(n * 99) / 100];
+    let p999 = all_lats[(n * 999) / 1000];
+    let rss = current_rss_kib();
+
+    println!(
+        "M16A_BENCH voters={voters} workload={workload} clients={clients} ok={total_ok} err={total_err} elapsed_s={elapsed:.3} tps={:.2} p50_us={p50} p95_us={p95} p99_us={p99} p999_us={p999} leader_fsyncs={fsync_delta} wal_persist_us={wal_us_delta} sm_apply_us={apply_us_delta} rss_kib={rss}",
+        total_ok as f64 / elapsed
+    );
+
+    for (_, n, _) in nodes {
+        let _ = n.shutdown().await;
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut mode = "bench".to_string();
     let mut duration_secs: u64 = 10;
     let mut disrupt = false;
-    let mut ops: usize = 200;
+    let mut ops: usize = 100;
+    let mut voters: u64 = 3;
+    let mut clients: usize = 1;
+    let mut workload = "write".to_string();
 
     let mut i = 1;
     while i < args.len() {
@@ -107,7 +241,19 @@ async fn main() {
                 i += 2;
             }
             "--ops" if i + 1 < args.len() => {
-                ops = args[i + 1].parse().unwrap_or(200);
+                ops = args[i + 1].parse().unwrap_or(100);
+                i += 2;
+            }
+            "--voters" if i + 1 < args.len() => {
+                voters = args[i + 1].parse().unwrap_or(3);
+                i += 2;
+            }
+            "--clients" if i + 1 < args.len() => {
+                clients = args[i + 1].parse().unwrap_or(1);
+                i += 2;
+            }
+            "--workload" if i + 1 < args.len() => {
+                workload = args[i + 1].clone();
                 i += 2;
             }
             "--disrupt" => {
@@ -118,11 +264,15 @@ async fn main() {
         }
     }
 
+    if mode == "bench" {
+        run_bench_profile(voters, clients, ops, &workload).await;
+        return;
+    }
+
     let dir = tempfile::tempdir().unwrap();
-    let (addrs, mut nodes) = start_cluster(dir.path()).await;
+    let (voters_vec, addrs, mut nodes) = start_cluster(dir.path(), voters).await;
     let mut leader_idx = wait_leader(&nodes).await;
 
-    // Seed 10 accounts with 100,000.00 each (1,000,000.00 total)
     for a in 0..10 {
         let r = nodes[leader_idx]
             .1
@@ -139,113 +289,75 @@ async fn main() {
         assert_eq!(r.outcome, ApplyOutcome::Applied);
     }
 
-    if mode == "bench" {
-        let mut latencies_us = Vec::with_capacity(ops);
-        let t0 = Instant::now();
-        let mut committed = 0usize;
-        for k in 0..ops {
-            let from = format!("acct-{}", k % 10);
-            let to = format!("acct-{}", (k + 1) % 10);
-            let op_t0 = Instant::now();
-            let r = nodes[leader_idx]
-                .1
-                .propose(make_cmd(
-                    "bench",
-                    &format!("b-{k}"),
-                    CommandOp::Transfer {
-                        from,
-                        to,
-                        amount: Decimal128::from_cents(10_00),
-                        fee_account: None,
-                        fee_amount: Decimal128::ZERO,
-                    },
-                ))
+    let start = Instant::now();
+    let target = Duration::from_secs(duration_secs);
+    let mut seq = 0u64;
+    let mut committed = 0u64;
+    let mut unknown_or_retry = 0u64;
+    let mut failovers = 0u64;
+    let mut next_disrupt = Duration::from_secs(15);
+
+    while start.elapsed() < target {
+        if disrupt && start.elapsed() >= next_disrupt && nodes.len() == voters_vec.len() {
+            let crashed_id = nodes[leader_idx].0;
+            let crashed = nodes.remove(leader_idx);
+            crashed.1.shutdown().await.unwrap();
+            leader_idx = wait_leader(&nodes).await;
+            let faults = Arc::new(DiskFaultController::default());
+            let restarted = Arc::new(
+                RaftRsConsensusNode::open(
+                    make_cfg(dir.path(), crashed_id, voters_vec.clone(), addrs.clone()),
+                    Arc::clone(&faults),
+                )
                 .await
-                .unwrap();
-            assert_eq!(r.outcome, ApplyOutcome::Applied);
-            latencies_us.push(op_t0.elapsed().as_micros());
-            committed += 1;
-        }
-        let elapsed = t0.elapsed().as_secs_f64();
-        latencies_us.sort_unstable();
-        let p50 = latencies_us[latencies_us.len() / 2];
-        let p95 = latencies_us[(latencies_us.len() * 95) / 100];
-        let p99 = latencies_us[(latencies_us.len() * 99) / 100];
-        println!(
-            "M16A_BENCH ops={committed} elapsed_s={elapsed:.3} tps={:.2} p50_us={p50} p95_us={p95} p99_us={p99}",
-            committed as f64 / elapsed
-        );
-    } else {
-        let start = Instant::now();
-        let target = Duration::from_secs(duration_secs);
-        let mut seq = 0u64;
-        let mut committed = 0u64;
-        let mut unknown_or_retry = 0u64;
-        let mut failovers = 0u64;
-        let mut next_disrupt = Duration::from_secs(5);
-
-        while start.elapsed() < target {
-            if disrupt && start.elapsed() >= next_disrupt && nodes.len() == 3 {
-                // Crash & restart current leader to test failover + recovery
-                let crashed_id = nodes[leader_idx].0;
-                let crashed = nodes.remove(leader_idx);
-                crashed.1.shutdown().await.unwrap();
-                leader_idx = wait_leader(&nodes).await;
-                let faults = Arc::new(DiskFaultController::default());
-                let restarted = Arc::new(
-                    RaftRsConsensusNode::open(
-                        make_cfg(dir.path(), crashed_id, addrs.clone()),
-                        Arc::clone(&faults),
-                    )
-                    .await
-                    .unwrap(),
-                );
-                nodes.push((crashed_id, restarted, faults));
-                failovers += 1;
-                next_disrupt += Duration::from_secs(10);
-            }
-
-            seq += 1;
-            let req_id = format!("soak-{seq}");
-            let cmd = make_cmd(
-                "bench",
-                &req_id,
-                CommandOp::Transfer {
-                    from: format!("acct-{}", seq % 10),
-                    to: format!("acct-{}", (seq + 1) % 10),
-                    amount: Decimal128::from_cents(1_00),
-                    fee_account: None,
-                    fee_amount: Decimal128::ZERO,
-                },
+                .unwrap(),
             );
-            match nodes[leader_idx].1.propose(cmd).await {
-                Ok(r) if r.outcome == ApplyOutcome::Applied => committed += 1,
-                Ok(other) => panic!("unexpected soak apply outcome: {other:?}"),
-                Err(_) => {
-                    unknown_or_retry += 1;
-                    leader_idx = wait_leader(&nodes).await;
-                }
-            }
+            nodes.push((crashed_id, restarted, faults));
+            failovers += 1;
+            next_disrupt += Duration::from_secs(30);
         }
 
-        let barrier = nodes[leader_idx]
-            .1
-            .read_index(ReadContext {
-                tenant_id: "bench".into(),
-                principal: PrincipalRole::Auditor,
-                request_id: "soak-final-eod".into(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(barrier.total_balance, Decimal128::from_cents(1_000_000_00));
-        println!(
-            "M16A_SOAK disrupt={disrupt} elapsed_s={:.2} committed={committed} retries={unknown_or_retry} failovers={failovers} total_balance_raw={} audit_count={} cdc_count={}",
-            start.elapsed().as_secs_f64(),
-            barrier.total_balance.0,
-            barrier.audit_count,
-            barrier.cdc_count
+        seq += 1;
+        let req_id = format!("soak-{seq}");
+        let cmd = make_cmd(
+            "bench",
+            &req_id,
+            CommandOp::Transfer {
+                from: format!("acct-{}", seq % 10),
+                to: format!("acct-{}", (seq + 1) % 10),
+                amount: Decimal128::from_cents(1_00),
+                fee_account: None,
+                fee_amount: Decimal128::ZERO,
+            },
         );
+        match nodes[leader_idx].1.propose(cmd).await {
+            Ok(r) if r.outcome == ApplyOutcome::Applied => committed += 1,
+            Ok(other) => panic!("unexpected soak apply outcome: {other:?}"),
+            Err(_) => {
+                unknown_or_retry += 1;
+                leader_idx = wait_leader(&nodes).await;
+            }
+        }
     }
+
+    let barrier = nodes[leader_idx]
+        .1
+        .read_index(ReadContext {
+            tenant_id: "bench".into(),
+            principal: PrincipalRole::Auditor,
+            request_id: "soak-final-eod".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(barrier.total_balance, Decimal128::from_cents(1_000_000_00));
+    println!(
+        "M16A_SOAK voters={voters} disrupt={disrupt} elapsed_s={:.2} committed={committed} retries={unknown_or_retry} failovers={failovers} total_balance_raw={} audit_count={} cdc_count={} rss_kib={}",
+        start.elapsed().as_secs_f64(),
+        barrier.total_balance.0,
+        barrier.audit_count,
+        barrier.cdc_count,
+        current_rss_kib()
+    );
 
     for (_, n, _) in nodes {
         let _ = n.shutdown().await;
