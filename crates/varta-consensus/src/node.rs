@@ -71,12 +71,23 @@ struct PendingConfChange {
     reply: oneshot::Sender<Result<ConfStateView, ConsensusError>>,
 }
 
+enum ReadTarget {
+    Barrier {
+        tenant_id: String,
+        reply: oneshot::Sender<Result<ReadBarrier, ConsensusError>>,
+    },
+    Reconcile {
+        tenant_id: String,
+        request_id: String,
+        reply: oneshot::Sender<Result<ReconciliationStatus, ConsensusError>>,
+    },
+}
+
 struct PendingRead {
     ctx_id: u64,
-    tenant_id: String,
     read_index: Option<LogIndex>,
     deadline: Instant,
-    reply: oneshot::Sender<Result<ReadBarrier, ConsensusError>>,
+    target: ReadTarget,
 }
 
 /// Single production `Raft-rs` consensus node (`M16-A`).
@@ -275,7 +286,14 @@ fn run_raft_actor(
                         let _ = c.reply.send(Err(ConsensusError::Shutdown));
                     }
                     for r in pending_reads.drain(..) {
-                        let _ = r.reply.send(Err(ConsensusError::Shutdown));
+                        match r.target {
+                            ReadTarget::Barrier { reply, .. } => {
+                                let _ = reply.send(Err(ConsensusError::Shutdown));
+                            }
+                            ReadTarget::Reconcile { reply, .. } => {
+                                let _ = reply.send(Err(ConsensusError::Shutdown));
+                            }
+                        }
                     }
                     let _ = reply.send(());
                     return;
@@ -299,6 +317,7 @@ fn run_raft_actor(
                         in_flight_bytes: 0,
                         persisted_ready_count,
                         wal_fsync_count: faults.fsync_calls.load(Ordering::SeqCst),
+                        diagnostic_audit_count: sm.diagnostic_audit_seq,
                     };
                     let _ = reply.send(Ok(metrics));
                 }
@@ -307,16 +326,28 @@ fn run_raft_actor(
                     request_id,
                     reply,
                 }) => {
-                    let status = if let Some((_, resp)) = sm.dedup.get(&(tenant_id, request_id)) {
-                        ReconciliationStatus::Committed(resp.clone())
-                    } else if raw_node.raft.state == StateRole::Leader
-                        && storage.applied_index() >= raw_node.raft.raft_log.committed
+                    if let Some((_, resp)) = sm.dedup.get(&(tenant_id.clone(), request_id.clone()))
                     {
-                        ReconciliationStatus::NotCommitted
+                        let _ = reply.send(Ok(ReconciliationStatus::Committed(resp.clone())));
+                    } else if raw_node.raft.state != StateRole::Leader
+                        || pending_reads.len() >= config.budgets.max_pending_read_index
+                    {
+                        let _ = reply.send(Ok(ReconciliationStatus::UnknownCommit));
                     } else {
-                        ReconciliationStatus::UnknownCommit
-                    };
-                    let _ = reply.send(Ok(status));
+                        // Issue a linearizable ReadIndex quorum barrier before ever returning NotCommitted.
+                        let ctx_id = next_id.fetch_add(1, Ordering::SeqCst);
+                        raw_node.read_index(ctx_id.to_le_bytes().to_vec());
+                        pending_reads.push_back(PendingRead {
+                            ctx_id,
+                            read_index: None,
+                            deadline: Instant::now() + proposal_timeout,
+                            target: ReadTarget::Reconcile {
+                                tenant_id,
+                                request_id,
+                                reply,
+                            },
+                        });
+                    }
                 }
                 Ok(ActorReq::Propose { cmd, reply }) => {
                     if let Err(e) = BankingStateMachine::check_rbac(cmd.principal, &cmd.op) {
@@ -435,13 +466,26 @@ fn run_raft_actor(
                     raw_node.read_index(ctx_id.to_le_bytes().to_vec());
                     pending_reads.push_back(PendingRead {
                         ctx_id,
-                        tenant_id: ctx.tenant_id,
                         read_index: None,
                         deadline: Instant::now() + proposal_timeout,
-                        reply,
+                        target: ReadTarget::Barrier {
+                            tenant_id: ctx.tenant_id,
+                            reply,
+                        },
                     });
                 }
                 Ok(ActorReq::ConfChange { change, reply }) => {
+                    if matches!(
+                        change,
+                        MembershipChange::AddVoter { node_id: 0 }
+                            | MembershipChange::AddLearner { node_id: 0 }
+                            | MembershipChange::RemoveNode { node_id: 0 }
+                    ) {
+                        let _ = reply.send(Err(ConsensusError::InvalidInput(
+                            "INVALID_ID: node_id 0 is prohibited in ConfChangeV2".into(),
+                        )));
+                        continue;
+                    }
                     #[cfg(feature = "mutation_test")]
                     let bypass_leader = mutations.mut03_stale_leader;
                     #[cfg(not(feature = "mutation_test"))]
@@ -613,7 +657,8 @@ fn run_raft_actor(
                         metadata: Some(SnapshotMetadata {
                             conf_state: Some(storage.conf_state()),
                             index: cur_applied,
-                            term: raw_node.raft.term,
+                            term: raft::Storage::term(&storage, cur_applied)
+                                .unwrap_or(raw_node.raft.term),
                         }),
                     };
                     if storage.apply_or_save_snapshot(snap, false).is_ok() {
@@ -633,20 +678,44 @@ fn run_raft_actor(
         while let Some(pr) = pending_reads.pop_front() {
             if let Some(ridx) = pr.read_index {
                 if cur_applied >= ridx {
-                    let _ = pr.reply.send(Ok(ReadBarrier {
-                        read_index: ridx,
-                        applied_index: cur_applied,
-                        term: raw_node.raft.term,
-                        balances: sm.tenant_balances(&pr.tenant_id),
-                        total_balance: sm.tenant_sum(&pr.tenant_id),
-                        audit_count: sm.audit_seq,
-                        cdc_count: sm.cdc_seq,
-                    }));
+                    match pr.target {
+                        ReadTarget::Barrier { tenant_id, reply } => {
+                            let _ = reply.send(Ok(ReadBarrier {
+                                read_index: ridx,
+                                applied_index: cur_applied,
+                                term: raw_node.raft.term,
+                                balances: sm.tenant_balances(&tenant_id),
+                                total_balance: sm.tenant_sum(&tenant_id),
+                                audit_count: sm.audit_seq,
+                                cdc_count: sm.cdc_seq,
+                            }));
+                        }
+                        ReadTarget::Reconcile {
+                            tenant_id,
+                            request_id,
+                            reply,
+                        } => {
+                            let status =
+                                if let Some((_, resp)) = sm.dedup.get(&(tenant_id, request_id)) {
+                                    ReconciliationStatus::Committed(resp.clone())
+                                } else {
+                                    ReconciliationStatus::NotCommitted
+                                };
+                            let _ = reply.send(Ok(status));
+                        }
+                    }
                     continue;
                 }
             }
             if Instant::now() >= pr.deadline {
-                let _ = pr.reply.send(Err(ConsensusError::ProposalTimeout));
+                match pr.target {
+                    ReadTarget::Barrier { reply, .. } => {
+                        let _ = reply.send(Err(ConsensusError::ProposalTimeout));
+                    }
+                    ReadTarget::Reconcile { reply, .. } => {
+                        let _ = reply.send(Ok(ReconciliationStatus::UnknownCommit));
+                    }
+                }
             } else {
                 remaining_reads.push_back(pr);
             }

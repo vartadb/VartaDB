@@ -386,6 +386,9 @@ pub struct ConsensusMetrics {
     pub in_flight_bytes: usize,
     pub persisted_ready_count: u64,
     pub wal_fsync_count: u64,
+    /// Count of internal/diagnostic Noop consensus entries (distinct from business audit/CDC).
+    #[serde(default)]
+    pub diagnostic_audit_count: u64,
 }
 
 /// Bounded resource & queue configuration for `M16-A`.

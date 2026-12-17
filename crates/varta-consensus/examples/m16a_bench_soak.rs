@@ -236,6 +236,7 @@ async fn main() {
     let mut voters: u64 = 3;
     let mut clients: usize = 1;
     let mut workload = "write".to_string();
+    let mut seed: u64 = 42;
 
     let mut i = 1;
     while i < args.len() {
@@ -267,6 +268,10 @@ async fn main() {
             "--disrupt" => {
                 disrupt = true;
                 i += 1;
+            }
+            "--seed" if i + 1 < args.len() => {
+                seed = args[i + 1].parse().unwrap_or(42);
+                i += 2;
             }
             _ => i += 1,
         }
@@ -381,9 +386,12 @@ async fn main() {
         }
 
         seq += 1;
-        let req_id = format!("soak-{seq}");
-        let from = format!("acct-{}", seq % 10);
-        let to = format!("acct-{}", (seq + 1) % 10);
+        let req_id = format!("soak-{seed}-{seq}");
+        let from_idx = (seq + seed) % 10;
+        let step = 1 + ((seq + seed) % 9);
+        let to_idx = (from_idx + step) % 10;
+        let from = format!("acct-{from_idx}");
+        let to = format!("acct-{to_idx}");
         let amt = Decimal128::from_cents(1_00);
         let cmd = make_cmd(
             "bench",
@@ -456,13 +464,15 @@ async fn main() {
     );
     assert_eq!(barrier.audit_count, 10 + committed_unique);
     assert_eq!(barrier.cdc_count, 10 + committed_unique);
+    let final_metrics = nodes[leader_idx].1.status().await.unwrap();
 
     println!(
-        "M16A_SOAK voters={voters} disrupt={disrupt} elapsed_s={:.2} logical_requests={seq} proposal_attempts={proposal_attempts} committed_unique={committed_unique} duplicate_replays={duplicate_replays} unknown_reconciled={unknown_reconciled} failovers={failovers} quorum_loss_events={quorum_loss_events} total_balance_raw={} per_account_oracle_match=true audit_count={} cdc_count={} rss_kib={}",
+        "M16A_SOAK voters={voters} disrupt={disrupt} seed={seed} elapsed_s={:.2} logical_requests={seq} proposal_attempts={proposal_attempts} committed_unique={committed_unique} duplicate_replays={duplicate_replays} unknown_reconciled={unknown_reconciled} failovers={failovers} quorum_loss_events={quorum_loss_events} total_balance_raw={} per_account_oracle_match=true audit_count={} cdc_count={} diagnostic_audit_count={} rss_kib={}",
         start.elapsed().as_secs_f64(),
         barrier.total_balance.0,
         barrier.audit_count,
         barrier.cdc_count,
+        final_metrics.diagnostic_audit_count,
         current_rss_kib()
     );
 

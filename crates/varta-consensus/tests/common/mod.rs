@@ -231,8 +231,10 @@ impl LedgerOracle {
         self.dedup.insert(dkey.clone(), (digest, outcome.clone()));
         if outcome == ApplyOutcome::Applied {
             self.applied_ops.insert(dkey, cmd.op.clone());
-            self.audit_count += 1;
-            self.cdc_count += 1;
+            if !matches!(cmd.op, CommandOp::Noop) {
+                self.audit_count += 1;
+                self.cdc_count += 1;
+            }
         }
         outcome
     }
@@ -318,7 +320,7 @@ pub async fn start_3n_cluster(
 pub async fn wait_for_leader(
     nodes: &[(u64, Arc<RaftRsConsensusNode>, Arc<DiskFaultController>)],
 ) -> Result<usize, ConsensusError> {
-    for _ in 0..200 {
+    for _ in 0..400 {
         for (idx, (_, n, _)) in nodes.iter().enumerate() {
             if let Ok(m) = n.status().await {
                 if m.role == varta_consensus::types::NodeRole::Leader {
@@ -326,7 +328,7 @@ pub async fn wait_for_leader(
                 }
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     Err(ConsensusError::ProposalTimeout)
 }

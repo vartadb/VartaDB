@@ -90,11 +90,17 @@ async fn mut_02_wrong_persist_order_killed() {
         faults.fail_next_fsync.store(true, Ordering::SeqCst);
         nodes.push((n, faults));
     }
-    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
-    let total_leaked: u64 = nodes
-        .iter()
-        .map(|(_, f)| f.leaked_persisted_msgs_before_fsync.load(Ordering::SeqCst))
-        .sum();
+    let mut total_leaked: u64 = 0;
+    for _ in 0..60 {
+        total_leaked = nodes
+            .iter()
+            .map(|(_, f)| f.leaked_persisted_msgs_before_fsync.load(Ordering::SeqCst))
+            .sum();
+        if total_leaked > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     // Mutant dispatched persisted_messages before durable fsync!
     assert!(total_leaked > 0);
     for (n, _) in nodes {

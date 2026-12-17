@@ -13,11 +13,15 @@ struct SerializableState {
     accounts: Vec<(String, String, Decimal128)>,
     kv: Vec<(String, String, Vec<u8>)>,
     dedup: Vec<(String, String, u64, ConsensusResponse)>,
+    #[serde(default)]
+    dedup_order: Vec<(String, String)>,
     outflow_rules: Vec<(String, Decimal128)>,
     daily_outflow: Vec<(String, String, Decimal128)>,
     applied_ops: Vec<(String, String, CommandOp)>,
     audit_seq: u64,
     cdc_seq: u64,
+    #[serde(default)]
+    diagnostic_audit_seq: u64,
     #[serde(default)]
     evicted_before_hlc_ms: u64,
 }
@@ -35,6 +39,7 @@ pub struct BankingStateMachine {
     pub applied_ops: BTreeMap<(String, String), CommandOp>,
     pub audit_seq: u64,
     pub cdc_seq: u64,
+    pub diagnostic_audit_seq: u64,
     pub evicted_before_hlc_ms: u64,
     pub max_dedup_entries: usize,
     #[cfg(feature = "mutation_test")]
@@ -66,6 +71,7 @@ impl BankingStateMachine {
                 .iter()
                 .map(|((t, r), (d, resp))| (t.clone(), r.clone(), *d, resp.clone()))
                 .collect(),
+            dedup_order: self.dedup_order.iter().cloned().collect(),
             outflow_rules: self
                 .outflow_rules
                 .iter()
@@ -83,6 +89,7 @@ impl BankingStateMachine {
                 .collect(),
             audit_seq: self.audit_seq,
             cdc_seq: self.cdc_seq,
+            diagnostic_audit_seq: self.diagnostic_audit_seq,
             evicted_before_hlc_ms: self.evicted_before_hlc_ms,
         };
         serde_json::to_vec(&snap)
@@ -104,8 +111,15 @@ impl BankingStateMachine {
         }
         for (t, r, d, resp) in snap.dedup {
             let k = (t, r);
-            sm.dedup_order.push_back(k.clone());
+            if snap.dedup_order.is_empty() {
+                sm.dedup_order.push_back(k.clone());
+            }
             sm.dedup.insert(k, (d, resp));
+        }
+        for k in snap.dedup_order {
+            if sm.dedup.contains_key(&k) {
+                sm.dedup_order.push_back(k);
+            }
         }
         for (t, v) in snap.outflow_rules {
             sm.outflow_rules.insert(t, v);
@@ -118,6 +132,7 @@ impl BankingStateMachine {
         }
         sm.audit_seq = snap.audit_seq;
         sm.cdc_seq = snap.cdc_seq;
+        sm.diagnostic_audit_seq = snap.diagnostic_audit_seq;
         sm.evicted_before_hlc_ms = snap.evicted_before_hlc_ms;
         Ok(sm)
     }
@@ -407,8 +422,14 @@ impl BankingStateMachine {
             #[cfg(not(feature = "mutation_test"))]
             let omit_audit = false;
             if !omit_audit {
-                self.audit_seq += 1;
-                self.cdc_seq += 1;
+                if matches!(cmd.op, CommandOp::Noop) {
+                    // Internal/quorum-probe Noop records only on the diagnostic stream,
+                    // never as a business audit or business CDC event.
+                    self.diagnostic_audit_seq += 1;
+                } else {
+                    self.audit_seq += 1;
+                    self.cdc_seq += 1;
+                }
             }
         }
 

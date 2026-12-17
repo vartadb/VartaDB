@@ -173,11 +173,26 @@ pub async fn start_mtls_transport(
                         if let Ok(frame) =
                             decode_transport_frame(&buf, max_frame_bytes, cluster_id, group_id)
                         {
-                            // DEF-05(a): Bind peer cert CN (varta-node-{from_node}) + check to_node & epoch
+                            // DEF-05(a): Bind exact DER-length-prefixed peer cert CN (varta-node-{from_node})
+                            // so e.g. varta-node-10 cannot impersonate varta-node-1, plus check to_node & epoch.
                             let expected_cn = format!("varta-node-{}", frame.from_node);
-                            let cn_matches = peer_cert_der
-                                .windows(expected_cn.len())
-                                .any(|w| w == expected_cn.as_bytes());
+                            let expected_bytes = expected_cn.as_bytes();
+                            let cn_matches = expected_bytes.len() <= 127 && {
+                                let mut utf8_tlv = Vec::with_capacity(2 + expected_bytes.len());
+                                utf8_tlv.push(0x0c);
+                                utf8_tlv.push(expected_bytes.len() as u8);
+                                utf8_tlv.extend_from_slice(expected_bytes);
+                                let mut print_tlv = Vec::with_capacity(2 + expected_bytes.len());
+                                print_tlv.push(0x13);
+                                print_tlv.push(expected_bytes.len() as u8);
+                                print_tlv.extend_from_slice(expected_bytes);
+                                peer_cert_der
+                                    .windows(utf8_tlv.len())
+                                    .any(|w| w == utf8_tlv.as_slice())
+                                    || peer_cert_der
+                                        .windows(print_tlv.len())
+                                        .any(|w| w == print_tlv.as_slice())
+                            };
                             if !cn_matches || frame.to_node != node_id || frame.epoch != epoch {
                                 continue;
                             }
@@ -200,55 +215,76 @@ pub async fn start_mtls_transport(
         }
     });
 
-    // Outbound dispatcher task
+    // Outbound dispatcher task: route per-peer so a slow/dead peer (e.g., Windows ECONNREFUSED
+    // SYN-retry delay) never head-of-line blocks Raft messages to live peers.
     let outbound_handle = tokio::spawn(async move {
-        let mut peer_conns: BTreeMap<NodeId, tokio_rustls::client::TlsStream<TcpStream>> =
-            BTreeMap::new();
-        while let Some(pkt) = outbound_rx.recv().await {
-            let Some(addr) = peer_addrs.get(&pkt.to_node) else {
-                continue;
-            };
-            let frame = TransportFrame {
-                version: TRANSPORT_VERSION,
-                cluster_id,
-                group_id,
-                epoch,
-                from_node: node_id,
-                to_node: pkt.to_node,
-                raft_message_bytes: pkt.msg.encode_to_vec(),
-            };
-            let Ok(encoded) = encode_transport_frame(&frame) else {
-                continue;
-            };
-            if encoded.len() > max_frame_bytes {
-                continue;
-            }
-            let len_prefix = (encoded.len() as u32).to_le_bytes();
+        let mut peer_txs: BTreeMap<NodeId, mpsc::Sender<OutboundPacket>> = BTreeMap::new();
+        for (&peer_id, addr) in &peer_addrs {
+            let (tx, mut rx) = mpsc::channel::<OutboundPacket>(256);
+            peer_txs.insert(peer_id, tx);
+            let addr = addr.clone();
+            let connector = connector.clone();
+            tokio::spawn(async move {
+                let mut conn: Option<tokio_rustls::client::TlsStream<TcpStream>> = None;
+                while let Some(pkt) = rx.recv().await {
+                    let frame = TransportFrame {
+                        version: TRANSPORT_VERSION,
+                        cluster_id,
+                        group_id,
+                        epoch,
+                        from_node: node_id,
+                        to_node: pkt.to_node,
+                        raft_message_bytes: pkt.msg.encode_to_vec(),
+                    };
+                    let Ok(encoded) = encode_transport_frame(&frame) else {
+                        continue;
+                    };
+                    if encoded.len() > max_frame_bytes {
+                        continue;
+                    }
+                    let len_prefix = (encoded.len() as u32).to_le_bytes();
 
-            let mut sent = false;
-            if let Some(stream) = peer_conns.get_mut(&pkt.to_node) {
-                if stream.write_all(&len_prefix).await.is_ok()
-                    && stream.write_all(&encoded).await.is_ok()
-                    && stream.flush().await.is_ok()
-                {
-                    sent = true;
-                } else {
-                    peer_conns.remove(&pkt.to_node);
-                }
-            }
-            if !sent {
-                if let Ok(tcp) = TcpStream::connect(addr).await {
-                    if let Ok(sni) = ServerName::try_from("localhost") {
-                        if let Ok(mut tls) = connector.connect(sni, tcp).await {
-                            if tls.write_all(&len_prefix).await.is_ok()
-                                && tls.write_all(&encoded).await.is_ok()
-                                && tls.flush().await.is_ok()
-                            {
-                                peer_conns.insert(pkt.to_node, tls);
+                    let mut sent = false;
+                    if let Some(stream) = conn.as_mut() {
+                        if stream.write_all(&len_prefix).await.is_ok()
+                            && stream.write_all(&encoded).await.is_ok()
+                            && stream.flush().await.is_ok()
+                        {
+                            sent = true;
+                        } else {
+                            conn = None;
+                        }
+                    }
+                    if !sent {
+                        if let Ok(Ok(tcp)) = tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            TcpStream::connect(&addr),
+                        )
+                        .await
+                        {
+                            if let Ok(sni) = ServerName::try_from("localhost") {
+                                if let Ok(Ok(mut tls)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    connector.connect(sni, tcp),
+                                )
+                                .await
+                                {
+                                    if tls.write_all(&len_prefix).await.is_ok()
+                                        && tls.write_all(&encoded).await.is_ok()
+                                        && tls.flush().await.is_ok()
+                                    {
+                                        conn = Some(tls);
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            });
+        }
+        while let Some(pkt) = outbound_rx.recv().await {
+            if let Some(tx) = peer_txs.get(&pkt.to_node) {
+                let _ = tx.try_send(pkt);
             }
         }
     });

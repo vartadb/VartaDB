@@ -796,3 +796,190 @@ async fn track_b_snapshot_install_and_log_truncation_safety() {
     assert_eq!(b.total_balance, Decimal128::from_cents(100_00));
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn safety_track_c_noop_diagnostic_vs_business_audit_cdc() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let mut addrs = BTreeMap::new();
+    addrs.insert(1u64, format!("127.0.0.1:{port}"));
+    let cfg = make_node_config(dir.path(), 1, vec![1], addrs);
+    let node = RaftRsConsensusNode::open(cfg, Arc::new(DiskFaultController::default()))
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        if let Ok(m) = node.status().await {
+            if m.role == NodeRole::Leader {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 1. Business mutation -> increments business audit_seq & cdc_seq (1)
+    let r1 = node
+        .propose(make_cmd(
+            "t1",
+            "biz-1",
+            PrincipalRole::Admin,
+            CommandOp::FundAccount {
+                account: "A".into(),
+                amount: Decimal128::from_cents(100_00),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1.outcome, ApplyOutcome::Applied);
+    assert_eq!(r1.audit_seq, 1);
+    assert_eq!(r1.cdc_seq, 1);
+
+    // 2. Two internal Noop probes -> increment diagnostic_audit_count ONLY, NOT business audit/CDC
+    for i in 0..2 {
+        let rn = node
+            .propose(make_cmd(
+                "t1",
+                &format!("noop-{i}"),
+                PrincipalRole::Admin,
+                CommandOp::Noop,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rn.outcome, ApplyOutcome::Applied);
+        assert_eq!(rn.audit_seq, 1);
+        assert_eq!(rn.cdc_seq, 1);
+    }
+
+    // 3. Duplicate business replay -> idempotent replay, zero extra audit/CDC/diagnostic counts
+    let r_dup = node
+        .propose(make_cmd(
+            "t1",
+            "biz-1",
+            PrincipalRole::Admin,
+            CommandOp::FundAccount {
+                account: "A".into(),
+                amount: Decimal128::from_cents(100_00),
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r_dup.outcome, ApplyOutcome::Applied);
+
+    let barrier = node
+        .read_index(ReadContext {
+            tenant_id: "t1".into(),
+            principal: PrincipalRole::Auditor,
+            request_id: "read-1".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(barrier.audit_count, 1);
+    assert_eq!(barrier.cdc_count, 1);
+    let metrics = node.status().await.unwrap();
+    assert_eq!(metrics.diagnostic_audit_count, 2);
+    node.shutdown().await.unwrap();
+}
+
+#[test]
+fn safety_rft_u03_15_bounded_bfs_election_safety_250k() {
+    // Bounded exhaustive BFS over 3-node Raft election & partition state transitions:
+    // state per node: (role: 0=Follower, 1=Candidate, 2=Leader, term: u8, voted_for: u8 (0=None,1..=3))
+    // partition mask: 3 bits (0=connected, 1=isolated)
+    use std::collections::{HashSet, VecDeque};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct ModelState {
+        roles: [u8; 3],
+        terms: [u8; 3],
+        voted: [u8; 3],
+        isolated: u8,
+    }
+
+    let init = ModelState {
+        roles: [0, 0, 0],
+        terms: [0, 0, 0],
+        voted: [0, 0, 0],
+        isolated: 0,
+    };
+    let mut visited: HashSet<ModelState> = HashSet::with_capacity(260_000);
+    let mut queue: VecDeque<ModelState> = VecDeque::new();
+    visited.insert(init);
+    queue.push_back(init);
+
+    let max_term = 16u8;
+    let target_states = 250_000usize;
+
+    while let Some(st) = queue.pop_front() {
+        // Invariant: ElectionSafety — at most one leader per term
+        for t in 0..=max_term {
+            let leaders_in_term = (0..3)
+                .filter(|&i| st.roles[i] == 2 && st.terms[i] == t)
+                .count();
+            assert!(
+                leaders_in_term <= 1,
+                "ElectionSafety violated at term {t}: {leaders_in_term} leaders"
+            );
+        }
+        if visited.len() >= target_states {
+            break;
+        }
+
+        // Transitions:
+        // 1) Node i starts election (if term < max_term)
+        for i in 0..3 {
+            if st.terms[i] < max_term {
+                let mut nxt = st;
+                nxt.terms[i] += 1;
+                nxt.roles[i] = 1;
+                nxt.voted[i] = (i as u8) + 1;
+                if visited.insert(nxt) {
+                    queue.push_back(nxt);
+                }
+            }
+            // 2) Toggle partition isolation bit for node i
+            let mut p = st;
+            p.isolated ^= 1 << i;
+            if visited.insert(p) {
+                queue.push_back(p);
+            }
+        }
+        // 3) Connected follower j grants vote to candidate i in higher or equal term if unvoted
+        for i in 0..3 {
+            if st.roles[i] == 1 && (st.isolated & (1 << i)) == 0 {
+                for j in 0..3 {
+                    if i != j
+                        && (st.isolated & (1 << j)) == 0
+                        && (st.terms[j] < st.terms[i]
+                            || (st.terms[j] == st.terms[i] && st.voted[j] == 0))
+                    {
+                        let mut nxt = st;
+                        nxt.terms[j] = st.terms[i];
+                        nxt.roles[j] = 0;
+                        nxt.voted[j] = (i as u8) + 1;
+                        if visited.insert(nxt) {
+                            queue.push_back(nxt);
+                        }
+                    }
+                }
+                // 4) Candidate i wins quorum if >= 2 nodes voted for i in i's term
+                let votes = (0..3)
+                    .filter(|&k| st.terms[k] == st.terms[i] && st.voted[k] == (i as u8) + 1)
+                    .count();
+                if votes >= 2 {
+                    let mut nxt = st;
+                    nxt.roles[i] = 2;
+                    if visited.insert(nxt) {
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        visited.len() >= target_states,
+        "expected >= {target_states} explored states, got {}",
+        visited.len()
+    );
+}

@@ -469,6 +469,13 @@ impl EncryptedRaftStorage {
             .inner
             .write()
             .map_err(|_| ConsensusError::Internal("storage lock poisoned".into()))?;
+        let snap_idx = g.snapshot.metadata.as_ref().map(|m| m.index).unwrap_or(0);
+        if compact_idx > g.applied_index || compact_idx > snap_idx {
+            return Err(ConsensusError::InvalidInput(format!(
+                "compact_idx {compact_idx} exceeds applied_index {} or snapshot_index {snap_idx}",
+                g.applied_index
+            )));
+        }
         let keys: Vec<LogIndex> = g.entries.range(..compact_idx).map(|(k, _)| *k).collect();
         for k in keys {
             g.entries.remove(&k);
@@ -492,18 +499,32 @@ impl EncryptedRaftStorage {
         applied_index: LogIndex,
         sm_state_bytes: Vec<u8>,
     ) -> Result<(), ConsensusError> {
-        {
+        let (prev_applied, prev_commit, prev_sm) = {
             let mut g = self
                 .inner
                 .write()
                 .map_err(|_| ConsensusError::Internal("storage lock poisoned".into()))?;
+            let prev = (
+                g.applied_index,
+                g.hard_state.commit,
+                std::mem::take(&mut g.sm_state_bytes),
+            );
             g.applied_index = applied_index;
             if g.hard_state.commit < applied_index {
                 g.hard_state.commit = applied_index;
             }
             g.sm_state_bytes = sm_state_bytes;
+            prev
+        };
+        if let Err(e) = self.persist_meta_locked() {
+            if let Ok(mut g) = self.inner.write() {
+                g.applied_index = prev_applied;
+                g.hard_state.commit = prev_commit;
+                g.sm_state_bytes = prev_sm;
+            }
+            return Err(e);
         }
-        self.persist_meta_locked()
+        Ok(())
     }
 
     pub fn applied_index(&self) -> LogIndex {
