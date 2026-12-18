@@ -2207,6 +2207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "varta-bridge-proto"
+version = "0.2.0-dev"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "varta-engine-adapter",
+ "varta-types",
+]
+
+[[package]]
 name = "varta-cache-proto"
 version = "0.2.0-dev"
 dependencies = [

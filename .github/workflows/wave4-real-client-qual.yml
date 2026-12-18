@@ -1,8 +1,8 @@
-name: Wave 7 Real-Client & Native Engine Qualification
+name: Wave 8 Real-Client, Native Engine & Bridge Qualification
 
 on:
   push:
-    branches: [p3/wave4-qualification, p3/wave7-native-consolidation]
+    branches: [p3/wave4-qualification, p3/wave7-native-consolidation, p3/wave8-integration]
   workflow_dispatch:
 
 env:
@@ -23,8 +23,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y sqlite3
       - run: cargo fmt --all -- --check
-      - run: cargo clippy -p varta-txn -p varta-ir -p varta-sql -p varta-query -p varta-core -p varta-engine-adapter -p vartalab -p varta-observability-proto -p varta-opt-proto -p varta-pgwire-proto -p varta-mysqlwire-proto -p varta-cache-proto -p varta-migrate --all-targets -- -D warnings
-      - run: cargo test -p varta-engine-adapter -p vartalab -p varta-observability-proto -p varta-opt-proto -p varta-pgwire-proto -p varta-mysqlwire-proto -p varta-cache-proto -p varta-migrate
+      - run: cargo clippy -p varta-txn -p varta-ir -p varta-sql -p varta-query -p varta-core -p varta-engine-adapter -p varta-bridge-proto -p vartalab -p varta-observability-proto -p varta-opt-proto -p varta-pgwire-proto -p varta-mysqlwire-proto -p varta-cache-proto -p varta-migrate --all-targets -- -D warnings
+      - run: cargo test -p varta-engine-adapter -p varta-bridge-proto -p vartalab -p varta-observability-proto -p varta-opt-proto -p varta-pgwire-proto -p varta-mysqlwire-proto -p varta-cache-proto -p varta-migrate
       - run: cargo test -p varta-engine-adapter --features experimental_sql --test wave7_experimental_quarantine
       - run: |
           chmod +x tools/varf/qual_runner.sh
@@ -122,6 +122,8 @@ jobs:
               assert len(res) == 1
           print("SQLALCHEMY_PASS")
           PY
+      - if: failure()
+        run: cat /tmp/pg.log || true
 
   wave7-pg-go-pgx:
     name: Wave 7 PG Client (Go pgx/v5 + VartaLab Reference Workloads)
@@ -295,9 +297,11 @@ jobs:
           }
           EOF
           (cd "$WORKDIR" && go mod tidy && VARTA_HOST="$HOST" VARTA_PORT="$PORT" timeout 20 go run .)
+      - if: failure()
+        run: cat /tmp/pg.log || true
 
-  wave7-pg-jdbc-libpq:
-    name: Wave 7 PG Clients (C libpq + Java JDBC)
+  wave8-pg-libpq:
+    name: Wave 8 PG Client (C libpq)
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -305,12 +309,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y libpq-dev gcc curl
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev gcc
       - run: cargo build -p varta-pgwire-proto --example pgwire_server
       - run: |
           set -euo pipefail
@@ -343,13 +343,13 @@ jobs:
                   return 1;
               }
               PGresult *r1 = PQexec(conn, "CREATE TABLE t_libpq (id INT PRIMARY KEY, v TEXT);");
-              if (PQresultStatus(r1) != PGRES_COMMAND_OK) { return 2; }
+              if (PQresultStatus(r1) != PGRES_COMMAND_OK) { fprintf(stderr, "create: %s\n", PQerrorMessage(conn)); return 2; }
               PQclear(r1);
               PGresult *r2 = PQexec(conn, "INSERT INTO t_libpq (id, v) VALUES (1, 'ok_libpq');");
-              if (PQresultStatus(r2) != PGRES_COMMAND_OK) { return 3; }
+              if (PQresultStatus(r2) != PGRES_COMMAND_OK) { fprintf(stderr, "insert: %s\n", PQerrorMessage(conn)); return 3; }
               PQclear(r2);
               PGresult *r3 = PQexec(conn, "SELECT id, v FROM t_libpq;");
-              if (PQresultStatus(r3) != PGRES_TUPLES_OK || PQntuples(r3) != 1) { return 4; }
+              if (PQresultStatus(r3) != PGRES_TUPLES_OK || PQntuples(r3) != 1) { fprintf(stderr, "select: %s\n", PQerrorMessage(conn)); return 4; }
               PQclear(r3);
               PQfinish(conn);
               printf("LIBPQ_PASS\n");
@@ -358,7 +358,39 @@ jobs:
           EOF
           gcc "$WORKDIR/test_libpq.c" -lpq -o "$WORKDIR/test_libpq"
           VARTA_HOST="$HOST" VARTA_PORT="$PORT" timeout 10 "$WORKDIR/test_libpq"
+      - if: failure()
+        run: cat /tmp/pg.log || true
 
+  wave8-pg-jdbc:
+    name: Wave 8 PG Client (Java JDBC)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y curl
+      - run: cargo build -p varta-pgwire-proto --example pgwire_server
+      - run: |
+          set -euo pipefail
+          cargo run -p varta-pgwire-proto --example pgwire_server > /tmp/pg.log 2>&1 &
+          PG_PID=$!
+          trap "kill $PG_PID 2>/dev/null || true" EXIT
+          for _ in $(seq 1 30); do
+            if grep -q "LISTENING=" /tmp/pg.log; then break; fi
+            sleep 0.5
+          done
+          ADDR=$(grep "LISTENING=" /tmp/pg.log | head -n1 | cut -d= -f2)
+          HOST=${ADDR%:*}
+          PORT=${ADDR#*:}
+
+          WORKDIR=$(mktemp -d)
           curl -sSL -o "$WORKDIR/postgresql.jar" "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar"
           cat <<'EOF' > "$WORKDIR/JdbcCheck.java"
           import java.sql.*;
@@ -367,9 +399,10 @@ jobs:
                   String url = "jdbc:postgresql://" + System.getenv("VARTA_HOST") + ":" + System.getenv("VARTA_PORT") + "/default?sslmode=disable&preferQueryMode=simple";
                   try (Connection c = DriverManager.getConnection(url, "varta", "vartapass");
                        Statement s = c.createStatement()) {
-                      s.execute("INSERT INTO t_libpq (id, v) VALUES (2, 'ok_jdbc');");
-                      try (ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM t_libpq;")) {
-                          if (!rs.next() || rs.getInt(1) != 2) {
+                      s.execute("CREATE TABLE t_jdbc (id INT PRIMARY KEY, v TEXT);");
+                      s.execute("INSERT INTO t_jdbc (id, v) VALUES (1, 'ok_jdbc');");
+                      try (ResultSet rs = s.executeQuery("SELECT COUNT(*) FROM t_jdbc;")) {
+                          if (!rs.next() || rs.getInt(1) != 1) {
                               throw new RuntimeException("unexpected JDBC count");
                           }
                       }
@@ -380,6 +413,8 @@ jobs:
           EOF
           javac "$WORKDIR/JdbcCheck.java"
           VARTA_HOST="$HOST" VARTA_PORT="$PORT" timeout 15 java -cp "$WORKDIR:$WORKDIR/postgresql.jar" JdbcCheck
+      - if: failure()
+        run: cat /tmp/pg.log || true
 
   wave7-mysql-php:
     name: Wave 7 MySQL Real Clients (mysql CLI 8.4 + PHP mysqli + PDO + Auth/Txn)

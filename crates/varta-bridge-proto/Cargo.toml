@@ -1,0 +1,22 @@
+[package]
+name = "varta-bridge-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "VARTA BRIDGE Universal Compatibility Framework PoC: Oracle 19c, SQL Server, and IBM Db2 LUW dialect/type/catalog projection over varta-core"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+varta-engine-adapter = { path = "../varta-engine-adapter" }
+varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+tempfile = "3.27"
+tokio = { workspace = true }

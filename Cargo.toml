@@ -24,6 +24,7 @@ members = [
     "crates/varta-engine-adapter",
     "crates/vartalab",
     "crates/varta-observability-proto",
+    "crates/varta-bridge-proto",
     "examples/varta-admin",
     "examples/varta-cms",
 ]
