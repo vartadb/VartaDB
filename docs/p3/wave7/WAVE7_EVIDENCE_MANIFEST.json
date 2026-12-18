@@ -1,0 +1,52 @@
+{
+  "manifest_id": "WAVE7-EVIDENCE-MANIFEST-001",
+  "decision_id": "OD-P3-W7-001",
+  "stop_gate": "VARTADB_PARALLEL_IMPLEMENTATION_WAVE_7_OWNER_REVIEW_GATE",
+  "generated_at": "2026-12-18T02:35:00Z",
+  "governance": {
+    "raft_backend": "raft-rs",
+    "raft_rs_fork_sha": "b0ab5ee60116a8c3ebddf4a484f6316087a17e09",
+    "openraft_status": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "released_baseline": "v0.2.0-alpha.1",
+    "development_version": "0.2.0-dev",
+    "license": "Apache-2.0",
+    "kl_02": "TARGET_MET",
+    "sqlc01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "independent_human_reviewer": "PENDING",
+    "ubsan": "NOT_RUN"
+  },
+  "candidates": {
+    "m16a_raft_rs": {
+      "branch": "p3/m16-a-raft-rs-foundation",
+      "sha": "51fee2afdfa29c6aee711b39861fdd98fe1cf46c",
+      "seed_label": "0x5EED_W601",
+      "seed_algorithm": "fnv1a_64",
+      "seed_u64_hex": "0x8f4733de142bcdb1",
+      "seed_u64_dec": "10324277699684322737",
+      "banking_tests": "5/5 PASS",
+      "stateful_invariants_full_run": "9/10 PASS, 1/10 FAIL (inv_09_partition_and_quorum_loss_restoration: 8700 vs 7700)",
+      "stateful_invariants_inv09_isolated": "1/1 PASS"
+    },
+    "wave7_native_consolidation": {
+      "branch": "p3/wave7-native-consolidation",
+      "sha": "cfd286b1b6905fb005f21e894097fc7daf8c87a0",
+      "local_fmt": "PASS",
+      "local_clippy_13_crates": "PASS",
+      "local_tests_8_crates": "63/63 PASS",
+      "local_quarantine_test": "1/1 PASS",
+      "governance_ci": "PASS",
+      "remote_ci_run_id": 50209915616,
+      "remote_ci_jobs": {
+        "wave7-pg-psql-psycopg2": "PASS",
+        "wave7-pg-go-pgx": "PASS",
+        "wave7-mysql-php": "PASS",
+        "wave7-redis-go": "PASS",
+        "wave7-migrate-live": "PASS",
+        "wave7-pg-sqlalchemy": "FAIL",
+        "wave7-pg-go-gorm": "FAIL",
+        "wave7-pg-jdbc-libpq": "FAIL",
+        "wave7-rust-crates": "PASS"
+      }
+    }
+  }
+}
