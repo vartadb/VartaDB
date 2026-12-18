@@ -1,0 +1,144 @@
+{
+  "schema_version": "4.1",
+  "wave": "wave4b",
+  "report_date": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "gate_stop": "VARTADB_PARALLEL_IMPLEMENTATION_WAVE_4B_OWNER_REVIEW_GATE",
+  "preserved_invariants": {
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING",
+    "license": "Apache-2.0"
+  },
+  "host_constraints": {
+    "arch": "aarch64-apple-darwin",
+    "cargo_build_executed_in_wave4_docs": false,
+    "cargo_test_executed_in_wave4_docs": false,
+    "isolated_worktrees_untouched": [
+      "/Users/daniel/DEV/VartaDB-wt-m16a-raftrs",
+      "/Users/daniel/DEV/VartaDB-wt-m16a-evidence-hardening",
+      "/Users/daniel/DEV/VartaDB-wt-wave1-protos",
+      "/Users/daniel/DEV/VartaDB-wt-wave4-qual",
+      "/Users/daniel/DEV/target-m16a-raftrs"
+    ]
+  },
+  "streams": {
+    "Stream_A": {
+      "name": "M16-A Consensus Residual Qualification & Evidence Reconciliation",
+      "status": "PARTIALLY_QUALIFIED",
+      "wave3_inherited_evidence": [
+        "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100: 41/41 varta-consensus tests PASS (incl. A3 backpressure 9.62s)",
+        "50176984119 (a1f19890a6): 9/9 raft_* ASan fuzz targets PASS (900s each, Linux GNU)",
+        "50176995168 (a1f19890a6): 6/8 Multi-OS CI PASS; 2 macos-latest CANCELLED (preserved verbatim)",
+        "Native aarch64-apple-darwin equivalence: 41/41 PASS + 3600.60s soak PASS"
+      ],
+      "wave4b_new_evidence": [
+        "Reconciled into Wave 4B Executable Qualification Matrix with RR-M16A-ADV-01..03 mapped to ADR-0025"
+      ],
+      "open_blockers": [
+        "Independent Human Reviewer = PENDING",
+        "Owner sign-off on macOS equivalence for CANCELLED hosted macos-latest CI",
+        "UBSan NOT_RUN (unsupported by cargo-fuzz; mitigated by #![forbid(unsafe_code)])"
+      ],
+      "next_gate": "STOP_GATE_1 (M16-A Owner Closure)"
+    },
+    "Stream_B": {
+      "name": "Wire Protocols, Cache, Migration, VartaLab & Real-Client CI",
+      "status": "PARTIALLY_QUALIFIED",
+      "wave3_inherited_evidence": [
+        "3a78af8a7d42048899ebb82af1328d3977142493: 58/58 Wave 3 proto tests PASS + 9/9 VartaLab profiles PASS"
+      ],
+      "wave4b_new_evidence": [
+        "Run 50198328896 (6a498dd642): FAILED on clippy::panic in wave4_sqlite_diff.rs",
+        "Run 50198584309 (4f685b1922): PASS on client CLI install, fmt/clippy/test across 8 Wave 4 crates, and server builds; FAILED on live psql+psycopg2 (pgwire ParameterStatus client_encoding mismatch); MySQL & Redis live tests NOT_RUN/skipped",
+        "Commit 59c2cc297a (p3/wave4-qualification): added ParameterStatus client_encoding fix (awaiting Remote CI re-run)"
+      ],
+      "open_blockers": [
+        "Re-run wave4-real-client-qual.yml on 59c2cc297a to verify live psql, mysql, and redis-cli E2E"
+      ],
+      "next_gate": "STOP_GATE_5 (Remote CI Re-Run)"
+    },
+    "Stream_C": {
+      "name": "Advanced SQL Implementation & Gap Analysis (EP02 / SQLC08)",
+      "status": "BLOCKED",
+      "wave3_inherited_evidence": [
+        "varta-sql S1/S2 baseline verified in v0.2.0-alpha.1",
+        "EP02/SQLC08 design spec authored in docs/p3/wave3/VartaDB_Advanced_SQL_Implementation_Report.md"
+      ],
+      "wave4b_new_evidence": [
+        "Run 50198584309 (4f685b1922): wave4_sqlite_diff (track_d_sqlite_differential_sql_execution) PASS against sqlite3 CLI + verified fail-closed rejection of ROW_NUMBER() OVER",
+        "Full 12-area SQL implementation vs gap audit completed in WAVE4B_ADVANCED_SQL_IMPLEMENTATION_AND_GAP_REPORT.md"
+      ],
+      "open_blockers": [
+        "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS (blocks formal ISO/IEC 9075:2023 conformance claims and EP02 implementation)"
+      ],
+      "next_gate": "STOP_GATE_3 (SQLC01 Normative Access Resolution or Owner Waiver)"
+    },
+    "Stream_D": {
+      "name": "VartaScript EP03-B Pre-Merge Qualification & EP03-C Architecture Decisions",
+      "status": "PARTIALLY_QUALIFIED",
+      "wave3_inherited_evidence": [
+        "EP03-B PR #5 (p3/ep03-b-compiler-runtime @ fbb4ed66ab, frozen 9b6afdd): 22+11 tests PASS, 900s ASan fuzz PASS, 15-min soak PASS, CI PASS (macos-latest CANCELLED)"
+      ],
+      "wave4b_new_evidence": [
+        "Pre-merge qualification verified: PR #5 mergeable=True against phase-3-dev @ 0e6ab25",
+        "All 3 EP03-C Owner decisions (OD-EP03C-01, OD-EP03C-02, OD-EP03C-03) specified with 10 required sections in WAVE4B_OWNER_ARCHITECTURE_DECISION_PACKAGE.md"
+      ],
+      "open_blockers": [
+        "Owner merge of EP03-B PR #5 into phase-3-dev",
+        "Owner adjudication of OD-EP03C-01, OD-EP03C-02, OD-EP03C-03 at VARTASCRIPT_EP03_C_ARCHITECTURE_APPROVAL_GATE"
+      ],
+      "next_gate": "STOP_GATE_2 (EP03-B Merge & EP03-C Architecture Gate)"
+    },
+    "Stream_E": {
+      "name": "Pilot Migration Plans (pi3, beeb.ly) & Ecosystem Compatibility (Odoo, WordPress)",
+      "status": "BLOCKED",
+      "wave3_inherited_evidence": [
+        "Conceptual pilot migration plans and Odoo/WordPress compatibility assessment authored in Wave 4"
+      ],
+      "wave4b_new_evidence": [
+        "No new pilot code execution (source repositories NOT authorized or accessed)"
+      ],
+      "open_blockers": [
+        "pi3 & beeb.ly source repositories not authorized",
+        "Odoo/WordPress require M17, caching_sha2_password, SAVEPOINT, ON CONFLICT, and EP02"
+      ],
+      "next_gate": "STOP_GATE_5 (Pilot Repo Authorization)"
+    },
+    "Stream_F": {
+      "name": "Portable Qualification Runner (qual_runner.sh / qual_runner.ps1)",
+      "status": "PARTIALLY_QUALIFIED",
+      "wave3_inherited_evidence": [
+        "VARF resource-aware plan authored in docs/p3/wave2/Track_N_VARF_Resource_Aware_Qualification_Plan.md"
+      ],
+      "wave4b_new_evidence": [
+        "tools/varf/qual_runner.sh (Linux, WSL2, macOS ARM64, GitHub CI) and tools/varf/qual_runner.ps1 (Native Windows) authored in 59c2cc297a on p3/wave4-qualification",
+        "PORTABLE_QUALIFICATION_RUNNER_GUIDE.md authored with preflight, 512 MiB disk floor, 600s timeout, SHA-256 manifest, and zero-secret rules"
+      ],
+      "open_blockers": [
+        "Local execution in VartaDB-wt-wave4-docs = NOT_RUN (zero cargo build/test constraint)",
+        "CI execution of qual_runner.sh smoke/governance in wave4-real-client-qual.yml pending 59c2cc297a run"
+      ],
+      "next_gate": "Owner multi-machine execution & 59c2cc297a CI run"
+    },
+    "Stream_G": {
+      "name": "M16-B Multi-Raft (ADR-0025) & Enterprise Shared Foundation (ADR-0026)",
+      "status": "PARTIALLY_QUALIFIED",
+      "wave3_inherited_evidence": [
+        "ADR-0025 (MRFT-01..14, RR-M16A-ADV-01..03) and ADR-0026 (ENT-01..10, non-destructive VartaLicense) specifications complete"
+      ],
+      "wave4b_new_evidence": [
+        "Consolidated into WAVE4B_OWNER_ARCHITECTURE_DECISION_PACKAGE.md for Owner decision at STOP_GATE_4"
+      ],
+      "open_blockers": [
+        "M16-A Owner closure (Stop Gate 1) required before M16-B implementation",
+        "Owner approval of ADR-0025 and ADR-0026 (Stop Gate 4)"
+      ],
+      "next_gate": "STOP_GATE_4 (ADR-0025 & ADR-0026 Owner Approval)"
+    }
+  }
+}

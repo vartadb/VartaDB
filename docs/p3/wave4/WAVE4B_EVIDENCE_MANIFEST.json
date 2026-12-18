@@ -1,0 +1,67 @@
+{
+  "schema_version": "4.1",
+  "wave": "wave4b",
+  "generated_at": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "gate_stop": "VARTADB_PARALLEL_IMPLEMENTATION_WAVE_4B_OWNER_REVIEW_GATE",
+  "baseline": {
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "license": "Apache-2.0",
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING"
+  },
+  "commits": {
+    "m16a_candidate": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+    "m16a_evidence_hardening": "a1f19890a69d4007504e28d23c6a3d794020f51b",
+    "wave3_proto_integration": "3a78af8a7d42048899ebb82af1328d3977142493",
+    "wave3_docs_baseline": "1447ceee1445b6e7d7a0f30d75fe2fdb9c87e906",
+    "ep03b_pr5_head": "fbb4ed66abe4b75c8d74ffac5a48d4e29e8ddd1e",
+    "phase3_dev_target": "0e6ab25",
+    "wave4_qual_initial": "6a498dd642f21d24dfda194ba9333e6ffe8ddce6",
+    "wave4_qual_clippy_fix": "4f685b1922ec2264b2ae94ed835426025d44821f",
+    "wave4b_qual_pgwire_runner": "59c2cc297a29476b152c79d1bdd211aec080f4f7"
+  },
+  "ci_runs": {
+    "50176984119": {
+      "provenance": "wave3_inherited",
+      "workflow": "qualify-fuzz.yml",
+      "ref": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+      "status": "PASS",
+      "summary": "9/9 raft_* ASan targets PASS (900s each, 0 crashes)"
+    },
+    "50176995168": {
+      "provenance": "wave3_inherited",
+      "workflow": "multi-os-ci",
+      "ref": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+      "status": "PARTIAL",
+      "summary": "6/8 PASS + 2 macos-latest CANCELLED (preserved as CANCELLED)"
+    },
+    "50198328896": {
+      "provenance": "wave4b_new",
+      "workflow": "wave4-real-client-qual.yml",
+      "ref": "6a498dd642f21d24dfda194ba9333e6ffe8ddce6",
+      "status": "FAIL",
+      "summary": "Failed on clippy::panic in wave4_sqlite_diff.rs"
+    },
+    "50198584309": {
+      "provenance": "wave4b_new",
+      "workflow": "wave4-real-client-qual.yml",
+      "ref": "4f685b1922ec2264b2ae94ed835426025d44821f",
+      "status": "FAIL",
+      "summary": "8 Wave 4 crates + wave4_sqlite_diff + server builds PASS; live psql FAIL (client_encoding ParameterStatus); MySQL/Redis NOT_RUN/skipped"
+    }
+  },
+  "wave4b_deliverables": [
+    "docs/p3/wave4/WAVE4B_EXECUTION_STATUS.json",
+    "docs/p3/wave4/WAVE4B_EXECUTABLE_QUALIFICATION_MATRIX.md",
+    "docs/p3/wave4/WAVE4B_ADVANCED_SQL_IMPLEMENTATION_AND_GAP_REPORT.md",
+    "docs/p3/wave4/PORTABLE_QUALIFICATION_RUNNER_GUIDE.md",
+    "docs/p3/wave4/WAVE4B_OWNER_ARCHITECTURE_DECISION_PACKAGE.md",
+    "docs/p3/wave4/WAVE4B_FINAL_OWNER_REVIEW.md",
+    "docs/p3/wave4/WAVE4B_EVIDENCE_MANIFEST.json"
+  ]
+}
