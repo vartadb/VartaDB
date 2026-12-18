@@ -1045,6 +1045,21 @@ impl<'a> SqlParser<'a> {
 
     fn parse_select_inner(&mut self, depth: usize) -> Result<IrQuery> {
         let distinct = self.consume_kw("DISTINCT");
+        let top_limit_spec = if self.consume_kw("TOP") {
+            match self.next().cloned() {
+                Some(SqlToken {
+                    kind: SqlTokenKind::Int(n),
+                    ..
+                }) if n >= 0 => Some(LimitSpec::Literal(n as usize)),
+                _ => {
+                    return Err(VartaError::invalid_query(
+                        "TOP requires a non-negative integer literal",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
 
         let mut select_all = false;
         let mut projections = Vec::new();
@@ -1361,9 +1376,35 @@ impl<'a> SqlParser<'a> {
             order_keys = Some(keys);
         }
 
-        let mut limit_spec = None;
+        let mut limit_spec = top_limit_spec;
         let mut offset_spec = None;
         for _ in 0..2 {
+            if limit_spec.is_none() && self.consume_kw("FETCH") {
+                if !(self.consume_kw("FIRST") || self.consume_kw("NEXT")) {
+                    return Err(VartaError::invalid_query(
+                        "expected FIRST or NEXT after FETCH",
+                    ));
+                }
+                let spec = match self.next().cloned() {
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Int(n),
+                        ..
+                    }) if n >= 0 => LimitSpec::Literal(n as usize),
+                    _ => {
+                        return Err(VartaError::invalid_query(
+                            "FETCH FIRST/NEXT requires a non-negative integer literal",
+                        ));
+                    }
+                };
+                if !(self.consume_kw("ROWS") || self.consume_kw("ROW")) {
+                    return Err(VartaError::invalid_query(
+                        "expected ROW or ROWS in FETCH clause",
+                    ));
+                }
+                self.expect_kw("ONLY")?;
+                limit_spec = Some(spec);
+                continue;
+            }
             if limit_spec.is_none() && self.consume_kw("LIMIT") {
                 let spec = match self.next().cloned() {
                     Some(SqlToken {
@@ -1510,6 +1551,7 @@ impl<'a> SqlParser<'a> {
                 "ORDER",
                 "LIMIT",
                 "OFFSET",
+                "FETCH",
                 "UNION",
                 "INTERSECT",
                 "EXCEPT",

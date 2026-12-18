@@ -230,34 +230,14 @@ pub async fn execute_bridge_poc_query(
             .await?);
     }
 
-    // Scoped SQL Server SELECT TOP <N> ... -> SELECT ... LIMIT <N>
-    if dialect == BridgeDialect::SqlServer && upper.starts_with("SELECT TOP ") {
-        let rest = trimmed[11..].trim_start();
-        if let Some((n_str, tail)) = rest.split_once(char::is_whitespace) {
-            if let Ok(n) = n_str.parse::<u64>() {
-                let native = format!("SELECT {} LIMIT {n};", tail.trim());
-                return Ok(session.execute_sql(&native, Params::new()).await?);
-            }
-        }
-    }
-
-    // Scoped Db2 FETCH FIRST <N> ROWS ONLY -> LIMIT <N>
-    if dialect == BridgeDialect::Db2Luw && upper.ends_with(" ROWS ONLY") {
-        if let Some(pos) = upper.rfind(" FETCH FIRST ") {
-            let prefix = trimmed[..pos].trim();
-            let suffix = trimmed[pos + 13..trimmed.len() - 10].trim();
-            if let Ok(n) = suffix.parse::<u64>() {
-                let native = format!("{prefix} LIMIT {n};");
-                return Ok(session.execute_sql(&native, Params::new()).await?);
-            }
-        }
-    }
-
+    // All data queries (including SQL Server `SELECT TOP N` and Db2 `FETCH FIRST N ROWS ONLY`)
+    // route natively through `varta-sql -> varta-ir -> varta-query -> varta-txn -> varta-storage`
+    // with zero SQL string rewriting (`OD-P3-W8B-001` Section 10).
     Ok(session.execute_sql(sql, Params::new()).await?)
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
     use varta_engine_adapter::{
@@ -402,5 +382,57 @@ mod tests {
             db2_cat,
             AdapterQueryResult::Rows { total_rows: 1, .. }
         ));
+
+        // Encrypted disk reopen persistence check for exact decimal + OracleDateSeconds
+        sess.execute_sql(
+            "CREATE TABLE vendor_types (_id TEXT PRIMARY KEY, ora_dt TIMESTAMP NOT NULL, dec_val NUMERIC NOT NULL);",
+            Params::new(),
+        )
+        .await
+        .unwrap();
+        let ora_val = parse_oracle_date_seconds("2026-12-18 15:45:33").unwrap();
+        let dec_val = parse_exact_vendor_decimal("Db2Decfloat", "1234567890.123456").unwrap();
+        let mut p = Params::new();
+        p.insert("1".to_string(), ora_val.clone());
+        p.insert("2".to_string(), dec_val.clone());
+        sess.execute_sql(
+            "INSERT INTO vendor_types (_id, ora_dt, dec_val) VALUES ('v1', $1, $2);",
+            p,
+        )
+        .await
+        .unwrap();
+
+        drop(sess);
+        drop(adapter);
+
+        let adapter2 = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x88u8; 32]),
+        )
+        .await
+        .unwrap();
+        let creds2 = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        adapter2
+            .bootstrap_owner(&creds2.username, &creds2.password)
+            .unwrap();
+        let mut sess2 = adapter2.open_session(creds2, None, None).await.unwrap();
+        let reopened = sess2
+            .execute_sql(
+                "SELECT ora_dt, dec_val FROM vendor_types WHERE _id = 'v1';",
+                Params::new(),
+            )
+            .await
+            .unwrap();
+        match reopened {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("ora_dt"), Some(&ora_val));
+                assert_eq!(rows[0].get("dec_val"), Some(&dec_val));
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
     }
 }
