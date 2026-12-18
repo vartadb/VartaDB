@@ -6,6 +6,8 @@
 //! engine without creating a second transaction manager or bypassing native RBAC,
 //! tenant isolation, MVCC, or SSI.
 
+pub mod experimental_sql;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

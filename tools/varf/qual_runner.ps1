@@ -1,4 +1,4 @@
-﻿# VartaDB Portable Qualification Runner (Stream F — Native Windows & WSL2 PowerShell)
+# VartaDB Portable Qualification Runner (Stream F — Native Windows & WSL2 PowerShell)
 param(
     [string]$Profile = "smoke",
     [string]$OutDir = "artifacts/portable_qual"
