@@ -73,9 +73,12 @@ mod tests {
 
         let (t1, _) = read_backend_msg(&mut stream).await;
         assert_eq!(t1, b'R'); // AuthenticationOk
-        let (t2, _) = read_backend_msg(&mut stream).await;
-        assert_eq!(t2, b'S'); // ParameterStatus
-        let (t3, key_body) = read_backend_msg(&mut stream).await;
+        let mut next = read_backend_msg(&mut stream).await;
+        assert_eq!(next.0, b'S'); // ParameterStatus
+        while next.0 == b'S' {
+            next = read_backend_msg(&mut stream).await;
+        }
+        let (t3, key_body) = next;
         assert_eq!(t3, b'K'); // BackendKeyData
         let pid = i32::from_be_bytes([key_body[0], key_body[1], key_body[2], key_body[3]]);
         let secret = i32::from_be_bytes([key_body[4], key_body[5], key_body[6], key_body[7]]);

@@ -412,14 +412,23 @@ pub async fn serve_connection(
 
     let (pid, secret, cancel_flag) = cancels.register().await;
     write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
-    write_backend_message(
-        &mut stream,
-        &BackendMessage::ParameterStatus {
-            name: "server_version".to_string(),
-            value: "16.0-varta-proto".to_string(),
-        },
-    )
-    .await?;
+    for (name, value) in [
+        ("server_version", "16.0-varta-proto"),
+        ("client_encoding", "UTF8"),
+        ("server_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("integer_datetimes", "on"),
+        ("standard_conforming_strings", "on"),
+    ] {
+        write_backend_message(
+            &mut stream,
+            &BackendMessage::ParameterStatus {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+        .await?;
+    }
     write_backend_message(&mut stream, &BackendMessage::BackendKeyData { pid, secret }).await?;
     write_backend_message(&mut stream, &BackendMessage::ReadyForQuery(TxStatus::Idle)).await?;
     stream.flush().await?;

@@ -116,14 +116,23 @@ async fn handle_pg_engine_conn(
 
     let (pid, secret, _cancel_flag) = cancels.register().await;
     write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
-    write_backend_message(
-        &mut stream,
-        &BackendMessage::ParameterStatus {
-            name: "server_version".to_string(),
-            value: "15.0 (VartaDB-engine-adapter)".to_string(),
-        },
-    )
-    .await?;
+    for (name, value) in [
+        ("server_version", "16.0-varta (engine-adapter)"),
+        ("client_encoding", "UTF8"),
+        ("server_encoding", "UTF8"),
+        ("DateStyle", "ISO, MDY"),
+        ("integer_datetimes", "on"),
+        ("standard_conforming_strings", "on"),
+    ] {
+        write_backend_message(
+            &mut stream,
+            &BackendMessage::ParameterStatus {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        )
+        .await?;
+    }
     write_backend_message(&mut stream, &BackendMessage::BackendKeyData { pid, secret }).await?;
     write_backend_message(&mut stream, &BackendMessage::ReadyForQuery(TxStatus::Idle)).await?;
     stream.flush().await?;
@@ -407,8 +416,11 @@ mod tests {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         send_startup(&mut stream, "owner", "default").await;
         assert_eq!(read_backend_msg(&mut stream).await.0, b'R');
-        assert_eq!(read_backend_msg(&mut stream).await.0, b'S');
-        assert_eq!(read_backend_msg(&mut stream).await.0, b'K');
+        let mut msg = read_backend_msg(&mut stream).await;
+        while msg.0 == b'S' {
+            msg = read_backend_msg(&mut stream).await;
+        }
+        assert_eq!(msg.0, b'K');
         let (z, z_body) = read_backend_msg(&mut stream).await;
         assert_eq!((z, z_body[0]), (b'Z', b'I'));
 

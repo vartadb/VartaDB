@@ -120,3 +120,8 @@ jobs:
           assert r.ttl("w4:py") > 0
           print("REDIS_PY_PASS")
           PY
+      - name: Portable qualification runner smoke check
+        run: |
+          chmod +x tools/varf/qual_runner.sh
+          ./tools/varf/qual_runner.sh smoke
+          ./tools/varf/qual_runner.sh governance
