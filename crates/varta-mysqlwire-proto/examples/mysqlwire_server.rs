@@ -19,7 +19,10 @@ async fn main() {
         username: "varta".to_string(),
         password: pass,
     };
-    let cfg = MySqlServerConfig::default();
+    let cfg = MySqlServerConfig {
+        require_password: Some("vartapass".to_string()),
+        ..MySqlServerConfig::default()
+    };
     let (addr, _handle) = spawn_loopback_server_with_adapter(cfg, adapter, creds)
         .await
         .unwrap();

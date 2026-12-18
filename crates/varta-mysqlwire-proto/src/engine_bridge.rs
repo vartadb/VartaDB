@@ -379,12 +379,20 @@ async fn handle_mysql_engine_conn(
 
     if let Some(ref expected_pw) = config.require_password {
         let expected = caching_sha2_password_scramble(&nonce, expected_pw);
-        if !constant_time_eq(&resp.auth_response, &expected) {
+        if resp.auth_response.is_empty() || !constant_time_eq(&resp.auth_response, &expected) {
             let err = encode_err_packet(1045, "28000", "Access denied for user");
             write_packet(&mut stream, 2, &err).await?;
             stream.flush().await?;
             return Ok(());
         }
+        write_packet(
+            &mut stream,
+            2,
+            &encode_auth_more_data(&[CACHING_SHA2_FAST_AUTH_OK]),
+        )
+        .await?;
+        write_packet(&mut stream, 3, &encode_ok_packet(0, 0, 0x0002)).await?;
+    } else if !resp.auth_response.is_empty() {
         write_packet(
             &mut stream,
             2,
@@ -430,8 +438,14 @@ async fn handle_mysql_engine_conn(
 
         if cmd_byte == Command::Quit as u8 {
             break;
+        } else if cmd_byte == 0x02 {
+            // COM_INIT_DB
+            write_packet(&mut stream, next_seq, &encode_ok_packet(0, 0, 0x0002)).await?;
         } else if cmd_byte == Command::Ping as u8 {
             write_packet(&mut stream, next_seq, &encode_ok_packet(0, 0, 0x0002)).await?;
+        } else if cmd_byte == 0x1B {
+            // COM_SET_OPTION
+            write_packet(&mut stream, next_seq, &encode_eof_packet(0, 0x0002)).await?;
         } else if cmd_byte == Command::Query as u8 {
             let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
             if let Err((code, state, reason)) = check_dialect_boundary(&sql) {
@@ -511,6 +525,41 @@ async fn dispatch_mysql_sql(
             }
         }
         return Ok(());
+    }
+
+    if upper.starts_with("SET ") || upper.starts_with("USE ") {
+        write_packet(stream, *seq, &encode_ok_packet(0, 0, 0x0002)).await?;
+        return Ok(());
+    }
+    if upper.starts_with("SELECT @@") || upper == "SELECT DATABASE()" || upper == "SELECT VERSION()"
+    {
+        return send_mysql_session_select(stream, session, trimmed, seq).await;
+    }
+    if upper.starts_with("SHOW VARIABLES")
+        || upper.starts_with("SHOW SESSION VARIABLES")
+        || upper.starts_with("SHOW GLOBAL VARIABLES")
+    {
+        return send_mysql_show_variables(stream, session, trimmed, seq).await;
+    }
+    if upper.starts_with("SHOW COLLATION")
+        || upper.starts_with("SHOW CHARACTER SET")
+        || upper.starts_with("SHOW WARNINGS")
+        || upper.starts_with("SHOW ERRORS")
+    {
+        let cols: &[(&str, MySqlType)] =
+            if upper.starts_with("SHOW WARNINGS") || upper.starts_with("SHOW ERRORS") {
+                &[
+                    ("Level", MySqlType::VarString),
+                    ("Code", MySqlType::Long),
+                    ("Message", MySqlType::VarString),
+                ]
+            } else {
+                &[
+                    ("Variable_name", MySqlType::VarString),
+                    ("Value", MySqlType::VarString),
+                ]
+            };
+        return send_mysql_text_rows(stream, session.current_database(), seq, cols, &[]).await;
     }
 
     match session.execute_sql(raw_sql, Params::new()).await {
@@ -600,6 +649,171 @@ async fn dispatch_mysql_sql(
     }
 
     Ok(())
+}
+
+async fn send_mysql_text_rows(
+    stream: &mut TcpStream,
+    schema: &str,
+    seq: &mut u8,
+    columns: &[(&str, MySqlType)],
+    rows: &[Vec<Option<String>>],
+) -> Result<(), MySqlWireError> {
+    let mut cnt = Vec::new();
+    encode_lenenc_int(columns.len().max(1) as u64, &mut cnt);
+    write_packet(stream, *seq, &cnt).await?;
+    *seq = seq.wrapping_add(1);
+
+    for &(name, ty) in columns {
+        let def = ColumnDef41 {
+            schema: schema.to_string(),
+            table: String::new(),
+            name: name.to_string(),
+            column_length: 128,
+            column_type: ty,
+            flags: 0,
+        };
+        write_packet(stream, *seq, &encode_column_def_41(&def)).await?;
+        *seq = seq.wrapping_add(1);
+    }
+
+    write_packet(stream, *seq, &encode_eof_packet(0, 0x0002)).await?;
+    *seq = seq.wrapping_add(1);
+
+    for row in rows {
+        let mut row_buf = Vec::new();
+        for cell in row {
+            match cell {
+                Some(s) => encode_lenenc_str(s, &mut row_buf),
+                None => row_buf.push(0xFB),
+            }
+        }
+        write_packet(stream, *seq, &row_buf).await?;
+        *seq = seq.wrapping_add(1);
+    }
+
+    write_packet(stream, *seq, &encode_eof_packet(0, 0x0002)).await?;
+    Ok(())
+}
+
+fn resolve_mysql_sysvar(var_name: &str) -> String {
+    let clean = var_name
+        .trim()
+        .trim_start_matches("@@")
+        .trim_start_matches("GLOBAL.")
+        .trim_start_matches("SESSION.")
+        .trim_start_matches("global.")
+        .trim_start_matches("session.")
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "version_comment" => "VartaDB".to_string(),
+        "version" => "8.0.36-varta-engine".to_string(),
+        "max_allowed_packet" => "16777216".to_string(),
+        "autocommit" => "1".to_string(),
+        "transaction_isolation" | "tx_isolation" => "SERIALIZABLE".to_string(),
+        "character_set_client"
+        | "character_set_connection"
+        | "character_set_results"
+        | "character_set_server" => "utf8mb4".to_string(),
+        "collation_connection" | "collation_server" => "utf8mb4_general_ci".to_string(),
+        "sql_mode" => "STRICT_TRANS_TABLES".to_string(),
+        "net_write_timeout" | "net_read_timeout" | "wait_timeout" => "28800".to_string(),
+        _ => String::new(),
+    }
+}
+
+async fn send_mysql_session_select(
+    stream: &mut TcpStream,
+    session: &AdapterSession,
+    trimmed: &str,
+    seq: &mut u8,
+) -> Result<(), MySqlWireError> {
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "SELECT DATABASE()" {
+        return send_mysql_text_rows(
+            stream,
+            session.current_database(),
+            seq,
+            &[("DATABASE()", MySqlType::VarString)],
+            &[vec![Some(session.current_database().to_string())]],
+        )
+        .await;
+    }
+    if upper == "SELECT VERSION()" {
+        return send_mysql_text_rows(
+            stream,
+            session.current_database(),
+            seq,
+            &[("VERSION()", MySqlType::VarString)],
+            &[vec![Some("8.0.36-varta-engine".to_string())]],
+        )
+        .await;
+    }
+    let body = trimmed.get(6..).unwrap_or("").trim();
+    let body_no_limit = match body.to_ascii_uppercase().find(" LIMIT ") {
+        Some(idx) => body[..idx].trim(),
+        None => body,
+    };
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    for part in body_no_limit.split(',') {
+        let p = part.trim();
+        let p_upper = p.to_ascii_uppercase();
+        let (expr, col_name) = if let Some(as_idx) = p_upper.find(" AS ") {
+            (p[..as_idx].trim(), p[as_idx + 4..].trim())
+        } else {
+            (p, p)
+        };
+        cols.push((col_name, MySqlType::VarString));
+        vals.push(Some(resolve_mysql_sysvar(expr)));
+    }
+    send_mysql_text_rows(stream, session.current_database(), seq, &cols, &[vals]).await
+}
+
+async fn send_mysql_show_variables(
+    stream: &mut TcpStream,
+    session: &AdapterSession,
+    trimmed: &str,
+    seq: &mut u8,
+) -> Result<(), MySqlWireError> {
+    let vars = [
+        ("max_allowed_packet", "16777216"),
+        ("character_set_client", "utf8mb4"),
+        ("character_set_connection", "utf8mb4"),
+        ("character_set_results", "utf8mb4"),
+        ("collation_connection", "utf8mb4_general_ci"),
+        ("sql_mode", "STRICT_TRANS_TABLES"),
+        ("transaction_isolation", "SERIALIZABLE"),
+        ("autocommit", "ON"),
+        ("version_comment", "VartaDB"),
+    ];
+    let upper = trimmed.to_ascii_uppercase();
+    let like_filter = upper.find(" LIKE ").map(|idx| {
+        trimmed[idx + 6..]
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .trim_end_matches('%')
+            .to_ascii_lowercase()
+    });
+    let rows: Vec<Vec<Option<String>>> = vars
+        .iter()
+        .filter(|(k, _)| match &like_filter {
+            Some(pat) => k.starts_with(pat.as_str()),
+            None => true,
+        })
+        .map(|(k, v)| vec![Some((*k).to_string()), Some((*v).to_string())])
+        .collect();
+    send_mysql_text_rows(
+        stream,
+        session.current_database(),
+        seq,
+        &[
+            ("Variable_name", MySqlType::VarString),
+            ("Value", MySqlType::VarString),
+        ],
+        &rows,
+    )
+    .await
 }
 
 /// Spawns a loopback MySQL v10 wire server backed by a real [`ExperimentalEngineAdapter`].
@@ -748,6 +962,146 @@ mod tests {
         assert!(String::from_utf8_lossy(&row).contains("sku1"));
         let (_, eof2) = read_packet(&mut stream, 1024 * 1024).await.expect("eof2");
         assert_eq!(eof2[0], 0xFE);
+
+        // Session commands: COM_INIT_DB (0x02), COM_SET_OPTION (0x1B), SELECT @@version_comment, SHOW VARIABLES
+        write_packet(&mut stream, 0, &[0x02, b'd', b'e', b'f'])
+            .await
+            .expect("init_db");
+        stream.flush().await.expect("flush");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0x00
+        );
+
+        write_packet(&mut stream, 0, &[0x1B, 0x00, 0x00])
+            .await
+            .expect("set_option");
+        stream.flush().await.expect("flush");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0xFE
+        );
+
+        let mut q_sys = vec![0x03];
+        q_sys.extend_from_slice(b"SELECT @@version_comment LIMIT 1");
+        write_packet(&mut stream, 0, &q_sys).await.expect("q_sys");
+        stream.flush().await.expect("flush");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1,
+            vec![1]
+        );
+        let _col = read_packet(&mut stream, 1024 * 1024).await.expect("col");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0xFE
+        );
+        let (_, sys_row) = read_packet(&mut stream, 1024 * 1024)
+            .await
+            .expect("sys_row");
+        assert!(String::from_utf8_lossy(&sys_row).contains("VartaDB"));
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0xFE
+        );
+
+        let mut q_vars = vec![0x03];
+        q_vars.extend_from_slice(b"SHOW VARIABLES LIKE 'max_allowed_packet'");
+        write_packet(&mut stream, 0, &q_vars).await.expect("q_vars");
+        stream.flush().await.expect("flush");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1,
+            vec![2]
+        );
+        let _c1 = read_packet(&mut stream, 1024 * 1024).await.expect("c1");
+        let _c2 = read_packet(&mut stream, 1024 * 1024).await.expect("c2");
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0xFE
+        );
+        let (_, var_row) = read_packet(&mut stream, 1024 * 1024)
+            .await
+            .expect("var_row");
+        assert!(String::from_utf8_lossy(&var_row).contains("16777216"));
+        assert_eq!(
+            read_packet(&mut stream, 1024 * 1024).await.unwrap().1[0],
+            0xFE
+        );
+
+        handle.abort();
+    }
+
+    async fn send_handshake_auth(
+        addr: SocketAddr,
+        username: &str,
+        auth_response: &[u8],
+    ) -> Vec<u8> {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let (_seq, _hs) = read_packet(&mut stream, 1024 * 1024).await.expect("hs");
+
+        let mut resp = Vec::new();
+        let caps = CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_CONNECT_WITH_DB
+            | CLIENT_PLUGIN_AUTH;
+        resp.extend_from_slice(&caps.to_le_bytes());
+        resp.extend_from_slice(&(16 * 1024 * 1024u32).to_le_bytes());
+        resp.push(45);
+        resp.extend_from_slice(&[0u8; 23]);
+        resp.extend_from_slice(username.as_bytes());
+        resp.push(0);
+        resp.push(auth_response.len() as u8);
+        resp.extend_from_slice(auth_response);
+        resp.extend_from_slice(b"default\0");
+        resp.extend_from_slice(CACHING_SHA2_PLUGIN.as_bytes());
+        resp.push(0);
+        write_packet(&mut stream, 1, &resp)
+            .await
+            .expect("write auth");
+        stream.flush().await.expect("flush");
+
+        read_packet(&mut stream, 1024 * 1024)
+            .await
+            .expect("reply")
+            .1
+    }
+
+    #[tokio::test]
+    async fn mysqlwire_rejects_wrong_and_empty_password_with_err_1045() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x43; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("expected-secret".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let cfg = MySqlServerConfig {
+            require_password: Some("expected-secret".to_string()),
+            ..MySqlServerConfig::default()
+        };
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, handle) = spawn_loopback_server_with_adapter(cfg, adapter, creds)
+            .await
+            .expect("spawn");
+
+        let nonce = *b"varta-sha2-nonce-001";
+        let wrong = caching_sha2_password_scramble(&nonce, "wrong-secret");
+        let wrong_reply = send_handshake_auth(addr, "owner", &wrong).await;
+        assert_eq!(wrong_reply[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([wrong_reply[1], wrong_reply[2]]), 1045);
+
+        let empty_reply = send_handshake_auth(addr, "owner", &[]).await;
+        assert_eq!(empty_reply[0], 0xFF);
+        assert_eq!(u16::from_le_bytes([empty_reply[1], empty_reply[2]]), 1045);
+
+        let valid = caching_sha2_password_scramble(&nonce, "expected-secret");
+        let valid_reply = send_handshake_auth(addr, "owner", &valid).await;
+        assert_eq!(valid_reply, vec![0x01, CACHING_SHA2_FAST_AUTH_OK]);
 
         handle.abort();
     }
