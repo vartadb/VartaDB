@@ -35,3 +35,16 @@
 4. **Container & Scale Tiers:** `deploy/experimental/Dockerfile` build + `VartaLab` `S-10G` / `S-100G` / `S-1T` / `24h` / `72h`.
 
 All unexecuted Remote CI suites remain **`NOT_RUN`** until dispatched and observed.
+
+---
+
+## Executed Wave 4 Remote CI Runs (`p3/wave4-qualification`)
+
+1. **Run `50198328896` (`6a498dd642f21d24dfda194ba9333e6ffe8ddce6`):** `completed / failure` (failed on `clippy::panic` in `wave4_sqlite_diff.rs`).
+2. **Run `50198584309` (`4f685b1922ec2264b2ae94ed835426025d44821f`):** `completed / failure` (`https://github.com/vartadb/VartaDB/actions/runs/50198584309`):
+   - `Install real client CLIs & drivers` (`psql`, `mysql`, `redis-tools`, `sqlite3`, `php-cli`/`php-mysql`, `python3-psycopg2`, `python3-redis`, `golang-go`): **PASS**
+   - `Run Rust Wave 4 crate tests & clippy` (`fmt`, `clippy -D warnings`, `cargo test` across all 8 Wave 4 crates including `wave4_sqlite_diff`): **PASS**
+   - `Build experimental wire & cache servers` (`pgwire_server`, `mysqlwire_server`, `cache_server`): **PASS**
+   - `Real PostgreSQL client tests (psql + psycopg2)`: **FAIL** (real `psql` client surfaced protocol/startup incompatibility with `pgwire_server`; requires targeted wire debugging before PostgreSQL real-client promotion)
+   - `Real MySQL client tests (mysql CLI + PHP mysqli/PDO)`: **NOT_RUN / skipped**
+   - `Real Redis client tests (redis-cli + python3-redis)`: **NOT_RUN / skipped**
