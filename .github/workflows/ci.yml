@@ -32,8 +32,9 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
-  test-matrix:
-    name: Test (${{ matrix.os }})
+  test-all-features:
+    name: Test All-Features (${{ matrix.os }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +47,27 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: all-features
       - run: cargo test --workspace --all-features
+
+  test-no-default-and-varf:
+    name: Test No-Default & VARF (${{ matrix.os }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: no-default-varf
       - run: cargo test --workspace --no-default-features
       - run: cargo build --workspace --release
       - run: python3 -m unittest discover -s tools/varf/tests -v
@@ -60,3 +81,27 @@ jobs:
         with:
           name: varf-evidence-${{ matrix.os }}
           path: artifacts/varf/
+
+  windows-election-30x:
+    name: Windows Election 30x Stability (bnk_007_008_018)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: all-features
+      - name: Run 30 independent repetitions of bnk_007_008_018
+        shell: pwsh
+        run: |
+          cargo test -p varta-consensus --all-features --test m16a_banking_tests bnk_007_008_018_leader_crash_unknown_commit_and_encrypted_recovery -- --no-capture
+          for ($i = 1; $i -le 30; $i++) {
+            Write-Host "=== Windows Election Rep $i / 30 ==="
+            cargo test -p varta-consensus --all-features --test m16a_banking_tests bnk_007_008_018_leader_crash_unknown_commit_and_encrypted_recovery -- --exact
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed on repetition $i with exit code $LASTEXITCODE"
+            }
+          }
