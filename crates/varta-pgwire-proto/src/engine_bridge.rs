@@ -1,5 +1,6 @@
 //! Real-engine PostgreSQL v3 wire bridge backed by `ExperimentalEngineAdapter`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -137,6 +138,9 @@ async fn handle_pg_engine_conn(
     write_backend_message(&mut stream, &BackendMessage::ReadyForQuery(TxStatus::Idle)).await?;
     stream.flush().await?;
 
+    let mut stmts: HashMap<String, (String, Vec<i32>)> = HashMap::new();
+    let mut portals: HashMap<String, (String, Params)> = HashMap::new();
+
     loop {
         let msg = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
             Ok(m) => m,
@@ -152,13 +156,109 @@ async fn handle_pg_engine_conn(
         match msg {
             FrontendMessage::Terminate => break,
             FrontendMessage::Query(sql) => {
-                execute_sql_statement(&mut stream, &mut session, &sql).await?;
+                execute_sql_statement(&mut stream, &mut session, &sql, Params::new()).await?;
                 write_backend_message(
                     &mut stream,
                     &BackendMessage::ReadyForQuery(tx_state_to_pg(session.tx_state())),
                 )
                 .await?;
                 stream.flush().await?;
+            }
+            FrontendMessage::Parse {
+                stmt_name,
+                query,
+                param_oids,
+            } => {
+                if stmts.len() >= config.max_prepared_statements && !stmts.contains_key(&stmt_name)
+                {
+                    send_err(&mut stream, "53400", "max prepared statements exceeded").await?;
+                } else {
+                    stmts.insert(stmt_name, (query, param_oids));
+                    write_backend_message(&mut stream, &BackendMessage::ParseComplete).await?;
+                }
+            }
+            FrontendMessage::Bind {
+                portal_name,
+                stmt_name,
+                params,
+                ..
+            } => {
+                if let Some((query, param_oids)) = stmts.get(&stmt_name).cloned() {
+                    if portals.len() >= config.max_portals && !portals.contains_key(&portal_name) {
+                        send_err(&mut stream, "53400", "max portals exceeded").await?;
+                    } else {
+                        let mut bound = Params::new();
+                        for (idx, raw_opt) in params.into_iter().enumerate() {
+                            let val = match raw_opt {
+                                None => Value::Null,
+                                Some(bytes) => {
+                                    let s = String::from_utf8_lossy(&bytes).to_string();
+                                    let oid = param_oids.get(idx).copied().unwrap_or(25);
+                                    match oid {
+                                        16 => {
+                                            Value::Bool(s == "t" || s.eq_ignore_ascii_case("true"))
+                                        }
+                                        20 | 21 | 23 => s
+                                            .parse::<i64>()
+                                            .map(Value::Int)
+                                            .unwrap_or(Value::String(s)),
+                                        _ => Value::String(s),
+                                    }
+                                }
+                            };
+                            bound.insert((idx + 1).to_string(), val);
+                        }
+                        portals.insert(portal_name, (query, bound));
+                        write_backend_message(&mut stream, &BackendMessage::BindComplete).await?;
+                    }
+                } else {
+                    send_err(
+                        &mut stream,
+                        "26000",
+                        &format!("prepared statement \"{stmt_name}\" does not exist"),
+                    )
+                    .await?;
+                }
+            }
+            FrontendMessage::Describe { kind, name } => match kind {
+                b'S' => {
+                    if let Some((_, param_oids)) = stmts.get(&name) {
+                        write_backend_message(
+                            &mut stream,
+                            &BackendMessage::ParameterDescription(param_oids.clone()),
+                        )
+                        .await?;
+                        write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                    } else {
+                        send_err(&mut stream, "26000", "prepared statement does not exist").await?;
+                    }
+                }
+                b'P' => {
+                    write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                }
+                _ => {
+                    send_err(&mut stream, "08P01", "invalid Describe kind").await?;
+                }
+            },
+            FrontendMessage::Execute { portal_name, .. } => {
+                if let Some((query, bound)) = portals.get(&portal_name).cloned() {
+                    execute_sql_statement(&mut stream, &mut session, &query, bound).await?;
+                } else {
+                    send_err(
+                        &mut stream,
+                        "34000",
+                        &format!("portal \"{portal_name}\" does not exist"),
+                    )
+                    .await?;
+                }
+            }
+            FrontendMessage::Close { kind, name } => {
+                if kind == b'S' {
+                    stmts.remove(&name);
+                } else if kind == b'P' {
+                    portals.remove(&name);
+                }
+                write_backend_message(&mut stream, &BackendMessage::CloseComplete).await?;
             }
             FrontendMessage::Sync => {
                 write_backend_message(
@@ -171,18 +271,7 @@ async fn handle_pg_engine_conn(
             FrontendMessage::Flush => {
                 stream.flush().await?;
             }
-            _ => {
-                write_backend_message(
-                    &mut stream,
-                    &BackendMessage::ErrorResponse {
-                        severity: "ERROR".to_string(),
-                        sqlstate: "0A000".to_string(),
-                        message: "extended protocol not yet wired in engine_bridge".to_string(),
-                    },
-                )
-                .await?;
-                stream.flush().await?;
-            }
+            FrontendMessage::PasswordMessage(_) => {}
         }
     }
 
@@ -195,6 +284,7 @@ async fn execute_sql_statement(
     stream: &mut TcpStream,
     session: &mut AdapterSession,
     raw_sql: &str,
+    params: Params,
 ) -> Result<(), PgWireError> {
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
@@ -242,8 +332,43 @@ async fn execute_sql_statement(
         }
         return Ok(());
     }
+    if upper.starts_with("SET ") || upper.starts_with("RESET ") {
+        write_backend_message(stream, &BackendMessage::CommandComplete("SET".to_string())).await?;
+        return Ok(());
+    }
+    if upper == "SHOW STANDARD_CONFORMING_STRINGS" {
+        return send_single_text_row(stream, "standard_conforming_strings", "on", "SHOW").await;
+    }
+    if upper == "SHOW TRANSACTION ISOLATION LEVEL" {
+        return send_single_text_row(stream, "transaction_isolation", "serializable", "SHOW").await;
+    }
+    if upper == "SHOW SERVER_VERSION" {
+        return send_single_text_row(
+            stream,
+            "server_version",
+            "16.0-varta (engine-adapter)",
+            "SHOW",
+        )
+        .await;
+    }
+    if upper == "SELECT VERSION()" || upper == "SELECT PG_CATALOG.VERSION()" {
+        return send_single_text_row(
+            stream,
+            "version",
+            "PostgreSQL 16.0 (VartaDB v0.2.0-dev)",
+            "SELECT 1",
+        )
+        .await;
+    }
+    if upper == "SELECT CURRENT_DATABASE()" {
+        let db = session.current_database().to_string();
+        return send_single_text_row(stream, "current_database", &db, "SELECT 1").await;
+    }
+    if upper == "SELECT CURRENT_SCHEMA()" {
+        return send_single_text_row(stream, "current_schema", "public", "SELECT 1").await;
+    }
 
-    match session.execute_sql(raw_sql, Params::new()).await {
+    match session.execute_sql(raw_sql, params).await {
         Ok(AdapterQueryResult::Rows {
             columns,
             rows,
@@ -306,6 +431,32 @@ async fn execute_sql_statement(
         }
     }
     Ok(())
+}
+
+async fn send_single_text_row(
+    stream: &mut TcpStream,
+    col_name: &str,
+    val: &str,
+    complete: &str,
+) -> Result<(), PgWireError> {
+    let descs = vec![ColumnDesc {
+        name: col_name.to_string(),
+        table_oid: 0,
+        attr_num: 1,
+        type_oid: PgTypeOid::Text,
+        format_code: 0,
+    }];
+    write_backend_message(stream, &BackendMessage::RowDescription(descs)).await?;
+    write_backend_message(
+        stream,
+        &BackendMessage::DataRow(vec![Some(val.as_bytes().to_vec())]),
+    )
+    .await?;
+    write_backend_message(
+        stream,
+        &BackendMessage::CommandComplete(complete.to_string()),
+    )
+    .await
 }
 
 async fn send_err(stream: &mut TcpStream, sqlstate: &str, msg: &str) -> Result<(), PgWireError> {

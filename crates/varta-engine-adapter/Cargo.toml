@@ -8,6 +8,11 @@ authors.workspace = true
 description = "Track C experimental engine adapter: bridges prototype tracks to real varta-core Engine/Session/Transaction APIs"
 publish = false
 
+[features]
+default = []
+# Quarantined Wave 5/6 string-rewriting SQL shim; never enabled by default or in production.
+experimental_sql = []
+
 [lints]
 workspace = true
 

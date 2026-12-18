@@ -33,7 +33,10 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub use varta_catalog::RuleDef;
 use varta_catalog::{Catalog, CollectionSchema};
-use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
+use varta_ir::{
+    is_virtual_catalog_name, lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage,
+    IrStatement,
+};
 use varta_query::planner::AllowAllAuthorizer;
 use varta_query::{
     eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
@@ -323,7 +326,7 @@ struct RbacAuthorizer<'a> {
 
 impl QueryAuthorizer for RbacAuthorizer<'_> {
     fn authorize(&self, action: QueryAction, collection: &str) -> Result<()> {
-        if action == QueryAction::Read && collection.starts_with("information_schema.") {
+        if action == QueryAction::Read && is_virtual_catalog_name(collection) {
             return Ok(());
         }
         let perm = match action {
@@ -1379,7 +1382,9 @@ impl Engine {
 
     fn attach_and_validate_check_constraints(&self, plan: &mut PhysicalPlan) -> Result<()> {
         match plan {
-            PhysicalPlan::Insert { collection, doc } => {
+            PhysicalPlan::Insert {
+                collection, doc, ..
+            } => {
                 let checks = self.bind_collection_check_exprs(collection)?;
                 if !checks.is_empty() {
                     let row_obj = doc.to_object();
@@ -1727,7 +1732,7 @@ impl Engine {
         let is_global_admin = principal.has_permission(Permission::Admin, "*");
 
         for coll in &collections {
-            if coll.starts_with("information_schema.") {
+            if is_virtual_catalog_name(coll) {
                 continue;
             }
             let coll_tenant = self.collection_tenant(coll)?;
@@ -2749,6 +2754,32 @@ impl Session {
                 ver.as_deref(),
                 &engine.inner.config.vql_limits,
             )?;
+            if let Some(sp_res) = match &ir {
+                IrStatement::Savepoint(name) => Some((0u8, name.clone())),
+                IrStatement::ReleaseSavepoint(name) => Some((1u8, name.clone())),
+                IrStatement::RollbackToSavepoint(name) => Some((2u8, name.clone())),
+                _ => None,
+            } {
+                let mut guard = engine
+                    .inner
+                    .managed_txns
+                    .lock()
+                    .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
+                let managed = guard
+                    .get_mut(&txn_id)
+                    .ok_or_else(|| VartaError::not_found("transaction not found"))?;
+                if managed.owner != principal.username {
+                    return Err(VartaError::forbidden(
+                        "transaction belongs to a different principal",
+                    ));
+                }
+                match sp_res.0 {
+                    0 => managed.txn.savepoint(&sp_res.1)?,
+                    1 => managed.txn.release_savepoint(&sp_res.1)?,
+                    _ => managed.txn.rollback_to_savepoint(&sp_res.1)?,
+                }
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
             engine.ensure_direct_mutation_allowed(&ir)?;
             let (_tenant_guard, primary_coll) =
                 engine.authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
@@ -3305,6 +3336,33 @@ impl SessionTransaction {
             language_version,
             &self.engine.inner.config.vql_limits,
         )?;
+        match &ir {
+            IrStatement::Savepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::ReleaseSavepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.release_savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::RollbackToSavepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.rollback_to_savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            _ => {}
+        }
         if matches!(
             ir,
             IrStatement::CreateCollection { .. }
@@ -3637,6 +3695,9 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         IrStatement::Begin
         | IrStatement::Commit
         | IrStatement::Rollback
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_)
         | IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
         | IrStatement::ListBranches

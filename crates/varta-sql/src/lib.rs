@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef};
 use varta_ir::{
-    IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, SemanticMode,
-    SetOpKind,
+    IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, OnConflictPolicy,
+    SemanticMode, SetOpKind,
 };
 use varta_types::{
     parse_prefixed_bytes, Date, Decimal, FieldType, FiniteF64, Result, Timestamp, Value, VartaError,
@@ -457,12 +457,27 @@ impl<'a> SqlParser<'a> {
             let _ = self.consume_kw("TRANSACTION");
             return Ok(IrStatement::Begin);
         }
+        if self.consume_kw("SAVEPOINT") {
+            let name = self.expect_ident("savepoint name")?;
+            return Ok(IrStatement::Savepoint(name));
+        }
+        if self.consume_kw("RELEASE") {
+            let _ = self.consume_kw("SAVEPOINT");
+            let name = self.expect_ident("savepoint name")?;
+            return Ok(IrStatement::ReleaseSavepoint(name));
+        }
         if self.consume_kw("COMMIT") {
             let _ = self.consume_kw("TRANSACTION");
             return Ok(IrStatement::Commit);
         }
         if self.consume_kw("ROLLBACK") {
             let _ = self.consume_kw("TRANSACTION");
+            let _ = self.consume_kw("WORK");
+            if self.consume_kw("TO") {
+                let _ = self.consume_kw("SAVEPOINT");
+                let name = self.expect_ident("savepoint name")?;
+                return Ok(IrStatement::RollbackToSavepoint(name));
+            }
             return Ok(IrStatement::Rollback);
         }
         if self.consume_kw("CREATE") {
@@ -819,9 +834,54 @@ impl<'a> SqlParser<'a> {
         object
             .entry("_id".to_string())
             .or_insert_with(|| ValueExpr::Literal(Value::String(uuid::Uuid::new_v4().to_string())));
+        let on_conflict = if self.consume_kw("ON") {
+            self.expect_kw("CONFLICT")?;
+            let mut target_columns = Vec::new();
+            if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                self.next();
+                loop {
+                    target_columns.push(self.expect_ident("conflict target column")?);
+                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            }
+            self.expect_kw("DO")?;
+            if self.consume_kw("NOTHING") {
+                Some(OnConflictPolicy::DoNothing { target_columns })
+            } else if self.consume_kw("UPDATE") {
+                self.expect_kw("SET")?;
+                let mut assignments = Vec::new();
+                loop {
+                    let col = self.expect_ident("column name")?;
+                    self.expect_kind(&SqlTokenKind::Eq, "'='")?;
+                    let val = self.parse_sql_value_expr(0, true)?;
+                    assignments.push((col, val));
+                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                Some(OnConflictPolicy::DoUpdate {
+                    target_columns,
+                    assignments,
+                })
+            } else {
+                return Err(VartaError::invalid_query(
+                    "expected NOTHING or UPDATE after ON CONFLICT ... DO",
+                ));
+            }
+        } else {
+            None
+        };
         Ok(IrStatement::Insert {
             collection: table,
             object,
+            on_conflict,
         })
     }
 
@@ -1093,29 +1153,49 @@ impl<'a> SqlParser<'a> {
             let mut table = self.expect_ident("table name")?;
             if self.peek_kind() == Some(&SqlTokenKind::Dot) {
                 self.next();
-                let view = self.expect_ident("INFORMATION_SCHEMA view name")?;
-                if !table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+                let view = self.expect_ident("catalog view name")?;
+                if table.eq_ignore_ascii_case("INFORMATION_SCHEMA") {
+                    let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
+                    if !matches!(
+                        full_view.as_str(),
+                        "information_schema.schemata"
+                            | "information_schema.tables"
+                            | "information_schema.columns"
+                            | "information_schema.table_constraints"
+                            | "information_schema.key_column_usage"
+                            | "information_schema.referential_constraints"
+                            | "information_schema.table_privileges"
+                            | "information_schema.sql_features"
+                    ) {
+                        return Err(VartaError::unsupported_feature(format!(
+                            "unsupported INFORMATION_SCHEMA view '{full_view}'"
+                        )));
+                    }
+                    table = full_view;
+                } else if table.eq_ignore_ascii_case("PG_CATALOG") {
+                    let full_view = format!("pg_catalog.{}", view.to_ascii_lowercase());
+                    if !matches!(
+                        full_view.as_str(),
+                        "pg_catalog.pg_type"
+                            | "pg_catalog.pg_namespace"
+                            | "pg_catalog.pg_class"
+                            | "pg_catalog.pg_attribute"
+                            | "pg_catalog.pg_constraint"
+                            | "pg_catalog.pg_index"
+                            | "pg_catalog.pg_database"
+                            | "pg_catalog.pg_proc"
+                            | "pg_catalog.pg_roles"
+                    ) {
+                        return Err(VartaError::unsupported_feature(format!(
+                            "unsupported pg_catalog view '{full_view}'"
+                        )));
+                    }
+                    table = full_view;
+                } else {
                     return Err(VartaError::unsupported_feature(format!(
-                        "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA"
+                        "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA and pg_catalog"
                     )));
                 }
-                let full_view = format!("information_schema.{}", view.to_ascii_lowercase());
-                if !matches!(
-                    full_view.as_str(),
-                    "information_schema.schemata"
-                        | "information_schema.tables"
-                        | "information_schema.columns"
-                        | "information_schema.table_constraints"
-                        | "information_schema.key_column_usage"
-                        | "information_schema.referential_constraints"
-                        | "information_schema.table_privileges"
-                        | "information_schema.sql_features"
-                ) {
-                    return Err(VartaError::unsupported_feature(format!(
-                        "unsupported INFORMATION_SCHEMA view '{full_view}'"
-                    )));
-                }
-                table = full_view;
             }
             let mut al = None;
             let is_as_of = matches!(
@@ -1177,7 +1257,24 @@ impl<'a> SqlParser<'a> {
             None
         };
         if let Some(join_type) = join_kind {
-            let right_collection = self.expect_ident("joined table")?;
+            let mut right_collection = self.expect_ident("joined table")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                self.next();
+                let view = self.expect_ident("catalog view name")?;
+                if right_collection.eq_ignore_ascii_case("PG_CATALOG")
+                    || right_collection.eq_ignore_ascii_case("INFORMATION_SCHEMA")
+                {
+                    right_collection = format!(
+                        "{}.{}",
+                        right_collection.to_ascii_lowercase(),
+                        view.to_ascii_lowercase()
+                    );
+                } else {
+                    return Err(VartaError::unsupported_feature(format!(
+                        "schema-qualified joined table '{right_collection}.{view}' is only supported for INFORMATION_SCHEMA and pg_catalog"
+                    )));
+                }
+            }
             let right_alias = self.parse_optional_table_alias()?;
             let (left_field, right_field) = if join_type == JoinType::Cross {
                 (String::new(), String::new())

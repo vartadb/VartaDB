@@ -6,6 +6,10 @@
 //! engine without creating a second transaction manager or bypassing native RBAC,
 //! tenant isolation, MVCC, or SSI.
 
+#[cfg(feature = "experimental_sql")]
+#[deprecated(
+    note = "Wave 7 P0 quarantined: leaks cte_tmp_* collections and has broken SAVEPOINT write-set rollback; use native varta-sql/varta-ir/varta-txn"
+)]
 pub mod experimental_sql;
 
 use std::collections::{BTreeMap, BTreeSet};

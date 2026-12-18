@@ -137,6 +137,39 @@ pub struct IrQuery {
     pub stages: Vec<IrStage>,
 }
 
+/// Returns `true` if `name` refers to a built-in `information_schema.*` or `pg_catalog.*`
+/// (including standard unqualified `pg_*` catalog aliases) virtual metadata relation.
+#[must_use]
+pub fn is_virtual_catalog_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("information_schema.")
+        || lower.starts_with("pg_catalog.")
+        || matches!(
+            lower.as_str(),
+            "pg_type"
+                | "pg_namespace"
+                | "pg_class"
+                | "pg_attribute"
+                | "pg_constraint"
+                | "pg_index"
+                | "pg_database"
+                | "pg_proc"
+                | "pg_roles"
+        )
+}
+
+/// Conflict-resolution policy for `INSERT ... ON CONFLICT` (`Wave 7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnConflictPolicy {
+    DoNothing {
+        target_columns: Vec<String>,
+    },
+    DoUpdate {
+        target_columns: Vec<String>,
+        assignments: Vec<(String, ValueExpr)>,
+    },
+}
+
 /// Language-independent compiled IR statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrStatement {
@@ -176,6 +209,7 @@ pub enum IrStatement {
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
+        on_conflict: Option<OnConflictPolicy>,
     },
     Get {
         collection: String,
@@ -205,6 +239,9 @@ pub enum IrStatement {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Explain(Box<IrStatement>),
 }
 
@@ -229,6 +266,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
         Statement::Insert { collection, object } => IrStatement::Insert {
             collection: collection.clone(),
             object: object.clone(),
+            on_conflict: None,
         },
         Statement::Get { collection, id } => IrStatement::Get {
             collection: collection.clone(),
@@ -362,7 +400,12 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
                 IrEffect::Read
             }
         }
-        IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => IrEffect::Transaction,
+        IrStatement::Begin
+        | IrStatement::Commit
+        | IrStatement::Rollback
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_) => IrEffect::Transaction,
         IrStatement::Explain(_) => IrEffect::Explain,
     }
 }
