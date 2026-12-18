@@ -53,6 +53,18 @@ fn current_rss_kib() -> u64 {
         .unwrap_or(0)
 }
 
+fn current_fd_count() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .map(|it| it.count())
+        .unwrap_or(0)
+}
+
+fn wal_file_bytes(path: &Path) -> u64 {
+    std::fs::metadata(path.join("wal.log"))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
 #[tokio::main]
 async fn main() {
     let profile = std::env::var("VARTA_ENDURANCE_PROFILE").unwrap_or_else(|_| "SMOKE".to_string());
@@ -103,11 +115,23 @@ async fn main() {
 
     let start = Instant::now();
     let deadline = start + Duration::from_secs(duration_secs);
+    let mut next_sample = start + Duration::from_secs(60);
     let mut ops: u64 = 0;
     let mut errors: u64 = 0;
     let mut latencies_us: Vec<u64> = Vec::with_capacity(4096);
 
     while Instant::now() < deadline {
+        if Instant::now() >= next_sample {
+            println!(
+                "{{\"kind\":\"sample\",\"profile\":\"{profile}\",\"elapsed_s\":{:.1},\"ops\":{ops},\"errors\":{errors},\"rss_kib\":{},\"fd_count\":{},\"wal_bytes\":{},\"disk_bytes\":{}}}",
+                start.elapsed().as_secs_f64(),
+                current_rss_kib(),
+                current_fd_count(),
+                wal_file_bytes(dir.path()),
+                dir_bytes(dir.path())
+            );
+            next_sample += Duration::from_secs(60);
+        }
         let t0 = Instant::now();
         let idx = (ops % target_docs) as usize;
         let next_idx = ((ops + 1) % target_docs) as usize;
@@ -201,8 +225,10 @@ async fn main() {
     );
 
     println!(
-        "{{\"profile\":\"{profile}\",\"duration_secs\":{elapsed:.2},\"docs\":{target_docs},\"ops\":{ops},\"errors\":{errors},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99},\"rss_kib\":{},\"disk_bytes\":{},\"invariant_preserved\":true}}",
+        "{{\"kind\":\"summary\",\"profile\":\"{profile}\",\"duration_secs\":{elapsed:.2},\"docs\":{target_docs},\"ops\":{ops},\"errors\":{errors},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99},\"rss_kib\":{},\"fd_count\":{},\"wal_bytes\":{},\"disk_bytes\":{},\"invariant_preserved\":true}}",
         current_rss_kib(),
+        current_fd_count(),
+        wal_file_bytes(dir.path()),
         dir_bytes(dir.path())
     );
 }

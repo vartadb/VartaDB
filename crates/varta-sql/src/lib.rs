@@ -224,6 +224,35 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
                 }
                 SqlTokenKind::String(s)
             }
+            b'"' => {
+                pos += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while pos < input.len() {
+                    let rest = &input[pos..];
+                    let Some(ch) = rest.chars().next() else {
+                        break;
+                    };
+                    pos += ch.len_utf8();
+                    if ch == '"' {
+                        if input.as_bytes().get(pos) == Some(&b'"') {
+                            pos += 1;
+                            s.push('"');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        s.push(ch);
+                    }
+                }
+                if !closed || s.is_empty() {
+                    return Err(VartaError::invalid_query(format!(
+                        "invalid or unterminated double-quoted identifier at byte {start}"
+                    )));
+                }
+                SqlTokenKind::Ident(s)
+            }
             b'0'..=b'9' => {
                 let mut end = pos;
                 let mut has_digit = false;

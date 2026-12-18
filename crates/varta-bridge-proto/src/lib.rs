@@ -206,6 +206,93 @@ impl VendorSequence {
     }
 }
 
+/// Dialect-specific sequence allocation semantics (`OD-P3-W10-001` §18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceDialectPolicy {
+    pub dialect: BridgeDialect,
+    /// Sequences do NOT roll back when an enclosing transaction aborts (true for Oracle/PG/MSSQL/Db2).
+    pub non_transactional_allocation: bool,
+    pub requires_currval_session_nextval: bool,
+}
+
+impl SequenceDialectPolicy {
+    #[must_use]
+    pub const fn for_dialect(dialect: BridgeDialect) -> Self {
+        Self {
+            dialect,
+            non_transactional_allocation: true,
+            requires_currval_session_nextval: true,
+        }
+    }
+}
+
+/// Durable sequence helper backed by `varta_sequences` in `varta-core` (`OD-P3-W10-001` §18).
+///
+/// Survives encrypted reopen and maintains non-transactional monotonic allocation.
+pub async fn allocate_durable_sequence(
+    session: &mut AdapterSession,
+    seq_name: &str,
+    start: i64,
+    increment: i64,
+) -> Result<i64, BridgeError> {
+    let _ = session
+        .execute_sql(
+            "CREATE TABLE varta_sequences (_id TEXT PRIMARY KEY, cur_val BIGINT NOT NULL, inc_by BIGINT NOT NULL);",
+            Params::new(),
+        )
+        .await;
+    let mut p = Params::new();
+    p.insert("1".to_string(), Value::String(seq_name.to_string()));
+    let res = session
+        .execute_sql(
+            "SELECT cur_val, inc_by FROM varta_sequences WHERE _id = $1;",
+            p,
+        )
+        .await?;
+    let next = match res {
+        AdapterQueryResult::Rows { rows, .. } if !rows.is_empty() => {
+            let cur = match rows[0].get("cur_val") {
+                Some(Value::Int(v)) => *v,
+                _ => start,
+            };
+            let inc = match rows[0].get("inc_by") {
+                Some(Value::Int(v)) => *v,
+                _ => increment,
+            };
+            let next_val = cur
+                .checked_add(inc)
+                .ok_or_else(|| BridgeError::InvalidLiteral {
+                    logical_type: "DurableVendorSequence",
+                    detail: format!("sequence '{seq_name}' overflowed i64"),
+                })?;
+            let mut up = Params::new();
+            up.insert("1".to_string(), Value::Int(next_val));
+            up.insert("2".to_string(), Value::String(seq_name.to_string()));
+            session
+                .execute_sql(
+                    "UPDATE varta_sequences SET cur_val = $1 WHERE _id = $2;",
+                    up,
+                )
+                .await?;
+            next_val
+        }
+        _ => {
+            let mut ins = Params::new();
+            ins.insert("1".to_string(), Value::String(seq_name.to_string()));
+            ins.insert("2".to_string(), Value::Int(start));
+            ins.insert("3".to_string(), Value::Int(increment));
+            session
+                .execute_sql(
+                    "INSERT INTO varta_sequences (_id, cur_val, inc_by) VALUES ($1, $2, $3);",
+                    ins,
+                )
+                .await?;
+            start
+        }
+    };
+    Ok(next)
+}
+
 /// Distinguishes native execution, specification-derived, and live vendor differential evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualificationKind {
@@ -376,6 +463,61 @@ mod tests {
         assert_eq!(seq.nextval().unwrap(), 100);
         assert_eq!(seq.currval().unwrap(), 100);
         assert_eq!(seq.nextval().unwrap(), 105);
+        let pol = SequenceDialectPolicy::for_dialect(BridgeDialect::Oracle19c);
+        assert!(pol.non_transactional_allocation);
+    }
+
+    #[tokio::test]
+    async fn durable_sequence_survives_encrypted_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x99u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            allocate_durable_sequence(&mut sess, "ORA_ORD_SEQ", 1000, 10)
+                .await
+                .unwrap(),
+            1000
+        );
+        assert_eq!(
+            allocate_durable_sequence(&mut sess, "ORA_ORD_SEQ", 1000, 10)
+                .await
+                .unwrap(),
+            1010
+        );
+        drop(sess);
+        drop(adapter);
+
+        let adapter2 = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x99u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter2
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess2 = adapter2.open_session(creds, None, None).await.unwrap();
+        assert_eq!(
+            allocate_durable_sequence(&mut sess2, "ORA_ORD_SEQ", 1000, 10)
+                .await
+                .unwrap(),
+            1020
+        );
     }
 
     #[tokio::test]

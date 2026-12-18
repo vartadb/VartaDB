@@ -182,6 +182,7 @@ async fn handle_pg_engine_conn(
             FrontendMessage::Bind {
                 portal_name,
                 stmt_name,
+                param_formats,
                 params,
                 ..
             } => {
@@ -191,11 +192,30 @@ async fn handle_pg_engine_conn(
                     } else {
                         let mut bound = Params::new();
                         for (idx, raw_opt) in params.into_iter().enumerate() {
+                            let fmt = if param_formats.len() == 1 {
+                                param_formats[0]
+                            } else {
+                                param_formats.get(idx).copied().unwrap_or(0)
+                            };
+                            let oid = param_oids.get(idx).copied().unwrap_or(25);
                             let val = match raw_opt {
                                 None => Value::Null,
+                                Some(bytes) if fmt == 1 => match (oid, bytes.len()) {
+                                    (16, 1) => Value::Bool(bytes[0] != 0),
+                                    (_, 8) => Value::Int(i64::from_be_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                        bytes[6], bytes[7],
+                                    ])),
+                                    (_, 4) => Value::Int(i64::from(i32::from_be_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]))),
+                                    (_, 2) => Value::Int(i64::from(i16::from_be_bytes([
+                                        bytes[0], bytes[1],
+                                    ]))),
+                                    _ => Value::Bytes(bytes),
+                                },
                                 Some(bytes) => {
                                     let s = String::from_utf8_lossy(&bytes).to_string();
-                                    let oid = param_oids.get(idx).copied().unwrap_or(25);
                                     match oid {
                                         16 => {
                                             Value::Bool(s == "t" || s.eq_ignore_ascii_case("true"))
@@ -236,7 +256,48 @@ async fn handle_pg_engine_conn(
                     }
                 }
                 b'P' => {
-                    write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                    if let Some((query, bound)) = portals.get(&name).cloned() {
+                        let upper = query.trim().to_ascii_uppercase();
+                        if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
+                            match session.execute_sql(&query, bound.clone()).await {
+                                Ok(AdapterQueryResult::Rows {
+                                    columns,
+                                    rows,
+                                    total_rows,
+                                }) => {
+                                    let descs: Vec<ColumnDesc> = columns
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, c)| ColumnDesc {
+                                            name: c.name.clone(),
+                                            table_oid: 0,
+                                            attr_num: (i + 1) as i16,
+                                            type_oid: map_adapter_type_to_pg_oid(c.data_type),
+                                            format_code: 0,
+                                        })
+                                        .collect();
+                                    write_backend_message(
+                                        &mut stream,
+                                        &BackendMessage::RowDescription(descs),
+                                    )
+                                    .await?;
+                                    // Store cached rows in portal? Re-execute or store:
+                                    let _ = (rows, total_rows);
+                                }
+                                Ok(_) => {
+                                    write_backend_message(&mut stream, &BackendMessage::NoData)
+                                        .await?;
+                                }
+                                Err(err) => {
+                                    send_err(&mut stream, err.sqlstate(), &err.to_string()).await?;
+                                }
+                            }
+                        } else {
+                            write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                        }
+                    } else {
+                        write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                    }
                 }
                 _ => {
                     send_err(&mut stream, "08P01", "invalid Describe kind").await?;
@@ -244,7 +305,12 @@ async fn handle_pg_engine_conn(
             },
             FrontendMessage::Execute { portal_name, .. } => {
                 if let Some((query, bound)) = portals.get(&portal_name).cloned() {
-                    execute_sql_statement(&mut stream, &mut session, &query, bound).await?;
+                    let upper = query.trim().to_ascii_uppercase();
+                    if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
+                        execute_sql_rows_only(&mut stream, &mut session, &query, bound).await?;
+                    } else {
+                        execute_sql_statement(&mut stream, &mut session, &query, bound).await?;
+                    }
                 } else {
                     send_err(
                         &mut stream,
@@ -545,6 +611,45 @@ fn split_sql_statements(raw: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+async fn execute_sql_rows_only(
+    stream: &mut TcpStream,
+    session: &mut AdapterSession,
+    raw_sql: &str,
+    params: Params,
+) -> Result<(), PgWireError> {
+    match session.execute_sql(raw_sql, params).await {
+        Ok(AdapterQueryResult::Rows {
+            columns,
+            rows,
+            total_rows,
+        }) => {
+            for row in rows {
+                let vals = columns
+                    .iter()
+                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
+                    .collect();
+                write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
+            }
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete(format!("SELECT {total_rows}")),
+            )
+            .await?;
+        }
+        Ok(_) => {
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete("SELECT 0".to_string()),
+            )
+            .await?;
+        }
+        Err(err) => {
+            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn send_single_text_row(
