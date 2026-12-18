@@ -49,3 +49,16 @@ Before advancing to Wave 7 / Phase 3 implementation merges:
 3. **Stop Gate 3 (`SQLC01`):** Supply ISO/IEC 9075:2023 normative access or issue a formal scope waiver (`SQLC01 = UNRESOLVED_NORMATIVE_ACCESS`).
 4. **Stop Gate 4 (`M16-B` & Enterprise):** Approve `ADR-0025` and `ADR-0026`.
 5. **Wire & SQL Remediation Priority:** Fix PHP `mysqlnd` handshake in `varta-mysqlwire-proto` (`WP-02`) and route `experimental_sql.rs` `WITH` / `INFORMATION_SCHEMA` through native `varta-sql` / `varta-query`.
+
+---
+
+## Executed Wave 6 Code & Remote CI Evidence
+
+- **`p3/m16-a-raft-rs-foundation` (`51fee2afdfa29c6aee711b39861fdd98fe1cf46c`):** `m16a_stateful_invariants_tests` **10/10 PASS** (`13.40s`, seed `0x5EED_W601`), `clippy`, `fmt`, `validate_governance.py --ci` **PASS**.
+- **`p3/wave4-qualification` (`3edfd515f117bc203616882a42e68d3d555a2b85`):** Local `17/17` (`varta-engine-adapter` + `varta-mysqlwire-proto` including `wave6_advanced_sql_exp`) **PASS**.
+- **Remote CI Run `50205753883` (`https://github.com/vartadb/VartaDB/actions/runs/50205753883`, 4/5 parallel jobs PASS):**
+  - `Wave 6 Rust Crates & Governance Runner` (`154837720457`): **PASS**
+  - `Wave 6 MySQL Real Clients (mysql CLI 8.4 + PHP mysqli + PDO)` (`154837720742`): **PASS** (`AuthMoreData(0x03)` + `COM_INIT_DB` + `COM_SET_OPTION` remediated PHP `mysqlnd` timeout!)
+  - `Wave 6 Redis Real Clients (redis-cli + python3-redis + Go go-redis/v9)` (`154837720856`): **PASS**
+  - `Wave 6 VartaMigrate Live PostgreSQL -> varta_core::Engine` (`154837720974`): **PASS**
+  - `Wave 6 PG Real Clients` (`154837720796`): `psql` & `psycopg2` **PASS**; `SQLAlchemy` **FAIL** (`sqlalchemy.exc.ProgrammingError: [42P01] collection 'pg_type' not found` on `_hstore_oids`); `Go pgx/v5`, `GORM`, and Go reference workloads **NOT_RUN / skipped** after SQLAlchemy failure.
