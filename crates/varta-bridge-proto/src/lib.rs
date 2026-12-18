@@ -130,6 +130,90 @@ pub fn parse_exact_vendor_decimal(
         })
 }
 
+/// Validates Db2 `DECFLOAT(16 | 34)` precision and special-value rules (`OD-P3-W9-001` §15).
+///
+/// Rejects `NaN` / `Infinity` / `-Infinity` fail-closed in strict relational ledger mode
+/// and validates exact decimal precision without binary float approximation.
+pub fn validate_db2_decfloat(precision: u8, literal: &str) -> Result<Value, BridgeError> {
+    if precision != 16 && precision != 34 {
+        return Err(BridgeError::InvalidLiteral {
+            logical_type: "Db2Decfloat",
+            detail: format!("DECFLOAT precision must be 16 or 34, got {precision}"),
+        });
+    }
+    let trimmed = literal.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "NAN" | "SNAN" | "INF" | "+INF" | "-INF" | "INFINITY" | "+INFINITY" | "-INFINITY"
+    ) {
+        return Err(BridgeError::UnsupportedFeature {
+            dialect: BridgeDialect::Db2Luw,
+            reason: format!("DECFLOAT special value '{trimmed}' rejected in strict ledger mode"),
+        });
+    }
+    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+    if digit_count > usize::from(precision) {
+        return Err(BridgeError::InvalidLiteral {
+            logical_type: "Db2Decfloat",
+            detail: format!("significant digits ({digit_count}) exceed DECFLOAT({precision})"),
+        });
+    }
+    parse_exact_vendor_decimal("Db2Decfloat", trimmed)
+}
+
+/// Monotonic sequence / identity generator for Oracle `SEQUENCE`, SQL Server `IDENTITY`,
+/// and Db2 `GENERATED ALWAYS AS IDENTITY` (`OD-P3-W9-001` §13-15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VendorSequence {
+    pub name: String,
+    pub start: i64,
+    pub increment: i64,
+    current: Option<i64>,
+}
+
+impl VendorSequence {
+    #[must_use]
+    pub fn new(name: impl Into<String>, start: i64, increment: i64) -> Self {
+        Self {
+            name: name.into(),
+            start,
+            increment,
+            current: None,
+        }
+    }
+
+    pub fn nextval(&mut self) -> Result<i64, BridgeError> {
+        let next = match self.current {
+            None => self.start,
+            Some(c) => {
+                c.checked_add(self.increment)
+                    .ok_or_else(|| BridgeError::InvalidLiteral {
+                        logical_type: "VendorSequence",
+                        detail: format!("sequence '{}' overflowed i64", self.name),
+                    })?
+            }
+        };
+        self.current = Some(next);
+        Ok(next)
+    }
+
+    pub fn currval(&self) -> Result<i64, BridgeError> {
+        self.current.ok_or_else(|| BridgeError::InvalidLiteral {
+            logical_type: "VendorSequence",
+            detail: format!("sequence '{}' currval called before nextval", self.name),
+        })
+    }
+}
+
+/// Distinguishes native execution, specification-derived, and live vendor differential evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualificationKind {
+    NativeExecution,
+    SpecificationDerived,
+    VendorDifferential,
+}
+
 /// Compatibility registry entry classifying verified maturity (`C0..C6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompatibilityRegistryEntry {
@@ -137,10 +221,11 @@ pub struct CompatibilityRegistryEntry {
     pub feature_id: &'static str,
     pub reference_version: &'static str,
     pub maturity: MaturityLevel,
+    pub qualification_kind: QualificationKind,
     pub status: &'static str,
 }
 
-/// Returns the Wave 8 baseline compatibility registry without inflating maturity levels.
+/// Returns the Wave 9 compatibility registry without inflating maturity levels.
 #[must_use]
 pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
     vec![
@@ -149,6 +234,7 @@ pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
             feature_id: "ORA-DUAL-01",
             reference_version: "Oracle Database 19c",
             maturity: MaturityLevel::C2Semantic,
+            qualification_kind: QualificationKind::SpecificationDerived,
             status: "POC_VERIFIED",
         },
         CompatibilityRegistryEntry {
@@ -156,6 +242,7 @@ pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
             feature_id: "ORA-TYPE-NUMBER-DATE-VARCHAR2",
             reference_version: "Oracle Database 19c",
             maturity: MaturityLevel::C2Semantic,
+            qualification_kind: QualificationKind::NativeExecution,
             status: "POC_VERIFIED",
         },
         CompatibilityRegistryEntry {
@@ -163,6 +250,7 @@ pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
             feature_id: "MSSQL-TOP-ISNULL-TYPES",
             reference_version: "SQL Server 2022",
             maturity: MaturityLevel::C2Semantic,
+            qualification_kind: QualificationKind::NativeExecution,
             status: "POC_VERIFIED",
         },
         CompatibilityRegistryEntry {
@@ -170,6 +258,7 @@ pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
             feature_id: "DB2-LUW-SYSDUMMY1-DECFLOAT",
             reference_version: "IBM Db2 LUW 11.5",
             maturity: MaturityLevel::C2Semantic,
+            qualification_kind: QualificationKind::NativeExecution,
             status: "POC_VERIFIED",
         },
     ]
@@ -270,11 +359,23 @@ mod tests {
         let expected = Value::Timestamp(Timestamp::parse_rfc3339("2026-12-18T15:45:33Z").unwrap());
         assert_eq!(ora_dt, expected);
 
-        let dec = parse_exact_vendor_decimal("Db2Decfloat", "98765432109876543.123456").unwrap();
+        let dec = validate_db2_decfloat(34, "98765432109876543.123456").unwrap();
         assert_eq!(
             dec,
             Value::Decimal(Decimal::parse("98765432109876543.123456").unwrap())
         );
+        assert!(validate_db2_decfloat(34, "NaN").is_err());
+        assert!(validate_db2_decfloat(34, "Infinity").is_err());
+        assert!(validate_db2_decfloat(16, "12345678901234567").is_err());
+    }
+
+    #[test]
+    fn vendor_sequence_and_identity_are_monotonic_and_fail_before_nextval() {
+        let mut seq = VendorSequence::new("ORD_SEQ", 100, 5);
+        assert!(seq.currval().is_err());
+        assert_eq!(seq.nextval().unwrap(), 100);
+        assert_eq!(seq.currval().unwrap(), 100);
+        assert_eq!(seq.nextval().unwrap(), 105);
     }
 
     #[tokio::test]
