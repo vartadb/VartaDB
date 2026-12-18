@@ -1,0 +1,42 @@
+{
+  "schema_version": "4.0",
+  "wave": "wave4",
+  "report_date": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "host_preflight": {
+    "arch": "aarch64-apple-darwin",
+    "cpu_cores": 8,
+    "ram_gib": 8,
+    "free_disk_gib_observed": 3.4,
+    "cargo_build_executed_in_wave4_docs": false,
+    "cargo_test_executed_in_wave4_docs": false,
+    "isolated_worktrees_untouched": [
+      "/Users/daniel/DEV/VartaDB-wt-m16a-raftrs",
+      "/Users/daniel/DEV/VartaDB-wt-m16a-evidence-hardening",
+      "/Users/daniel/DEV/VartaDB-wt-wave1-protos",
+      "/Users/daniel/DEV/VartaDB-wt-wave4-qual",
+      "/Users/daniel/DEV/target-m16a-raftrs"
+    ],
+    "installed_tools": ["python3", "java", "cargo"],
+    "not_installed_tools": ["psql", "mysql", "redis-cli", "docker", "go", "php", "node"]
+  },
+  "preserved_invariants": {
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING",
+    "license": "Apache-2.0"
+  },
+  "stop_gates": [
+    {"id": "STOP_GATE_1", "name": "M16-A Owner Closure & Human Reviewer Assignment", "status": "PENDING"},
+    {"id": "STOP_GATE_2", "name": "EP03-B PR #5 Merge & EP03-C Architecture Gate", "status": "PENDING"},
+    {"id": "STOP_GATE_3", "name": "SQLC01 Normative Access Resolution", "status": "BLOCKED"},
+    {"id": "STOP_GATE_4", "name": "ADR-0025 (M16-B) & ADR-0026 (Enterprise) Approval", "status": "PENDING"},
+    {"id": "STOP_GATE_5", "name": "Remote CI Runner Budget & Pilot Repo Authorization", "status": "PENDING"}
+  ],
+  "deliverables_count": 21,
+  "deliverables_status": "ALL_21_GENERATED_AND_VERIFIED"
+}

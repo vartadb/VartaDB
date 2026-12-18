@@ -1,0 +1,168 @@
+{
+  "schema_version": "4.0",
+  "program": "VartaDB Wave 4 Architecture, Pilot Plans, Compatibility Matrices & Governance",
+  "generated_at": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "preserved_invariants": {
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING",
+    "license": "Apache-2.0"
+  },
+  "reconciled_commits": {
+    "m16a_candidate": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+    "m16a_evidence_hardening": "a1f19890a69d4007504e28d23c6a3d794020f51b",
+    "wave3_proto_integration": "3a78af8a7d42048899ebb82af1328d3977142493",
+    "wave3_docs_baseline": "1447ceee1445b6e7d7a0f30d75fe2fdb9c87e906"
+  },
+  "nodes": [
+    {
+      "id": "W4-RECON",
+      "title": "Wave 3 Evidence Reconciliation",
+      "depends_on": ["0ae07a9e46", "a1f19890a6", "3a78af8a7d", "1447ceee14"],
+      "blocks": ["W4-OWNER-REVIEW"],
+      "deliverable": "docs/p3/wave4/VartaDB_Wave_3_Evidence_Reconciliation.md",
+      "status": "COMPLETE"
+    },
+    {
+      "id": "W4-M16A",
+      "title": "M16-A Residual Qualification & Equivalence",
+      "depends_on": ["0ae07a9e46", "a1f19890a6", "50176984119", "50176995168"],
+      "blocks": ["M16-B", "STOP-GATE-1"],
+      "deliverable": "docs/p3/wave4/VartaDB_M16A_Residual_Qualification_Report.md",
+      "status": "CONDITIONAL_GO",
+      "blockers": ["Independent Human Reviewer = PENDING", "Owner macOS equivalence sign-off"]
+    },
+    {
+      "id": "W4-PGWIRE",
+      "title": "PostgreSQL Compatibility Matrix",
+      "depends_on": ["3a78af8a7d", "varta-pgwire-proto"],
+      "blocks": ["W4-ODOO-WP", "W4-REMOTE-CI"],
+      "deliverable": "docs/p3/wave4/VartaDB_PostgreSQL_Compatibility_Matrix.md",
+      "status": "EXPERIMENTAL_PARTIAL",
+      "blockers": ["psql NOT_INSTALLED locally", "SQLC01 = UNRESOLVED_NORMATIVE_ACCESS"]
+    },
+    {
+      "id": "W4-MYSQL",
+      "title": "MySQL Compatibility Matrix",
+      "depends_on": ["3a78af8a7d", "varta-mysqlwire-proto"],
+      "blocks": ["W4-ODOO-WP", "W4-REMOTE-CI"],
+      "deliverable": "docs/p3/wave4/VartaDB_MySQL_Compatibility_Matrix.md",
+      "status": "EXPERIMENTAL_PARTIAL",
+      "blockers": ["mysql NOT_INSTALLED locally", "caching_sha2_password not implemented"]
+    },
+    {
+      "id": "W4-REDIS",
+      "title": "Redis Compatibility Matrix",
+      "depends_on": ["3a78af8a7d", "varta-cache-proto"],
+      "blocks": ["W4-BEEBLY-PILOT", "W4-REMOTE-CI"],
+      "deliverable": "docs/p3/wave4/VartaDB_Redis_Compatibility_Matrix.md",
+      "status": "EXPERIMENTAL_PARTIAL",
+      "blockers": ["redis-cli NOT_INSTALLED locally", "RESP3 & PubSub NOT_IMPLEMENTED"]
+    },
+    {
+      "id": "W4-ADVSQL",
+      "title": "Advanced SQL Qualification Report",
+      "depends_on": ["W4-RECON", "SQLC01"],
+      "blocks": ["EP02", "SQLC08", "STOP-GATE-3"],
+      "deliverable": "docs/p3/wave4/VartaDB_Advanced_SQL_Qualification_Report.md",
+      "status": "BLOCKED",
+      "blockers": ["SQLC01 = UNRESOLVED_NORMATIVE_ACCESS"]
+    },
+    {
+      "id": "W4-OPT",
+      "title": "Optimizer Qualification Report (varta-opt-proto 13/13)",
+      "depends_on": ["3a78af8a7d"],
+      "blocks": ["Track_E_CBO"],
+      "deliverable": "docs/p3/wave4/VartaDB_Optimizer_Qualification_Report.md",
+      "status": "EXPERIMENTAL_VERIFIED"
+    },
+    {
+      "id": "W4-MIGRATE",
+      "title": "Real Database Migration Report (varta-migrate 8/8)",
+      "depends_on": ["3a78af8a7d", "W4-REMOTE-CI"],
+      "blocks": ["W4-PI3-PILOT", "W4-BEEBLY-PILOT"],
+      "deliverable": "docs/p3/wave4/VartaDB_Real_Database_Migration_Report.md",
+      "status": "EXPERIMENTAL_PARTIAL",
+      "blockers": ["Live PG/MySQL migration E2E NOT_RUN locally"]
+    },
+    {
+      "id": "W4-VARTALAB",
+      "title": "VartaLab Application Qualification (9/9 Profiles)",
+      "depends_on": ["3a78af8a7d"],
+      "blocks": ["W4-OWNER-REVIEW"],
+      "deliverable": "docs/p3/wave4/VartaLab_Application_Qualification_Report.md",
+      "status": "EXPERIMENTAL_VERIFIED"
+    },
+    {
+      "id": "W4-PI3-PILOT",
+      "title": "pi3 Digital Signage Conceptual Pilot Plan",
+      "depends_on": ["W4-MIGRATE", "W4-VARTALAB"],
+      "blocks": ["STOP-GATE-5"],
+      "deliverable": "docs/p3/wave4/VartaDB_pi3_Pilot_Migration_Plan.md",
+      "status": "BLOCKED",
+      "blockers": ["Source repository NOT authorized or accessed"]
+    },
+    {
+      "id": "W4-BEEBLY-PILOT",
+      "title": "beeb.ly Conceptual Pilot Plan",
+      "depends_on": ["W4-MIGRATE", "W4-REDIS", "W4-VARTALAB"],
+      "blocks": ["STOP-GATE-5"],
+      "deliverable": "docs/p3/wave4/VartaDB_beebly_Pilot_Migration_Plan.md",
+      "status": "BLOCKED",
+      "blockers": ["Source repository NOT authorized or accessed"]
+    },
+    {
+      "id": "W4-ODOO-WP",
+      "title": "Odoo & WordPress Compatibility Assessment",
+      "depends_on": ["W4-PGWIRE", "W4-MYSQL", "W4-ADVSQL"],
+      "blocks": [],
+      "deliverable": "docs/p3/wave4/VartaDB_Odoo_WordPress_Compatibility_Assessment.md",
+      "status": "NOT_IMPLEMENTED"
+    },
+    {
+      "id": "W4-OWNER-DECISIONS",
+      "title": "Architecture Owner Decision Package",
+      "depends_on": ["W4-M16A", "W4-ADVSQL"],
+      "blocks": ["STOP-GATE-1", "STOP-GATE-2", "STOP-GATE-3", "STOP-GATE-4"],
+      "deliverable": "docs/p3/wave4/VartaDB_Architecture_Owner_Decision_Package.md",
+      "status": "DECISION_REQUIRED"
+    },
+    {
+      "id": "W4-OBS-DEPLOY",
+      "title": "Deployment & Observability Qualification",
+      "depends_on": ["3a78af8a7d"],
+      "blocks": ["W4-REMOTE-CI"],
+      "deliverable": "docs/p3/wave4/VartaDB_Deployment_Observability_Qualification.md",
+      "status": "EXPERIMENTAL_VERIFIED"
+    },
+    {
+      "id": "W4-REMOTE-CI",
+      "title": "Remote CI Evidence & Host Preflight Report",
+      "depends_on": ["W4-PGWIRE", "W4-MYSQL", "W4-REDIS", "W4-MIGRATE"],
+      "blocks": ["STOP-GATE-5"],
+      "deliverable": "docs/p3/wave4/VartaDB_Remote_CI_Evidence_Report.md",
+      "status": "REMOTE_CI_READY_NOT_PROVISIONED"
+    },
+    {
+      "id": "W4-CAPABILITY",
+      "title": "Product Capability Matrix (Section 13 Taxonomy)",
+      "depends_on": ["W4-RECON", "W4-M16A", "W4-VARTALAB", "W4-OBS-DEPLOY"],
+      "blocks": ["W4-OWNER-REVIEW"],
+      "deliverable": "docs/p3/wave4/VartaDB_Product_Capability_Matrix.md",
+      "status": "COMPLETE"
+    },
+    {
+      "id": "W4-OWNER-REVIEW",
+      "title": "Wave 4 Final Owner Review",
+      "depends_on": ["W4-RECON", "W4-OWNER-DECISIONS", "W4-CAPABILITY", "W4-REMOTE-CI"],
+      "blocks": [],
+      "deliverable": "docs/p3/wave4/VartaDB_Wave_4_Final_Owner_Review.md",
+      "status": "COMPLETE"
+    }
+  ]
+}

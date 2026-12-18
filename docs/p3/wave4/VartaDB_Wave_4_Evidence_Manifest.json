@@ -1,0 +1,83 @@
+{
+  "schema_version": "4.0",
+  "wave": "wave4",
+  "generated_at": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "baseline": {
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "license": "Apache-2.0",
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING"
+  },
+  "reconciled_commits": [
+    "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+    "a1f19890a69d4007504e28d23c6a3d794020f51b",
+    "3a78af8a7d42048899ebb82af1328d3977142493",
+    "1447ceee1445b6e7d7a0f30d75fe2fdb9c87e906"
+  ],
+  "ci_runs": {
+    "50176984119": {
+      "workflow": "qualify-fuzz.yml",
+      "ref": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+      "status": "PASS",
+      "summary": "9/9 raft_* ASan targets PASS (900s each, 0 crashes)"
+    },
+    "50176995168": {
+      "workflow": "multi-os-ci",
+      "ref": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+      "status": "PARTIAL",
+      "summary": "6/8 PASS + 2 macos-latest CANCELLED (preserved as CANCELLED)"
+    }
+  },
+  "proto_suite_3a78af8a7d": {
+    "total_tests_pass": 58,
+    "breakdown": {
+      "varta-pgwire-proto": 11,
+      "varta-mysqlwire-proto": 10,
+      "varta-cache-proto": 10,
+      "varta-opt-proto": 13,
+      "varta-migrate": 8,
+      "varta-observability-proto": 3,
+      "varta-engine-adapter": 2,
+      "vartalab": 1
+    },
+    "vartalab_profiles_verified": 9
+  },
+  "local_not_run_items": [
+    "psql_live_e2e",
+    "mysql_live_e2e",
+    "redis_cli_live_e2e",
+    "6_sdk_live_e2e",
+    "docker_experimental_build",
+    "vartamigrate_live_pg_mysql",
+    "vartalab_S10G_S100G_S1T_24h_72h",
+    "ubsan_fuzz"
+  ],
+  "deliverables": [
+    "docs/p3/wave4/VartaDB_Wave_4_Master_Plan.md",
+    "docs/p3/wave4/VartaDB_Wave_4_Dependency_Matrix.json",
+    "docs/p3/wave4/VartaDB_Wave_4_Execution_Status.json",
+    "docs/p3/wave4/VartaDB_Wave_3_Evidence_Reconciliation.md",
+    "docs/p3/wave4/VartaDB_M16A_Residual_Qualification_Report.md",
+    "docs/p3/wave4/VartaDB_PostgreSQL_Compatibility_Matrix.md",
+    "docs/p3/wave4/VartaDB_MySQL_Compatibility_Matrix.md",
+    "docs/p3/wave4/VartaDB_Redis_Compatibility_Matrix.md",
+    "docs/p3/wave4/VartaDB_Advanced_SQL_Qualification_Report.md",
+    "docs/p3/wave4/VartaDB_Optimizer_Qualification_Report.md",
+    "docs/p3/wave4/VartaDB_Real_Database_Migration_Report.md",
+    "docs/p3/wave4/VartaLab_Application_Qualification_Report.md",
+    "docs/p3/wave4/VartaDB_pi3_Pilot_Migration_Plan.md",
+    "docs/p3/wave4/VartaDB_beebly_Pilot_Migration_Plan.md",
+    "docs/p3/wave4/VartaDB_Odoo_WordPress_Compatibility_Assessment.md",
+    "docs/p3/wave4/VartaDB_Architecture_Owner_Decision_Package.md",
+    "docs/p3/wave4/VartaDB_Deployment_Observability_Qualification.md",
+    "docs/p3/wave4/VartaDB_Remote_CI_Evidence_Report.md",
+    "docs/p3/wave4/VartaDB_Product_Capability_Matrix.md",
+    "docs/p3/wave4/VartaDB_Wave_4_Final_Owner_Review.md",
+    "docs/p3/wave4/VartaDB_Wave_4_Evidence_Manifest.json"
+  ]
+}
