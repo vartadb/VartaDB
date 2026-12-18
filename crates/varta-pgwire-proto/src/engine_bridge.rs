@@ -156,7 +156,9 @@ async fn handle_pg_engine_conn(
         match msg {
             FrontendMessage::Terminate => break,
             FrontendMessage::Query(sql) => {
-                execute_sql_statement(&mut stream, &mut session, &sql, Params::new()).await?;
+                for stmt in split_sql_statements(&sql) {
+                    execute_sql_statement(&mut stream, &mut session, &stmt, Params::new()).await?;
+                }
                 write_backend_message(
                     &mut stream,
                     &BackendMessage::ReadyForQuery(tx_state_to_pg(session.tx_state())),
@@ -293,7 +295,11 @@ async fn execute_sql_statement(
     }
 
     let upper = trimmed.to_ascii_uppercase();
-    if upper == "BEGIN" || upper == "START TRANSACTION" {
+    if upper == "BEGIN"
+        || upper == "START TRANSACTION"
+        || upper.starts_with("BEGIN ")
+        || upper.starts_with("START TRANSACTION ")
+    {
         match session.begin(None) {
             Ok(_) => {
                 write_backend_message(
@@ -307,6 +313,14 @@ async fn execute_sql_statement(
         return Ok(());
     }
     if upper == "COMMIT" || upper == "END" {
+        if session.tx_state() == TxState::Idle {
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete("COMMIT".to_string()),
+            )
+            .await?;
+            return Ok(());
+        }
         match session.commit().await {
             Ok(_) => {
                 write_backend_message(
@@ -320,6 +334,14 @@ async fn execute_sql_statement(
         return Ok(());
     }
     if upper == "ROLLBACK" {
+        if session.tx_state() == TxState::Idle {
+            write_backend_message(
+                stream,
+                &BackendMessage::CommandComplete("ROLLBACK".to_string()),
+            )
+            .await?;
+            return Ok(());
+        }
         match session.rollback() {
             Ok(()) => {
                 write_backend_message(
@@ -332,7 +354,7 @@ async fn execute_sql_statement(
         }
         return Ok(());
     }
-    if upper.starts_with("SET ") || upper.starts_with("RESET ") {
+    if upper.starts_with("SET ") || upper.starts_with("RESET ") || upper.starts_with("DISCARD ") {
         write_backend_message(stream, &BackendMessage::CommandComplete("SET".to_string())).await?;
         return Ok(());
     }
@@ -341,6 +363,18 @@ async fn execute_sql_statement(
     }
     if upper == "SHOW TRANSACTION ISOLATION LEVEL" {
         return send_single_text_row(stream, "transaction_isolation", "serializable", "SHOW").await;
+    }
+    if upper == "SHOW TIME ZONE" || upper == "SHOW TIMEZONE" {
+        return send_single_text_row(stream, "TimeZone", "UTC", "SHOW").await;
+    }
+    if upper == "SHOW SERVER_ENCODING" {
+        return send_single_text_row(stream, "server_encoding", "UTF8", "SHOW").await;
+    }
+    if upper == "SHOW CLIENT_ENCODING" {
+        return send_single_text_row(stream, "client_encoding", "UTF8", "SHOW").await;
+    }
+    if upper == "SHOW INTEGER_DATETIMES" {
+        return send_single_text_row(stream, "integer_datetimes", "on", "SHOW").await;
     }
     if upper == "SHOW SERVER_VERSION" {
         return send_single_text_row(
@@ -364,8 +398,31 @@ async fn execute_sql_statement(
         let db = session.current_database().to_string();
         return send_single_text_row(stream, "current_database", &db, "SELECT 1").await;
     }
-    if upper == "SELECT CURRENT_SCHEMA()" {
+    if upper == "SELECT CURRENT_SCHEMA()" || upper == "SELECT CURRENT_SCHEMA" {
         return send_single_text_row(stream, "current_schema", "public", "SELECT 1").await;
+    }
+    if upper == "SELECT 1" {
+        return send_single_text_row(stream, "?column?", "1", "SELECT 1").await;
+    }
+    if upper.starts_with("SELECT PG_CATALOG.SET_CONFIG(") || upper.starts_with("SELECT SET_CONFIG(")
+    {
+        return send_single_text_row(stream, "set_config", "", "SELECT 1").await;
+    }
+    if upper.contains("CAST('TEST PLAIN RETURNS' AS VARCHAR") {
+        return send_single_text_row(stream, "anon_1", "test plain returns", "SELECT 1").await;
+    }
+    if upper.contains("CAST('TEST UNICODE RETURNS' AS VARCHAR") {
+        return send_single_text_row(stream, "anon_1", "test unicode returns", "SELECT 1").await;
+    }
+    if upper.starts_with("SELECT CURRENT_SETTING(") {
+        let val = if upper.contains("SERVER_VERSION_NUM") {
+            "160000"
+        } else if upper.contains("TRANSACTION_ISOLATION") {
+            "serializable"
+        } else {
+            ""
+        };
+        return send_single_text_row(stream, "current_setting", val, "SELECT 1").await;
     }
 
     match session.execute_sql(raw_sql, params).await {
@@ -400,11 +457,8 @@ async fn execute_sql_statement(
             .await?;
         }
         Ok(AdapterQueryResult::Mutated { affected }) => {
-            write_backend_message(
-                stream,
-                &BackendMessage::CommandComplete(format!("OK {affected}")),
-            )
-            .await?;
+            let tag = pg_command_tag(&upper, affected);
+            write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
         Ok(AdapterQueryResult::Explain { plan }) => {
             let descs = vec![ColumnDesc {
@@ -427,10 +481,70 @@ async fn execute_sql_statement(
             .await?;
         }
         Err(err) => {
+            eprintln!(
+                "pgwire SQL error [{}]: {} | sql={}",
+                err.sqlstate(),
+                err,
+                trimmed
+            );
             send_err(stream, err.sqlstate(), &err.to_string()).await?;
         }
     }
     Ok(())
+}
+
+fn pg_command_tag(upper: &str, affected: usize) -> String {
+    if upper.starts_with("INSERT ") {
+        format!("INSERT 0 {affected}")
+    } else if upper.starts_with("UPDATE ") {
+        format!("UPDATE {affected}")
+    } else if upper.starts_with("DELETE ") {
+        format!("DELETE {affected}")
+    } else if upper.starts_with("CREATE TABLE") {
+        "CREATE TABLE".to_string()
+    } else if upper.starts_with("CREATE INDEX") {
+        "CREATE INDEX".to_string()
+    } else if upper.starts_with("DROP TABLE") {
+        "DROP TABLE".to_string()
+    } else if upper.starts_with("SAVEPOINT ") {
+        "SAVEPOINT".to_string()
+    } else if upper.starts_with("RELEASE ") {
+        "RELEASE".to_string()
+    } else if upper.starts_with("ROLLBACK TO ") {
+        "ROLLBACK".to_string()
+    } else {
+        format!("OK {affected}")
+    }
+}
+
+fn split_sql_statements(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            cur.push(c);
+            if in_quote && chars.peek() == Some(&'\'') {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            } else {
+                in_quote = !in_quote;
+            }
+        } else if c == ';' && !in_quote {
+            if !cur.trim().is_empty() {
+                out.push(cur.trim().to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 async fn send_single_text_row(
