@@ -1,0 +1,97 @@
+{
+  "schema_version": "6.0",
+  "wave": "wave6",
+  "generated_at": "2026-12-18",
+  "branch": "p3/wave4-docs",
+  "parent_commit": "b1bdf715f1167dab1012ae54db3c4c2fb0cade87",
+  "gate_stop": "VARTADB_PARALLEL_IMPLEMENTATION_WAVE_6_OWNER_REVIEW_GATE",
+  "host_constraints": {
+    "cargo_build_executed_in_wave4_docs": false,
+    "cargo_test_executed_in_wave4_docs": false
+  },
+  "preserved_invariants": {
+    "consensus_backend": "raft-rs",
+    "openraft": "SUPERSEDED_BY_OWNER_ARCHITECTURE_DECISION",
+    "release_tag": "v0.2.0-alpha.1",
+    "workspace_version": "0.2.0-dev",
+    "license": "Apache-2.0",
+    "KL-02": "TARGET_MET",
+    "SQLC01": "UNRESOLVED_NORMATIVE_ACCESS",
+    "Independent_Human_Reviewer": "PENDING",
+    "UBSan": "NOT_RUN"
+  },
+  "section_14_capability_labels": [
+    "RELEASED_VERIFIED",
+    "IMPLEMENTED_NOT_RELEASED",
+    "EXPERIMENTAL_VERIFIED",
+    "EXPERIMENTAL_PARTIAL",
+    "NOT_IMPLEMENTED",
+    "BLOCKED"
+  ],
+  "commits": {
+    "m16a_candidate": "0ae07a9e46ff0bf3d5704e37cf09e54763e3d100",
+    "m16a_stateful_invariants": "acc8c6a3ce5757d8f709cb548e0bd8f321075989",
+    "m16a_evidence_hardening": "a1f19890a69d4007504e28d23c6a3d794020f51b",
+    "wave3_proto_integration": "3a78af8a7d42048899ebb82af1328d3977142493",
+    "ep03b_pr5_head": "fbb4ed66abe4b75c8d74ffac5a48d4e29e8ddd1e",
+    "phase3_dev_target": "0e6ab25",
+    "wave5_qual_head": "48cf11fcaf"
+  },
+  "ci_runs": {
+    "50176984119": {
+      "workflow": "qualify-fuzz.yml",
+      "status": "PASS",
+      "summary": "9/9 raft_* ASan targets PASS (900s each, 0 crashes)"
+    },
+    "50176995168": {
+      "workflow": "ci.yml",
+      "status": "PARTIAL",
+      "summary": "6/8 PASS, 2 macos-latest CANCELLED"
+    },
+    "50198328896": {
+      "workflow": "wave4-real-client-qual.yml",
+      "status": "FAIL",
+      "summary": "clippy::panic in wave4_sqlite_diff.rs"
+    },
+    "50198584309": {
+      "workflow": "wave4-real-client-qual.yml",
+      "status": "FAIL",
+      "summary": "Rust 8-crate PASS, psql PASS, psycopg2 FAIL (client_encoding)"
+    },
+    "50200588660": {
+      "workflow": "wave4-real-client-qual.yml",
+      "status": "CANCELLED",
+      "summary": "psql + psycopg2 PASS; monolithic MySQL step hung"
+    },
+    "50203323622": {
+      "workflow": "wave4-real-client-qual.yml",
+      "status": "PARTIAL",
+      "summary": "3/4 PASS (Rust/Portable, PG, Redis), 1 FAIL (MySQL --skip-ssl CLI flag)"
+    },
+    "50203597456": {
+      "workflow": "wave4-real-client-qual.yml",
+      "status": "PARTIAL",
+      "summary": "Rust/Portable PASS, PG (psql+psycopg2) PASS, Redis (redis-cli+redis-py) PASS, mysql CLI 8.4 PASS, PHP mysqli/PDO FAIL (exit 124)"
+    }
+  },
+  "owner_decisions": {
+    "EP03_B_PR_5": {
+      "status": "NOT_AUTHORIZED_IN_WAVE5_READY_FOR_OWNER_MERGE",
+      "source": "p3/ep03-b-compiler-runtime@fbb4ed66abe4b75c8d74ffac5a48d4e29e8ddd1e",
+      "target": "phase-3-dev@0e6ab25"
+    },
+    "OD-EP03C-01": "RECOMMENDED_OPTION_A_METADATA_ONLY_DATE",
+    "OD-EP03C-02": "RECOMMENDED_OPTION_A_EXPLICIT_CLIENT_REQ_ID",
+    "OD-EP03C-03": "RECOMMENDED_OPTION_A_STRICT_EXCLUSION",
+    "ADR-0025": "RECOMMENDED_OPTION_A_SHARDED_RAWNODE_GROUP0_RAFT_RS",
+    "ADR-0026": "RECOMMENDED_OPTION_A_ACYCLIC_NON_DESTRUCTIVE_VARTALICENSE"
+  },
+  "wave6_deliverables": [
+    "docs/p3/wave6/WAVE6_UNIFIED_SQL_ARCHITECTURE.md",
+    "docs/p3/wave6/WAVE6_WORDPRESS_AND_ODOO_ASSESSMENT.md",
+    "docs/p3/wave6/WAVE6_FULL_OWNER_DECISIONS.md",
+    "docs/p3/wave6/WAVE6_20_STREAM_OWNERSHIP_AND_CAPABILITY_MATRIX.md",
+    "docs/p3/wave6/WAVE6_FINAL_OWNER_REVIEW.md",
+    "docs/p3/wave6/WAVE6_EVIDENCE_MANIFEST.json"
+  ]
+}
