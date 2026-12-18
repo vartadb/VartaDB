@@ -94,13 +94,15 @@ jobs:
           ADDR=$(grep "LISTENING=" /tmp/my.log | head -n1 | cut -d= -f2)
           HOST=${ADDR%:*}
           PORT=${ADDR#*:}
-          timeout 10 mysql --protocol=TCP -h "$HOST" -P "$PORT" -u varta -pvartapass --skip-ssl -e "CREATE TABLE t_my (id INT PRIMARY KEY, v TEXT); INSERT INTO t_my (id, v) VALUES (1, 'hello_mysql'); SELECT id, v FROM t_my;"
+          timeout 10 mysql --protocol=TCP -h "$HOST" -P "$PORT" -u varta -pvartapass --ssl-mode=DISABLED -e "CREATE TABLE t_my (id INT PRIMARY KEY, v TEXT); INSERT INTO t_my (id, v) VALUES (1, 'hello_mysql'); SELECT id, v FROM t_my;"
           timeout 10 php -r "
             \$m = new mysqli('$HOST', 'varta', 'vartapass', 'default', $PORT);
             if (\$m->connect_errno) { fwrite(STDERR, 'MYSQLI_ERR: '.\$m->connect_error.PHP_EOL); exit(1); }
             \$r = \$m->query('SELECT id, v FROM t_my');
             var_dump(\$r->fetch_all());
             \$m->close();
+            \$p = new PDO('mysql:host=$HOST;port=$PORT;dbname=default', 'varta', 'vartapass');
+            var_dump(\$p->query('SELECT id, v FROM t_my')->fetchAll());
           "
 
   wave5-redis-real-clients:
