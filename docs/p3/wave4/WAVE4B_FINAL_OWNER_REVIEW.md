@@ -46,3 +46,15 @@ Upon Owner sign-off of this gate, Wave 5 should proceed in strict dependency ord
 2. Assign `Independent Human Reviewer` and approve `M16-A` macOS equivalence (`qual_runner.sh m16a-consensus` on Owner ARM64 macOS) to clear Stop Gate 1.
 3. Merge `EP03-B` PR #5 (`fbb4ed6`) into `phase-3-dev` (`0e6ab25`) and adjudicate `OD-EP03C-01..03` (Stop Gate 2) before starting `EP03-C` implementation.
 4. Resolve/waive `SQLC01` (Stop Gate 3) and approve `ADR-0025`/`ADR-0026` (Stop Gate 4) before `EP02`, `M16-B`, or Enterprise implementation.
+
+---
+
+## Live Remote CI Update (`50200588660` on `59c2cc297a29476b152c79d1bdd211aec080f4f7`)
+
+- `Install real client CLIs & drivers`: **PASS**
+- `Run Rust Wave 4 crate tests & clippy`: **PASS**
+- `Build experimental wire & cache servers`: **PASS**
+- **`Real PostgreSQL client tests (psql + psycopg2)`:** **PASS** (verified after `ParameterStatus` `client_encoding=UTF8` fix!)
+- `Real MySQL client tests (mysql CLI + PHP mysqli/PDO)`: **IN_PROGRESS** at Wave 4B snapshot
+- `Real Redis client tests (redis-cli + python3-redis)`: **PENDING** on Remote CI (already verified locally via Rust TCP suite)
+- `Portable qualification runner smoke check`: **PASS** locally on `aarch64-apple-darwin` (`qual_runner.sh smoke`, `sha256: 367a187721164789b1582242e371e9fced8b618251a3ea646e52aa8c2d2eb72e`), **PENDING** on Remote CI.
