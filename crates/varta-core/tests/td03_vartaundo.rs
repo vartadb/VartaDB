@@ -385,7 +385,6 @@ async fn td03_idempotency_and_expired_history_fail_closed() {
     )
     .await
     .unwrap();
-    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     let prv = owner.preview_undo(seq_u, None, None, 1_000).unwrap();

@@ -168,7 +168,15 @@ async fn main() {
     let mut latencies_us: Vec<u64> = Vec::with_capacity(MAX_LATENCY_SAMPLES);
     let mut latency_cursor: usize = 0;
 
+    let mut last_reauth = Instant::now();
     while Instant::now() < deadline {
+        if last_reauth.elapsed() >= Duration::from_secs(1800) {
+            sess = adapter
+                .open_session(creds.clone(), None, None)
+                .await
+                .unwrap();
+            last_reauth = Instant::now();
+        }
         if Instant::now() >= next_sample {
             append_ack_oracle(ack_path.as_deref(), ops, expected_total);
             println!(
