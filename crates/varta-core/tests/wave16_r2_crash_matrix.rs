@@ -128,7 +128,25 @@ async fn run_child_loop(dir: PathBuf, key_path: PathBuf, ack_path: PathBuf, min_
         .await
         .unwrap();
     }
-    let start_seq = prior.last().map(|(s, _)| *s + 1).unwrap_or(1);
+    let existing_rows = extract_rows(
+        sess.query_with_language(
+            "SELECT seq_num FROM r2_ledger;",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap(),
+    );
+    let max_db_seq = existing_rows
+        .iter()
+        .filter_map(|r| match r.get("seq_num") {
+            Some(Value::Int(s)) => Some(*s),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let max_ack_seq = prior.last().map(|(s, _)| *s).unwrap_or(0);
+    let start_seq = max_db_seq.max(max_ack_seq) + 1;
 
     let mut i = start_seq;
     loop {
