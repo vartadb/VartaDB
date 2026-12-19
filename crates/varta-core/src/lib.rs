@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod governor;
 pub mod guarded_mutations;
 mod info_schema;
+pub mod liveness;
 pub mod varta_undo;
 
 pub use cdc::{
@@ -27,6 +28,7 @@ pub use guarded_mutations::{
     parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
     PreviewDiffItem, PreviewResult,
 };
+pub use liveness::{EngineLivenessSnapshot, LivenessConfig, LivenessState};
 pub use varta_observability_proto::MetricRegistry;
 pub use varta_query::CancelToken;
 pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoPreview};
@@ -425,6 +427,7 @@ struct EngineInner {
     last_maintenance_error: Mutex<Option<String>>,
     checkpoint_mutex: tokio::sync::Mutex<()>,
     checkpoint_write_gate: std::sync::RwLock<()>,
+    liveness: liveness::LivenessTracker,
     maintenance_notify: Arc<tokio::sync::Notify>,
     maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutting_down: std::sync::atomic::AtomicBool,
@@ -496,6 +499,7 @@ impl Engine {
                     break;
                 }
                 let engine = Engine { inner: strong };
+                engine.inner.liveness.record_maintenance_heartbeat();
                 if last_gc.elapsed() >= gc_min {
                     let e_gc = engine.clone();
                     match tokio::task::spawn_blocking(move || e_gc.gc_versions()).await {
@@ -715,6 +719,7 @@ impl Engine {
                     last_maintenance_error: Mutex::new(None),
                     checkpoint_mutex: tokio::sync::Mutex::new(()),
                     checkpoint_write_gate: std::sync::RwLock::new(()),
+                    liveness: liveness::LivenessTracker::new(),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1136,6 +1141,7 @@ impl Engine {
                     last_maintenance_error: Mutex::new(None),
                     checkpoint_mutex: tokio::sync::Mutex::new(()),
                     checkpoint_write_gate: std::sync::RwLock::new(()),
+                    liveness: liveness::LivenessTracker::new(),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1527,28 +1533,74 @@ impl Engine {
         self.run_checkpoint_blocking().await
     }
 
+    /// Returns a point-in-time liveness and checkpoint-gate telemetry snapshot (`Wave 17`).
+    pub fn liveness_snapshot(&self, cfg: LivenessConfig) -> EngineLivenessSnapshot {
+        let active_snapshots = self.inner.txn_mgr.active_snapshot_count().unwrap_or(0) as u64;
+        let maintenance_errors = self
+            .inner
+            .maintenance_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.inner.liveness.snapshot(
+            cfg,
+            self.inner.config.lifecycle_config.auto_maintenance,
+            active_snapshots,
+            maintenance_errors,
+        )
+    }
+
     pub(crate) fn checkpoint_write_read_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
-        self.inner
+        self.inner.liveness.inc_gate_waiters();
+        let t0 = std::time::Instant::now();
+        let res = self
+            .inner
             .checkpoint_write_gate
             .read()
-            .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))
+            .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"));
+        self.inner
+            .liveness
+            .record_gate_wait_us(t0.elapsed().as_micros() as u64);
+        self.inner.liveness.dec_gate_waiters();
+        self.inner.liveness.record_commit();
+        res
     }
 
     async fn run_checkpoint_blocking(&self) -> Result<u64> {
         let engine = self.clone();
         let ckpt_seq = tokio::task::spawn_blocking(move || {
+            struct InFlightGuard<'a>(&'a liveness::LivenessTracker);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.set_checkpoint_in_flight(false);
+                }
+            }
             let Some(ref journal_arc) = engine.inner.journal else {
                 return Err(VartaError::unsupported(
                     "checkpoint is only supported in Disk durability mode",
                 ));
             };
+            engine.inner.liveness.set_checkpoint_in_flight(true);
+            let _in_flight_guard = InFlightGuard(&engine.inner.liveness);
             // Serialize checkpoint snapshot export + WAL truncation against concurrent commits
             // so no committed WAL entry can land between export and wal_file.set_len(0).
+            let gate_wait_t0 = std::time::Instant::now();
             let _write_gate = engine
                 .inner
                 .checkpoint_write_gate
                 .write()
                 .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))?;
+            engine
+                .inner
+                .liveness
+                .record_gate_wait_us(gate_wait_t0.elapsed().as_micros() as u64);
+            let gate_hold_t0 = std::time::Instant::now();
+            struct HoldTimer<'a>(&'a liveness::LivenessTracker, std::time::Instant);
+            impl Drop for HoldTimer<'_> {
+                fn drop(&mut self) {
+                    self.0
+                        .record_gate_hold_us(self.1.elapsed().as_micros() as u64);
+                }
+            }
+            let _hold_timer = HoldTimer(&engine.inner.liveness, gate_hold_t0);
 
             let tx = engine.inner.txn_mgr.begin()?;
             let seq = tx.snapshot_seq();
@@ -1648,6 +1700,7 @@ impl Engine {
         self.inner
             .checkpoints_completed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.liveness.record_checkpoint();
         self.inner
             .metric_registry
             .inc_counter("varta_checkpoints_completed", BTreeMap::new(), 1);

@@ -25,7 +25,8 @@ use tracing::{error, warn};
 use uuid::Uuid;
 use varta_core::{
     parse_vql_contract_def, parse_vql_guarded_mutation, AdmissionPermit, CancelToken, CdcOp,
-    ContractAccess, Engine, MemoryReservation, RegisteredContractInfo, WorkloadClass,
+    ContractAccess, Engine, LivenessConfig, LivenessState, MemoryReservation, PressureLevel,
+    RegisteredContractInfo, WorkloadClass,
 };
 use varta_protocol::{
     decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
@@ -167,6 +168,7 @@ pub fn build_router_with_backup_root(
 fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/health/liveness", get(health_liveness))
         .route("/v1/ready", get(ready))
         .route("/v1/capabilities", get(capabilities_endpoint))
         .route("/v1/databases", get(databases_list).post(databases_create))
@@ -573,6 +575,92 @@ async fn health() -> Json<StatusResponse> {
     Json(StatusResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+fn liveness_state_str(state: LivenessState) -> &'static str {
+    match state {
+        LivenessState::HealthyIdle => "HealthyIdle",
+        LivenessState::BusyProgressing => "BusyProgressing",
+        LivenessState::MaintenancePause => "MaintenancePause",
+        LivenessState::ProgressStalled => "ProgressStalled",
+        LivenessState::MaintenanceStalled => "MaintenanceStalled",
+    }
+}
+
+fn pressure_level_str(level: PressureLevel) -> &'static str {
+    match level {
+        PressureLevel::Normal => "Normal",
+        PressureLevel::Elevated => "Elevated",
+        PressureLevel::High => "High",
+        PressureLevel::Critical => "Critical",
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LivenessTelemetryDto {
+    state: &'static str,
+    now_epoch_ms: u64,
+    last_commit_epoch_ms: u64,
+    last_checkpoint_epoch_ms: u64,
+    last_maintenance_heartbeat_ms: u64,
+    active_txns: u64,
+    pending_gate_waiters: u64,
+    checkpoint_in_flight: bool,
+    gate_wait_max_us: u64,
+    gate_hold_max_us: u64,
+    last_gate_hold_us: u64,
+    maintenance_errors: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct GovernorTelemetryDto {
+    active_admissions: usize,
+    total_admissions: u64,
+    rejected_admissions: u64,
+    memory_used_bytes: u64,
+    memory_budget_bytes: u64,
+    memory_peak_bytes: u64,
+    memory_rejections: u64,
+    pressure_level: &'static str,
+    pressure_level_code: u8,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct HealthLivenessResponse {
+    liveness: LivenessTelemetryDto,
+    governor: GovernorTelemetryDto,
+}
+
+async fn health_liveness(State(state): State<AppState>) -> Json<HealthLivenessResponse> {
+    let snap = state.engine.liveness_snapshot(LivenessConfig::default());
+    let gm = state.engine.governor().metrics();
+    Json(HealthLivenessResponse {
+        liveness: LivenessTelemetryDto {
+            state: liveness_state_str(snap.state),
+            now_epoch_ms: snap.now_epoch_ms,
+            last_commit_epoch_ms: snap.last_commit_epoch_ms,
+            last_checkpoint_epoch_ms: snap.last_checkpoint_epoch_ms,
+            last_maintenance_heartbeat_ms: snap.last_maintenance_heartbeat_ms,
+            active_txns: snap.active_txns,
+            pending_gate_waiters: snap.pending_gate_waiters,
+            checkpoint_in_flight: snap.checkpoint_in_flight,
+            gate_wait_max_us: snap.gate_wait_max_us,
+            gate_hold_max_us: snap.gate_hold_max_us,
+            last_gate_hold_us: snap.last_gate_hold_us,
+            maintenance_errors: snap.maintenance_errors,
+        },
+        governor: GovernorTelemetryDto {
+            active_admissions: gm.active_admissions,
+            total_admissions: gm.total_admissions,
+            rejected_admissions: gm.rejected_admissions,
+            memory_used_bytes: gm.memory_used_bytes,
+            memory_budget_bytes: gm.memory_budget_bytes,
+            memory_peak_bytes: gm.memory_peak_bytes,
+            memory_rejections: gm.memory_rejections,
+            pressure_level: pressure_level_str(gm.pressure_level),
+            pressure_level_code: gm.pressure_level as u8,
+        },
     })
 }
 
