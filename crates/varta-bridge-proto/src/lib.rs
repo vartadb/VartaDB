@@ -1025,6 +1025,7 @@ mod tests {
         // Crash immediately after ack.
         drop(sess1);
         drop(adapter1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter2 =
             ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
@@ -1044,6 +1045,7 @@ mod tests {
         // Second crash immediately after ack.
         drop(sess2);
         drop(adapter2);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter3 = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
             .await
