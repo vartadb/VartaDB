@@ -731,7 +731,7 @@ impl Engine {
                 let (journal, recovered) = {
                     let mut attempts = 0usize;
                     loop {
-                        match DiskJournal::open(&data_dir, &disk_config) {
+                        match DiskJournal::open(data_dir, disk_config) {
                             Ok(res) => break res,
                             Err(err)
                                 if err.code == varta_types::ErrorCode::StorageError
