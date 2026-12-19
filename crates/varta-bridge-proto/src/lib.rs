@@ -605,6 +605,14 @@ pub async fn execute_bridge_poc_query(
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_ascii_uppercase();
 
+    // Explicit fail-closed UnsupportedFeature for MERGE until varta-sql adds MERGE support.
+    if upper.starts_with("MERGE ") || upper.starts_with("MERGE\n") || upper.starts_with("MERGE\t") {
+        return Err(BridgeError::UnsupportedFeature {
+            dialect,
+            reason: "MERGE statement is not yet supported in varta-sql".to_string(),
+        });
+    }
+
     // Virtual single-row dummy tables (Oracle DUAL / Db2 SYSIBM.SYSDUMMY1)
     if dialect == BridgeDialect::Oracle19c && upper == "SELECT 1 FROM DUAL" {
         return Ok(AdapterQueryResult::Rows {
@@ -1772,5 +1780,247 @@ mod tests {
             fetch_next,
             AdapterQueryResult::Rows { total_rows: 2, .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn wave13_bridge_oracle_merge_and_vendor_dialect_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "bridge_w13".to_string(),
+            password: SecretString::new("Wave13Bridge#2026!".to_string()),
+        };
+        let key = EncryptionKey::from_bytes([0x77u8; 32]);
+        let adapter =
+            ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
+                .await
+                .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap();
+
+        // 1. Oracle 19c: explicit UnsupportedFeature for MERGE, NUMBER(p, s) precision/scale, DATE through seconds.
+        let merge_err = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "MERGE INTO ora_target t USING ora_src s ON (t._id = s._id) WHEN MATCHED THEN UPDATE SET t.amt = s.amt;",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                merge_err,
+                BridgeError::UnsupportedFeature {
+                    dialect: BridgeDialect::Oracle19c,
+                    ..
+                }
+            ),
+            "expected explicit UnsupportedFeature for Oracle MERGE, got {merge_err:?}"
+        );
+
+        let ora_num_type = VendorLogicalType::OracleNumber {
+            precision: Some(18),
+            scale: Some(4),
+        };
+        assert!(matches!(
+            ora_num_type,
+            VendorLogicalType::OracleNumber {
+                precision: Some(18),
+                scale: Some(4)
+            }
+        ));
+        let exact_ora_num =
+            parse_exact_vendor_decimal("OracleNumber", "98765432109876.5432").unwrap();
+        assert_eq!(
+            exact_ora_num,
+            Value::Decimal(Decimal::parse("98765432109876.5432").unwrap())
+        );
+        assert!(parse_exact_vendor_decimal("OracleNumber", "not_a_number").is_err());
+
+        let ora_sec_1 = parse_oracle_date_seconds("2026-12-19 23:59:58").unwrap();
+        let ora_sec_2 = parse_oracle_date_seconds("2026-12-19 23:59:59").unwrap();
+        assert_ne!(ora_sec_1, ora_sec_2);
+
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "CREATE TABLE ora_w13 (_id VARCHAR2(32) PRIMARY KEY, amt NUMBER(18, 4), dt DATE);",
+        )
+        .await
+        .unwrap();
+        let mut ora_params = Params::new();
+        ora_params.insert("1".to_string(), exact_ora_num.clone());
+        ora_params.insert("2".to_string(), ora_sec_2.clone());
+        sess.execute_sql_with_dialect(
+            "INSERT INTO ora_w13 (_id, amt, dt) VALUES ('o1', $1, $2);",
+            ora_params,
+            SqlDialect::Oracle19c,
+        )
+        .await
+        .unwrap();
+
+        // 2. SQL Server: TOP, IDENTITY, DECIMAL, DATETIME2, sys.tables.
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "CREATE TABLE mssql_w13 (_id TEXT PRIMARY KEY, id_col BIGINT IDENTITY(100, 10), amt DECIMAL(12, 4), ts DATETIME2(6));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO mssql_w13 (_id, id_col, amt, ts) VALUES ('m1', 100, DECIMAL '55.1234', TIMESTAMP '2026-12-19T10:20:30Z');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO mssql_w13 (_id, id_col, amt, ts) VALUES ('m2', 110, DECIMAL '66.5678', TIMESTAMP '2026-12-19T10:20:31Z');",
+        )
+        .await
+        .unwrap();
+        let top_res = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT TOP 1 _id, amt FROM mssql_w13 ORDER BY _id ASC;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            top_res,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        let sys_tables = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT name, schema_name FROM sys.tables;",
+        )
+        .await
+        .unwrap();
+        match sys_tables {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.get("name") == Some(&Value::String("mssql_w13".to_string()))),
+                    "sys.tables must include mssql_w13"
+                );
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+
+        // 3. IBM Db2 LUW: DECFLOAT(16/34), FETCH FIRST/NEXT, SYSIBM.SYSDUMMY1, SYSCAT.TABLES, NaN/Infinity rejection.
+        let dummy = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT 1 FROM SYSIBM.SYSDUMMY1;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            dummy,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        for special in ["NaN", "Infinity", "-Infinity", "sNaN"] {
+            let err = validate_db2_decfloat(34, special).unwrap_err();
+            assert!(matches!(
+                err,
+                BridgeError::UnsupportedFeature {
+                    dialect: BridgeDialect::Db2Luw,
+                    ..
+                }
+            ));
+        }
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "CREATE TABLE db2_w13 (_id TEXT PRIMARY KEY, df16 DECFLOAT(16), df34 DECFLOAT(34));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "INSERT INTO db2_w13 (_id, df16, df34) VALUES ('d1', DECIMAL '12.3456', DECIMAL '12345678901234567890.1234');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "INSERT INTO db2_w13 (_id, df16, df34) VALUES ('d2', DECIMAL '78.9012', DECIMAL '99.9999');",
+        )
+        .await
+        .unwrap();
+        let db2_first = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT _id, df16, df34 FROM db2_w13 ORDER BY _id ASC FETCH FIRST 1 ROW ONLY;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            db2_first,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        let db2_next = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT _id, df16 FROM db2_w13 ORDER BY _id ASC FETCH NEXT 2 ROWS ONLY;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            db2_next,
+            AdapterQueryResult::Rows { total_rows: 2, .. }
+        ));
+        let syscat_tables = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT tabschema, tabname FROM SYSCAT.TABLES;",
+        )
+        .await
+        .unwrap();
+        match syscat_tables {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.get("tabname") == Some(&Value::String("db2_w13".to_string()))),
+                    "SYSCAT.TABLES must include db2_w13"
+                );
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+
+        // Verify encrypted reopen preserves Oracle NUMBER(18, 4) and DATE seconds.
+        drop(sess);
+        drop(adapter);
+        let adapter2 = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
+            .await
+            .unwrap();
+        adapter2
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess2 = adapter2.open_session(creds, None, None).await.unwrap();
+        let reopened = sess2
+            .execute_sql_with_dialect(
+                "SELECT amt, dt FROM ora_w13 WHERE _id = 'o1';",
+                Params::new(),
+                SqlDialect::Oracle19c,
+            )
+            .await
+            .unwrap();
+        match reopened {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("amt"), Some(&exact_ora_num));
+                assert_eq!(rows[0].get("dt"), Some(&ora_sec_2));
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
     }
 }
