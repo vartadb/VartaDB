@@ -605,26 +605,21 @@ impl DiskJournal {
             .seek(SeekFrom::Start(0))
             .map_err(|e| VartaError::storage_error(format!("WAL seek error: {e}")))?;
         let mut retained_bytes = Vec::new();
-        loop {
-            match decode_frame(
-                &mut self.wal_file,
-                MAGIC_WAL,
-                self.max_frame_bytes,
-                self.cipher.as_ref(),
-            )? {
-                FrameRead::Ok { seq, payload } => {
-                    if seq > ckpt_seq {
-                        let frame = encode_frame(
-                            MAGIC_WAL,
-                            seq,
-                            &payload,
-                            self.max_frame_bytes,
-                            self.cipher.as_ref(),
-                        )?;
-                        retained_bytes.extend_from_slice(&frame);
-                    }
-                }
-                FrameRead::Eof | FrameRead::TornTrailingWrite => break,
+        while let FrameRead::Ok { seq, payload } = decode_frame(
+            &mut self.wal_file,
+            MAGIC_WAL,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+        )? {
+            if seq > ckpt_seq {
+                let frame = encode_frame(
+                    MAGIC_WAL,
+                    seq,
+                    &payload,
+                    self.max_frame_bytes,
+                    self.cipher.as_ref(),
+                )?;
+                retained_bytes.extend_from_slice(&frame);
             }
         }
 
