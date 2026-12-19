@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
@@ -11,6 +12,7 @@ use varta_engine_adapter::{
     AdapterQueryResult, AdapterSession, AdapterType, Credentials, ExperimentalEngineAdapter,
     Params, SecretString, TxState, Value,
 };
+use varta_types::{Decimal, FiniteF64, Timestamp};
 
 use crate::codec::{
     read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
@@ -24,6 +26,37 @@ fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
         AdapterType::Bool => PgTypeOid::Bool,
         _ => PgTypeOid::Text,
     }
+}
+
+fn parse_pg_temporal(s: &str) -> Option<Timestamp> {
+    let trimmed = s.trim();
+    let normalized = if trimmed.len() == 10 {
+        format!("{trimmed}T00:00:00Z")
+    } else if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
+        let rest = &trimmed[11..];
+        if rest.ends_with('Z') || rest.contains('+') || rest.contains('-') {
+            format!("{}T{rest}", &trimmed[..10])
+        } else {
+            format!("{}T{rest}Z", &trimmed[..10])
+        }
+    } else {
+        trimmed.to_string()
+    };
+    Timestamp::parse_rfc3339(&normalized).ok()
+}
+
+fn parse_pg_bytea_hex(s: &str) -> Option<Vec<u8>> {
+    let hex = s.trim().strip_prefix("\\x")?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
 }
 
 fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
@@ -115,7 +148,7 @@ async fn handle_pg_engine_conn(
         }
     };
 
-    let (pid, secret, _cancel_flag) = cancels.register().await;
+    let (pid, secret, cancel_flag) = cancels.register().await;
     write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
     for (name, value) in [
         ("server_version", "16.0-varta (engine-adapter)"),
@@ -156,8 +189,27 @@ async fn handle_pg_engine_conn(
         match msg {
             FrontendMessage::Terminate => break,
             FrontendMessage::Query(sql) => {
-                for stmt in split_sql_statements(&sql) {
-                    execute_sql_statement(&mut stream, &mut session, &stmt, Params::new()).await?;
+                if cancel_flag.swap(false, Ordering::SeqCst) {
+                    send_err(
+                        &mut stream,
+                        "57014",
+                        "canceling statement due to user request",
+                    )
+                    .await?;
+                } else {
+                    for stmt in split_sql_statements(&sql) {
+                        if cancel_flag.swap(false, Ordering::SeqCst) {
+                            send_err(
+                                &mut stream,
+                                "57014",
+                                "canceling statement due to user request",
+                            )
+                            .await?;
+                            break;
+                        }
+                        execute_sql_statement(&mut stream, &mut session, &stmt, Params::new())
+                            .await?;
+                    }
                 }
                 write_backend_message(
                     &mut stream,
@@ -202,6 +254,21 @@ async fn handle_pg_engine_conn(
                                 None => Value::Null,
                                 Some(bytes) if fmt == 1 => match (oid, bytes.len()) {
                                     (16, 1) => Value::Bool(bytes[0] != 0),
+                                    (700, 4) => {
+                                        let f = f32::from_be_bytes([
+                                            bytes[0], bytes[1], bytes[2], bytes[3],
+                                        ]);
+                                        FiniteF64::new(f64::from(f))
+                                            .map(Value::Float)
+                                            .unwrap_or(Value::Null)
+                                    }
+                                    (701, 8) => {
+                                        let f = f64::from_be_bytes([
+                                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
+                                            bytes[5], bytes[6], bytes[7],
+                                        ]);
+                                        FiniteF64::new(f).map(Value::Float).unwrap_or(Value::Null)
+                                    }
                                     (_, 8) => Value::Int(i64::from_be_bytes([
                                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
                                         bytes[6], bytes[7],
@@ -224,6 +291,21 @@ async fn handle_pg_engine_conn(
                                             .parse::<i64>()
                                             .map(Value::Int)
                                             .unwrap_or(Value::String(s)),
+                                        700 | 701 => s
+                                            .parse::<f64>()
+                                            .ok()
+                                            .and_then(|f| FiniteF64::new(f).ok())
+                                            .map(Value::Float)
+                                            .unwrap_or(Value::String(s)),
+                                        1700 => Decimal::parse(s.trim())
+                                            .map(Value::Decimal)
+                                            .unwrap_or(Value::String(s)),
+                                        1082 | 1114 | 1184 => parse_pg_temporal(&s)
+                                            .map(Value::Timestamp)
+                                            .unwrap_or(Value::String(s)),
+                                        17 => parse_pg_bytea_hex(&s)
+                                            .map(Value::Bytes)
+                                            .unwrap_or_else(|| Value::Bytes(bytes)),
                                         _ => Value::String(s),
                                     }
                                 }
@@ -304,7 +386,14 @@ async fn handle_pg_engine_conn(
                 }
             },
             FrontendMessage::Execute { portal_name, .. } => {
-                if let Some((query, bound)) = portals.get(&portal_name).cloned() {
+                if cancel_flag.swap(false, Ordering::SeqCst) {
+                    send_err(
+                        &mut stream,
+                        "57014",
+                        "canceling statement due to user request",
+                    )
+                    .await?;
+                } else if let Some((query, bound)) = portals.get(&portal_name).cloned() {
                     let upper = query.trim().to_ascii_uppercase();
                     if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
                         execute_sql_rows_only(&mut stream, &mut session, &query, bound).await?;
@@ -945,6 +1034,282 @@ mod tests {
         assert_eq!(d_tag, b'D');
         assert!(String::from_utf8_lossy(&d_body).contains("sa_ok"));
         assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    async fn connect_and_startup(addr: SocketAddr, user: &str, db: &str) -> (TcpStream, i32, i32) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, user, db).await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'R');
+        let mut msg = read_backend_msg(&mut stream).await;
+        while msg.0 == b'S' {
+            msg = read_backend_msg(&mut stream).await;
+        }
+        assert_eq!(msg.0, b'K');
+        let pid = i32::from_be_bytes(msg.1[0..4].try_into().unwrap());
+        let secret = i32::from_be_bytes(msg.1[4..8].try_into().unwrap());
+        let (z, z_body) = read_backend_msg(&mut stream).await;
+        assert_eq!((z, z_body[0]), (b'Z', b'I'));
+        (stream, pid, secret)
+    }
+
+    async fn send_parse_bind_execute_sync(
+        stream: &mut TcpStream,
+        stmt_name: &str,
+        query: &str,
+        param_oids: &[i32],
+        param_formats: &[i16],
+        params: &[Option<&[u8]>],
+    ) {
+        // Parse
+        let mut parse_body = Vec::new();
+        parse_body.extend_from_slice(stmt_name.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(query.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&(param_oids.len() as i16).to_be_bytes());
+        for oid in param_oids {
+            parse_body.extend_from_slice(&oid.to_be_bytes());
+        }
+        let parse_len = (parse_body.len() + 4) as i32;
+        stream.write_all(b"P").await.unwrap();
+        stream.write_all(&parse_len.to_be_bytes()).await.unwrap();
+        stream.write_all(&parse_body).await.unwrap();
+
+        // Bind
+        let mut bind_body = Vec::new();
+        bind_body.push(0); // unnamed portal
+        bind_body.extend_from_slice(stmt_name.as_bytes());
+        bind_body.push(0);
+        bind_body.extend_from_slice(&(param_formats.len() as i16).to_be_bytes());
+        for fmt in param_formats {
+            bind_body.extend_from_slice(&fmt.to_be_bytes());
+        }
+        bind_body.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        for p in params {
+            match p {
+                None => bind_body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(bytes) => {
+                    bind_body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    bind_body.extend_from_slice(bytes);
+                }
+            }
+        }
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // result formats
+        let bind_len = (bind_body.len() + 4) as i32;
+        stream.write_all(b"B").await.unwrap();
+        stream.write_all(&bind_len.to_be_bytes()).await.unwrap();
+        stream.write_all(&bind_body).await.unwrap();
+
+        // Execute
+        let mut exec_body = Vec::new();
+        exec_body.push(0); // unnamed portal
+        exec_body.extend_from_slice(&0i32.to_be_bytes());
+        let exec_len = (exec_body.len() + 4) as i32;
+        stream.write_all(b"E").await.unwrap();
+        stream.write_all(&exec_len.to_be_bytes()).await.unwrap();
+        stream.write_all(&exec_body).await.unwrap();
+
+        // Sync
+        stream.write_all(b"S").await.unwrap();
+        stream.write_all(&4i32.to_be_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pgwire_jdbc_parameter_types_and_prepared_statements() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x44; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut stream, _pid, _secret) = connect_and_startup(addr, "owner", "default").await;
+
+        send_query(
+            &mut stream,
+            "CREATE TABLE jdbc_t (_id TEXT PRIMARY KEY, b BOOLEAN, n BIGINT, f DOUBLE PRECISION, d NUMERIC, ts TIMESTAMP, raw BYTEA, note TEXT);",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Insert using JDBC-style OIDs (VARCHAR=1043, BOOL=16, INT8=20, FLOAT8=701, NUMERIC=1700, TIMESTAMP=1114, BYTEA=17, NULL)
+        let oids = [1043, 16, 20, 701, 1700, 1114, 17, 1043];
+        let sql = "INSERT INTO jdbc_t (_id, b, n, f, d, ts, raw, note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8);";
+        send_parse_bind_execute_sync(
+            &mut stream,
+            "jdbc_ins",
+            sql,
+            &oids,
+            &[],
+            &[
+                Some(b"j1"),
+                Some(b"true"),
+                Some(b"9007199254740993"),
+                Some(b"3.5"),
+                Some(b"12345.67"),
+                Some(b"2026-12-18 14:30:00"),
+                Some(b"\\xdeadbeef"),
+                None,
+            ],
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'1'); // ParseComplete
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'2'); // BindComplete
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C'); // CommandComplete
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z'); // ReadyForQuery
+
+        // Re-execute prepared statement with binary FLOAT8 (OID 701) & INT4 (OID 23) + DATE (OID 1082)
+        let bin_float = 6.25f64.to_be_bytes();
+        let bin_int = 77i64.to_be_bytes();
+        send_parse_bind_execute_sync(
+            &mut stream,
+            "jdbc_ins_bin",
+            sql,
+            &[25, 16, 20, 701, 1700, 1082, 17, 25],
+            &[0, 0, 1, 1, 0, 0, 0, 0],
+            &[
+                Some(b"j2"),
+                Some(b"f"),
+                Some(&bin_int),
+                Some(&bin_float),
+                Some(b"99.99"),
+                Some(b"2026-12-19"),
+                Some(b"\\x0102"),
+                Some(b"ok"),
+            ],
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'1');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'2');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Verify both rows via SELECT
+        send_query(&mut stream, "SELECT _id, d, note FROM jdbc_t;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (d1, b1) = read_backend_msg(&mut stream).await;
+        let (d2, b2) = read_backend_msg(&mut stream).await;
+        assert_eq!((d1, d2), (b'D', b'D'));
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&b1),
+            String::from_utf8_lossy(&b2)
+        );
+        assert!(combined.contains("12345.67"));
+        assert!(combined.contains("99.99"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_batch_multistatement_and_transaction_rollback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x45; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut stream, _pid, _secret) = connect_and_startup(addr, "owner", "default").await;
+
+        send_query(
+            &mut stream,
+            "CREATE TABLE batch_t (_id TEXT PRIMARY KEY, v BIGINT);",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Multi-statement batch that begins a txn, inserts 2 rows, and rolls back
+        send_query(
+            &mut stream,
+            "BEGIN; INSERT INTO batch_t (_id, v) VALUES ('b1', 1); INSERT INTO batch_t (_id, v) VALUES ('b2', 2); ROLLBACK;",
+        )
+        .await;
+        for _ in 0..4 {
+            assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        }
+        let (z_tag, z_body) = read_backend_msg(&mut stream).await;
+        assert_eq!((z_tag, z_body[0]), (b'Z', b'I'));
+
+        // Confirm table is empty after rollback
+        send_query(&mut stream, "SELECT _id FROM batch_t;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_engine_bridge_cancel_request_returns_sqlstate_57014() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x46; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut stream, pid, secret) = connect_and_startup(addr, "owner", "default").await;
+
+        // Send CancelRequest on a separate TCP connection
+        let mut cancel_stream = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut cancel_pkt = Vec::new();
+        cancel_pkt.extend_from_slice(&16i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&80_877_102i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&pid.to_be_bytes());
+        cancel_pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel_stream.write_all(&cancel_pkt).await.unwrap();
+        cancel_stream.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        send_query(&mut stream, "SELECT 1;").await;
+        let (tag, body) = read_backend_msg(&mut stream).await;
+        assert_eq!(tag, b'E');
+        assert!(String::from_utf8_lossy(&body).contains("57014"));
         assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
 
         handle.abort();

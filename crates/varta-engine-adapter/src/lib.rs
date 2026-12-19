@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 pub use varta_core::{
     resolve_language_version, DurabilityMode, Engine, EngineConfig, QueryLanguage, Session,
-    DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
+    SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
 };
 pub use varta_query::{Params, QueryOutput};
 pub use varta_security::{
@@ -684,6 +684,79 @@ impl AdapterSession {
     ) -> Result<AdapterQueryResult, AdapterError> {
         self.execute_with_cancel(sql, params, QueryLanguage::Sql, None, None)
             .await
+    }
+
+    /// Executes a SQL statement under an explicit [`SqlDialect`].
+    pub async fn execute_sql_with_dialect(
+        &mut self,
+        sql: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<AdapterQueryResult, AdapterError> {
+        if self.tx_state == TxState::Aborted {
+            return Err(AdapterError::TransactionAborted);
+        }
+        let fut = async {
+            match self.active_txn {
+                Some(txn_id) => {
+                    self.session
+                        .query_managed_with_sql_dialect(txn_id, sql, params, sql_dialect)
+                        .await
+                }
+                None => {
+                    self.session
+                        .query_with_sql_dialect(sql, params, sql_dialect)
+                        .await
+                }
+            }
+        };
+        let raw_result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                return Err(AdapterError::BudgetExceeded(format!(
+                    "query timeout {:?} exceeded",
+                    self.budgets.query_timeout
+                )));
+            }
+            res = fut => res,
+        };
+        match raw_result {
+            Ok(out) => self.normalize_output(out),
+            Err(err) => {
+                if self.active_txn.is_some() {
+                    self.tx_state = TxState::Aborted;
+                }
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Executes a SQL statement in autocommit mode outside any active managed transaction.
+    ///
+    /// Used for non-transactional operations (such as durable sequence allocation) that
+    /// must persist even if an enclosing transaction subsequently rolls back.
+    pub async fn execute_sql_non_transactional(
+        &mut self,
+        sql: &str,
+        params: Params,
+    ) -> Result<AdapterQueryResult, AdapterError> {
+        if self.tx_state == TxState::Aborted {
+            return Err(AdapterError::TransactionAborted);
+        }
+        let fut = self
+            .session
+            .query_with_language_version(sql, params, QueryLanguage::Sql, None);
+        let raw_result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                return Err(AdapterError::BudgetExceeded(format!(
+                    "query timeout {:?} exceeded",
+                    self.budgets.query_timeout
+                )));
+            }
+            res = fut => res,
+        };
+        self.normalize_output(raw_result?)
     }
 
     /// Executes a VartaQL statement with default budget and no external cancel handle.

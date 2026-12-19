@@ -48,7 +48,8 @@ use varta_security::{
     Principal, RowFieldPolicy, SecretString, SecurityConfig, SecurityManager, TenantManager,
     TenantQueryGuard, TenantQuota,
 };
-use varta_sql::parse_sql_to_ir;
+pub use varta_sql::SqlDialect;
+use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
 use varta_storage::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
     MAGIC_WAL,
@@ -146,12 +147,28 @@ fn parse_to_ir_versioned(
     language_version: Option<&str>,
     limits: &VqlLimits,
 ) -> Result<IrStatement> {
+    parse_to_ir_versioned_with_sql_dialect(
+        input,
+        language,
+        language_version,
+        SqlDialect::Native,
+        limits,
+    )
+}
+
+fn parse_to_ir_versioned_with_sql_dialect(
+    input: &str,
+    language: QueryLanguage,
+    language_version: Option<&str>,
+    sql_dialect: SqlDialect,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
     let dialect = resolve_language_version(language, language_version)?;
     match language {
         QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement_with_dialect(
             input, dialect, limits,
         )?)),
-        QueryLanguage::Sql => parse_sql_to_ir(input, limits),
+        QueryLanguage::Sql => parse_sql_to_ir_with_dialect(input, limits, sql_dialect),
     }
 }
 
@@ -2007,6 +2024,32 @@ impl Session {
             .await
     }
 
+    /// Executes a single SQL statement under an explicit [`SqlDialect`].
+    pub async fn query_with_sql_dialect(
+        &self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<QueryOutput> {
+        let principal = self.ensure_valid()?;
+        let engine = self.engine.clone();
+        let input = input.to_string();
+        tokio::task::spawn_blocking(move || {
+            Self::execute_single_blocking_with_sql_dialect(
+                &engine,
+                &principal,
+                &input,
+                &params,
+                QueryLanguage::Sql,
+                None,
+                sql_dialect,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
+    }
+
     /// Executes a single statement with explicit negotiated `language_version` (`LS03`, `LS18`).
     pub async fn query_with_language_version(
         &self,
@@ -2070,11 +2113,35 @@ impl Session {
         language_version: Option<&str>,
         branch: Option<&str>,
     ) -> Result<QueryOutput> {
+        Self::execute_single_blocking_with_sql_dialect(
+            engine,
+            principal,
+            input,
+            params,
+            language,
+            language_version,
+            SqlDialect::Native,
+            branch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_blocking_with_sql_dialect(
+        engine: &Engine,
+        principal: &Principal,
+        input: &str,
+        params: &Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        branch: Option<&str>,
+    ) -> Result<QueryOutput> {
         let req_id = Uuid::new_v4().to_string();
-        let ir = parse_to_ir_versioned(
+        let ir = parse_to_ir_versioned_with_sql_dialect(
             input,
             language,
             language_version,
+            sql_dialect,
             &engine.inner.config.vql_limits,
         )?;
         match &ir {
@@ -2733,6 +2800,18 @@ impl Session {
             .await
     }
 
+    /// Executes a SQL statement under an explicit [`SqlDialect`] inside a server-managed transaction.
+    pub async fn query_managed_with_sql_dialect(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<QueryOutput> {
+        self.query_managed_inner(txn_id, input, params, QueryLanguage::Sql, None, sql_dialect)
+            .await
+    }
+
     /// Executes a statement with explicit negotiated `language_version` inside a server-managed transaction.
     pub async fn query_managed_with_language_version(
         &self,
@@ -2742,16 +2821,37 @@ impl Session {
         language: QueryLanguage,
         language_version: Option<&str>,
     ) -> Result<QueryOutput> {
+        self.query_managed_inner(
+            txn_id,
+            input,
+            params,
+            language,
+            language_version,
+            SqlDialect::Native,
+        )
+        .await
+    }
+
+    async fn query_managed_inner(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
         tokio::task::spawn_blocking(move || {
             let req_id = Uuid::new_v4().to_string();
-            let ir = parse_to_ir_versioned(
+            let ir = parse_to_ir_versioned_with_sql_dialect(
                 &input,
                 language,
                 ver.as_deref(),
+                sql_dialect,
                 &engine.inner.config.vql_limits,
             )?;
             if let Some(sp_res) = match &ir {

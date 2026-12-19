@@ -9,10 +9,13 @@
 //!
 //! Preserves a single authoritative storage, transaction, security, and consensus engine.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use varta_engine_adapter::{AdapterQueryResult, AdapterSession, Params};
-use varta_types::{Decimal, Timestamp, Value};
+use varta_engine_adapter::{AdapterError, AdapterQueryResult, AdapterSession, Params, SqlDialect};
+use varta_types::{Decimal, ErrorCode, Timestamp, Value};
 
 /// Supported SQL compatibility dialects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,6 +172,9 @@ pub struct VendorSequence {
     pub name: String,
     pub start: i64,
     pub increment: i64,
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub cycle: bool,
     current: Option<i64>,
 }
 
@@ -179,20 +185,52 @@ impl VendorSequence {
             name: name.into(),
             start,
             increment,
+            min_value: None,
+            max_value: None,
+            cycle: false,
             current: None,
         }
     }
 
+    /// Creates a bounded sequence supporting optional `MINVALUE`, `MAXVALUE`, and `CYCLE`.
+    pub fn with_bounds(
+        name: impl Into<String>,
+        start: i64,
+        increment: i64,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        cycle: bool,
+    ) -> Result<Self, BridgeError> {
+        let name = name.into();
+        validate_sequence_bounds(&name, start, increment, min_value, max_value)?;
+        Ok(Self {
+            name,
+            start,
+            increment,
+            min_value,
+            max_value,
+            cycle,
+            current: None,
+        })
+    }
+
     pub fn nextval(&mut self) -> Result<i64, BridgeError> {
+        if self.increment == 0 {
+            return Err(BridgeError::InvalidLiteral {
+                logical_type: "VendorSequence",
+                detail: format!("sequence '{}' increment must not be zero", self.name),
+            });
+        }
         let next = match self.current {
             None => self.start,
-            Some(c) => {
-                c.checked_add(self.increment)
-                    .ok_or_else(|| BridgeError::InvalidLiteral {
-                        logical_type: "VendorSequence",
-                        detail: format!("sequence '{}' overflowed i64", self.name),
-                    })?
-            }
+            Some(c) => advance_sequence_value(
+                &self.name,
+                c,
+                self.increment,
+                self.min_value,
+                self.max_value,
+                self.cycle,
+            )?,
         };
         self.current = Some(next);
         Ok(next)
@@ -203,6 +241,78 @@ impl VendorSequence {
             logical_type: "VendorSequence",
             detail: format!("sequence '{}' currval called before nextval", self.name),
         })
+    }
+}
+
+fn validate_sequence_bounds(
+    seq_name: &str,
+    start: i64,
+    increment: i64,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+) -> Result<(), BridgeError> {
+    if increment == 0 {
+        return Err(BridgeError::InvalidLiteral {
+            logical_type: "VendorSequence",
+            detail: format!("sequence '{seq_name}' increment must not be zero"),
+        });
+    }
+    if let (Some(min_v), Some(max_v)) = (min_value, max_value) {
+        if min_v > max_v {
+            return Err(BridgeError::InvalidLiteral {
+                logical_type: "VendorSequence",
+                detail: format!("sequence '{seq_name}' min_value ({min_v}) > max_value ({max_v})"),
+            });
+        }
+    }
+    if let Some(min_v) = min_value {
+        if start < min_v {
+            return Err(BridgeError::InvalidLiteral {
+                logical_type: "VendorSequence",
+                detail: format!("sequence '{seq_name}' start ({start}) < min_value ({min_v})"),
+            });
+        }
+    }
+    if let Some(max_v) = max_value {
+        if start > max_v {
+            return Err(BridgeError::InvalidLiteral {
+                logical_type: "VendorSequence",
+                detail: format!("sequence '{seq_name}' start ({start}) > max_value ({max_v})"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn advance_sequence_value(
+    seq_name: &str,
+    current: i64,
+    increment: i64,
+    min_value: Option<i64>,
+    max_value: Option<i64>,
+    cycle: bool,
+) -> Result<i64, BridgeError> {
+    let candidate = current.checked_add(increment);
+    let out_of_bounds = match candidate {
+        None => true,
+        Some(v) => {
+            (increment > 0 && max_value.is_some_and(|m| v > m))
+                || (increment < 0 && min_value.is_some_and(|m| v < m))
+        }
+    };
+    if !out_of_bounds {
+        return Ok(candidate.unwrap_or(current));
+    }
+    if !cycle {
+        return Err(BridgeError::InvalidLiteral {
+            logical_type: "DurableVendorSequence",
+            detail: format!("sequence '{seq_name}' exceeded bounds / overflowed"),
+        });
+    }
+    if increment > 0 {
+        Ok(min_value.unwrap_or(1))
+    } else {
+        Ok(max_value.unwrap_or(i64::MAX))
     }
 }
 
@@ -218,37 +328,145 @@ pub struct SequenceDialectPolicy {
 impl SequenceDialectPolicy {
     #[must_use]
     pub const fn for_dialect(dialect: BridgeDialect) -> Self {
+        let requires_currval_session_nextval =
+            !matches!(dialect, BridgeDialect::SqlServer | BridgeDialect::MySql);
         Self {
             dialect,
             non_transactional_allocation: true,
-            requires_currval_session_nextval: true,
+            requires_currval_session_nextval,
+        }
+    }
+
+    /// Whether the dialect supports `CYCLE` sequence wrap-around.
+    #[must_use]
+    pub const fn supports_cycle(&self) -> bool {
+        !matches!(self.dialect, BridgeDialect::MySql)
+    }
+
+    /// Whether `CURRVAL` / `PREVIOUS VALUE` requires a prior `NEXTVAL` in the same session.
+    #[must_use]
+    pub const fn currval_requires_nextval(&self) -> bool {
+        self.requires_currval_session_nextval
+    }
+}
+
+/// Options for [`allocate_durable_sequence_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceOptions {
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub cycle: bool,
+    pub policy: SequenceDialectPolicy,
+}
+
+impl Default for SequenceOptions {
+    fn default() -> Self {
+        Self {
+            min_value: None,
+            max_value: None,
+            cycle: false,
+            policy: SequenceDialectPolicy::for_dialect(BridgeDialect::NativeSql),
         }
     }
 }
 
+static SEQ_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn sequence_mutex(seq_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut guard = SEQ_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(seq_name.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Durable sequence helper backed by `varta_sequences` in `varta-core` (`OD-P3-W10-001` §18).
 ///
-/// Survives encrypted reopen and maintains non-transactional monotonic allocation.
+/// Survives encrypted reopen, serializes concurrent callers per sequence, enforces
+/// `varta-core` authorization, and maintains non-transactional monotonic allocation
+/// even when an enclosing transaction rolls back.
 pub async fn allocate_durable_sequence(
     session: &mut AdapterSession,
     seq_name: &str,
     start: i64,
     increment: i64,
 ) -> Result<i64, BridgeError> {
-    let _ = session
-        .execute_sql(
-            "CREATE TABLE varta_sequences (_id TEXT PRIMARY KEY, cur_val BIGINT NOT NULL, inc_by BIGINT NOT NULL);",
-            Params::new(),
-        )
-        .await;
+    allocate_durable_sequence_with_options(
+        session,
+        seq_name,
+        start,
+        increment,
+        SequenceOptions::default(),
+    )
+    .await
+}
+
+/// Durable sequence helper with explicit bounds, `CYCLE` behavior, and [`SequenceDialectPolicy`].
+pub async fn allocate_durable_sequence_with_options(
+    session: &mut AdapterSession,
+    seq_name: &str,
+    start: i64,
+    increment: i64,
+    options: SequenceOptions,
+) -> Result<i64, BridgeError> {
+    validate_sequence_bounds(
+        seq_name,
+        start,
+        increment,
+        options.min_value,
+        options.max_value,
+    )?;
+    if options.cycle && !options.policy.supports_cycle() {
+        return Err(BridgeError::UnsupportedFeature {
+            dialect: options.policy.dialect,
+            reason: "sequence CYCLE is not supported for this dialect".to_string(),
+        });
+    }
+
+    let seq_lock = sequence_mutex(seq_name);
+    let _seq_guard = seq_lock.lock().await;
+
     let mut p = Params::new();
     p.insert("1".to_string(), Value::String(seq_name.to_string()));
-    let res = session
-        .execute_sql(
+    let res = match session
+        .execute_sql_non_transactional(
             "SELECT cur_val, inc_by FROM varta_sequences WHERE _id = $1;",
-            p,
+            p.clone(),
         )
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        Err(AdapterError::Engine {
+            code: ErrorCode::NotFound | ErrorCode::InvalidQuery,
+            ..
+        }) => {
+            match session
+                .execute_sql_non_transactional(
+                    "CREATE TABLE varta_sequences (_id TEXT PRIMARY KEY, cur_val BIGINT NOT NULL, inc_by BIGINT NOT NULL);",
+                    Params::new(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(AdapterError::Engine {
+                    code: ErrorCode::AlreadyExists,
+                    ..
+                }) => {}
+                Err(err) => return Err(err.into()),
+            }
+            session
+                .execute_sql_non_transactional(
+                    "SELECT cur_val, inc_by FROM varta_sequences WHERE _id = $1;",
+                    p,
+                )
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
+
     let next = match res {
         AdapterQueryResult::Rows { rows, .. } if !rows.is_empty() => {
             let cur = match rows[0].get("cur_val") {
@@ -259,17 +477,19 @@ pub async fn allocate_durable_sequence(
                 Some(Value::Int(v)) => *v,
                 _ => increment,
             };
-            let next_val = cur
-                .checked_add(inc)
-                .ok_or_else(|| BridgeError::InvalidLiteral {
-                    logical_type: "DurableVendorSequence",
-                    detail: format!("sequence '{seq_name}' overflowed i64"),
-                })?;
+            let next_val = advance_sequence_value(
+                seq_name,
+                cur,
+                inc,
+                options.min_value,
+                options.max_value,
+                options.cycle,
+            )?;
             let mut up = Params::new();
             up.insert("1".to_string(), Value::Int(next_val));
             up.insert("2".to_string(), Value::String(seq_name.to_string()));
             session
-                .execute_sql(
+                .execute_sql_non_transactional(
                     "UPDATE varta_sequences SET cur_val = $1 WHERE _id = $2;",
                     up,
                 )
@@ -282,7 +502,7 @@ pub async fn allocate_durable_sequence(
             ins.insert("2".to_string(), Value::Int(start));
             ins.insert("3".to_string(), Value::Int(increment));
             session
-                .execute_sql(
+                .execute_sql_non_transactional(
                     "INSERT INTO varta_sequences (_id, cur_val, inc_by) VALUES ($1, $2, $3);",
                     ins,
                 )
@@ -351,9 +571,20 @@ pub fn wave8_compatibility_registry() -> Vec<CompatibilityRegistryEntry> {
     ]
 }
 
+const fn to_sql_dialect(dialect: BridgeDialect) -> SqlDialect {
+    match dialect {
+        BridgeDialect::NativeSql => SqlDialect::Native,
+        BridgeDialect::Postgres => SqlDialect::Postgres,
+        BridgeDialect::Oracle19c => SqlDialect::Oracle19c,
+        BridgeDialect::SqlServer => SqlDialect::SqlServer,
+        BridgeDialect::Db2Luw => SqlDialect::Db2Luw,
+        BridgeDialect::MySql => SqlDialect::MySql,
+    }
+}
+
 /// Evaluates a scoped PoC dialect query over [`AdapterSession`], returning native
-/// engine results for `DUAL`, `SYSIBM.SYSDUMMY1`, `TOP N`, `ROWNUM <= N`, and
-/// `SYSCAT.TABLES` while routing all data queries through `varta-core`.
+/// engine results for `DUAL`, `SYSIBM.SYSDUMMY1`, `TOP N`, `ROWNUM <= N`, `sys.*`,
+/// `USER_TABLES`, and `SYSCAT.*` while routing all data queries through `varta-core`.
 pub async fn execute_bridge_poc_query(
     session: &mut AdapterSession,
     dialect: BridgeDialect,
@@ -386,7 +617,7 @@ pub async fn execute_bridge_poc_query(
         });
     }
 
-    // Db2 LUW SYSCAT.TABLES projection backed by real information_schema.tables
+    // Db2 LUW SYSCAT projections backed by real information_schema
     if dialect == BridgeDialect::Db2Luw && upper.contains("FROM SYSCAT.TABLES") {
         return Ok(session
             .execute_sql(
@@ -395,8 +626,16 @@ pub async fn execute_bridge_poc_query(
             )
             .await?);
     }
+    if dialect == BridgeDialect::Db2Luw && upper.contains("FROM SYSCAT.COLUMNS") {
+        return Ok(session
+            .execute_sql(
+                "SELECT table_schema AS tabschema, table_name AS tabname, column_name AS colname, data_type AS typename FROM information_schema.columns;",
+                Params::new(),
+            )
+            .await?);
+    }
 
-    // Oracle USER_TABLES projection backed by real information_schema.tables
+    // Oracle USER_TABLES / USER_TAB_COLUMNS projections backed by real information_schema
     if dialect == BridgeDialect::Oracle19c && upper.contains("FROM USER_TABLES") {
         return Ok(session
             .execute_sql(
@@ -405,11 +644,48 @@ pub async fn execute_bridge_poc_query(
             )
             .await?);
     }
+    if dialect == BridgeDialect::Oracle19c && upper.contains("FROM USER_TAB_COLUMNS") {
+        return Ok(session
+            .execute_sql(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns;",
+                Params::new(),
+            )
+            .await?);
+    }
 
-    // All data queries (including SQL Server `SELECT TOP N` and Db2 `FETCH FIRST N ROWS ONLY`)
-    // route natively through `varta-sql -> varta-ir -> varta-query -> varta-txn -> varta-storage`
+    // SQL Server sys.* catalog projections backed by real information_schema
+    if dialect == BridgeDialect::SqlServer && upper.contains("FROM SYS.TABLES") {
+        return Ok(session
+            .execute_sql(
+                "SELECT table_name AS name, table_schema AS schema_name FROM information_schema.tables;",
+                Params::new(),
+            )
+            .await?);
+    }
+    if dialect == BridgeDialect::SqlServer && upper.contains("FROM SYS.COLUMNS") {
+        return Ok(session
+            .execute_sql(
+                "SELECT table_name, column_name AS name, data_type FROM information_schema.columns;",
+                Params::new(),
+            )
+            .await?);
+    }
+    if dialect == BridgeDialect::SqlServer && upper.contains("FROM SYS.SCHEMAS") {
+        return Ok(session
+            .execute_sql(
+                "SELECT schema_name AS name FROM information_schema.schemata;",
+                Params::new(),
+            )
+            .await?);
+    }
+
+    // All data queries (including Oracle `ROWNUM <= N`, SQL Server `SELECT TOP N`, and Db2
+    // `FETCH FIRST N ROWS ONLY`) route natively through
+    // `varta-sql -> varta-ir -> varta-query -> varta-txn -> varta-storage`
     // with zero SQL string rewriting (`OD-P3-W8B-001` Section 10).
-    Ok(session.execute_sql(sql, Params::new()).await?)
+    Ok(session
+        .execute_sql_with_dialect(sql, Params::new(), to_sql_dialect(dialect))
+        .await?)
 }
 
 #[cfg(test)]
@@ -677,5 +953,453 @@ mod tests {
             }
             other => panic!("expected rows, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sequence_dialect_policy_captures_dialect_specific_behavior() {
+        for dialect in [
+            BridgeDialect::Oracle19c,
+            BridgeDialect::Postgres,
+            BridgeDialect::Db2Luw,
+            BridgeDialect::NativeSql,
+        ] {
+            let pol = SequenceDialectPolicy::for_dialect(dialect);
+            assert!(pol.non_transactional_allocation);
+            assert!(pol.currval_requires_nextval());
+            assert!(pol.supports_cycle());
+        }
+
+        let mssql = SequenceDialectPolicy::for_dialect(BridgeDialect::SqlServer);
+        assert!(mssql.non_transactional_allocation);
+        assert!(!mssql.currval_requires_nextval());
+        assert!(mssql.supports_cycle());
+
+        let mysql = SequenceDialectPolicy::for_dialect(BridgeDialect::MySql);
+        assert!(mysql.non_transactional_allocation);
+        assert!(!mysql.currval_requires_nextval());
+        assert!(!mysql.supports_cycle());
+    }
+
+    #[tokio::test]
+    async fn durable_sequence_concurrent_allocation_produces_unique_monotonic_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = std::sync::Arc::new(
+            ExperimentalEngineAdapter::open_on_disk(
+                dir.path().to_path_buf(),
+                EncryptionKey::from_bytes([0x51u8; 32]),
+            )
+            .await
+            .unwrap(),
+        );
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let ad = std::sync::Arc::clone(&adapter);
+            let cr = creds.clone();
+            handles.push(tokio::spawn(async move {
+                let mut sess = ad.open_session(cr, None, None).await.unwrap();
+                let mut vals = Vec::new();
+                for _ in 0..5 {
+                    vals.push(
+                        allocate_durable_sequence(&mut sess, "CONC_SEQ", 100, 1)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                vals
+            }));
+        }
+
+        let mut all_vals = Vec::new();
+        for h in handles {
+            all_vals.extend(h.await.unwrap());
+        }
+        all_vals.sort_unstable();
+        let expected: Vec<i64> = (100..140).collect();
+        assert_eq!(all_vals, expected);
+    }
+
+    #[tokio::test]
+    async fn durable_sequence_non_transactional_survives_enclosing_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x52u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter.open_session(creds, None, None).await.unwrap();
+        sess.execute_sql(
+            "CREATE TABLE seq_orders (_id TEXT PRIMARY KEY, seq_no BIGINT NOT NULL);",
+            Params::new(),
+        )
+        .await
+        .unwrap();
+        // Ensure sequence table exists prior to opening the managed transaction (DDL requires quiescent txns).
+        let s0 = allocate_durable_sequence(&mut sess, "NON_TX_SEQ", 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(s0, 1);
+
+        sess.begin(None).unwrap();
+        let s1 = allocate_durable_sequence(&mut sess, "NON_TX_SEQ", 1, 1)
+            .await
+            .unwrap();
+        let s2 = allocate_durable_sequence(&mut sess, "NON_TX_SEQ", 1, 1)
+            .await
+            .unwrap();
+        assert_eq!((s1, s2), (2, 3));
+        let mut p = Params::new();
+        p.insert("1".to_string(), Value::Int(s2));
+        sess.execute_sql("INSERT INTO seq_orders (_id, seq_no) VALUES ('o1', $1);", p)
+            .await
+            .unwrap();
+        sess.rollback().unwrap();
+
+        // Data insert rolled back, but sequence did NOT roll back
+        let rows = sess
+            .execute_sql("SELECT _id FROM seq_orders;", Params::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rows,
+            AdapterQueryResult::Rows { total_rows: 0, .. }
+        ));
+
+        let s3 = allocate_durable_sequence(&mut sess, "NON_TX_SEQ", 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(s3, 4);
+    }
+
+    #[tokio::test]
+    async fn durable_sequence_overflow_and_cycle_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x53u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter.open_session(creds, None, None).await.unwrap();
+
+        // Bounded NOCYCLE sequence overflows cleanly without mutating state
+        let nocycle = SequenceOptions {
+            min_value: Some(1),
+            max_value: Some(3),
+            cycle: false,
+            policy: SequenceDialectPolicy::for_dialect(BridgeDialect::Oracle19c),
+        };
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "BOUND_SEQ", 1, 1, nocycle)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "BOUND_SEQ", 1, 1, nocycle)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "BOUND_SEQ", 1, 1, nocycle)
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(
+            allocate_durable_sequence_with_options(&mut sess, "BOUND_SEQ", 1, 1, nocycle)
+                .await
+                .is_err()
+        );
+
+        // Bounded CYCLE sequence wraps back to min_value
+        let cycle_opts = SequenceOptions {
+            min_value: Some(10),
+            max_value: Some(12),
+            cycle: true,
+            policy: SequenceDialectPolicy::for_dialect(BridgeDialect::Db2Luw),
+        };
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "CYC_SEQ", 10, 1, cycle_opts)
+                .await
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "CYC_SEQ", 10, 1, cycle_opts)
+                .await
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "CYC_SEQ", 10, 1, cycle_opts)
+                .await
+                .unwrap(),
+            12
+        );
+        assert_eq!(
+            allocate_durable_sequence_with_options(&mut sess, "CYC_SEQ", 10, 1, cycle_opts)
+                .await
+                .unwrap(),
+            10
+        );
+
+        // MySQL dialect rejects CYCLE
+        let mysql_cycle = SequenceOptions {
+            min_value: Some(1),
+            max_value: Some(5),
+            cycle: true,
+            policy: SequenceDialectPolicy::for_dialect(BridgeDialect::MySql),
+        };
+        assert!(
+            allocate_durable_sequence_with_options(&mut sess, "MYSQL_SEQ", 1, 1, mysql_cycle)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_sequence_enforces_authorization_and_rejects_unauthorized_user() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use varta_engine_adapter::Permission;
+
+        let dir = tempfile::tempdir().unwrap();
+        let admin_creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x54u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&admin_creds.username, &admin_creds.password)
+            .unwrap();
+        let mut admin_sess = adapter.open_session(admin_creds, None, None).await.unwrap();
+
+        // Ensure varta_sequences table exists and has an initial sequence
+        assert_eq!(
+            allocate_durable_sequence(&mut admin_sess, "AUTH_SEQ", 1, 1)
+                .await
+                .unwrap(),
+            1
+        );
+
+        // Create a read-only user with only Read permission on varta_sequences
+        let mut grants = BTreeMap::new();
+        let mut perms = BTreeSet::new();
+        perms.insert(Permission::Read);
+        grants.insert("varta_sequences".to_string(), perms);
+        let reader_pass = SecretString::new("reader-pass-123".to_string());
+        admin_sess
+            .create_user("reader", &reader_pass, grants)
+            .unwrap();
+
+        let mut reader_sess = adapter
+            .open_session(
+                Credentials {
+                    username: "reader".to_string(),
+                    password: reader_pass,
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let err = allocate_durable_sequence(&mut reader_sess, "AUTH_SEQ", 1, 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                BridgeError::Adapter(AdapterError::Engine {
+                    code: ErrorCode::Forbidden,
+                    ..
+                })
+            ),
+            "expected Forbidden error for read-only user, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oracle_mssql_db2_dialects_and_native_sql_preservations() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x55u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter.open_session(creds, None, None).await.unwrap();
+
+        // Oracle 19c: NUMBER, VARCHAR2/NVARCHAR2, DATE, TIMESTAMP, ROWNUM <= N, USER_TAB_COLUMNS
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "CREATE TABLE ora_items (_id VARCHAR2(32 CHAR) PRIMARY KEY, title NVARCHAR2(64), price NUMBER(12, 2), created_dt DATE, updated_ts TIMESTAMP);",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "INSERT INTO ora_items (_id, title, price, created_dt, updated_ts) VALUES ('o1', 'Item A', DECIMAL '10.50', DATE '2026-12-18', TIMESTAMP '2026-12-18T10:00:00Z');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "INSERT INTO ora_items (_id, title, price, created_dt, updated_ts) VALUES ('o2', 'Item B', DECIMAL '20.50', DATE '2026-12-19', TIMESTAMP '2026-12-19T10:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let ora_rownum = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT _id, price FROM ora_items WHERE ROWNUM <= 1;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            ora_rownum,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        let ora_cols = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT table_name, column_name, data_type FROM USER_TAB_COLUMNS;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            ora_cols,
+            AdapterQueryResult::Rows { total_rows, .. } if total_rows >= 5
+        ));
+
+        // SQL Server: IDENTITY, NVARCHAR, DECIMAL, DATETIME2, TOP, sys.tables/columns/schemas
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "CREATE TABLE mssql_items (_id TEXT PRIMARY KEY, seq_id BIGINT IDENTITY(1, 1), name NVARCHAR(100), amt DECIMAL(10, 2), created DATETIME2(6));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO mssql_items (_id, seq_id, name, amt, created) VALUES ('m1', 1, 'M1', DECIMAL '99.95', TIMESTAMP '2026-12-18T12:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let sys_tables = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT name, schema_name FROM sys.tables;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            sys_tables,
+            AdapterQueryResult::Rows { total_rows, .. } if total_rows >= 2
+        ));
+        let sys_schemas = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT name FROM sys.schemas;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            sys_schemas,
+            AdapterQueryResult::Rows { total_rows, .. } if total_rows >= 1
+        ));
+
+        // IBM Db2 LUW: DECFLOAT(16/34), FETCH NEXT, SYSCAT.COLUMNS
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "CREATE TABLE db2_items (_id TEXT PRIMARY KEY, df16 DECFLOAT(16), df34 DECFLOAT(34));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "INSERT INTO db2_items (_id, df16, df34) VALUES ('d1', DECIMAL '12.34', DECIMAL '12345678901234567890.1234');",
+        )
+        .await
+        .unwrap();
+        let db2_next = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT _id, df34 FROM db2_items FETCH NEXT 1 ROW ONLY;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            db2_next,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        let syscat_cols = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT tabschema, tabname, colname, typename FROM SYSCAT.COLUMNS;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            syscat_cols,
+            AdapterQueryResult::Rows { total_rows, .. } if total_rows >= 3
+        ));
+
+        // Native SQL rejects vendor-only types/ROWNUM and preserves native SQL semantics
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::NativeSql,
+            "CREATE TABLE bad_ora (_id VARCHAR2(10) PRIMARY KEY);",
+        )
+        .await
+        .is_err());
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::NativeSql,
+            "SELECT _id FROM ora_items WHERE ROWNUM <= 1;",
+        )
+        .await
+        .is_err());
     }
 }
