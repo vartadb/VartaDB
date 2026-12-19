@@ -50,6 +50,7 @@ async fn wave15_autonomous_lifecycle_bounds_wal_and_mvcc() {
             checkpoint_wal_bytes_threshold: 4 * 1024,
             maintenance_interval_ms: 40,
             gc_min_interval_ms: 40,
+            ..LifecycleConfig::default()
         },
         ..EngineConfig::default()
     };
