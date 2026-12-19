@@ -1207,6 +1207,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_main = tx.commit().await.unwrap();
 
     // Cross-tenant user with Read+Write grant on t_data but in tenant_b MUST be denied preview_undo
@@ -1230,6 +1231,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
         .preview_undo(seq_main, None, None, 1_000)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Forbidden);
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Branch-scoped undo: commit on branch "dev", preview/approve/execute with branch=Some("dev")
     owner.create_branch("dev", None).unwrap();
