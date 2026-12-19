@@ -370,6 +370,10 @@ impl Default for SequenceOptions {
     }
 }
 
+/// Per-process sequence mutex map (`SEQ_LOCKS`).
+///
+/// Provides single-process atomicity only; cross-process / distributed sequence
+/// allocation is out of scope for M16-A / single-node deployments.
 static SEQ_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -388,6 +392,10 @@ fn sequence_mutex(seq_name: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// Survives encrypted reopen, serializes concurrent callers per sequence, enforces
 /// `varta-core` authorization, and maintains non-transactional monotonic allocation
 /// even when an enclosing transaction rolls back.
+///
+/// Note: uses a per-process mutex (`SEQ_LOCKS`), so atomicity is single-process
+/// only; cross-process / distributed sequence allocation is out of scope for
+/// M16-A / single-node deployments.
 pub async fn allocate_durable_sequence(
     session: &mut AdapterSession,
     seq_name: &str,
@@ -405,6 +413,10 @@ pub async fn allocate_durable_sequence(
 }
 
 /// Durable sequence helper with explicit bounds, `CYCLE` behavior, and [`SequenceDialectPolicy`].
+///
+/// Uses a per-process mutex (`SEQ_LOCKS`) for single-process atomicity only;
+/// cross-process / distributed sequence allocation is out of scope for M16-A /
+/// single-node deployments.
 pub async fn allocate_durable_sequence_with_options(
     session: &mut AdapterSession,
     seq_name: &str,
@@ -794,6 +806,148 @@ mod tests {
                 .unwrap(),
             1020
         );
+    }
+
+    /// Simulates a crash-before-ack during durable sequence allocation:
+    /// an in-flight `allocate_durable_sequence` call is aborted before the caller
+    /// receives an acknowledgment and the encrypted engine is abruptly dropped.
+    ///
+    /// Note: `allocate_durable_sequence` uses a per-process mutex (`SEQ_LOCKS`) for
+    /// single-process atomicity only; cross-process / distributed sequence allocation
+    /// is out of scope for M16-A / single-node deployments.
+    #[tokio::test]
+    async fn durable_sequence_crash_before_ack_is_monotonic_gap_or_commit_on_encrypted_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = EncryptionKey::from_bytes([0x9au8; 32]);
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+
+        let adapter =
+            ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
+                .await
+                .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap();
+
+        let s1 = allocate_durable_sequence(&mut sess, "CRASH_BEFORE_ACK_SEQ", 100, 1)
+            .await
+            .unwrap();
+        let s2 = allocate_durable_sequence(&mut sess, "CRASH_BEFORE_ACK_SEQ", 100, 1)
+            .await
+            .unwrap();
+        assert_eq!((s1, s2), (100, 101));
+
+        // Simulate crash-before-ack: spawn allocation and abort the task before ack.
+        let handle = tokio::spawn(async move {
+            allocate_durable_sequence(&mut sess, "CRASH_BEFORE_ACK_SEQ", 100, 1).await
+        });
+        tokio::task::yield_now().await;
+        handle.abort();
+        let _ = handle.await;
+
+        // Abruptly drop the engine without graceful shutdown and reopen from encrypted storage.
+        drop(adapter);
+
+        let adapter2 =
+            ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
+                .await
+                .unwrap();
+        adapter2
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess2 = adapter2.open_session(creds, None, None).await.unwrap();
+
+        let after_crash = allocate_durable_sequence(&mut sess2, "CRASH_BEFORE_ACK_SEQ", 100, 1)
+            .await
+            .unwrap();
+        // Gap-or-commit safety: either the aborted call did not commit (102) or
+        // committed before the caller received the ack (103); never duplicates <= 101.
+        assert!(
+            after_crash == 102 || after_crash == 103,
+            "expected monotonic gap-or-commit value 102 or 103, got {after_crash}"
+        );
+        let next_after = allocate_durable_sequence(&mut sess2, "CRASH_BEFORE_ACK_SEQ", 100, 1)
+            .await
+            .unwrap();
+        assert_eq!(next_after, after_crash + 1);
+    }
+
+    /// Simulates a crash-after-ack across multiple abrupt encrypted reopens:
+    /// once `allocate_durable_sequence` returns an acked value, subsequent
+    /// allocations after encrypted recovery must remain strictly monotonic and
+    /// never return a previously committed/acked sequence value.
+    ///
+    /// Note: `allocate_durable_sequence` uses a per-process mutex (`SEQ_LOCKS`) for
+    /// single-process atomicity only; cross-process / distributed sequence allocation
+    /// is out of scope for M16-A / single-node deployments.
+    #[tokio::test]
+    async fn durable_sequence_crash_after_ack_never_duplicates_on_encrypted_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = EncryptionKey::from_bytes([0x9bu8; 32]);
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("admin-pass-123".to_string()),
+        };
+
+        let adapter1 =
+            ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
+                .await
+                .unwrap();
+        adapter1
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess1 = adapter1
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap();
+        let v1 = allocate_durable_sequence(&mut sess1, "CRASH_AFTER_ACK_SEQ", 1000, 10)
+            .await
+            .unwrap();
+        let v2 = allocate_durable_sequence(&mut sess1, "CRASH_AFTER_ACK_SEQ", 1000, 10)
+            .await
+            .unwrap();
+        assert_eq!((v1, v2), (1000, 1010));
+        // Crash immediately after ack.
+        drop(sess1);
+        drop(adapter1);
+
+        let adapter2 =
+            ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
+                .await
+                .unwrap();
+        adapter2
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess2 = adapter2
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap();
+        let v3 = allocate_durable_sequence(&mut sess2, "CRASH_AFTER_ACK_SEQ", 1000, 10)
+            .await
+            .unwrap();
+        assert_eq!(v3, 1020);
+        // Second crash immediately after ack.
+        drop(sess2);
+        drop(adapter2);
+
+        let adapter3 = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
+            .await
+            .unwrap();
+        adapter3
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess3 = adapter3.open_session(creds, None, None).await.unwrap();
+        let v4 = allocate_durable_sequence(&mut sess3, "CRASH_AFTER_ACK_SEQ", 1000, 10)
+            .await
+            .unwrap();
+        assert_eq!(v4, 1030);
     }
 
     #[tokio::test]

@@ -269,14 +269,15 @@ async fn handle_pg_engine_conn(
                                         ]);
                                         FiniteF64::new(f).map(Value::Float).unwrap_or(Value::Null)
                                     }
-                                    (_, 8) => Value::Int(i64::from_be_bytes([
+                                    (17, _) => Value::Bytes(bytes),
+                                    (20 | 0, 8) => Value::Int(i64::from_be_bytes([
                                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
                                         bytes[6], bytes[7],
                                     ])),
-                                    (_, 4) => Value::Int(i64::from(i32::from_be_bytes([
+                                    (23 | 0, 4) => Value::Int(i64::from(i32::from_be_bytes([
                                         bytes[0], bytes[1], bytes[2], bytes[3],
                                     ]))),
-                                    (_, 2) => Value::Int(i64::from(i16::from_be_bytes([
+                                    (21 | 0, 2) => Value::Int(i64::from(i16::from_be_bytes([
                                         bytes[0], bytes[1],
                                     ]))),
                                     _ => Value::Bytes(bytes),
@@ -1310,6 +1311,210 @@ mod tests {
         let (tag, body) = read_backend_msg(&mut stream).await;
         assert_eq!(tag, b'E');
         assert!(String::from_utf8_lossy(&body).contains("57014"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_engine_bridge_cancel_request_auth_and_session_isolation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x47; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut stream_a, pid_a, secret_a) = connect_and_startup(addr, "owner", "default").await;
+        let (mut stream_b, pid_b, secret_b) = connect_and_startup(addr, "owner", "default").await;
+        assert_ne!(pid_a, pid_b);
+
+        // Wrong secret for pid_a must NOT cancel session A.
+        let mut wrong_cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut wrong_pkt = Vec::new();
+        wrong_pkt.extend_from_slice(&16i32.to_be_bytes());
+        wrong_pkt.extend_from_slice(&80_877_102i32.to_be_bytes());
+        wrong_pkt.extend_from_slice(&pid_a.to_be_bytes());
+        wrong_pkt.extend_from_slice(&(secret_a ^ 1).to_be_bytes());
+        wrong_cancel.write_all(&wrong_pkt).await.unwrap();
+        wrong_cancel.flush().await.unwrap();
+        drop(wrong_cancel);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        send_query(&mut stream_a, "SELECT 1;").await;
+        assert_eq!(read_backend_msg(&mut stream_a).await.0, b'T');
+        assert_eq!(read_backend_msg(&mut stream_a).await.0, b'D');
+        assert_eq!(read_backend_msg(&mut stream_a).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream_a).await.0, b'Z');
+
+        // Valid (pid_a, secret_a) cancels session A, while session B remains isolated and healthy.
+        let mut ok_cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut ok_pkt = Vec::new();
+        ok_pkt.extend_from_slice(&16i32.to_be_bytes());
+        ok_pkt.extend_from_slice(&80_877_102i32.to_be_bytes());
+        ok_pkt.extend_from_slice(&pid_a.to_be_bytes());
+        ok_pkt.extend_from_slice(&secret_a.to_be_bytes());
+        ok_cancel.write_all(&ok_pkt).await.unwrap();
+        ok_cancel.flush().await.unwrap();
+        drop(ok_cancel);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        send_query(&mut stream_a, "SELECT 1;").await;
+        let (tag_a, body_a) = read_backend_msg(&mut stream_a).await;
+        assert_eq!(tag_a, b'E');
+        assert!(String::from_utf8_lossy(&body_a).contains("57014"));
+        assert_eq!(read_backend_msg(&mut stream_a).await.0, b'Z');
+
+        // Session B (with its own pid_b/secret_b) is unaffected.
+        let _ = secret_b;
+        send_query(&mut stream_b, "SELECT 1;").await;
+        assert_eq!(read_backend_msg(&mut stream_b).await.0, b'T');
+        let (tag_b, body_b) = read_backend_msg(&mut stream_b).await;
+        assert_eq!(tag_b, b'D');
+        assert!(String::from_utf8_lossy(&body_b).contains('1'));
+        assert_eq!(read_backend_msg(&mut stream_b).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream_b).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_bind_all_oids_text_and_binary_roundtrip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x48; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut stream, _pid, _secret) = connect_and_startup(addr, "owner", "default").await;
+
+        send_query(
+            &mut stream,
+            "CREATE TABLE all_oids (_id TEXT PRIMARY KEY, b BOOLEAN, i2 BIGINT, i4 BIGINT, i8 BIGINT, f4 DOUBLE PRECISION, f8 DOUBLE PRECISION, num NUMERIC, dt DATE, ts TIMESTAMP, tstz TIMESTAMP, raw BYTEA, vc TEXT, txt TEXT, opt TEXT);",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Row 1: Text format for all 14 OIDs + NULL:
+        // TEXT=25, BOOL=16, INT2=21, INT4=23, INT8=20, FLOAT4=700, FLOAT8=701,
+        // NUMERIC=1700, DATE=1082, TIMESTAMP=1114, TIMESTAMPTZ=1184, BYTEA=17,
+        // VARCHAR=1043, TEXT=25, NULL=25(None)
+        let sql = "INSERT INTO all_oids (_id, b, i2, i4, i8, f4, f8, num, dt, ts, tstz, raw, vc, txt, opt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15);";
+        let oids = [
+            25, 16, 21, 23, 20, 700, 701, 1700, 1082, 1114, 1184, 17, 1043, 25, 25,
+        ];
+        send_parse_bind_execute_sync(
+            &mut stream,
+            "ins_text",
+            sql,
+            &oids,
+            &[0],
+            &[
+                Some(b"r1"),
+                Some(b"true"),
+                Some(b"32000"),
+                Some(b"-2147483"),
+                Some(b"9007199254740993"),
+                Some(b"1.5"),
+                Some(b"2.25"),
+                Some(b"123.456"),
+                Some(b"2026-12-19"),
+                Some(b"2026-12-18 14:30:00"),
+                Some(b"2026-12-18 14:30:00+00:00"),
+                Some(b"\\xdead"),
+                Some(b"vc_val"),
+                Some(b"txt_val"),
+                None,
+            ],
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'1');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'2');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Row 2: Binary format for BOOL(16), INT2(21), INT4(23), INT8(20), FLOAT4(700), FLOAT8(701),
+        // and 4-byte binary BYTEA(17) (verifying 4-byte BYTEA stays Bytes and is not decoded as INT4).
+        let b_true = [1u8];
+        let bin_i2 = (-123i16).to_be_bytes();
+        let bin_i4 = 456789i32.to_be_bytes();
+        let bin_i8 = 9876543210i64.to_be_bytes();
+        let bin_f4 = 3.5f32.to_be_bytes();
+        let bin_f8 = 7.75f64.to_be_bytes();
+        let bin_bytea4 = [0xCAu8, 0xFE, 0xBA, 0xBE];
+        send_parse_bind_execute_sync(
+            &mut stream,
+            "ins_bin",
+            sql,
+            &oids,
+            &[0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0],
+            &[
+                Some(b"r2"),
+                Some(&b_true),
+                Some(&bin_i2),
+                Some(&bin_i4),
+                Some(&bin_i8),
+                Some(&bin_f4),
+                Some(&bin_f8),
+                Some(b"0.01"),
+                Some(b"2026-12-20"),
+                Some(b"2026-12-20T01:02:03Z"),
+                Some(b"2026-12-20T01:02:03Z"),
+                Some(&bin_bytea4),
+                Some(b"vc2"),
+                Some(b"txt2"),
+                None,
+            ],
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'1');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'2');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_query(&mut stream, "SELECT _id, i2, i4, raw FROM all_oids;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (d1, b1) = read_backend_msg(&mut stream).await;
+        let (d2, b2) = read_backend_msg(&mut stream).await;
+        assert_eq!((d1, d2), (b'D', b'D'));
+        let combined = format!(
+            "{} {}",
+            String::from_utf8_lossy(&b1),
+            String::from_utf8_lossy(&b2)
+        );
+        assert!(combined.contains("32000"));
+        assert!(combined.contains("-2147483"));
+        assert!(combined.contains("\\xdead"));
+        assert!(combined.contains("-123"));
+        assert!(combined.contains("456789"));
+        assert!(combined.contains("\\xcafebabe"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
         assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
 
         handle.abort();
