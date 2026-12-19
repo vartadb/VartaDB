@@ -355,7 +355,7 @@ async fn execute_sql_statement(
     params: Params,
 ) -> Result<(), PgWireError> {
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
-    if trimmed.is_empty() {
+    if is_comment_or_whitespace_only(trimmed) {
         write_backend_message(stream, &BackendMessage::EmptyQueryResponse).await?;
         return Ok(());
     }
@@ -491,6 +491,17 @@ async fn execute_sql_statement(
         return send_single_text_row(stream, "current_setting", val, "SELECT 1").await;
     }
 
+    let reopen_tx_after_ddl =
+        if session.tx_state() == TxState::InTransaction && is_ddl_statement(&upper) {
+            if let Err(err) = session.commit().await {
+                send_err(stream, err.sqlstate(), &err.to_string()).await?;
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
+
     match session.execute_sql(raw_sql, params).await {
         Ok(AdapterQueryResult::Rows {
             columns,
@@ -556,7 +567,47 @@ async fn execute_sql_statement(
             send_err(stream, err.sqlstate(), &err.to_string()).await?;
         }
     }
+    if reopen_tx_after_ddl {
+        if let Err(err) = session.begin(None) {
+            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+        }
+    }
     Ok(())
+}
+
+fn is_ddl_statement(upper: &str) -> bool {
+    upper.starts_with("CREATE TABLE")
+        || upper.starts_with("CREATE INDEX")
+        || upper.starts_with("CREATE UNIQUE INDEX")
+        || upper.starts_with("DROP TABLE")
+        || upper.starts_with("DROP INDEX")
+        || upper.starts_with("ALTER TABLE")
+        || upper.starts_with("CREATE COLLECTION")
+        || upper.starts_with("DROP COLLECTION")
+}
+
+fn is_comment_or_whitespace_only(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || bytes[i] == b';' {
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn pg_command_tag(upper: &str, affected: usize) -> String {
@@ -822,6 +873,77 @@ mod tests {
         let (d_tag, d_body) = read_backend_msg(&mut stream).await;
         assert_eq!(d_tag, b'D');
         assert!(String::from_utf8_lossy(&d_body).contains("42"));
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_comment_ping_and_ddl_in_transaction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x43; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, "owner", "default").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'R');
+        let mut msg = read_backend_msg(&mut stream).await;
+        while msg.0 == b'S' {
+            msg = read_backend_msg(&mut stream).await;
+        }
+        assert_eq!(msg.0, b'K');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Comment-only ping (used by pgx / GORM) returns EmptyQueryResponse ('I')
+        send_query(&mut stream, "-- ping").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'I');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // SQLAlchemy pattern: BEGIN -> CREATE TABLE -> INSERT -> COMMIT -> SELECT
+        send_query(&mut stream, "BEGIN;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        let (_, z_tx) = read_backend_msg(&mut stream).await;
+        assert_eq!(z_tx[0], b'T');
+
+        send_query(
+            &mut stream,
+            "CREATE TABLE t_sa (id INT PRIMARY KEY, v TEXT);",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        let (_, z_still_tx) = read_backend_msg(&mut stream).await;
+        assert_eq!(z_still_tx[0], b'T');
+
+        send_query(&mut stream, "INSERT INTO t_sa (id, v) VALUES (1, 'sa_ok');").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        send_query(&mut stream, "COMMIT;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        let (_, z_idle) = read_backend_msg(&mut stream).await;
+        assert_eq!(z_idle[0], b'I');
+
+        send_query(&mut stream, "SELECT id, v FROM t_sa;").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        let (d_tag, d_body) = read_backend_msg(&mut stream).await;
+        assert_eq!(d_tag, b'D');
+        assert!(String::from_utf8_lossy(&d_body).contains("sa_ok"));
         assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
         assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
 
