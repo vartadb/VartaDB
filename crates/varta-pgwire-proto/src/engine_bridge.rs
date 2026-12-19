@@ -2,17 +2,18 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
-    AdapterQueryResult, AdapterSession, AdapterType, Credentials, ExperimentalEngineAdapter,
-    Params, SecretString, TxState, Value,
+    AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
+    ExperimentalEngineAdapter, Params, QueryLanguage, SecretString, TxState, Value,
 };
-use varta_types::{Decimal, FiniteF64, Timestamp};
+use varta_types::{Decimal, ErrorCode, FiniteF64, Timestamp, VartaError};
 
 use crate::codec::{
     read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
@@ -81,6 +82,57 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn pg_varta_sqlstate(err: &VartaError) -> &'static str {
+    match err.code {
+        ErrorCode::ResourceLimit => "53300",
+        ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => "57014",
+        _ => err.sqlstate(),
+    }
+}
+
+fn pg_adapter_sqlstate(err: &AdapterError) -> &'static str {
+    match err.error_code() {
+        ErrorCode::ResourceLimit => "53300",
+        ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => "57014",
+        _ => err.sqlstate(),
+    }
+}
+
+fn estimate_pg_memory_bytes(sql: &str, param_count: usize) -> u64 {
+    ((sql.len() as u64).saturating_add((param_count as u64).saturating_mul(64))).max(1024)
+}
+
+async fn admit_pg_query(
+    session: &AdapterSession,
+    sql: &str,
+    param_count: usize,
+) -> Result<(AdmissionPermit, MemoryReservation), VartaError> {
+    let gov = session.engine().governor();
+    let permit = gov.admit(WorkloadClass::Interactive).await?;
+    let mem = gov.try_reserve_memory(estimate_pg_memory_bytes(sql, param_count))?;
+    Ok((permit, mem))
+}
+
+#[derive(Clone)]
+struct PgCancelCtx {
+    cancels: Arc<CancelRegistry>,
+    pid: i32,
+    secret: i32,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct ActiveCancelGuard {
+    cancels: Arc<CancelRegistry>,
+    pid: i32,
+    secret: i32,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        self.cancels.clear_active_handle(self.pid, self.secret);
+    }
+}
+
 fn tx_state_to_pg(state: TxState) -> TxStatus {
     match state {
         TxState::Idle => TxStatus::Idle,
@@ -138,7 +190,7 @@ async fn handle_pg_engine_conn(
                 &mut stream,
                 &BackendMessage::ErrorResponse {
                     severity: "FATAL".to_string(),
-                    sqlstate: err.sqlstate().to_string(),
+                    sqlstate: pg_adapter_sqlstate(&err).to_string(),
                     message: err.to_string(),
                 },
             )
@@ -149,6 +201,12 @@ async fn handle_pg_engine_conn(
     };
 
     let (pid, secret, cancel_flag) = cancels.register().await;
+    let cancel_ctx = PgCancelCtx {
+        cancels: Arc::clone(&cancels),
+        pid,
+        secret,
+        cancel_flag: Arc::clone(&cancel_flag),
+    };
     write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
     for (name, value) in [
         ("server_version", "16.0-varta (engine-adapter)"),
@@ -207,8 +265,14 @@ async fn handle_pg_engine_conn(
                             .await?;
                             break;
                         }
-                        execute_sql_statement(&mut stream, &mut session, &stmt, Params::new())
-                            .await?;
+                        execute_sql_statement(
+                            &mut stream,
+                            &mut session,
+                            &stmt,
+                            Params::new(),
+                            &cancel_ctx,
+                        )
+                        .await?;
                     }
                 }
                 write_backend_message(
@@ -342,37 +406,81 @@ async fn handle_pg_engine_conn(
                     if let Some((query, bound)) = portals.get(&name).cloned() {
                         let upper = query.trim().to_ascii_uppercase();
                         if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
-                            match session.execute_sql(&query, bound.clone()).await {
-                                Ok(AdapterQueryResult::Rows {
-                                    columns,
-                                    rows,
-                                    total_rows,
-                                }) => {
-                                    let descs: Vec<ColumnDesc> = columns
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, c)| ColumnDesc {
-                                            name: c.name.clone(),
-                                            table_oid: 0,
-                                            attr_num: (i + 1) as i16,
-                                            type_oid: map_adapter_type_to_pg_oid(c.data_type),
-                                            format_code: 0,
-                                        })
-                                        .collect();
-                                    write_backend_message(
+                            match admit_pg_query(&session, &query, bound.len()).await {
+                                Err(err) => {
+                                    send_err(
                                         &mut stream,
-                                        &BackendMessage::RowDescription(descs),
+                                        pg_varta_sqlstate(&err),
+                                        &err.to_string(),
                                     )
                                     .await?;
-                                    // Store cached rows in portal? Re-execute or store:
-                                    let _ = (rows, total_rows);
                                 }
-                                Ok(_) => {
-                                    write_backend_message(&mut stream, &BackendMessage::NoData)
-                                        .await?;
-                                }
-                                Err(err) => {
-                                    send_err(&mut stream, err.sqlstate(), &err.to_string()).await?;
+                                Ok((_permit, _mem_res)) => {
+                                    let cancel_handle = CancelHandle::new();
+                                    if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
+                                        cancel_handle.cancel();
+                                    }
+                                    cancel_ctx.cancels.set_active_handle(
+                                        cancel_ctx.pid,
+                                        cancel_ctx.secret,
+                                        cancel_handle.clone(),
+                                    );
+                                    let _guard = ActiveCancelGuard {
+                                        cancels: Arc::clone(&cancel_ctx.cancels),
+                                        pid: cancel_ctx.pid,
+                                        secret: cancel_ctx.secret,
+                                    };
+                                    match session
+                                        .execute_with_cancel(
+                                            &query,
+                                            bound.clone(),
+                                            QueryLanguage::Sql,
+                                            None,
+                                            Some(&cancel_handle),
+                                        )
+                                        .await
+                                    {
+                                        Ok(AdapterQueryResult::Rows {
+                                            columns,
+                                            rows,
+                                            total_rows,
+                                        }) => {
+                                            let descs: Vec<ColumnDesc> = columns
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(i, c)| ColumnDesc {
+                                                    name: c.name.clone(),
+                                                    table_oid: 0,
+                                                    attr_num: (i + 1) as i16,
+                                                    type_oid: map_adapter_type_to_pg_oid(
+                                                        c.data_type,
+                                                    ),
+                                                    format_code: 0,
+                                                })
+                                                .collect();
+                                            write_backend_message(
+                                                &mut stream,
+                                                &BackendMessage::RowDescription(descs),
+                                            )
+                                            .await?;
+                                            let _ = (rows, total_rows);
+                                        }
+                                        Ok(_) => {
+                                            write_backend_message(
+                                                &mut stream,
+                                                &BackendMessage::NoData,
+                                            )
+                                            .await?;
+                                        }
+                                        Err(err) => {
+                                            send_err(
+                                                &mut stream,
+                                                pg_adapter_sqlstate(&err),
+                                                &err.to_string(),
+                                            )
+                                            .await?;
+                                        }
+                                    }
                                 }
                             }
                         } else {
@@ -397,9 +505,23 @@ async fn handle_pg_engine_conn(
                 } else if let Some((query, bound)) = portals.get(&portal_name).cloned() {
                     let upper = query.trim().to_ascii_uppercase();
                     if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
-                        execute_sql_rows_only(&mut stream, &mut session, &query, bound).await?;
+                        execute_sql_rows_only(
+                            &mut stream,
+                            &mut session,
+                            &query,
+                            bound,
+                            &cancel_ctx,
+                        )
+                        .await?;
                     } else {
-                        execute_sql_statement(&mut stream, &mut session, &query, bound).await?;
+                        execute_sql_statement(
+                            &mut stream,
+                            &mut session,
+                            &query,
+                            bound,
+                            &cancel_ctx,
+                        )
+                        .await?;
                     }
                 } else {
                     send_err(
@@ -443,6 +565,7 @@ async fn execute_sql_statement(
     session: &mut AdapterSession,
     raw_sql: &str,
     params: Params,
+    cancel_ctx: &PgCancelCtx,
 ) -> Result<(), PgWireError> {
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
     if is_comment_or_whitespace_only(trimmed) {
@@ -592,7 +715,37 @@ async fn execute_sql_statement(
             false
         };
 
-    match session.execute_sql(raw_sql, params).await {
+    let (_permit, _mem_res) = match admit_pg_query(session, raw_sql, params.len()).await {
+        Ok(res) => res,
+        Err(err) => {
+            send_err(stream, pg_varta_sqlstate(&err), &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    let cancel_handle = CancelHandle::new();
+    if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
+        cancel_handle.cancel();
+    }
+    cancel_ctx
+        .cancels
+        .set_active_handle(cancel_ctx.pid, cancel_ctx.secret, cancel_handle.clone());
+    let _cancel_guard = ActiveCancelGuard {
+        cancels: Arc::clone(&cancel_ctx.cancels),
+        pid: cancel_ctx.pid,
+        secret: cancel_ctx.secret,
+    };
+
+    match session
+        .execute_with_cancel(
+            raw_sql,
+            params,
+            QueryLanguage::Sql,
+            None,
+            Some(&cancel_handle),
+        )
+        .await
+    {
         Ok(AdapterQueryResult::Rows {
             columns,
             rows,
@@ -648,13 +801,9 @@ async fn execute_sql_statement(
             .await?;
         }
         Err(err) => {
-            eprintln!(
-                "pgwire SQL error [{}]: {} | sql={}",
-                err.sqlstate(),
-                err,
-                trimmed
-            );
-            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+            let state = pg_adapter_sqlstate(&err);
+            eprintln!("pgwire SQL error [{}]: {} | sql={}", state, err, trimmed);
+            send_err(stream, state, &err.to_string()).await?;
         }
     }
     if reopen_tx_after_ddl {
@@ -759,8 +908,39 @@ async fn execute_sql_rows_only(
     session: &mut AdapterSession,
     raw_sql: &str,
     params: Params,
+    cancel_ctx: &PgCancelCtx,
 ) -> Result<(), PgWireError> {
-    match session.execute_sql(raw_sql, params).await {
+    let (_permit, _mem_res) = match admit_pg_query(session, raw_sql, params.len()).await {
+        Ok(res) => res,
+        Err(err) => {
+            send_err(stream, pg_varta_sqlstate(&err), &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+
+    let cancel_handle = CancelHandle::new();
+    if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
+        cancel_handle.cancel();
+    }
+    cancel_ctx
+        .cancels
+        .set_active_handle(cancel_ctx.pid, cancel_ctx.secret, cancel_handle.clone());
+    let _cancel_guard = ActiveCancelGuard {
+        cancels: Arc::clone(&cancel_ctx.cancels),
+        pid: cancel_ctx.pid,
+        secret: cancel_ctx.secret,
+    };
+
+    match session
+        .execute_with_cancel(
+            raw_sql,
+            params,
+            QueryLanguage::Sql,
+            None,
+            Some(&cancel_handle),
+        )
+        .await
+    {
         Ok(AdapterQueryResult::Rows {
             columns,
             rows,
@@ -787,7 +967,7 @@ async fn execute_sql_rows_only(
             .await?;
         }
         Err(err) => {
-            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+            send_err(stream, pg_adapter_sqlstate(&err), &err.to_string()).await?;
         }
     }
     Ok(())
@@ -1516,6 +1696,190 @@ mod tests {
         assert!(combined.contains("\\xcafebabe"));
         assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
         assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_governor_overload_sqlstate_53300_cancel_57014_and_storm_zero_leak() {
+        use varta_core::{EngineConfig, GovernorConfig};
+        use varta_engine_adapter::AdapterBudgets;
+
+        let gov_cfg = GovernorConfig {
+            max_concurrent_admissions: 2,
+            reserved_admin_permits: 1,
+            admission_wait_timeout_ms: 30,
+            memory_budget_bytes: 8 * 1024 * 1024,
+            ..GovernorConfig::default()
+        };
+        let cfg = EngineConfig {
+            governor_config: gov_cfg,
+            ..EngineConfig::default()
+        };
+        let adapter = ExperimentalEngineAdapter::open(cfg, AdapterBudgets::default())
+            .await
+            .expect("open adapter");
+        let pass = SecretString::new("pg-qual-pass".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter.clone(), creds)
+                .await
+                .expect("spawn pgwire");
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, "owner", "default").await;
+        let mut pid = 0i32;
+        let mut secret = 0i32;
+        loop {
+            let (tag, payload) = read_backend_msg(&mut stream).await;
+            if tag == b'K' {
+                pid = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                secret = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            } else if tag == b'Z' {
+                break;
+            }
+        }
+
+        // Seed table before saturation.
+        send_query(&mut stream, "CREATE TABLE pg_qual (id INT PRIMARY KEY)").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // 1) Saturate the 1 general permit -> PGWire query must return SQLSTATE 53300.
+        let held_permit = adapter
+            .engine()
+            .governor()
+            .admit(WorkloadClass::Interactive)
+            .await
+            .expect("hold permit");
+        send_query(&mut stream, "SELECT id FROM pg_qual").await;
+        let (tag, err_payload) = read_backend_msg(&mut stream).await;
+        assert_eq!(tag, b'E');
+        let err_str = String::from_utf8_lossy(&err_payload);
+        assert!(
+            err_str.contains("53300"),
+            "expected SQLSTATE 53300 on overload, got: {err_str}"
+        );
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // Release permit -> query recovers cleanly.
+        drop(held_permit);
+        send_query(&mut stream, "SELECT id FROM pg_qual").await;
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'T');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        // 2) CancelRequest -> SQLSTATE 57014 and zero leaked permits.
+        let mut cancel_stream = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut cancel_pkt = Vec::with_capacity(16);
+        cancel_pkt.extend_from_slice(&16i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&pid.to_be_bytes());
+        cancel_pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel_stream
+            .write_all(&cancel_pkt)
+            .await
+            .expect("write cancel");
+        cancel_stream.flush().await.expect("flush cancel");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        send_query(&mut stream, "SELECT id FROM pg_qual").await;
+        let (ctag, cerr_payload) = read_backend_msg(&mut stream).await;
+        assert_eq!(ctag, b'E');
+        let cerr_str = String::from_utf8_lossy(&cerr_payload);
+        assert!(
+            cerr_str.contains("57014"),
+            "expected SQLSTATE 57014 on cancel, got: {cerr_str}"
+        );
+        assert_eq!(read_backend_msg(&mut stream).await.0, b'Z');
+
+        let gm = adapter.engine().governor().metrics();
+        assert_eq!(gm.active_admissions, 0);
+        assert_eq!(gm.memory_used_bytes, 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pgwire_concurrent_storm_50_tasks_zero_leak() {
+        use varta_core::{EngineConfig, GovernorConfig};
+        use varta_engine_adapter::AdapterBudgets;
+
+        let gov_cfg = GovernorConfig {
+            max_concurrent_admissions: 4,
+            reserved_admin_permits: 1,
+            admission_wait_timeout_ms: 80,
+            memory_budget_bytes: 8 * 1024 * 1024,
+            ..GovernorConfig::default()
+        };
+        let cfg = EngineConfig {
+            governor_config: gov_cfg,
+            ..EngineConfig::default()
+        };
+        let adapter = ExperimentalEngineAdapter::open(cfg, AdapterBudgets::default())
+            .await
+            .expect("open adapter");
+        let pass = SecretString::new("pg-storm-pass".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter.clone(), creds)
+                .await
+                .expect("spawn pgwire");
+
+        let mut setup_stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut setup_stream, "owner", "default").await;
+        while read_backend_msg(&mut setup_stream).await.0 != b'Z' {}
+        send_query(
+            &mut setup_stream,
+            "CREATE TABLE pg_storm (id INT PRIMARY KEY)",
+        )
+        .await;
+        assert_eq!(read_backend_msg(&mut setup_stream).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut setup_stream).await.0, b'Z');
+        drop(setup_stream);
+
+        let mut tasks = Vec::new();
+        for _ in 0..50usize {
+            tasks.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.expect("connect");
+                send_startup(&mut s, "owner", "default").await;
+                while read_backend_msg(&mut s).await.0 != b'Z' {}
+                send_query(&mut s, "SELECT id FROM pg_storm").await;
+                let mut got_ok = false;
+                let mut got_overload = false;
+                loop {
+                    let (tag, payload) = read_backend_msg(&mut s).await;
+                    if tag == b'C' {
+                        got_ok = true;
+                    } else if tag == b'E' {
+                        let msg = String::from_utf8_lossy(&payload);
+                        assert!(msg.contains("53300"), "unexpected pg error: {msg}");
+                        got_overload = true;
+                    } else if tag == b'Z' {
+                        break;
+                    }
+                }
+                assert!(got_ok || got_overload);
+            }));
+        }
+
+        for t in tasks {
+            t.await.expect("pgwire storm task must not panic");
+        }
+
+        let gm = adapter.engine().governor().metrics();
+        assert_eq!(gm.active_admissions, 0);
+        assert_eq!(gm.memory_used_bytes, 0);
 
         handle.abort();
     }

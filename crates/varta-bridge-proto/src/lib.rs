@@ -377,6 +377,39 @@ impl Default for SequenceOptions {
 static SEQ_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+static SESSION_CURRVALS: LazyLock<std::sync::Mutex<HashMap<(usize, String), i64>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn parse_oracle_dual_sequence_query(trimmed: &str) -> Option<(String, bool, String)> {
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 4 || !tokens[0].eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    let from_idx = tokens.iter().position(|t| t.eq_ignore_ascii_case("FROM"))?;
+    if from_idx + 2 != tokens.len() || !tokens[from_idx + 1].eq_ignore_ascii_case("DUAL") {
+        return None;
+    }
+    let expr = tokens[1];
+    let (seq_name, prop) = expr.split_once('.')?;
+    if seq_name.is_empty() {
+        return None;
+    }
+    let is_nextval = if prop.eq_ignore_ascii_case("NEXTVAL") {
+        true
+    } else if prop.eq_ignore_ascii_case("CURRVAL") {
+        false
+    } else {
+        return None;
+    };
+    let col_name = match from_idx {
+        2 => expr.to_string(),
+        3 => tokens[2].to_string(),
+        4 if tokens[2].eq_ignore_ascii_case("AS") => tokens[3].to_string(),
+        _ => return None,
+    };
+    Some((seq_name.to_string(), is_nextval, col_name))
+}
+
 fn sequence_mutex(seq_name: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut guard = SEQ_LOCKS
         .lock()
@@ -614,6 +647,56 @@ pub async fn execute_bridge_poc_query(
     }
 
     // Virtual single-row dummy tables (Oracle DUAL / Db2 SYSIBM.SYSDUMMY1)
+    if dialect == BridgeDialect::Oracle19c {
+        if let Some((seq_name, is_nextval, col_name)) = parse_oracle_dual_sequence_query(trimmed) {
+            let session_key = (
+                std::ptr::from_ref(session) as usize,
+                seq_name.to_ascii_uppercase(),
+            );
+            let val = if is_nextval {
+                let next_val = allocate_durable_sequence_with_options(
+                    session,
+                    &seq_name,
+                    1,
+                    1,
+                    SequenceOptions {
+                        policy: SequenceDialectPolicy::for_dialect(dialect),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                if let Ok(mut guard) = SESSION_CURRVALS.lock() {
+                    guard.insert(session_key, next_val);
+                }
+                next_val
+            } else {
+                let cur = SESSION_CURRVALS
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(&session_key).copied());
+                match cur {
+                    Some(v) => v,
+                    None => {
+                        return Err(BridgeError::InvalidLiteral {
+                            logical_type: "VendorSequence",
+                            detail: format!(
+                                "sequence '{seq_name}' CURRVAL called before NEXTVAL in session"
+                            ),
+                        });
+                    }
+                }
+            };
+            return Ok(AdapterQueryResult::Rows {
+                columns: vec![varta_engine_adapter::ColumnMeta {
+                    name: col_name.clone(),
+                    data_type: varta_engine_adapter::AdapterType::Int64,
+                    nullable: false,
+                }],
+                rows: vec![[(col_name, Value::Int(val))].into_iter().collect()],
+                total_rows: 1,
+            });
+        }
+    }
     if dialect == BridgeDialect::Oracle19c && upper == "SELECT 1 FROM DUAL" {
         return Ok(AdapterQueryResult::Rows {
             columns: vec![varta_engine_adapter::ColumnMeta {
@@ -650,6 +733,22 @@ pub async fn execute_bridge_poc_query(
         return Ok(session
             .execute_sql(
                 "SELECT table_schema AS tabschema, table_name AS tabname, column_name AS colname, data_type AS typename FROM information_schema.columns;",
+                Params::new(),
+            )
+            .await?);
+    }
+    if dialect == BridgeDialect::Db2Luw && upper.contains("FROM SYSCAT.SCHEMATA") {
+        return Ok(session
+            .execute_sql(
+                "SELECT schema_name AS schemaname FROM information_schema.schemata;",
+                Params::new(),
+            )
+            .await?);
+    }
+    if dialect == BridgeDialect::Db2Luw && upper.contains("FROM SYSCAT.TABCONST") {
+        return Ok(session
+            .execute_sql(
+                "SELECT constraint_schema AS tabschema, table_name AS tabname, constraint_name AS constname, constraint_type AS type FROM information_schema.table_constraints;",
                 Params::new(),
             )
             .await?);
@@ -2022,5 +2121,235 @@ mod tests {
             }
             other => panic!("expected Rows, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wave16_program_g_oracle_mssql_db2_and_merge_compatibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = EncryptionKey::from_bytes([0x66u8; 32]);
+        let adapter = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
+            .await
+            .unwrap();
+        let creds = Credentials {
+            username: "admin".to_string(),
+            password: SecretString::new("strong-admin-password-123".to_string()),
+        };
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter.open_session(creds, None, None).await.unwrap();
+
+        // 1. Oracle 19c: NVL, DECODE (including NULL match), seq.NEXTVAL/CURRVAL, OFFSET/FETCH
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "CREATE TABLE ora_w16 (_id TEXT PRIMARY KEY, code TEXT, note TEXT, amt NUMBER(10, 2));",
+        )
+        .await
+        .unwrap();
+        for (id, code, note, amt) in [
+            ("o1", "A", "present", "10.50"),
+            ("o2", "B", "", "20.50"),
+            ("o3", "C", "third", "30.50"),
+            ("o4", "D", "fourth", "40.50"),
+        ] {
+            let note_val = normalize_string_for_dialect(BridgeDialect::Oracle19c, note);
+            let code_val = if id == "o2" {
+                Value::Null
+            } else {
+                Value::String(code.to_string())
+            };
+            let mut p = Params::new();
+            p.insert("1".to_string(), Value::String(id.to_string()));
+            p.insert("2".to_string(), code_val);
+            p.insert("3".to_string(), note_val);
+            p.insert(
+                "4".to_string(),
+                Value::Decimal(Decimal::parse(amt).unwrap()),
+            );
+            sess.execute_sql_with_dialect(
+                "INSERT INTO ora_w16 (_id, code, note, amt) VALUES ($1, $2, $3, $4);",
+                p,
+                SqlDialect::Oracle19c,
+            )
+            .await
+            .unwrap();
+        }
+
+        let ora_res = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT _id, NVL(note, 'fallback') AS n, DECODE(code, 'A', 'alpha', NULL, 'was_null', 'other') AS d \
+             FROM ora_w16 ORDER BY _id ASC OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;",
+        )
+        .await
+        .unwrap();
+        match ora_res {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].get("_id"), Some(&Value::String("o2".to_string())));
+                assert_eq!(
+                    rows[0].get("n"),
+                    Some(&Value::String("fallback".to_string()))
+                );
+                assert_eq!(
+                    rows[0].get("d"),
+                    Some(&Value::String("was_null".to_string()))
+                );
+                assert_eq!(rows[1].get("_id"), Some(&Value::String("o3".to_string())));
+                assert_eq!(rows[1].get("d"), Some(&Value::String("other".to_string())));
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+
+        // Oracle sequence CURRVAL before NEXTVAL fails; NEXTVAL -> CURRVAL succeeds
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT ora_w16_seq.CURRVAL FROM DUAL;",
+        )
+        .await
+        .is_err());
+        let next1 = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT ora_w16_seq.NEXTVAL AS v FROM DUAL;",
+        )
+        .await
+        .unwrap();
+        let next2 = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT ora_w16_seq.NEXTVAL AS v FROM DUAL;",
+        )
+        .await
+        .unwrap();
+        let cur2 = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT ora_w16_seq.CURRVAL AS v FROM DUAL;",
+        )
+        .await
+        .unwrap();
+        for (res, expected) in [(next1, 1), (next2, 2), (cur2, 2)] {
+            match res {
+                AdapterQueryResult::Rows { rows, .. } => {
+                    assert_eq!(rows[0].get("v"), Some(&Value::Int(expected)));
+                }
+                other => panic!("expected Rows, got {other:?}"),
+            }
+        }
+
+        // 2. SQL Server: OFFSET/FETCH pagination + OUTPUT INSERTED.* explicit UnsupportedFeature
+        let mssql_paged = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT _id FROM ora_w16 ORDER BY _id ASC OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY;",
+        )
+        .await
+        .unwrap();
+        match mssql_paged {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].get("_id"), Some(&Value::String("o2".to_string())));
+                assert_eq!(rows[1].get("_id"), Some(&Value::String("o3".to_string())));
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        let output_err = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO ora_w16 (_id, code, note, amt) OUTPUT INSERTED.* VALUES ('o5', 'E', 'five', $1);",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                output_err,
+                BridgeError::Adapter(AdapterError::Engine {
+                    code: ErrorCode::UnsupportedFeature,
+                    ..
+                })
+            ),
+            "expected UnsupportedFeature for SQL Server OUTPUT, got {output_err:?}"
+        );
+
+        // 3. IBM Db2 LUW: DECFLOAT(16/34) CAST + SYSCAT.SCHEMATA & SYSCAT.TABCONST
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "CREATE TABLE db2_w16 (_id TEXT PRIMARY KEY, d16 DECFLOAT(16), d34 DECFLOAT(34));",
+        )
+        .await
+        .unwrap();
+        let mut db2_p = Params::new();
+        db2_p.insert(
+            "1".to_string(),
+            Value::Decimal(Decimal::parse("123.45").unwrap()),
+        );
+        db2_p.insert(
+            "2".to_string(),
+            Value::Decimal(Decimal::parse("9876543210.123456").unwrap()),
+        );
+        sess.execute_sql_with_dialect(
+            "INSERT INTO db2_w16 (_id, d16, d34) VALUES ('d1', $1, $2);",
+            db2_p,
+            SqlDialect::Db2Luw,
+        )
+        .await
+        .unwrap();
+        let db2_cast = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT CAST(d16 AS DECFLOAT(34)) AS c34 FROM db2_w16;",
+        )
+        .await
+        .unwrap();
+        match db2_cast {
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(
+                    rows[0].get("c34"),
+                    Some(&Value::Decimal(Decimal::parse("123.45").unwrap()))
+                );
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        let schemata = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT schemaname FROM SYSCAT.SCHEMATA;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(schemata, AdapterQueryResult::Rows { rows, .. } if !rows.is_empty()));
+        let tabconst = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT tabname, constname FROM SYSCAT.TABCONST;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(tabconst, AdapterQueryResult::Rows { .. }));
+
+        // 4. Native MERGE diagnostic boundary
+        let merge_err = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::NativeSql,
+            "MERGE INTO ora_w16 t USING db2_w16 s ON (t._id = s._id) \
+             WHEN MATCHED THEN UPDATE SET t.amt = s.d16 \
+             WHEN NOT MATCHED THEN INSERT (_id, amt) VALUES (s._id, s.d16);",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                merge_err,
+                BridgeError::UnsupportedFeature {
+                    dialect: BridgeDialect::NativeSql,
+                    ..
+                }
+            ),
+            "expected UnsupportedFeature for native MERGE, got {merge_err:?}"
+        );
     }
 }

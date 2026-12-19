@@ -36,6 +36,7 @@ impl Default for PgServerConfig {
 pub struct CancelRegistry {
     next_pid: AtomicI32,
     sessions: Mutex<HashMap<(i32, i32), Arc<AtomicBool>>>,
+    active_handles: std::sync::Mutex<HashMap<(i32, i32), varta_engine_adapter::CancelHandle>>,
 }
 
 impl CancelRegistry {
@@ -43,6 +44,7 @@ impl CancelRegistry {
         Self {
             next_pid: AtomicI32::new(1000),
             sessions: Mutex::new(HashMap::new()),
+            active_handles: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -57,17 +59,43 @@ impl CancelRegistry {
         (pid, secret, flag)
     }
 
+    pub fn set_active_handle(
+        &self,
+        pid: i32,
+        secret: i32,
+        handle: varta_engine_adapter::CancelHandle,
+    ) {
+        if let Ok(mut guard) = self.active_handles.lock() {
+            guard.insert((pid, secret), handle);
+        }
+    }
+
+    pub fn clear_active_handle(&self, pid: i32, secret: i32) {
+        if let Ok(mut guard) = self.active_handles.lock() {
+            guard.remove(&(pid, secret));
+        }
+    }
+
     pub async fn cancel(&self, pid: i32, secret: i32) -> bool {
-        if let Some(flag) = self.sessions.lock().await.get(&(pid, secret)) {
+        let found = if let Some(flag) = self.sessions.lock().await.get(&(pid, secret)) {
             flag.store(true, Ordering::SeqCst);
             true
         } else {
             false
+        };
+        if found {
+            if let Ok(guard) = self.active_handles.lock() {
+                if let Some(handle) = guard.get(&(pid, secret)) {
+                    handle.cancel();
+                }
+            }
         }
+        found
     }
 
     pub async fn unregister(&self, pid: i32, secret: i32) {
         self.sessions.lock().await.remove(&(pid, secret));
+        self.clear_active_handle(pid, secret);
     }
 }
 

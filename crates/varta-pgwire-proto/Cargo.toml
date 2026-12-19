@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 thiserror = { workspace = true }
 tokio = { workspace = true }
+varta-core = { path = "../varta-core" }
 varta-engine-adapter = { path = "../varta-engine-adapter" }
 varta-types = { path = "../varta-types" }
 

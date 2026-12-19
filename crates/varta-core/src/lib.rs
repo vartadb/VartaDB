@@ -421,7 +421,10 @@ struct EngineInner {
     checkpoints_completed: std::sync::atomic::AtomicU64,
     gc_runs_completed: std::sync::atomic::AtomicU64,
     gc_versions_reclaimed: std::sync::atomic::AtomicU64,
+    maintenance_errors: std::sync::atomic::AtomicU64,
+    last_maintenance_error: Mutex<Option<String>>,
     checkpoint_mutex: tokio::sync::Mutex<()>,
+    checkpoint_write_gate: std::sync::RwLock<()>,
     maintenance_notify: Arc<tokio::sync::Notify>,
     maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutting_down: std::sync::atomic::AtomicBool,
@@ -495,17 +498,48 @@ impl Engine {
                 let engine = Engine { inner: strong };
                 if last_gc.elapsed() >= gc_min {
                     let e_gc = engine.clone();
-                    let _ = tokio::task::spawn_blocking(move || e_gc.gc_versions()).await;
+                    match tokio::task::spawn_blocking(move || e_gc.gc_versions()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => engine.record_maintenance_error("gc", err.to_string()),
+                        Err(err) => {
+                            engine.record_maintenance_error("gc", format!("join error: {err}"))
+                        }
+                    }
                     last_gc = std::time::Instant::now();
                 }
                 if engine.inner.journal.is_some() && engine.wal_bytes() >= wal_threshold {
-                    let _ = engine.checkpoint_internal_try().await;
+                    if let Err(err) = engine.checkpoint_internal_try().await {
+                        engine.record_maintenance_error("checkpoint", err.to_string());
+                    }
                 }
             }
         });
         if let Ok(mut guard) = inner.maintenance_handle.lock() {
             *guard = Some(join);
         }
+    }
+
+    fn record_maintenance_error(&self, stage: &str, message: String) {
+        self.inner
+            .maintenance_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.metric_registry.inc_counter(
+            "varta_maintenance_errors",
+            BTreeMap::from([("stage".to_string(), stage.to_string())]),
+            1,
+        );
+        if let Ok(mut guard) = self.inner.last_maintenance_error.lock() {
+            *guard = Some(format!("{stage}: {message}"));
+        }
+    }
+
+    /// Returns the most recent background maintenance error, if any.
+    pub fn last_maintenance_error(&self) -> Option<String> {
+        self.inner
+            .last_maintenance_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Returns the current on-disk `wal.log` size in bytes (0 in Memory mode).
@@ -677,7 +711,10 @@ impl Engine {
                     checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
                     gc_runs_completed: std::sync::atomic::AtomicU64::new(0),
                     gc_versions_reclaimed: std::sync::atomic::AtomicU64::new(0),
+                    maintenance_errors: std::sync::atomic::AtomicU64::new(0),
+                    last_maintenance_error: Mutex::new(None),
                     checkpoint_mutex: tokio::sync::Mutex::new(()),
+                    checkpoint_write_gate: std::sync::RwLock::new(()),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1077,7 +1114,10 @@ impl Engine {
                     checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
                     gc_runs_completed: std::sync::atomic::AtomicU64::new(0),
                     gc_versions_reclaimed: std::sync::atomic::AtomicU64::new(0),
+                    maintenance_errors: std::sync::atomic::AtomicU64::new(0),
+                    last_maintenance_error: Mutex::new(None),
                     checkpoint_mutex: tokio::sync::Mutex::new(()),
+                    checkpoint_write_gate: std::sync::RwLock::new(()),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1469,6 +1509,13 @@ impl Engine {
         self.run_checkpoint_blocking().await
     }
 
+    pub(crate) fn checkpoint_write_read_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        self.inner
+            .checkpoint_write_gate
+            .read()
+            .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))
+    }
+
     async fn run_checkpoint_blocking(&self) -> Result<u64> {
         let engine = self.clone();
         let ckpt_seq = tokio::task::spawn_blocking(move || {
@@ -1477,6 +1524,13 @@ impl Engine {
                     "checkpoint is only supported in Disk durability mode",
                 ));
             };
+            // Serialize checkpoint snapshot export + WAL truncation against concurrent commits
+            // so no committed WAL entry can land between export and wal_file.set_len(0).
+            let _write_gate = engine
+                .inner
+                .checkpoint_write_gate
+                .write()
+                .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))?;
 
             let tx = engine.inner.txn_mgr.begin()?;
             let seq = tx.snapshot_seq();
@@ -1521,17 +1575,19 @@ impl Engine {
             }
             tx.rollback();
 
-            let mut j = journal_arc
-                .lock()
-                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
             let gc_last_seq = engine
                 .inner
                 .group_committer
                 .as_ref()
                 .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
                 .unwrap_or(0);
-            let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
-            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+            // Acquire journal_arc strictly AFTER txn_mgr/group_committer queries to preserve
+            // lock ordering (txn_mgr -> journal) and prevent AB-BA deadlock with concurrent commits.
+            let mut j = journal_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
             let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
             j.checkpoint(&CheckpointState {
                 seq: ckpt_seq,
@@ -2222,6 +2278,10 @@ impl Engine {
                 .inner
                 .gc_versions_reclaimed
                 .load(std::sync::atomic::Ordering::Relaxed),
+            maintenance_errors: self
+                .inner
+                .maintenance_errors
+                .load(std::sync::atomic::Ordering::Relaxed),
             wal_bytes: self.wal_bytes(),
         }
     }
@@ -2257,6 +2317,7 @@ pub struct EngineMetrics {
     pub checkpoints_completed: u64,
     pub gc_runs_completed: u64,
     pub gc_versions_reclaimed: u64,
+    pub maintenance_errors: u64,
     pub wal_bytes: u64,
 }
 
@@ -2755,6 +2816,7 @@ impl Session {
                 if matches!(out, QueryOutput::Mutated { .. })
                     || !tx.written_collections().is_empty()
                 {
+                    let _gate = engine.checkpoint_write_read_guard()?;
                     engine.enforce_rules_before_commit(principal, &mut tx)?;
                     tx.commit()?;
                 } else {
@@ -2805,6 +2867,7 @@ impl Session {
     }
 
     fn persist_ddl_ops(engine: &Engine, ops: Vec<StorageOp>) -> Result<()> {
+        let _gate = engine.checkpoint_write_read_guard()?;
         if let Some(ref gc_slot) = engine.inner.group_committer {
             let gc = {
                 let guard = gc_slot
@@ -3365,6 +3428,7 @@ impl Session {
             if let Some(req_id) = request_id {
                 managed.txn.set_request_id(req_id);
             }
+            let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
             managed.txn.commit()
         })
@@ -3814,6 +3878,7 @@ impl SessionTransaction {
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
+            let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut tx)?;
             tx.commit()
         })

@@ -59,6 +59,39 @@ fn current_fd_count() -> usize {
         .unwrap_or(0)
 }
 
+fn load_or_create_key(path: &Path) -> EncryptionKey {
+    if path.exists() {
+        let raw = std::fs::read(path).unwrap();
+        assert_eq!(raw.len(), 32, "expected 32-byte key");
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&raw);
+        return EncryptionKey::from_bytes(bytes);
+    }
+    let key = EncryptionKey::generate();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, key.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    key
+}
+
+fn append_ack_oracle(path: Option<&Path>, ops: u64, expected_total: i64) {
+    let Some(p) = path else { return };
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .unwrap();
+    writeln!(f, "{ops},{expected_total}").unwrap();
+    f.sync_all().unwrap();
+}
+
 fn wal_file_bytes(path: &Path) -> u64 {
     std::fs::metadata(path.join("wal.log"))
         .map(|m| m.len())
@@ -77,13 +110,26 @@ async fn main() {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(if profile == "S08" { 1_000_000 } else { 100 });
 
-    let dir = tempfile::tempdir().unwrap();
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let db_path = std::env::var("VARTA_ENDURANCE_DB_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| tmp_dir.path().to_path_buf());
+    std::fs::create_dir_all(&db_path).unwrap();
+    let key_path = std::env::var("VARTA_ENDURANCE_KEY_PATH")
+        .ok()
+        .map(std::path::PathBuf::from);
+    let ack_path = std::env::var("VARTA_ENDURANCE_ACK_LEDGER_PATH")
+        .ok()
+        .map(std::path::PathBuf::from);
     let creds = Credentials {
         username: "endurance_admin".to_string(),
         password: SecretString::new("endurance-pass-123".to_string()),
     };
-    let key = EncryptionKey::from_bytes([0x77u8; 32]);
-    let adapter = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
+    let key = match key_path.as_deref() {
+        Some(p) => load_or_create_key(p),
+        None => EncryptionKey::from_bytes([0x77u8; 32]),
+    };
+    let adapter = ExperimentalEngineAdapter::open_on_disk(db_path.clone(), key.clone())
         .await
         .unwrap();
     adapter
@@ -124,13 +170,14 @@ async fn main() {
 
     while Instant::now() < deadline {
         if Instant::now() >= next_sample {
+            append_ack_oracle(ack_path.as_deref(), ops, expected_total);
             println!(
                 "{{\"kind\":\"sample\",\"profile\":\"{profile}\",\"elapsed_s\":{:.1},\"ops\":{ops},\"errors\":{errors},\"rss_kib\":{},\"fd_count\":{},\"wal_bytes\":{},\"disk_bytes\":{}}}",
                 start.elapsed().as_secs_f64(),
                 current_rss_kib(),
                 current_fd_count(),
-                wal_file_bytes(dir.path()),
-                dir_bytes(dir.path())
+                wal_file_bytes(&db_path),
+                dir_bytes(&db_path)
             );
             next_sample += Duration::from_secs(60);
         }
@@ -200,15 +247,17 @@ async fn main() {
         .copied()
         .unwrap_or(0);
 
+    append_ack_oracle(ack_path.as_deref(), ops, expected_total);
     // Reopen encrypted DB and verify invariant conservation
     drop(sess);
     drop(adapter);
-    let adapter2 = ExperimentalEngineAdapter::open_on_disk(
-        dir.path().to_path_buf(),
-        EncryptionKey::from_bytes([0x77u8; 32]),
-    )
-    .await
-    .unwrap();
+    let reopen_key = match key_path.as_deref() {
+        Some(p) => load_or_create_key(p),
+        None => key,
+    };
+    let adapter2 = ExperimentalEngineAdapter::open_on_disk(db_path.clone(), reopen_key)
+        .await
+        .unwrap();
     adapter2
         .bootstrap_owner(&creds.username, &creds.password)
         .unwrap();
@@ -236,7 +285,7 @@ async fn main() {
         "{{\"kind\":\"summary\",\"profile\":\"{profile}\",\"duration_secs\":{elapsed:.2},\"docs\":{target_docs},\"ops\":{ops},\"errors\":{errors},\"p50_us\":{p50},\"p95_us\":{p95},\"p99_us\":{p99},\"rss_kib\":{},\"fd_count\":{},\"wal_bytes\":{},\"disk_bytes\":{},\"invariant_preserved\":true}}",
         current_rss_kib(),
         current_fd_count(),
-        wal_file_bytes(dir.path()),
-        dir_bytes(dir.path())
+        wal_file_bytes(&db_path),
+        dir_bytes(&db_path)
     );
 }

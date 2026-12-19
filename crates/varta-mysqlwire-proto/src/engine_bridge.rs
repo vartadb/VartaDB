@@ -1,14 +1,19 @@
 //! Real-engine MySQL wire v10 bridge, `caching_sha2_password` framing, and binary parameter encoding.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
-    AdapterQueryResult, AdapterSession, AdapterType, Credentials, ExperimentalEngineAdapter,
-    Params, SecretString, Value,
+    AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
+    ExperimentalEngineAdapter, Params, QueryLanguage, SecretString, Value,
 };
+use varta_types::{ErrorCode, VartaError};
 
 use crate::codec::{
     decode_handshake_response_41, encode_column_def_41, encode_eof_packet, encode_err_packet,
@@ -353,18 +358,139 @@ fn value_to_mysql_text(val: &Value) -> Option<String> {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct MysqlCancelRegistry {
+    next_id: AtomicU32,
+    flags: StdMutex<HashMap<u32, Arc<AtomicBool>>>,
+    active_handles: StdMutex<HashMap<u32, CancelHandle>>,
+}
+
+impl MysqlCancelRegistry {
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU32::new(1),
+            flags: StdMutex::new(HashMap::new()),
+            active_handles: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn register(&self) -> (u32, Arc<AtomicBool>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.flags.lock() {
+            guard.insert(id, Arc::clone(&flag));
+        }
+        (id, flag)
+    }
+
+    pub fn set_active_handle(&self, id: u32, handle: CancelHandle) {
+        if let Ok(mut guard) = self.active_handles.lock() {
+            guard.insert(id, handle);
+        }
+    }
+
+    pub fn clear_active_handle(&self, id: u32) {
+        if let Ok(mut guard) = self.active_handles.lock() {
+            guard.remove(&id);
+        }
+    }
+
+    pub fn cancel(&self, id: u32) -> bool {
+        let found = if let Ok(guard) = self.flags.lock() {
+            if let Some(flag) = guard.get(&id) {
+                flag.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if found {
+            if let Ok(guard) = self.active_handles.lock() {
+                if let Some(handle) = guard.get(&id) {
+                    handle.cancel();
+                }
+            }
+        }
+        found
+    }
+
+    pub fn unregister(&self, id: u32) {
+        if let Ok(mut guard) = self.flags.lock() {
+            guard.remove(&id);
+        }
+        self.clear_active_handle(id);
+    }
+}
+
+#[derive(Clone)]
+struct MysqlCancelCtx {
+    cancels: Arc<MysqlCancelRegistry>,
+    conn_id: u32,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct ActiveMysqlCancelGuard {
+    cancels: Arc<MysqlCancelRegistry>,
+    conn_id: u32,
+}
+
+impl Drop for ActiveMysqlCancelGuard {
+    fn drop(&mut self) {
+        self.cancels.clear_active_handle(self.conn_id);
+    }
+}
+
+fn map_mysql_varta_err(err: &VartaError) -> (u16, &'static str) {
+    match err.code {
+        ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => (1317, "HY000"),
+        ErrorCode::ResourceLimit => (1040, "08004"),
+        _ => (1105, err.sqlstate()),
+    }
+}
+
+fn map_mysql_adapter_err(err: &AdapterError) -> (u16, &'static str) {
+    match err.error_code() {
+        ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => (1317, "HY000"),
+        ErrorCode::ResourceLimit => (1040, "08004"),
+        _ => (1105, err.sqlstate()),
+    }
+}
+
+fn estimate_mysql_memory_bytes(sql: &str) -> u64 {
+    (sql.len() as u64).max(1024)
+}
+
+async fn admit_mysql_query(
+    session: &AdapterSession,
+    sql: &str,
+) -> Result<(AdmissionPermit, MemoryReservation), VartaError> {
+    let gov = session.engine().governor();
+    let permit = gov.admit(WorkloadClass::Interactive).await?;
+    let mem = gov.try_reserve_memory(estimate_mysql_memory_bytes(sql))?;
+    Ok((permit, mem))
+}
+
 async fn handle_mysql_engine_conn(
     mut stream: TcpStream,
     config: MySqlServerConfig,
     adapter: ExperimentalEngineAdapter,
     fallback_creds: Credentials,
+    cancels: Arc<MysqlCancelRegistry>,
 ) -> Result<(), MySqlWireError> {
+    let (conn_id, cancel_flag) = cancels.register();
+    let cancel_ctx = MysqlCancelCtx {
+        cancels: Arc::clone(&cancels),
+        conn_id,
+        cancel_flag,
+    };
     let nonce = *b"varta-sha2-nonce-001";
     let caps =
         CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_CONNECT_WITH_DB | CLIENT_PLUGIN_AUTH;
     let hs = HandshakeV10 {
         server_version: "8.0.36-varta-engine".to_string(),
-        connection_id: 1,
+        connection_id: conn_id,
         auth_plugin_data: nonce,
         capability_flags: caps,
         character_set: 45,
@@ -417,9 +543,15 @@ async fn handle_mysql_engine_conn(
     let mut session = match adapter.open_session(creds, db, None).await {
         Ok(s) => s,
         Err(err) => {
-            let pkt = encode_err_packet(1045, err.sqlstate(), &err.to_string());
+            let (code, state) = if err.error_code() == ErrorCode::ResourceLimit {
+                (1040, "08004")
+            } else {
+                (1045, err.sqlstate())
+            };
+            let pkt = encode_err_packet(code, state, &err.to_string());
             write_packet(&mut stream, 4, &pkt).await?;
             stream.flush().await?;
+            cancels.unregister(conn_id);
             return Ok(());
         }
     };
@@ -446,13 +578,28 @@ async fn handle_mysql_engine_conn(
         } else if cmd_byte == 0x1B {
             // COM_SET_OPTION
             write_packet(&mut stream, next_seq, &encode_eof_packet(0, 0x0002)).await?;
+        } else if cmd_byte == 0x0C {
+            // COM_PROCESS_KILL
+            if pkt.len() >= 5 {
+                let target_id = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+                if cancels.cancel(target_id) {
+                    write_packet(&mut stream, next_seq, &encode_ok_packet(0, 0, 0x0002)).await?;
+                } else {
+                    let err = encode_err_packet(1094, "HY000", "Unknown thread id");
+                    write_packet(&mut stream, next_seq, &err).await?;
+                }
+            } else {
+                let err = encode_err_packet(1094, "HY000", "Invalid COM_PROCESS_KILL payload");
+                write_packet(&mut stream, next_seq, &err).await?;
+            }
         } else if cmd_byte == Command::Query as u8 {
             let sql = String::from_utf8_lossy(&pkt[1..]).to_string();
             if let Err((code, state, reason)) = check_dialect_boundary(&sql) {
                 let err = encode_err_packet(code, state, &reason);
                 write_packet(&mut stream, next_seq, &err).await?;
             } else {
-                dispatch_mysql_sql(&mut stream, &mut session, &sql, &mut next_seq).await?;
+                dispatch_mysql_sql(&mut stream, &mut session, &sql, &mut next_seq, &cancel_ctx)
+                    .await?;
             }
         } else {
             let err = encode_err_packet(
@@ -465,6 +612,7 @@ async fn handle_mysql_engine_conn(
         stream.flush().await?;
     }
 
+    cancels.unregister(conn_id);
     let _ = session.logout();
     Ok(())
 }
@@ -474,9 +622,29 @@ async fn dispatch_mysql_sql(
     session: &mut AdapterSession,
     raw_sql: &str,
     seq: &mut u8,
+    cancel_ctx: &MysqlCancelCtx,
 ) -> Result<(), MySqlWireError> {
     let trimmed = raw_sql.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_ascii_uppercase();
+
+    if let Some(rest) = upper
+        .strip_prefix("KILL QUERY ")
+        .or_else(|| upper.strip_prefix("KILL "))
+    {
+        if let Ok(target_id) = rest.trim().parse::<u32>() {
+            if cancel_ctx.cancels.cancel(target_id) {
+                write_packet(stream, *seq, &encode_ok_packet(0, 0, 0x0002)).await?;
+            } else {
+                write_packet(
+                    stream,
+                    *seq,
+                    &encode_err_packet(1094, "HY000", "Unknown thread id"),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+    }
 
     if upper == "BEGIN" || upper == "START TRANSACTION" {
         match session.begin(None) {
@@ -562,7 +730,42 @@ async fn dispatch_mysql_sql(
         return send_mysql_text_rows(stream, session.current_database(), seq, cols, &[]).await;
     }
 
-    match session.execute_sql(raw_sql, Params::new()).await {
+    let (_permit, _mem_res) = match admit_mysql_query(session, raw_sql).await {
+        Ok(res) => res,
+        Err(err) => {
+            let (code, state) = map_mysql_varta_err(&err);
+            write_packet(
+                stream,
+                *seq,
+                &encode_err_packet(code, state, &err.to_string()),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let cancel_handle = CancelHandle::new();
+    if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
+        cancel_handle.cancel();
+    }
+    cancel_ctx
+        .cancels
+        .set_active_handle(cancel_ctx.conn_id, cancel_handle.clone());
+    let _cancel_guard = ActiveMysqlCancelGuard {
+        cancels: Arc::clone(&cancel_ctx.cancels),
+        conn_id: cancel_ctx.conn_id,
+    };
+
+    match session
+        .execute_with_cancel(
+            raw_sql,
+            Params::new(),
+            QueryLanguage::Sql,
+            None,
+            Some(&cancel_handle),
+        )
+        .await
+    {
         Ok(AdapterQueryResult::Rows { columns, rows, .. }) => {
             let mut cnt = Vec::new();
             encode_lenenc_int(columns.len().max(1) as u64, &mut cnt);
@@ -639,10 +842,11 @@ async fn dispatch_mysql_sql(
             write_packet(stream, *seq, &encode_eof_packet(0, 0x0002)).await?;
         }
         Err(err) => {
+            let (code, state) = map_mysql_adapter_err(&err);
             write_packet(
                 stream,
                 *seq,
-                &encode_err_packet(1105, err.sqlstate(), &err.to_string()),
+                &encode_err_packet(code, state, &err.to_string()),
             )
             .await?;
         }
@@ -824,13 +1028,15 @@ pub async fn spawn_loopback_server_with_adapter(
 ) -> Result<(SocketAddr, JoinHandle<()>), MySqlWireError> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let cancels = Arc::new(MysqlCancelRegistry::new());
     let handle = tokio::spawn(async move {
         while let Ok((stream, _peer)) = listener.accept().await {
             let cfg = config.clone();
             let adp = adapter.clone();
             let creds = default_creds.clone();
+            let c = Arc::clone(&cancels);
             tokio::spawn(async move {
-                let _ = handle_mysql_engine_conn(stream, cfg, adp, creds).await;
+                let _ = handle_mysql_engine_conn(stream, cfg, adp, creds, c).await;
             });
         }
     });
@@ -1102,6 +1308,163 @@ mod tests {
         let valid = caching_sha2_password_scramble(&nonce, "expected-secret");
         let valid_reply = send_handshake_auth(addr, "owner", &valid).await;
         assert_eq!(valid_reply, vec![0x01, CACHING_SHA2_FAST_AUTH_OK]);
+
+        handle.abort();
+    }
+
+    async fn mysql_connect_and_auth(addr: SocketAddr, user: &str) -> (TcpStream, u32) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let (_seq, hs) = read_packet(&mut stream, 1024 * 1024).await.expect("hs");
+        // HandshakeV10: 1 byte protocol (0x0A), NUL-terminated server_version, then 4-byte LE connection_id.
+        let nul = hs[1..].iter().position(|&b| b == 0).expect("nul") + 1;
+        let conn_id = u32::from_le_bytes([hs[nul + 1], hs[nul + 2], hs[nul + 3], hs[nul + 4]]);
+
+        let mut resp = Vec::new();
+        let caps = CLIENT_PROTOCOL_41
+            | CLIENT_SECURE_CONNECTION
+            | CLIENT_CONNECT_WITH_DB
+            | CLIENT_PLUGIN_AUTH;
+        resp.extend_from_slice(&caps.to_le_bytes());
+        resp.extend_from_slice(&(16 * 1024 * 1024u32).to_le_bytes());
+        resp.push(45);
+        resp.extend_from_slice(&[0u8; 23]);
+        resp.extend_from_slice(user.as_bytes());
+        resp.push(0);
+        resp.push(0);
+        resp.extend_from_slice(b"default\0");
+        resp.extend_from_slice(CACHING_SHA2_PLUGIN.as_bytes());
+        resp.push(0);
+        write_packet(&mut stream, 1, &resp)
+            .await
+            .expect("write auth");
+        stream.flush().await.expect("flush");
+        let (_seq, ok) = read_packet(&mut stream, 1024 * 1024).await.expect("ok");
+        assert_eq!(ok[0], 0x00, "expected OK packet after auth");
+        (stream, conn_id)
+    }
+
+    async fn mysql_send_query(stream: &mut TcpStream, sql: &str) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(1 + sql.len());
+        pkt.push(Command::Query as u8);
+        pkt.extend_from_slice(sql.as_bytes());
+        write_packet(stream, 0, &pkt).await.expect("write query");
+        stream.flush().await.expect("flush");
+        read_packet(stream, 1024 * 1024)
+            .await
+            .expect("read query reply")
+            .1
+    }
+
+    async fn mysql_drain_resultset(stream: &mut TcpStream) {
+        loop {
+            let (_seq, pkt) = read_packet(stream, 1024 * 1024).await.expect("drain");
+            if pkt[0] == 0xFE && pkt.len() < 9 {
+                // First EOF ends columns; read rows until second EOF.
+                loop {
+                    let (_seq2, pkt2) = read_packet(stream, 1024 * 1024).await.expect("drain2");
+                    if pkt2[0] == 0xFE && pkt2.len() < 9 {
+                        return;
+                    }
+                }
+            } else if pkt[0] == 0x00 || pkt[0] == 0xFF {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mysqlwire_governor_overload_1040_cancel_1317_and_storm_zero_leak() {
+        use varta_core::{EngineConfig, GovernorConfig};
+        use varta_engine_adapter::AdapterBudgets;
+
+        let gov_cfg = GovernorConfig {
+            max_concurrent_admissions: 2,
+            reserved_admin_permits: 1,
+            admission_wait_timeout_ms: 30,
+            memory_budget_bytes: 8 * 1024 * 1024,
+            ..GovernorConfig::default()
+        };
+        let cfg = EngineConfig {
+            governor_config: gov_cfg,
+            ..EngineConfig::default()
+        };
+        let adapter = ExperimentalEngineAdapter::open(cfg, AdapterBudgets::default())
+            .await
+            .expect("open adapter");
+        let pass = SecretString::new("mysql-qual-pass".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+
+        let (addr, handle) = spawn_loopback_server_with_adapter(
+            MySqlServerConfig::default(),
+            adapter.clone(),
+            creds,
+        )
+        .await
+        .expect("spawn mysql");
+
+        let (mut stream, conn_id) = mysql_connect_and_auth(addr, "owner").await;
+        let create_reply =
+            mysql_send_query(&mut stream, "CREATE TABLE my_qual (id INT PRIMARY KEY)").await;
+        assert_eq!(create_reply[0], 0x00);
+
+        // 1) Saturate the 1 general permit -> MySQL query must return ERR 1040.
+        let held_permit = adapter
+            .engine()
+            .governor()
+            .admit(WorkloadClass::Interactive)
+            .await
+            .expect("hold permit");
+        let overload_reply = mysql_send_query(&mut stream, "SELECT id FROM my_qual").await;
+        assert_eq!(overload_reply[0], 0xFF);
+        assert_eq!(
+            u16::from_le_bytes([overload_reply[1], overload_reply[2]]),
+            1040
+        );
+
+        // Release permit -> query recovers cleanly.
+        drop(held_permit);
+        let ok_reply = mysql_send_query(&mut stream, "SELECT id FROM my_qual").await;
+        assert_ne!(ok_reply[0], 0xFF);
+        mysql_drain_resultset(&mut stream).await;
+
+        // 2) KILL QUERY <conn_id> from a second connection -> ERR 1317 / HY000.
+        let (mut killer, _) = mysql_connect_and_auth(addr, "owner").await;
+        let kill_reply = mysql_send_query(&mut killer, &format!("KILL QUERY {conn_id}")).await;
+        assert_eq!(kill_reply[0], 0x00);
+
+        let cancelled_reply = mysql_send_query(&mut stream, "SELECT id FROM my_qual").await;
+        assert_eq!(cancelled_reply[0], 0xFF);
+        assert_eq!(
+            u16::from_le_bytes([cancelled_reply[1], cancelled_reply[2]]),
+            1317
+        );
+        assert!(String::from_utf8_lossy(&cancelled_reply).contains("HY000"));
+
+        // 3) 50-task concurrent storm -> zero panics, zero leaked permits.
+        let mut tasks = Vec::new();
+        for _ in 0..50usize {
+            tasks.push(tokio::spawn(async move {
+                let (mut s, _) = mysql_connect_and_auth(addr, "owner").await;
+                let first = mysql_send_query(&mut s, "SELECT id FROM my_qual").await;
+                if first[0] == 0xFF {
+                    let code = u16::from_le_bytes([first[1], first[2]]);
+                    assert_eq!(code, 1040, "unexpected mysql err code: {code}");
+                } else {
+                    mysql_drain_resultset(&mut s).await;
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.expect("mysql storm task must not panic");
+        }
+
+        let gm = adapter.engine().governor().metrics();
+        assert_eq!(gm.active_admissions, 0);
+        assert_eq!(gm.memory_used_bytes, 0);
 
         handle.abort();
     }

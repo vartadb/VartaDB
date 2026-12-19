@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef};
 use varta_ir::{
-    IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec, OnConflictPolicy,
+    IrMerge, IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec,
+    MergeMatchedAction, MergeNotMatchedAction, MergeSource, MergeWhenClause, OnConflictPolicy,
     SemanticMode, SetOpKind,
 };
 use varta_types::{
@@ -103,6 +104,40 @@ pub fn parse_sql_to_ir_with_dialect(
         )));
     }
     Ok(stmt)
+}
+
+/// Parses a SQL `MERGE INTO ... USING ... ON ...` statement into [`IrMerge`].
+pub fn parse_sql_merge_to_ir(
+    input: &str,
+    limits: &VqlLimits,
+    dialect: SqlDialect,
+) -> Result<IrMerge> {
+    let tokens = tokenize_sql(input, limits)?;
+    if tokens.is_empty() {
+        return Err(VartaError::invalid_query("empty SQL statement"));
+    }
+    let mut parser = SqlParser {
+        raw_input: input,
+        tokens,
+        pos: 0,
+        limits,
+        dialect,
+        subqueries: Vec::new(),
+        in_having: false,
+        having_aggs: Vec::new(),
+    };
+    parser.expect_kw("MERGE")?;
+    let merge = parser.parse_merge(0)?;
+    if parser.peek_kind() == Some(&SqlTokenKind::Semicolon) {
+        parser.next();
+    }
+    if let Some(tok) = parser.peek() {
+        return Err(VartaError::invalid_query(format!(
+            "unexpected trailing token {:?} at byte {} (only one SQL statement per request)",
+            tok.kind, tok.offset
+        )));
+    }
+    Ok(merge)
 }
 
 fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
@@ -617,6 +652,12 @@ impl<'a> SqlParser<'a> {
         if self.consume_kw("DELETE") {
             return self.parse_delete(depth);
         }
+        if self.consume_kw("MERGE") {
+            let _ = self.parse_merge(depth)?;
+            return Err(VartaError::unsupported_feature(
+                "MERGE statement execution is not yet supported in varta-core",
+            ));
+        }
         if self.consume_kw("WITH") {
             return self.parse_with_query(depth).map(IrStatement::Query);
         }
@@ -991,6 +1032,12 @@ impl<'a> SqlParser<'a> {
             }
         }
         self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            self.parse_sql_server_output_clause()?;
+            return Err(VartaError::unsupported_feature(
+                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
+            ));
+        }
         self.expect_kw("VALUES")?;
         self.expect_kind(&SqlTokenKind::LParen, "'('")?;
         let mut vals = Vec::new();
@@ -1091,6 +1138,12 @@ impl<'a> SqlParser<'a> {
                 break;
             }
         }
+        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            self.parse_sql_server_output_clause()?;
+            return Err(VartaError::unsupported_feature(
+                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
+            ));
+        }
         if !self.consume_kw("WHERE") {
             return Err(VartaError::invalid_query(
                 "UPDATE requires a WHERE clause in SQL S1",
@@ -1110,6 +1163,12 @@ impl<'a> SqlParser<'a> {
     fn parse_delete(&mut self, depth: usize) -> Result<IrStatement> {
         self.expect_kw("FROM")?;
         let table = self.expect_ident("table name")?;
+        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            self.parse_sql_server_output_clause()?;
+            return Err(VartaError::unsupported_feature(
+                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
+            ));
+        }
         if !self.consume_kw("WHERE") {
             return Err(VartaError::invalid_query(
                 "DELETE requires a WHERE clause in SQL S1",
@@ -1122,6 +1181,153 @@ impl<'a> SqlParser<'a> {
             filter: Some(filter),
             sort: Vec::new(),
             limit: None,
+        })
+    }
+
+    fn parse_sql_server_output_clause(&mut self) -> Result<()> {
+        loop {
+            let prefix = self.expect_ident("INSERTED or DELETED")?;
+            let upper = prefix.to_ascii_uppercase();
+            if upper != "INSERTED" && upper != "DELETED" {
+                return Err(VartaError::invalid_query(format!(
+                    "expected INSERTED or DELETED in OUTPUT clause, found '{prefix}'"
+                )));
+            }
+            self.expect_kind(&SqlTokenKind::Dot, "'.'")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Star) {
+                self.next();
+            } else {
+                let _col = self.expect_ident("OUTPUT column name")?;
+            }
+            if self.consume_kw("AS") {
+                let _alias = self.expect_ident("OUTPUT column alias")?;
+            }
+            if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_merge(&mut self, depth: usize) -> Result<IrMerge> {
+        self.check_depth(depth)?;
+        self.expect_kw("INTO")?;
+        let target_collection = self.expect_ident("MERGE target table")?;
+        let target_alias = if self.consume_kw("AS") {
+            Some(self.expect_ident("MERGE target alias")?)
+        } else if !self.peek_any_kw(&["USING"]) {
+            self.parse_optional_table_alias()?
+        } else {
+            None
+        };
+        self.expect_kw("USING")?;
+        let source = if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+            self.next();
+            let query = self.parse_subquery(depth + 1)?;
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            let alias = if self.consume_kw("AS") {
+                Some(self.expect_ident("MERGE source alias")?)
+            } else if !self.peek_any_kw(&["ON"]) {
+                self.parse_optional_table_alias()?
+            } else {
+                None
+            };
+            MergeSource::Subquery {
+                query: Box::new(query),
+                alias,
+            }
+        } else {
+            let collection = self.expect_ident("MERGE source table")?;
+            let alias = if self.consume_kw("AS") {
+                Some(self.expect_ident("MERGE source alias")?)
+            } else if !self.peek_any_kw(&["ON"]) {
+                self.parse_optional_table_alias()?
+            } else {
+                None
+            };
+            MergeSource::Table { collection, alias }
+        };
+        self.expect_kw("ON")?;
+        let on_condition = self.parse_or_expr(depth + 1)?;
+        let mut when_clauses = Vec::new();
+        while self.consume_kw("WHEN") {
+            let is_not_matched = self.consume_kw("NOT");
+            self.expect_kw("MATCHED")?;
+            let condition = if self.consume_kw("AND") {
+                Some(self.parse_or_expr(depth + 1)?)
+            } else {
+                None
+            };
+            self.expect_kw("THEN")?;
+            if !is_not_matched {
+                let action = if self.consume_kw("UPDATE") {
+                    self.expect_kw("SET")?;
+                    let mut assignments = Vec::new();
+                    loop {
+                        let col = self.parse_dotted_name("MERGE UPDATE column")?;
+                        self.expect_kind(&SqlTokenKind::Eq, "'='")?;
+                        let val = self.parse_sql_value_expr(depth + 1, true)?;
+                        assignments.push((col, val));
+                        if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                            self.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    MergeMatchedAction::Update { assignments }
+                } else if self.consume_kw("DELETE") {
+                    MergeMatchedAction::Delete
+                } else {
+                    return Err(VartaError::invalid_query(
+                        "expected UPDATE SET or DELETE after WHEN MATCHED THEN",
+                    ));
+                };
+                when_clauses.push(MergeWhenClause::Matched { condition, action });
+            } else {
+                self.expect_kw("INSERT")?;
+                let columns = if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                    self.parse_paren_ident_list("MERGE INSERT column")?
+                } else {
+                    Vec::new()
+                };
+                self.expect_kw("VALUES")?;
+                self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+                let mut values = Vec::new();
+                loop {
+                    values.push(self.parse_sql_value_expr(depth + 1, true)?);
+                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                if !columns.is_empty() && columns.len() != values.len() {
+                    return Err(VartaError::invalid_query(format!(
+                        "MERGE INSERT column count ({}) does not match VALUES count ({})",
+                        columns.len(),
+                        values.len()
+                    )));
+                }
+                when_clauses.push(MergeWhenClause::NotMatched {
+                    condition,
+                    action: MergeNotMatchedAction::Insert { columns, values },
+                });
+            }
+        }
+        if when_clauses.is_empty() {
+            return Err(VartaError::invalid_query(
+                "MERGE requires at least one WHEN MATCHED or WHEN NOT MATCHED clause",
+            ));
+        }
+        Ok(IrMerge {
+            target_collection,
+            target_alias,
+            source,
+            on_condition,
+            when_clauses,
         })
     }
 
@@ -1592,10 +1798,17 @@ impl<'a> SqlParser<'a> {
                     Some(SqlToken {
                         kind: SqlTokenKind::Int(n),
                         ..
-                    }) if n >= 0 => LimitSpec::Literal(n as usize),
+                    }) if n >= 0 => LimitSpec::Literal(
+                        usize::try_from(n)
+                            .map_err(|_| VartaError::resource_limit("FETCH exceeds usize"))?,
+                    ),
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Param(p),
+                        ..
+                    }) => LimitSpec::Param(p),
                     _ => {
                         return Err(VartaError::invalid_query(
-                            "FETCH FIRST/NEXT requires a non-negative integer literal",
+                            "FETCH FIRST/NEXT requires a non-negative integer literal or parameter",
                         ));
                     }
                 };
@@ -1648,6 +1861,7 @@ impl<'a> SqlParser<'a> {
                     }
                 };
                 offset_spec = Some(spec);
+                let _ = self.consume_kw("ROWS") || self.consume_kw("ROW");
             } else {
                 break;
             }
@@ -2360,6 +2574,24 @@ impl<'a> SqlParser<'a> {
                                 }
                                 CastType::Decimal
                             }
+                            "DECFLOAT" if self.dialect == SqlDialect::Db2Luw => {
+                                if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                                    self.next();
+                                    match self.next().cloned() {
+                                        Some(SqlToken {
+                                            kind: SqlTokenKind::Int(16 | 34),
+                                            ..
+                                        }) => {}
+                                        _ => {
+                                            return Err(VartaError::invalid_query(
+                                                "DECFLOAT precision must be 16 or 34",
+                                            ));
+                                        }
+                                    }
+                                    self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                                }
+                                CastType::Decimal
+                            }
                             "DATE" => CastType::Date,
                             "TIMESTAMP" => CastType::Timestamp,
                             "BYTEA" => CastType::Bytes,
@@ -2408,6 +2640,60 @@ impl<'a> SqlParser<'a> {
                         });
                         Ok(ValueExpr::Field(alias))
                     }
+                    "NVL"
+                        if self.dialect == SqlDialect::Oracle19c
+                            && self.peek_kind() == Some(&SqlTokenKind::LParen) =>
+                    {
+                        let args = self.parse_paren_value_expr_list(depth + 1, allow_fields)?;
+                        if args.len() != 2 {
+                            return Err(VartaError::invalid_query(
+                                "NVL requires exactly 2 arguments",
+                            ));
+                        }
+                        Ok(ValueExpr::Call {
+                            func: ScalarFunc::Coalesce,
+                            args,
+                        })
+                    }
+                    "DECODE"
+                        if self.dialect == SqlDialect::Oracle19c
+                            && self.peek_kind() == Some(&SqlTokenKind::LParen) =>
+                    {
+                        let args = self.parse_paren_value_expr_list(depth + 1, allow_fields)?;
+                        if args.len() < 3 {
+                            return Err(VartaError::invalid_query(
+                                "DECODE requires at least 3 arguments (expr, search, result)",
+                            ));
+                        }
+                        let mut iter = args.into_iter();
+                        let base = iter.next().ok_or_else(|| {
+                            VartaError::invalid_query("DECODE requires a base expression")
+                        })?;
+                        let rest: Vec<ValueExpr> = iter.collect();
+                        let pair_count = rest.len() / 2;
+                        let mut acc = if rest.len() % 2 == 1 {
+                            rest.last()
+                                .cloned()
+                                .unwrap_or(ValueExpr::Literal(Value::Null))
+                        } else {
+                            ValueExpr::Literal(Value::Null)
+                        };
+                        for i in (0..pair_count).rev() {
+                            let search = rest[i * 2].clone();
+                            let result = rest[i * 2 + 1].clone();
+                            let cond = Expr::IsDistinctFrom {
+                                lhs: base.clone(),
+                                rhs: search,
+                                negated: true,
+                            };
+                            acc = ValueExpr::If {
+                                cond: Box::new(cond),
+                                then_expr: Box::new(result),
+                                else_expr: Box::new(acc),
+                            };
+                        }
+                        Ok(acc)
+                    }
                     _ if self.peek_kind() == Some(&SqlTokenKind::LParen) => {
                         let func = match upper.as_str() {
                             "COALESCE" => ScalarFunc::Coalesce,
@@ -2426,19 +2712,7 @@ impl<'a> SqlParser<'a> {
                                 )));
                             }
                         };
-                        self.next(); // '('
-                        let mut args = Vec::new();
-                        if self.peek_kind() != Some(&SqlTokenKind::RParen) {
-                            loop {
-                                args.push(self.parse_sql_value_expr(depth + 1, allow_fields)?);
-                                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
-                                    self.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                        let args = self.parse_paren_value_expr_list(depth + 1, allow_fields)?;
                         Ok(ValueExpr::Call { func, args })
                     }
                     _ if allow_fields => {
@@ -2462,6 +2736,27 @@ impl<'a> SqlParser<'a> {
             ))),
             None => Err(VartaError::invalid_query("expected SQL value")),
         }
+    }
+
+    fn parse_paren_value_expr_list(
+        &mut self,
+        depth: usize,
+        allow_fields: bool,
+    ) -> Result<Vec<ValueExpr>> {
+        self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+        let mut args = Vec::new();
+        if self.peek_kind() != Some(&SqlTokenKind::RParen) {
+            loop {
+                args.push(self.parse_sql_value_expr(depth, allow_fields)?);
+                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+        Ok(args)
     }
 
     fn parse_sql_case(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
@@ -2759,6 +3054,202 @@ mod tests {
             SqlDialect::Db2Luw,
         )
         .is_err());
+    }
+
+    #[test]
+    fn wave16_oracle_nvl_decode_pagination_mssql_output_db2_decfloat() {
+        let limits = VqlLimits::default();
+
+        // Oracle NVL -> Coalesce
+        let nvl_ir = parse_sql_to_ir_with_dialect(
+            "SELECT NVL(note, 'missing') AS n FROM ora_t;",
+            &limits,
+            SqlDialect::Oracle19c,
+        )
+        .unwrap();
+        match nvl_ir {
+            IrStatement::Query(q) => {
+                let has_coalesce = q.stages.iter().any(|s| {
+                    matches!(
+                        s,
+                        IrStage::Project(items)
+                            if matches!(
+                                items.first().and_then(|p| p.expr.as_ref()),
+                                Some(ValueExpr::Call {
+                                    func: ScalarFunc::Coalesce,
+                                    args
+                                }) if args.len() == 2
+                            )
+                    )
+                });
+                assert!(has_coalesce, "expected NVL lowered to Coalesce");
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT NVL(note) FROM ora_t;",
+                &limits,
+                SqlDialect::Oracle19c,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidQuery
+        );
+
+        // Oracle DECODE -> nested If with IsDistinctFrom (NULL matches NULL)
+        let decode_ir = parse_sql_to_ir_with_dialect(
+            "SELECT DECODE(code, 'A', 1, NULL, 9, 0) AS d FROM ora_t;",
+            &limits,
+            SqlDialect::Oracle19c,
+        )
+        .unwrap();
+        match decode_ir {
+            IrStatement::Query(q) => {
+                let has_if = q.stages.iter().any(|s| {
+                    matches!(
+                        s,
+                        IrStage::Project(items)
+                            if matches!(
+                                items.first().and_then(|p| p.expr.as_ref()),
+                                Some(ValueExpr::If { cond, .. })
+                                    if matches!(cond.as_ref(), Expr::IsDistinctFrom { negated: true, .. })
+                            )
+                    )
+                });
+                assert!(has_if, "expected DECODE lowered to ValueExpr::If");
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT DECODE(code, 'A') FROM ora_t;",
+                &limits,
+                SqlDialect::Oracle19c,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidQuery
+        );
+
+        // Oracle & SQL Server OFFSET m ROWS FETCH NEXT n ROWS ONLY
+        for dialect in [SqlDialect::Oracle19c, SqlDialect::SqlServer] {
+            let paged = parse_sql_to_ir_with_dialect(
+                "SELECT _id FROM items ORDER BY _id ASC OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY;",
+                &limits,
+                dialect,
+            )
+            .unwrap();
+            match paged {
+                IrStatement::Query(q) => {
+                    assert!(q
+                        .stages
+                        .iter()
+                        .any(|s| matches!(s, IrStage::Offset(LimitSpec::Literal(2)))));
+                    assert!(q
+                        .stages
+                        .iter()
+                        .any(|s| matches!(s, IrStage::Limit(LimitSpec::Literal(3)))));
+                }
+                other => panic!("expected Query, got {other:?}"),
+            }
+        }
+
+        // SQL Server OUTPUT INSERTED.* / DELETED.* -> explicit UnsupportedFeature; invalid prefix -> InvalidQuery
+        for output_sql in [
+            "INSERT INTO ms_t (_id, v) OUTPUT INSERTED.* VALUES ('1', 10);",
+            "UPDATE ms_t SET v = 20 OUTPUT INSERTED.v WHERE _id = '1';",
+            "DELETE FROM ms_t OUTPUT DELETED.* WHERE _id = '1';",
+        ] {
+            assert_eq!(
+                parse_sql_to_ir_with_dialect(output_sql, &limits, SqlDialect::SqlServer)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsupportedFeature,
+                "expected UnsupportedFeature for `{output_sql}`"
+            );
+        }
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(
+                "INSERT INTO ms_t (_id, v) OUTPUT BOGUS.* VALUES ('1', 10);",
+                &limits,
+                SqlDialect::SqlServer,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidQuery
+        );
+
+        // Db2 CAST(... AS DECFLOAT(16|34))
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT CAST(amt AS DECFLOAT(34)) AS d FROM db2_t;",
+                &limits,
+                SqlDialect::Db2Luw,
+            )
+            .unwrap(),
+            IrStatement::Query(_)
+        ));
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT CAST(amt AS DECFLOAT(17)) AS d FROM db2_t;",
+                &limits,
+                SqlDialect::Db2Luw,
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidQuery
+        );
+    }
+
+    #[test]
+    fn wave16_merge_parser_and_diagnostic_boundary() {
+        let limits = VqlLimits::default();
+        let merge_sql = "MERGE INTO target_tbl t \
+            USING source_tbl s ON (t._id = s._id) \
+            WHEN MATCHED AND s.active = 1 THEN UPDATE SET t.amt = s.amt \
+            WHEN MATCHED THEN DELETE \
+            WHEN NOT MATCHED THEN INSERT (_id, amt) VALUES (s._id, s.amt);";
+
+        let ir_merge = parse_sql_merge_to_ir(merge_sql, &limits, SqlDialect::Native).unwrap();
+        assert_eq!(ir_merge.target_collection, "target_tbl");
+        assert_eq!(ir_merge.target_alias.as_deref(), Some("t"));
+        assert_eq!(ir_merge.when_clauses.len(), 3);
+
+        let subq_merge = parse_sql_merge_to_ir(
+            "MERGE INTO target_tbl USING (SELECT _id, amt FROM source_tbl) s ON (target_tbl._id = s._id) \
+             WHEN NOT MATCHED THEN INSERT (_id, amt) VALUES (s._id, s.amt);",
+            &limits,
+            SqlDialect::Oracle19c,
+        )
+        .unwrap();
+        assert!(matches!(
+            subq_merge.source,
+            varta_ir::MergeSource::Subquery { .. }
+        ));
+
+        // Execution path returns explicit UnsupportedFeature
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(merge_sql, &limits, SqlDialect::Native)
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsupportedFeature
+        );
+
+        // Malformed MERGE returns InvalidQuery
+        for bad_merge in [
+            "MERGE INTO t USING s;",
+            "MERGE INTO t USING s ON (t._id = s._id);",
+            "MERGE INTO t USING s ON (t._id = s._id) WHEN NOT MATCHED THEN INSERT (_id, a) VALUES (s._id);",
+        ] {
+            assert_eq!(
+                parse_sql_to_ir_with_dialect(bad_merge, &limits, SqlDialect::Native)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidQuery,
+                "expected InvalidQuery for `{bad_merge}`"
+            );
+        }
     }
 
     proptest! {
