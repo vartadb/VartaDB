@@ -46,6 +46,7 @@ async fn d1_concurrent_commits_and_rapid_checkpoints_no_deadlock() {
             maintenance_interval_ms: 10,
             gc_min_interval_ms: 15,
             checkpoint_wal_bytes_threshold: 4 * 1024,
+            ..LifecycleConfig::default()
         },
     );
     let engine = Engine::open(cfg).await.unwrap();
@@ -288,6 +289,7 @@ async fn d4_lifecycle_disabled_vs_enabled_negative_control() {
         maintenance_interval_ms: 10,
         gc_min_interval_ms: 15,
         checkpoint_wal_bytes_threshold: 8 * 1024,
+        ..LifecycleConfig::default()
     })
     .await;
 

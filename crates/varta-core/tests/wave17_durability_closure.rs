@@ -46,6 +46,7 @@ fn disk_cfg(dir: PathBuf, key: EncryptionKey, auto_lifecycle: bool) -> EngineCon
             maintenance_interval_ms: 10,
             gc_min_interval_ms: 15,
             checkpoint_wal_bytes_threshold: 4 * 1024,
+            ..LifecycleConfig::default()
         }
     } else {
         LifecycleConfig {

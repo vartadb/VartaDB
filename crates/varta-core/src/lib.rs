@@ -198,6 +198,10 @@ pub struct LifecycleConfig {
     pub checkpoint_wal_bytes_threshold: u64,
     pub maintenance_interval_ms: u64,
     pub gc_min_interval_ms: u64,
+    /// When true (and group_commit is disabled), uses a short consistency barrier +
+    /// pinned MVCC snapshot + sequence-bounded WAL reclamation instead of holding
+    /// `checkpoint_write_gate` across serialization and checkpoint fsync (`Wave 18`).
+    pub concurrent_checkpoint: bool,
 }
 
 impl Default for LifecycleConfig {
@@ -207,6 +211,7 @@ impl Default for LifecycleConfig {
             checkpoint_wal_bytes_threshold: 16 * 1024 * 1024,
             maintenance_interval_ms: 1000,
             gc_min_interval_ms: 500,
+            concurrent_checkpoint: true,
         }
     }
 }
@@ -1600,7 +1605,110 @@ impl Engine {
                         .record_gate_hold_us(self.1.elapsed().as_micros() as u64);
                 }
             }
-            let _hold_timer = HoldTimer(&engine.inner.liveness, gate_hold_t0);
+            let hold_timer = HoldTimer(&engine.inner.liveness, gate_hold_t0);
+
+            let use_concurrent = engine.inner.config.lifecycle_config.concurrent_checkpoint
+                && engine.inner.group_committer.is_none();
+
+            if use_concurrent {
+                let tx = engine.inner.txn_mgr.begin()?;
+                let snap_seq = tx.snapshot_seq();
+                let cat_snapshot = {
+                    let guard = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    guard.clone()
+                };
+                let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+                let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+                let (ckpt_seq, dir_buf, max_frame_bytes) = {
+                    let j = journal_arc
+                        .lock()
+                        .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                    (
+                        j.last_seq().max(snap_seq),
+                        j.dir().to_path_buf(),
+                        j.max_frame_bytes(),
+                    )
+                };
+                // Release the exclusive write gate immediately after pinning the MVCC snapshot
+                // and capturing the WAL watermark so foreground writes proceed concurrently.
+                drop(_write_gate);
+                drop(hold_timer);
+
+                struct RollbackGuard(Option<varta_txn::Transaction>);
+                impl Drop for RollbackGuard {
+                    fn drop(&mut self) {
+                        if let Some(t) = self.0.take() {
+                            t.rollback();
+                        }
+                    }
+                }
+                let _tx_pin = RollbackGuard(Some(tx));
+
+                let mut collections = BTreeMap::new();
+                for coll_name in cat_snapshot.list_collections() {
+                    let def = cat_snapshot.get_collection(coll_name)?.clone();
+                    let ver_entries = engine
+                        .inner
+                        .txn_mgr
+                        .export_retained_versions_for_checkpoint(coll_name)?;
+                    let mut version_history = Vec::with_capacity(ver_entries.len());
+                    for (rid, vseq, doc_opt) in ver_entries {
+                        if vseq > snap_seq {
+                            continue;
+                        }
+                        let doc_canonical_json = match doc_opt {
+                            Some(d) => Some(varta_types::to_canonical_json_string(
+                                &Value::Object(d.to_object()),
+                            )?),
+                            None => None,
+                        };
+                        version_history.push(CheckpointVersionEntry {
+                            id: rid.as_str().to_string(),
+                            seq: vseq,
+                            doc_canonical_json,
+                        });
+                    }
+                    collections.insert(
+                        coll_name.to_string(),
+                        CheckpointCollection {
+                            def,
+                            docs_canonical_json: Vec::new(),
+                            version_history,
+                        },
+                    );
+                }
+
+                let cipher = match &engine.inner.config.durability {
+                    DurabilityMode::Disk { disk_config, .. } => {
+                        disk_config.encryption_key.as_ref().map(AeadCipher::new)
+                    }
+                    DurabilityMode::Memory => None,
+                };
+                let state = CheckpointState {
+                    seq: ckpt_seq,
+                    collections,
+                    branches,
+                    min_retained_seq,
+                    rules: cat_snapshot.list_rules(),
+                };
+                let ckpt_name = varta_storage::write_checkpoint_artifact(
+                    &dir_buf,
+                    max_frame_bytes,
+                    cipher.as_ref(),
+                    &state,
+                )?;
+                let mut j = journal_arc
+                    .lock()
+                    .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                j.publish_checkpoint_and_reclaim_wal(ckpt_seq, ckpt_name)?;
+                return Ok(ckpt_seq);
+            }
+
+            let _hold_timer = hold_timer;
 
             let tx = engine.inner.txn_mgr.begin()?;
             let seq = tx.snapshot_seq();

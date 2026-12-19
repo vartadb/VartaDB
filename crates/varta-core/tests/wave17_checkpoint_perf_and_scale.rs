@@ -70,6 +70,7 @@ async fn d1_10k_docs_checkpoint_gate_latency_and_scale_profile() {
         maintenance_interval_ms: 25,
         gc_min_interval_ms: 50,
         checkpoint_wal_bytes_threshold: 64 * 1024,
+        ..LifecycleConfig::default()
     };
 
     {
