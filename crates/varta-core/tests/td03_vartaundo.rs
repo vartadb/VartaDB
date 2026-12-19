@@ -385,6 +385,7 @@ async fn td03_idempotency_and_expired_history_fail_closed() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     let prv = owner.preview_undo(seq_u, None, None, 1_000).unwrap();
@@ -569,6 +570,7 @@ async fn td03_security_sod_tenant_masking_and_stale_race() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Writer preview redacts masked ssn field
@@ -1109,6 +1111,7 @@ async fn td03_profile_b_resource_exhaustion() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Unapproved execution denied
@@ -1146,6 +1149,7 @@ async fn td03_profile_b_resource_exhaustion() {
     owner
         .execute_undo(&prv.undo_preview_id, "pb-ok", 1_020)
         .unwrap();
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Preview registry capacity bound (MAX_UNDO_PREVIEWS = 256):
     // generating >256 previews evicts oldest entries cleanly without leaking or blocking fresh undo.
