@@ -2301,6 +2301,7 @@ dependencies = [
  "uuid",
  "varta-catalog",
  "varta-ir",
+ "varta-observability-proto",
  "varta-query",
  "varta-security",
  "varta-sql",

@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage};
+use varta_core::{DurabilityMode, Engine, EngineConfig, LifecycleConfig, QueryLanguage};
 use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, SecretString};
 use varta_storage::{DiskConfig, GroupCommitConfig};
@@ -35,6 +35,10 @@ fn disk_cfg(dir: PathBuf, key: EncryptionKey, use_group_commit: bool) -> EngineC
                 },
                 ..DiskConfig::default()
             },
+        },
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
         },
         ..EngineConfig::default()
     }

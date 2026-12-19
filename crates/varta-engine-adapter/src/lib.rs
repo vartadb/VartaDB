@@ -224,6 +224,7 @@ pub struct AuditContext {
 pub struct CancelHandle {
     tx: watch::Sender<bool>,
     cancelled: Arc<AtomicBool>,
+    token: varta_core::CancelToken,
 }
 
 impl CancelHandle {
@@ -232,16 +233,23 @@ impl CancelHandle {
         Self {
             tx,
             cancelled: Arc::new(AtomicBool::new(false)),
+            token: varta_core::CancelToken::new(),
         }
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.token.cancel();
         let _ = self.tx.send(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Returns the underlying [`varta_core::CancelToken`] propagated into query execution.
+    pub fn token(&self) -> &varta_core::CancelToken {
+        &self.token
     }
 
     fn subscribe(&self) -> watch::Receiver<bool> {
@@ -787,22 +795,30 @@ impl AdapterSession {
             }
         }
 
+        let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
         let fut = async {
             match self.active_txn {
                 Some(txn_id) => {
                     self.session
-                        .query_managed_with_language_version(
+                        .query_managed_with_language_version_cancel(
                             txn_id,
                             input,
                             params,
                             language,
                             language_version,
+                            Some(&cancel_token),
                         )
                         .await
                 }
                 None => {
                     self.session
-                        .query_with_language_version(input, params, language, language_version)
+                        .query_with_language_version_cancel(
+                            input,
+                            params,
+                            language,
+                            language_version,
+                            Some(&cancel_token),
+                        )
                         .await
                 }
             }
@@ -814,9 +830,11 @@ impl AdapterSession {
                 tokio::select! {
                     biased;
                     _ = rx.changed() => {
+                        cancel_token.cancel();
                         return Err(AdapterError::Cancelled);
                     }
                     _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
                         return Err(AdapterError::BudgetExceeded(format!(
                             "query timeout {:?} exceeded",
                             self.budgets.query_timeout
@@ -829,6 +847,7 @@ impl AdapterSession {
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
                         return Err(AdapterError::BudgetExceeded(format!(
                             "query timeout {:?} exceeded",
                             self.budgets.query_timeout
@@ -1102,7 +1121,9 @@ mod tests {
 
         // Pre-cancelled query
         let cancel = CancelHandle::new();
+        assert!(cancel.token().check().is_ok());
         cancel.cancel();
+        assert!(cancel.token().check().is_err());
         let cancel_err = sess
             .execute_with_cancel(
                 "SELECT 1;",

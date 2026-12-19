@@ -116,9 +116,11 @@ async fn main() {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(duration_secs);
     let mut next_sample = start + Duration::from_secs(60);
+    const MAX_LATENCY_SAMPLES: usize = 4096;
     let mut ops: u64 = 0;
     let mut errors: u64 = 0;
-    let mut latencies_us: Vec<u64> = Vec::with_capacity(4096);
+    let mut latencies_us: Vec<u64> = Vec::with_capacity(MAX_LATENCY_SAMPLES);
+    let mut latency_cursor: usize = 0;
 
     while Instant::now() < deadline {
         if Instant::now() >= next_sample {
@@ -165,7 +167,13 @@ async fn main() {
             errors += 1;
             let _ = sess.rollback();
         }
-        latencies_us.push(t0.elapsed().as_micros() as u64);
+        let sample_us = t0.elapsed().as_micros() as u64;
+        if latencies_us.len() < MAX_LATENCY_SAMPLES {
+            latencies_us.push(sample_us);
+        } else {
+            latencies_us[latency_cursor] = sample_us;
+            latency_cursor = (latency_cursor + 1) % MAX_LATENCY_SAMPLES;
+        }
         ops += 1;
         if ops.is_multiple_of(500) {
             let _ = sess
