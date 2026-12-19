@@ -728,7 +728,25 @@ impl Engine {
                 data_dir,
                 disk_config,
             } => {
-                let (journal, recovered) = DiskJournal::open(data_dir, disk_config)?;
+                let (journal, recovered) = {
+                    let mut attempts = 0usize;
+                    loop {
+                        match DiskJournal::open(&data_dir, &disk_config) {
+                            Ok(res) => break res,
+                            Err(err)
+                                if err.code == varta_types::ErrorCode::StorageError
+                                    && err
+                                        .message
+                                        .contains("already locked by another process")
+                                    && attempts < 6 =>
+                            {
+                                attempts += 1;
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
                 let journal_arc = Arc::new(Mutex::new(journal));
                 let data_dir_buf = data_dir.clone();
                 let group_committer = if let Some(ref gc_cfg) = disk_config.group_commit {
