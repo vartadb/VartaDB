@@ -961,6 +961,7 @@ mod tests {
 
         // Abruptly drop the engine without graceful shutdown and reopen from encrypted storage.
         drop(adapter);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter2 =
             ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())

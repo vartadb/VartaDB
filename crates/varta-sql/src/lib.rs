@@ -3057,6 +3057,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic)]
     fn wave16_oracle_nvl_decode_pagination_mssql_output_db2_decfloat() {
         let limits = VqlLimits::default();
 
