@@ -2669,6 +2669,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wave12_dialect_parser_oracle_mssql_db2_positive_and_negative() {
+        let limits = VqlLimits::default();
+
+        // Oracle 19c: NUMBER(p, s), VARCHAR2/NVARCHAR2, DATE, ROWNUM <= N / < N
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "CREATE TABLE ora_t (_id VARCHAR2(32 CHAR) PRIMARY KEY, amt NUMBER(18, 4), dt DATE, memo NVARCHAR2(64));",
+                &limits,
+                SqlDialect::Oracle19c,
+            )
+            .unwrap(),
+            IrStatement::CreateTable { .. }
+        ));
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT _id, amt FROM ora_t WHERE ROWNUM <= 5;",
+                &limits,
+                SqlDialect::Oracle19c,
+            )
+            .unwrap(),
+            IrStatement::Query(_)
+        ));
+        assert!(parse_sql_to_ir_with_dialect(
+            "CREATE TABLE ora_bad (_id VARCHAR2(16) PRIMARY KEY);",
+            &limits,
+            SqlDialect::Native,
+        )
+        .is_err());
+
+        // SQL Server: IDENTITY, NVARCHAR, DECIMAL, DATETIME2, TOP N
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "CREATE TABLE mssql_t (_id TEXT PRIMARY KEY, seq BIGINT IDENTITY(1, 1), name NVARCHAR(100), amt DECIMAL(10, 2), ts DATETIME2(6));",
+                &limits,
+                SqlDialect::SqlServer,
+            )
+            .unwrap(),
+            IrStatement::CreateTable { .. }
+        ));
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT TOP 10 _id, amt FROM mssql_t ORDER BY _id ASC;",
+                &limits,
+                SqlDialect::SqlServer,
+            )
+            .unwrap(),
+            IrStatement::Query(_)
+        ));
+        assert!(parse_sql_to_ir_with_dialect(
+            "SELECT TOP -1 _id FROM mssql_t;",
+            &limits,
+            SqlDialect::SqlServer,
+        )
+        .is_err());
+
+        // IBM Db2 LUW: DECFLOAT(16/34), FETCH FIRST/NEXT, rejects DECFLOAT(17)
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "CREATE TABLE db2_t (_id TEXT PRIMARY KEY, f16 DECFLOAT(16), f34 DECFLOAT(34));",
+                &limits,
+                SqlDialect::Db2Luw,
+            )
+            .unwrap(),
+            IrStatement::CreateTable { .. }
+        ));
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT _id, f34 FROM db2_t FETCH FIRST 3 ROWS ONLY;",
+                &limits,
+                SqlDialect::Db2Luw,
+            )
+            .unwrap(),
+            IrStatement::Query(_)
+        ));
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(
+                "SELECT _id, f16 FROM db2_t FETCH NEXT 1 ROW ONLY;",
+                &limits,
+                SqlDialect::Db2Luw,
+            )
+            .unwrap(),
+            IrStatement::Query(_)
+        ));
+        assert!(parse_sql_to_ir_with_dialect(
+            "CREATE TABLE db2_bad (_id TEXT PRIMARY KEY, f17 DECFLOAT(17));",
+            &limits,
+            SqlDialect::Db2Luw,
+        )
+        .is_err());
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
         #[test]

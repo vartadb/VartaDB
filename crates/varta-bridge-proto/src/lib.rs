@@ -1556,4 +1556,221 @@ mod tests {
         .await
         .is_err());
     }
+
+    #[tokio::test]
+    async fn wave12_executable_bridge_oracle_mssql_db2_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds = Credentials {
+            username: "bridge_w12".to_string(),
+            password: SecretString::new("Wave12Bridge#2026!".to_string()),
+        };
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            dir.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x66u8; 32]),
+        )
+        .await
+        .unwrap();
+        adapter
+            .bootstrap_owner(&creds.username, &creds.password)
+            .unwrap();
+        let mut sess = adapter.open_session(creds, None, None).await.unwrap();
+
+        // 1. Oracle 19c: NUMBER(p, s) exact decimal, DATE preserving time through seconds,
+        //    empty-string/NULL semantics, DUAL, and ROWNUM <= N / ROWNUM < N.
+        let dual =
+            execute_bridge_poc_query(&mut sess, BridgeDialect::Oracle19c, "SELECT 1 FROM DUAL;")
+                .await
+                .unwrap();
+        assert!(matches!(
+            dual,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+
+        assert_eq!(
+            normalize_string_for_dialect(BridgeDialect::Oracle19c, ""),
+            varta_types::Value::Null,
+            "Oracle 19c must treat empty string as NULL"
+        );
+        let parsed_ora_dt = parse_oracle_date_seconds("2026-12-19 14:35:49").unwrap();
+        let parsed_ora_dt_next_sec = parse_oracle_date_seconds("2026-12-19 14:35:50").unwrap();
+        assert_eq!(
+            parsed_ora_dt,
+            parse_oracle_date_seconds("2026-12-19T14:35:49Z").unwrap()
+        );
+        assert_ne!(
+            parsed_ora_dt, parsed_ora_dt_next_sec,
+            "Oracle DATE must preserve time through seconds"
+        );
+
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "CREATE TABLE ora_ledger (_id VARCHAR2(32) PRIMARY KEY, amount NUMBER(18, 4), tx_date DATE, memo NVARCHAR2(64));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "INSERT INTO ora_ledger (_id, amount, tx_date, memo) VALUES ('o1', DECIMAL '123456.7890', TIMESTAMP '2026-12-19T14:35:49Z', 'first');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "INSERT INTO ora_ledger (_id, amount, tx_date, memo) VALUES ('o2', DECIMAL '987654.3210', TIMESTAMP '2026-12-19T15:00:01Z', NULL);",
+        )
+        .await
+        .unwrap();
+        let ora_rows = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT _id, amount, tx_date FROM ora_ledger WHERE ROWNUM < 2;",
+        )
+        .await
+        .unwrap();
+        match ora_rows {
+            AdapterQueryResult::Rows {
+                rows, total_rows, ..
+            } => {
+                assert_eq!(total_rows, 1);
+                assert_eq!(rows.len(), 1);
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        // Negative: negative ROWNUM bound rejected
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Oracle19c,
+            "SELECT _id FROM ora_ledger WHERE ROWNUM <= -1;",
+        )
+        .await
+        .is_err());
+
+        // 2. SQL Server: TOP N, IDENTITY, NVARCHAR, DECIMAL, DATETIME2
+        assert_eq!(
+            normalize_string_for_dialect(BridgeDialect::SqlServer, ""),
+            varta_types::Value::String(String::new()),
+            "SQL Server must preserve empty string as non-NULL"
+        );
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "CREATE TABLE mssql_ledger (_id TEXT PRIMARY KEY, seq_id BIGINT IDENTITY(10, 5), label NVARCHAR(128), total DECIMAL(14, 4), created_at DATETIME2(6));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO mssql_ledger (_id, seq_id, label, total, created_at) VALUES ('m1', 10, '', DECIMAL '1000.2500', TIMESTAMP '2026-12-19T08:00:00Z');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "INSERT INTO mssql_ledger (_id, seq_id, label, total, created_at) VALUES ('m2', 15, 'second', DECIMAL '2000.5000', TIMESTAMP '2026-12-19T09:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let top_one = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT TOP 1 _id, label, total FROM mssql_ledger ORDER BY _id ASC;",
+        )
+        .await
+        .unwrap();
+        match top_one {
+            AdapterQueryResult::Rows {
+                rows, total_rows, ..
+            } => {
+                assert_eq!(total_rows, 1);
+                assert_eq!(
+                    rows[0].get("_id"),
+                    Some(&varta_types::Value::String("m1".to_string()))
+                );
+                assert_eq!(
+                    rows[0].get("label"),
+                    Some(&varta_types::Value::String(String::new()))
+                );
+            }
+            other => panic!("expected Rows, got {other:?}"),
+        }
+        // Negative: NativeSql rejects SQL Server DATETIME2; SqlServer rejects negative TOP bound
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::NativeSql,
+            "CREATE TABLE bad_mssql (_id TEXT PRIMARY KEY, created DATETIME2(6));",
+        )
+        .await
+        .is_err());
+        assert!(execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "SELECT TOP -1 _id FROM mssql_ledger;",
+        )
+        .await
+        .is_err());
+
+        // 3. IBM Db2 LUW: DECFLOAT(16/34) exact decimal, FETCH FIRST/NEXT, explicit NaN/Infinity unsupported assertion
+        let df16 = validate_db2_decfloat(16, "1234567890.123456").unwrap();
+        let df34 = validate_db2_decfloat(34, "1234567890123456789012345678.123456").unwrap();
+        assert!(matches!(df16, varta_types::Value::Decimal(_)));
+        assert!(matches!(df34, varta_types::Value::Decimal(_)));
+
+        for special in ["NaN", "sNaN", "Infinity", "-Infinity", "+INF"] {
+            let err = validate_db2_decfloat(16, special).unwrap_err();
+            assert!(
+                matches!(err, BridgeError::UnsupportedFeature { .. }),
+                "expected UnsupportedFeature for {special}, got {err:?}"
+            );
+        }
+        assert!(validate_db2_decfloat(17, "1.0").is_err());
+
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "CREATE TABLE db2_ledger (_id TEXT PRIMARY KEY, d16 DECFLOAT(16), d34 DECFLOAT(34));",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "INSERT INTO db2_ledger (_id, d16, d34) VALUES ('d1', DECIMAL '1234567890.123456', DECIMAL '12345678901234567890.123456');",
+        )
+        .await
+        .unwrap();
+        execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "INSERT INTO db2_ledger (_id, d16, d34) VALUES ('d2', DECIMAL '42.50', DECIMAL '99.75');",
+        )
+        .await
+        .unwrap();
+        let fetch_first = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT _id, d16, d34 FROM db2_ledger ORDER BY _id ASC FETCH FIRST 1 ROW ONLY;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            fetch_first,
+            AdapterQueryResult::Rows { total_rows: 1, .. }
+        ));
+        let fetch_next = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::Db2Luw,
+            "SELECT _id, d16 FROM db2_ledger ORDER BY _id ASC FETCH NEXT 2 ROWS ONLY;",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            fetch_next,
+            AdapterQueryResult::Rows { total_rows: 2, .. }
+        ));
+    }
 }
