@@ -1910,6 +1910,12 @@ impl Engine {
                     "direct mutation on '{collection}' denied: guarded mutation preview and approval required"
                 )));
             }
+            IrStatement::Merge(m) if self.is_guarded_mutation_required(&m.target_collection)? => {
+                return Err(VartaError::forbidden(format!(
+                    "direct mutation on '{}' denied: guarded mutation preview and approval required",
+                    m.target_collection
+                )));
+            }
             IrStatement::TransactionBlock(stmts) => {
                 for s in stmts {
                     self.ensure_direct_mutation_allowed(s)?;
@@ -1940,6 +1946,11 @@ impl Engine {
             }
             PhysicalPlan::Update {
                 collection,
+                check_exprs,
+                ..
+            }
+            | PhysicalPlan::Merge {
+                target_collection: collection,
                 check_exprs,
                 ..
             } => {
@@ -4291,6 +4302,15 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::Get { collection, .. }
         | IrStatement::Update { collection, .. }
         | IrStatement::Delete { collection, .. } => out.push(collection.clone()),
+        IrStatement::Merge(m) => {
+            out.push(m.target_collection.clone());
+            match &m.source {
+                varta_ir::MergeSource::Table { collection, .. } => out.push(collection.clone()),
+                varta_ir::MergeSource::Subquery { query, .. } => {
+                    collect_query_collections(query, &mut out);
+                }
+            }
+        }
         IrStatement::Ensure {
             target: EnsureTarget::Get { collection, .. },
             ..
@@ -4383,6 +4403,46 @@ fn collect_ir_predicate_fields(ir: &IrStatement) -> Vec<String> {
             }
         }
         IrStatement::Ensure { predicate, .. } => collect_expr_fields(predicate, &mut out),
+        IrStatement::Merge(m) => {
+            collect_expr_fields(&m.on_condition, &mut out);
+            if let varta_ir::MergeSource::Subquery { query, .. } = &m.source {
+                collect_query_predicate_fields(query, &mut out);
+            }
+            for cl in &m.when_clauses {
+                match cl {
+                    varta_ir::MergeWhenClause::Matched { condition, action } => {
+                        if let Some(c) = condition {
+                            collect_expr_fields(c, &mut out);
+                        }
+                        if let varta_ir::MergeMatchedAction::Update { assignments } = action {
+                            for (_, vexpr) in assignments {
+                                collect_value_expr_fields(vexpr, &mut out);
+                            }
+                        }
+                    }
+                    varta_ir::MergeWhenClause::NotMatched { condition, action } => {
+                        if let Some(c) = condition {
+                            collect_expr_fields(c, &mut out);
+                        }
+                        let varta_ir::MergeNotMatchedAction::Insert { values, .. } = action;
+                        for vexpr in values {
+                            collect_value_expr_fields(vexpr, &mut out);
+                        }
+                    }
+                }
+            }
+            for f in &mut out {
+                if let Some((prefix, rest)) = f.split_once('.') {
+                    if m.target_alias.as_deref() == Some(prefix)
+                        || prefix == m.target_collection
+                        || matches!(&m.source, varta_ir::MergeSource::Table { collection, alias } if collection == prefix || alias.as_deref() == Some(prefix))
+                        || matches!(&m.source, varta_ir::MergeSource::Subquery { alias: Some(a), .. } if a == prefix)
+                    {
+                        *f = rest.to_string();
+                    }
+                }
+            }
+        }
         IrStatement::TransactionBlock(stmts) => {
             for s in stmts {
                 out.extend(collect_ir_predicate_fields(s));

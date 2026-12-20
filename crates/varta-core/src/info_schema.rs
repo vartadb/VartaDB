@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use varta_catalog::FieldConstraint;
-use varta_query::PhysicalPlan;
+use varta_query::{BoundMergeSource, PhysicalPlan};
 use varta_security::{Permission, Principal};
 use varta_types::{Result, Value};
 
@@ -29,6 +29,10 @@ pub(crate) fn plan_uses_info_schema(plan: &PhysicalPlan) -> bool {
         PhysicalPlan::WithSubqueries { subqueries, inner } => {
             subqueries.iter().any(|(p, _)| plan_uses_info_schema(p)) || plan_uses_info_schema(inner)
         }
+        PhysicalPlan::Merge {
+            source: BoundMergeSource::Subquery { plan, .. },
+            ..
+        } => plan_uses_info_schema(plan),
         _ => false,
     }
 }
@@ -429,6 +433,17 @@ pub(crate) fn build_info_schema_map(
         "information_schema.sql_features".to_string(),
         sql_features_rows,
     );
+
+    let mut dual_row = BTreeMap::new();
+    dual_row.insert("DUMMY".to_string(), Value::String("X".to_string()));
+    dual_row.insert("dummy".to_string(), Value::String("X".to_string()));
+    map.insert("dual".to_string(), vec![dual_row.clone()]);
+    map.insert("sys.dual".to_string(), vec![dual_row]);
+
+    let mut sysdummy_row = BTreeMap::new();
+    sysdummy_row.insert("IBMREQD".to_string(), Value::String("Y".to_string()));
+    sysdummy_row.insert("ibmreqd".to_string(), Value::String("Y".to_string()));
+    map.insert("sysibm.sysdummy1".to_string(), vec![sysdummy_row]);
 
     populate_pg_catalog_views(&cat, principal, &mut map);
     Ok(map)

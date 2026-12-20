@@ -146,7 +146,10 @@ pub fn is_virtual_catalog_name(name: &str) -> bool {
         || lower.starts_with("pg_catalog.")
         || matches!(
             lower.as_str(),
-            "pg_type"
+            "dual"
+                | "sys.dual"
+                | "sysibm.sysdummy1"
+                | "pg_type"
                 | "pg_namespace"
                 | "pg_class"
                 | "pg_attribute"
@@ -285,6 +288,7 @@ pub enum IrStatement {
         sort: Vec<IrOrderKey>,
         limit: Option<LimitSpec>,
     },
+    Merge(IrMerge),
     Ensure {
         target: EnsureTarget,
         predicate: Expr,
@@ -441,9 +445,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         | IrStatement::CreateRule { .. }
         | IrStatement::DropRule { .. } => IrEffect::Catalog,
         IrStatement::ListBranches | IrStatement::ListRules => IrEffect::Read,
-        IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {
-            IrEffect::Write
-        }
+        IrStatement::Insert { .. }
+        | IrStatement::Update { .. }
+        | IrStatement::Delete { .. }
+        | IrStatement::Merge(_) => IrEffect::Write,
         IrStatement::Get { .. } | IrStatement::Query(_) | IrStatement::Ensure { .. } => {
             IrEffect::Read
         }
@@ -471,6 +476,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
 pub fn validate_ir_scope(stmt: &IrStatement) -> Result<()> {
     match stmt {
         IrStatement::Query(q) => validate_query_scope(q),
+        IrStatement::Merge(m) => match &m.source {
+            MergeSource::Subquery { query, .. } => validate_query_scope(query),
+            MergeSource::Table { .. } => Ok(()),
+        },
         IrStatement::Explain(inner) => validate_ir_scope(inner),
         IrStatement::TransactionBlock(stmts) => {
             for s in stmts {

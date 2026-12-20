@@ -653,10 +653,8 @@ impl<'a> SqlParser<'a> {
             return self.parse_delete(depth);
         }
         if self.consume_kw("MERGE") {
-            let _ = self.parse_merge(depth)?;
-            return Err(VartaError::unsupported_feature(
-                "MERGE statement execution is not yet supported in varta-core",
-            ));
+            let merge = self.parse_merge(depth)?;
+            return Ok(IrStatement::Merge(merge));
         }
         if self.consume_kw("WITH") {
             return self.parse_with_query(depth).map(IrStatement::Query);
@@ -1213,7 +1211,12 @@ impl<'a> SqlParser<'a> {
 
     fn parse_merge(&mut self, depth: usize) -> Result<IrMerge> {
         self.check_depth(depth)?;
-        self.expect_kw("INTO")?;
+        if self.consume_kw("TOP") {
+            return Err(VartaError::unsupported_feature(
+                "SQL Server MERGE TOP clause is not supported in native MERGE",
+            ));
+        }
+        let _ = self.consume_kw("INTO");
         let target_collection = self.expect_ident("MERGE target table")?;
         let target_alias = if self.consume_kw("AS") {
             Some(self.expect_ident("MERGE target alias")?)
@@ -1239,7 +1242,16 @@ impl<'a> SqlParser<'a> {
                 alias,
             }
         } else {
-            let collection = self.expect_ident("MERGE source table")?;
+            let mut collection = self.expect_ident("MERGE source table")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                self.next();
+                let sub = self.expect_ident("MERGE source view")?;
+                collection = format!(
+                    "{}.{}",
+                    collection.to_ascii_lowercase(),
+                    sub.to_ascii_lowercase()
+                );
+            }
             let alias = if self.consume_kw("AS") {
                 Some(self.expect_ident("MERGE source alias")?)
             } else if !self.peek_any_kw(&["ON"]) {
@@ -1255,6 +1267,14 @@ impl<'a> SqlParser<'a> {
         while self.consume_kw("WHEN") {
             let is_not_matched = self.consume_kw("NOT");
             self.expect_kw("MATCHED")?;
+            if is_not_matched && self.consume_kw("BY") {
+                if self.consume_kw("SOURCE") {
+                    return Err(VartaError::unsupported_feature(
+                        "WHEN NOT MATCHED BY SOURCE is not supported in native MERGE",
+                    ));
+                }
+                self.expect_kw("TARGET")?;
+            }
             let condition = if self.consume_kw("AND") {
                 Some(self.parse_or_expr(depth + 1)?)
             } else {
@@ -1275,6 +1295,11 @@ impl<'a> SqlParser<'a> {
                         } else {
                             break;
                         }
+                    }
+                    if self.consume_kw("DELETE") {
+                        return Err(VartaError::unsupported_feature(
+                            "Oracle MERGE UPDATE ... DELETE WHERE clause is not supported",
+                        ));
                     }
                     MergeMatchedAction::Update { assignments }
                 } else if self.consume_kw("DELETE") {
@@ -1320,6 +1345,11 @@ impl<'a> SqlParser<'a> {
         if when_clauses.is_empty() {
             return Err(VartaError::invalid_query(
                 "MERGE requires at least one WHEN MATCHED or WHEN NOT MATCHED clause",
+            ));
+        }
+        if self.consume_kw("OUTPUT") || self.consume_kw("RETURNING") {
+            return Err(VartaError::unsupported_feature(
+                "MERGE with OUTPUT or RETURNING clause is not supported",
             ));
         }
         Ok(IrMerge {
@@ -1599,6 +1629,12 @@ impl<'a> SqlParser<'a> {
                         )));
                     }
                     table = full_view;
+                } else if table.eq_ignore_ascii_case("SYS") && view.eq_ignore_ascii_case("DUAL") {
+                    table = "sys.dual".to_string();
+                } else if table.eq_ignore_ascii_case("SYSIBM")
+                    && view.eq_ignore_ascii_case("SYSDUMMY1")
+                {
+                    table = "sysibm.sysdummy1".to_string();
                 } else {
                     return Err(VartaError::unsupported_feature(format!(
                         "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA and pg_catalog"
@@ -3229,13 +3265,25 @@ mod tests {
             varta_ir::MergeSource::Subquery { .. }
         ));
 
-        // Execution path returns explicit UnsupportedFeature
-        assert_eq!(
-            parse_sql_to_ir_with_dialect(merge_sql, &limits, SqlDialect::Native)
-                .unwrap_err()
-                .code,
-            ErrorCode::UnsupportedFeature
-        );
+        // Execution path lowers to IrStatement::Merge; unsupported variants return UnsupportedFeature
+        assert!(matches!(
+            parse_sql_to_ir_with_dialect(merge_sql, &limits, SqlDialect::Native).unwrap(),
+            IrStatement::Merge(_)
+        ));
+        for unsupported_merge in [
+            "MERGE INTO target_tbl t USING source_tbl s ON (t._id = s._id) WHEN NOT MATCHED BY SOURCE THEN DELETE;",
+            "MERGE TOP (5) INTO target_tbl t USING source_tbl s ON (t._id = s._id) WHEN MATCHED THEN DELETE;",
+            "MERGE INTO target_tbl t USING source_tbl s ON (t._id = s._id) WHEN MATCHED THEN UPDATE SET t.amt = s.amt DELETE WHERE t.amt = 0;",
+            "MERGE INTO target_tbl t USING source_tbl s ON (t._id = s._id) WHEN MATCHED THEN DELETE OUTPUT DELETED.*;",
+        ] {
+            assert_eq!(
+                parse_sql_to_ir_with_dialect(unsupported_merge, &limits, SqlDialect::SqlServer)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::UnsupportedFeature,
+                "expected UnsupportedFeature for `{unsupported_merge}`"
+            );
+        }
 
         // Malformed MERGE returns InvalidQuery
         for bad_merge in [

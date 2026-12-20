@@ -638,14 +638,6 @@ pub async fn execute_bridge_poc_query(
     let trimmed = sql.trim().trim_end_matches(';').trim();
     let upper = trimmed.to_ascii_uppercase();
 
-    // Explicit fail-closed UnsupportedFeature for MERGE until varta-sql adds MERGE support.
-    if upper.starts_with("MERGE ") || upper.starts_with("MERGE\n") || upper.starts_with("MERGE\t") {
-        return Err(BridgeError::UnsupportedFeature {
-            dialect,
-            reason: "MERGE statement is not yet supported in varta-sql".to_string(),
-        });
-    }
-
     // Virtual single-row dummy tables (Oracle DUAL / Db2 SYSIBM.SYSDUMMY1)
     if dialect == BridgeDialect::Oracle19c {
         if let Some((seq_name, is_nextval, col_name)) = parse_oracle_dual_sequence_query(trimmed) {
@@ -1904,7 +1896,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Oracle 19c: explicit UnsupportedFeature for MERGE, NUMBER(p, s) precision/scale, DATE through seconds.
+        // 1. Oracle 19c: native MERGE checks missing target table (NotFound / 42P01), NUMBER(p, s) precision/scale, DATE through seconds.
         let merge_err = execute_bridge_poc_query(
             &mut sess,
             BridgeDialect::Oracle19c,
@@ -1915,12 +1907,13 @@ mod tests {
         assert!(
             matches!(
                 merge_err,
-                BridgeError::UnsupportedFeature {
-                    dialect: BridgeDialect::Oracle19c,
+                BridgeError::Adapter(AdapterError::Engine {
+                    code: ErrorCode::NotFound,
+                    sqlstate: "42P01",
                     ..
-                }
+                })
             ),
-            "expected explicit UnsupportedFeature for Oracle MERGE, got {merge_err:?}"
+            "expected NotFound (42P01) for missing Oracle MERGE target table, got {merge_err:?}"
         );
 
         let ora_num_type = VendorLogicalType::OracleNumber {
@@ -2334,25 +2327,35 @@ mod tests {
         .unwrap();
         assert!(matches!(tabconst, AdapterQueryResult::Rows { .. }));
 
-        // 4. Native MERGE diagnostic boundary
-        let merge_err = execute_bridge_poc_query(
+        // 4. Shared Native MERGE execution + explicit UnsupportedFeature for unsupported variants
+        let merge_res = execute_bridge_poc_query(
             &mut sess,
             BridgeDialect::NativeSql,
             "MERGE INTO ora_w16 t USING db2_w16 s ON (t._id = s._id) \
              WHEN MATCHED THEN UPDATE SET t.amt = s.d16 \
-             WHEN NOT MATCHED THEN INSERT (_id, amt) VALUES (s._id, s.d16);",
+             WHEN NOT MATCHED THEN INSERT (_id, code, note, amt) VALUES (s._id, 'M', 'merged', s.d16);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(merge_res, AdapterQueryResult::Mutated { affected: 1 });
+
+        let merge_err = execute_bridge_poc_query(
+            &mut sess,
+            BridgeDialect::SqlServer,
+            "MERGE INTO ora_w16 t USING db2_w16 s ON (t._id = s._id) \
+             WHEN NOT MATCHED BY SOURCE THEN DELETE;",
         )
         .await
         .unwrap_err();
         assert!(
             matches!(
                 merge_err,
-                BridgeError::UnsupportedFeature {
-                    dialect: BridgeDialect::NativeSql,
+                BridgeError::Adapter(AdapterError::Engine {
+                    code: ErrorCode::UnsupportedFeature,
                     ..
-                }
+                })
             ),
-            "expected UnsupportedFeature for native MERGE, got {merge_err:?}"
+            "expected UnsupportedFeature for WHEN NOT MATCHED BY SOURCE, got {merge_err:?}"
         );
     }
 }
