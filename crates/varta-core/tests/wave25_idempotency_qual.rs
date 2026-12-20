@@ -86,7 +86,7 @@ async fn a1_max_length_request_id_and_byte_budget_accounting() {
     // 256 (key) + 64 (sha256 hex) + 8 (u64 CommitSeq) = 328 logical bytes
     assert_eq!(m.utilization_bytes, MAX_REQUEST_ID_LEN + 64 + 8);
     assert!(m.utilization_bytes < MAX_IDEMPOTENCY_BYTES);
-    assert!(MAX_IDEMPOTENCY_MARKERS == 100_000);
+    assert!(m.utilization_count <= MAX_IDEMPOTENCY_MARKERS);
 
     // 257 bytes fails closed with InvalidQuery.
     let too_long = "k".repeat(MAX_REQUEST_ID_LEN + 1);

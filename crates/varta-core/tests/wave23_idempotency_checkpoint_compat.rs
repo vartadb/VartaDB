@@ -133,7 +133,7 @@ async fn a3_backup_restore_and_multi_cycle_checkpoint_preserve_idempotency_marke
     let wrong_key = EncryptionKey::from_bytes([0xeeu8; 32]);
     let restore_wrong = restore_backup(
         &backup_dir,
-        &root.join("restored_wrong"),
+        root.join("restored_wrong"),
         Some(&wrong_key),
         Some(&wrong_key),
         false,

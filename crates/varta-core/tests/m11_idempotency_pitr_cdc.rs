@@ -11,7 +11,7 @@ use varta_core::{restore_pitr, CdcOp, DurabilityMode, Engine, EngineConfig};
 use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, Permission, SecretString};
 use varta_storage::DiskConfig;
-use varta_types::RecordId;
+use varta_types::{ErrorCode, RecordId};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -73,21 +73,38 @@ async fn durable_request_id_idempotency_survives_retry_and_engine_reopen() {
             .await
             .unwrap();
 
-        // Duplicate retry with same request_id returns prior seq without inserting e2.
-        let tx_retry = session.begin_managed().unwrap();
+        // Wave 24 atomic idempotency contract:
+        // 1. Equivalent payload replay with same request_id returns prior seq.
+        let tx_retry_equiv = session.begin_managed().unwrap();
         session
             .query_managed(
-                tx_retry,
-                r#"ledger.insert({"_id": "e2", "amount": 999})"#,
+                tx_retry_equiv,
+                r#"ledger.insert({"_id": "e1", "amount": 100})"#,
                 Params::new(),
             )
             .await
             .unwrap();
         let retry_seq = session
-            .commit_managed_idempotent(tx_retry, "client-req-001")
+            .commit_managed_idempotent(tx_retry_equiv, "client-req-001")
             .await
             .unwrap();
         assert_eq!(retry_seq, seq);
+
+        // 2. Conflicting payload replay with same request_id fails closed with Conflict without inserting e2.
+        let tx_retry_conflict = session.begin_managed().unwrap();
+        session
+            .query_managed(
+                tx_retry_conflict,
+                r#"ledger.insert({"_id": "e2", "amount": 999})"#,
+                Params::new(),
+            )
+            .await
+            .unwrap();
+        let err = session
+            .commit_managed_idempotent(tx_retry_conflict, "client-req-001")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
 
         let rows = session
             .query("ledger.select(_id)", Params::new())
