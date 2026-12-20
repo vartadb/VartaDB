@@ -548,7 +548,10 @@ pub(crate) fn build_info_schema_map(
     map.insert("syscat.columns".to_string(), syscat_columns);
 
     let mut syscat_indexes: Vec<BTreeMap<String, Value>> = Vec::new();
-    for coll in cat.list_collections() {
+    for coll_name in cat.list_collections() {
+        let Ok(coll) = cat.get_collection(coll_name) else {
+            continue;
+        };
         if !is_global_admin && !principal.has_permission(Permission::Read, &coll.name) {
             continue;
         }
