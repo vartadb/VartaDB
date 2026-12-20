@@ -555,7 +555,7 @@ pub(crate) fn build_info_schema_map(
         if !is_global_admin && !principal.has_permission(Permission::Read, &coll.name) {
             continue;
         }
-        for idx_field in &coll.indexes {
+        for idx_field in coll.indexes.keys() {
             let mut r = BTreeMap::new();
             r.insert("INDSCHEMA".to_string(), Value::String("PUBLIC".to_string()));
             r.insert(
