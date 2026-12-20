@@ -453,8 +453,18 @@ fn val_contains_subquery(val: &ValueExpr) -> bool {
     }
 }
 
-/// Extracts top-level Oracle `ROWNUM <= N` / `ROWNUM < N` predicates from a `WHERE`
+fn contains_rownum_ref(expr: &Expr) -> bool {
+    match expr {
+        Expr::Compare { field, .. } => field.eq_ignore_ascii_case("ROWNUM"),
+        Expr::And(parts) | Expr::Or(parts) => parts.iter().any(contains_rownum_ref),
+        Expr::Not(inner) => contains_rownum_ref(inner),
+        _ => false,
+    }
+}
+
+/// Extracts top-level Oracle `ROWNUM <= N` / `ROWNUM < N` / `ROWNUM = 1` predicates from a `WHERE`
 /// expression AST into an explicit `LIMIT` bound without string rewriting.
+/// Unsupported `ROWNUM` predicates (e.g., `OR`, `>`, `>=`, `= N` for `N != 1`) fail closed.
 fn extract_oracle_rownum_limit(expr: Expr) -> Result<(Option<Expr>, Option<usize>)> {
     match expr {
         Expr::Compare {
@@ -484,6 +494,16 @@ fn extract_oracle_rownum_limit(expr: Expr) -> Result<(Option<Expr>, Option<usize
                 Ok((None, Some(bound)))
             }
         }
+        Expr::Compare {
+            ref field,
+            op: Comparator::Eq,
+            value: ValueExpr::Literal(Value::Int(1)),
+        } if field.eq_ignore_ascii_case("ROWNUM") => Ok((None, Some(1))),
+        Expr::Compare { ref field, .. } if field.eq_ignore_ascii_case("ROWNUM") => {
+            Err(VartaError::unsupported_feature(
+                "unsupported Oracle ROWNUM predicate; only top-level ROWNUM <= N, ROWNUM < N, and ROWNUM = 1 are supported",
+            ))
+        }
         Expr::And(parts) => {
             let mut rest = Vec::with_capacity(parts.len());
             let mut min_limit: Option<usize> = None;
@@ -503,6 +523,9 @@ fn extract_oracle_rownum_limit(expr: Expr) -> Result<(Option<Expr>, Option<usize
             };
             Ok((remaining, min_limit))
         }
+        other if contains_rownum_ref(&other) => Err(VartaError::unsupported_feature(
+            "unsupported Oracle ROWNUM predicate inside OR/NOT or nested expression",
+        )),
         other => Ok((Some(other), None)),
     }
 }
@@ -1674,13 +1697,25 @@ impl<'a> SqlParser<'a> {
                     table = full_view;
                 } else if table.eq_ignore_ascii_case("SYS") && view.eq_ignore_ascii_case("DUAL") {
                     table = "sys.dual".to_string();
+                } else if table.eq_ignore_ascii_case("SYS")
+                    && view.eq_ignore_ascii_case("ALL_TABLES")
+                {
+                    table = "sys.all_tables".to_string();
+                } else if table.eq_ignore_ascii_case("SYSCAT") {
+                    let full_view = format!("syscat.{}", view.to_ascii_lowercase());
+                    if !matches!(full_view.as_str(), "syscat.tables" | "syscat.columns") {
+                        return Err(VartaError::unsupported_feature(format!(
+                            "unsupported SYSCAT view '{full_view}'"
+                        )));
+                    }
+                    table = full_view;
                 } else if table.eq_ignore_ascii_case("SYSIBM")
                     && view.eq_ignore_ascii_case("SYSDUMMY1")
                 {
                     table = "sysibm.sysdummy1".to_string();
                 } else {
                     return Err(VartaError::unsupported_feature(format!(
-                        "schema-qualified table '{table}.{view}' is only supported for INFORMATION_SCHEMA and pg_catalog"
+                        "schema-qualified table '{table}.{view}' is only supported for allowlisted catalog views"
                     )));
                 }
             }
@@ -2648,6 +2683,38 @@ impl<'a> SqlParser<'a> {
                                     if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                                         self.next();
                                         let _s = self.next();
+                                    }
+                                    self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                                }
+                                CastType::Decimal
+                            }
+                            "NUMBER" if self.dialect == SqlDialect::Oracle19c => {
+                                if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                                    self.next();
+                                    match self.next().cloned() {
+                                        Some(SqlToken {
+                                            kind: SqlTokenKind::Int(p),
+                                            ..
+                                        }) if (1..=38).contains(&p) => {}
+                                        _ => {
+                                            return Err(VartaError::invalid_query(
+                                                "Oracle NUMBER precision must be an integer between 1 and 38",
+                                            ));
+                                        }
+                                    }
+                                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                                        self.next();
+                                        match self.next().cloned() {
+                                            Some(SqlToken {
+                                                kind: SqlTokenKind::Int(s),
+                                                ..
+                                            }) if (-84..=127).contains(&s) => {}
+                                            _ => {
+                                                return Err(VartaError::invalid_query(
+                                                    "Oracle NUMBER scale must be an integer between -84 and 127",
+                                                ));
+                                            }
+                                        }
                                     }
                                     self.expect_kind(&SqlTokenKind::RParen, "')'")?;
                                 }

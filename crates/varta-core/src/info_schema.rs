@@ -445,6 +445,79 @@ pub(crate) fn build_info_schema_map(
     sysdummy_row.insert("ibmreqd".to_string(), Value::String("Y".to_string()));
     map.insert("sysibm.sysdummy1".to_string(), vec![sysdummy_row]);
 
+    // Oracle 19c dictionary projections (strictly derived from RBAC/tenant-filtered tables_rows).
+    let oracle_tables: Vec<BTreeMap<String, Value>> = map
+        .get("information_schema.tables")
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let tname = row.get("table_name").cloned().unwrap_or(Value::Null);
+            let mut r = BTreeMap::new();
+            r.insert(
+                "OWNER".to_string(),
+                Value::String(principal.username.clone()),
+            );
+            r.insert(
+                "owner".to_string(),
+                Value::String(principal.username.clone()),
+            );
+            r.insert("TABLE_NAME".to_string(), tname.clone());
+            r.insert("table_name".to_string(), tname);
+            r.insert(
+                "TABLESPACE_NAME".to_string(),
+                Value::String("VARTADB".to_string()),
+            );
+            r.insert("STATUS".to_string(), Value::String("VALID".to_string()));
+            r
+        })
+        .collect();
+    map.insert("user_tables".to_string(), oracle_tables.clone());
+    map.insert("all_tables".to_string(), oracle_tables.clone());
+    map.insert("sys.all_tables".to_string(), oracle_tables);
+
+    // IBM Db2 LUW SYSCAT projections (strictly derived from RBAC/tenant/hidden-field-filtered rows).
+    let syscat_tables: Vec<BTreeMap<String, Value>> = map
+        .get("information_schema.tables")
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let tname = row.get("table_name").cloned().unwrap_or(Value::Null);
+            let mut r = BTreeMap::new();
+            r.insert("TABSCHEMA".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert("tabschema".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert("TABNAME".to_string(), tname.clone());
+            r.insert("tabname".to_string(), tname);
+            r.insert("TYPE".to_string(), Value::String("T".to_string()));
+            r.insert("type".to_string(), Value::String("T".to_string()));
+            r
+        })
+        .collect();
+    map.insert("syscat.tables".to_string(), syscat_tables);
+
+    let syscat_columns: Vec<BTreeMap<String, Value>> = map
+        .get("information_schema.columns")
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let tname = row.get("table_name").cloned().unwrap_or(Value::Null);
+            let cname = row.get("column_name").cloned().unwrap_or(Value::Null);
+            let dtype = row.get("data_type").cloned().unwrap_or(Value::Null);
+            let nullable = row.get("is_nullable").cloned().unwrap_or(Value::Null);
+            let mut r = BTreeMap::new();
+            r.insert("TABSCHEMA".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert("tabschema".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert("TABNAME".to_string(), tname.clone());
+            r.insert("tabname".to_string(), tname);
+            r.insert("COLNAME".to_string(), cname.clone());
+            r.insert("colname".to_string(), cname);
+            r.insert("TYPENAME".to_string(), dtype.clone());
+            r.insert("typename".to_string(), dtype);
+            r.insert("NULLS".to_string(), nullable);
+            r
+        })
+        .collect();
+    map.insert("syscat.columns".to_string(), syscat_columns);
+
     populate_pg_catalog_views(&cat, principal, &mut map);
     Ok(map)
 }
