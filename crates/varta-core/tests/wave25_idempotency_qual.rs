@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Barrier;
@@ -16,16 +18,25 @@ use varta_core::{
 use varta_query::Params;
 use varta_security::{Credentials, EncryptionKey, SecretString};
 use varta_storage::DiskConfig;
-use varta_types::ErrorCode;
+use varta_types::{ErrorCode, RecordId};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "varta_wave25_{name}_{}",
+        RecordId::generate().as_str()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 #[tokio::test]
 async fn a1_max_length_request_id_and_byte_budget_accounting() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir("a1_budget");
     let key = EncryptionKey::generate();
     let pass = SecretString::new("Wave25A1#2026!".to_string());
     let engine = Engine::open(EngineConfig {
         durability: DurabilityMode::Disk {
-            data_dir: dir.path().to_path_buf(),
+            data_dir: dir.clone(),
             disk_config: DiskConfig {
                 encryption_key: Some(key),
                 ..DiskConfig::default()
@@ -87,16 +98,19 @@ async fn a1_max_length_request_id_and_byte_budget_accounting() {
             .code,
         ErrorCode::InvalidQuery
     );
+    drop(sess);
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a4_commit_gate_concurrency_scaling_mixed_distinct_and_duplicate() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir("a4_scaling");
     let key = EncryptionKey::generate();
     let pass = SecretString::new("Wave25A4#2026!".to_string());
     let engine = Engine::open(EngineConfig {
         durability: DurabilityMode::Disk {
-            data_dir: dir.path().to_path_buf(),
+            data_dir: dir.clone(),
             disk_config: DiskConfig {
                 encryption_key: Some(key),
                 ..DiskConfig::default()
@@ -191,4 +205,8 @@ async fn a4_commit_gate_concurrency_scaling_mixed_distinct_and_duplicate() {
     let m = engine.idempotency_metrics().unwrap();
     assert_eq!(m.utilization_count, 63);
     assert_eq!(m.payload_conflicts, 0);
+    drop(ckpt_sess);
+    drop(owner);
+    drop(engine);
+    let _ = fs::remove_dir_all(&dir);
 }

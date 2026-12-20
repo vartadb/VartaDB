@@ -4781,7 +4781,7 @@ mod wave24_retention_tests {
         assert_eq!(store.map.len(), 100_000);
         assert_eq!(store.evictions, 1);
         assert!(
-            store.map.get("r_000001").is_none(),
+            !store.map.contains_key("r_000001"),
             "oldest entry must be evicted"
         );
         assert_eq!(store.map.get("r_100001"), Some(&100_001));
@@ -4793,7 +4793,7 @@ mod wave24_retention_tests {
         let m = store.metrics();
         assert_eq!(m.utilization_count, MAX_IDEMPOTENCY_MARKERS);
         assert_eq!(m.evictions, 5_001);
-        assert!(store.map.get("r_005001").is_none());
+        assert!(!store.map.contains_key("r_005001"));
         assert_eq!(store.map.get("r_005002"), Some(&5_002));
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
