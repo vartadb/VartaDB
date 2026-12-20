@@ -5,16 +5,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
-use varta_core::{DurabilityMode, Engine, EngineConfig};
-use varta_query::{Params, QueryLanguage, QueryOutput};
+use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage};
+use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, Permission, SecretString};
-use varta_sql::SqlDialect;
+use varta_sql::{parse_sql_to_ir_with_dialect, SqlDialect};
 use varta_storage::DiskConfig;
 use varta_types::{ErrorCode, RecordId, Value};
+use varta_vql::VqlLimits;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -51,6 +52,7 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
     let dir = temp_dir("mssql_output");
     let key = EncryptionKey::from_bytes([0x41u8; 32]);
     let pass = SecretString::new("Wave27Sql!#1".to_string());
+    let limits = VqlLimits::default();
 
     {
         let engine = Engine::open(disk_cfg(dir.clone(), key.clone()))
@@ -73,9 +75,10 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
         .await
         .unwrap();
 
-        // 1. INSERT ... OUTPUT INSERTED.*
-        let ir = varta_sql::parse_sql_with_dialect(
+        // 1. INSERT ... OUTPUT INSERTED.* lowers natively
+        let ir = parse_sql_to_ir_with_dialect(
             "INSERT INTO items (_id, name, qty) OUTPUT INSERTED._id, INSERTED.name, INSERTED.qty VALUES ('i1', 'bolt', 10);",
+            &limits,
             SqlDialect::SqlServer,
         )
         .unwrap();
@@ -87,11 +90,11 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
             }
         ));
 
-        // 2. Execute INSERT / UPDATE / DELETE OUTPUT through shared native pipeline via varta-query
-        // Negative parse checks first
+        // 2. Negative parse checks fail closed
         assert_eq!(
-            varta_sql::parse_sql_with_dialect(
+            parse_sql_to_ir_with_dialect(
                 "INSERT INTO items (_id, name, qty) OUTPUT DELETED._id VALUES ('i2', 'nut', 5);",
+                &limits,
                 SqlDialect::SqlServer,
             )
             .unwrap_err()
@@ -99,8 +102,9 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
             ErrorCode::InvalidQuery
         );
         assert_eq!(
-            varta_sql::parse_sql_with_dialect(
+            parse_sql_to_ir_with_dialect(
                 "DELETE FROM items OUTPUT INSERTED._id WHERE _id = 'i1';",
+                &limits,
                 SqlDialect::SqlServer,
             )
             .unwrap_err()
@@ -108,8 +112,9 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
             ErrorCode::InvalidQuery
         );
         assert_eq!(
-            varta_sql::parse_sql_with_dialect(
+            parse_sql_to_ir_with_dialect(
                 "INSERT INTO items (_id, name, qty) OUTPUT INSERTED._id INTO log_tbl VALUES ('i2', 'nut', 5);",
+                &limits,
                 SqlDialect::SqlServer,
             )
             .unwrap_err()
@@ -117,8 +122,9 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
             ErrorCode::UnsupportedFeature
         );
         assert_eq!(
-            varta_sql::parse_sql_with_dialect(
+            parse_sql_to_ir_with_dialect(
                 "UPDATE items SET qty = 20 OUTPUT INSERTED.qty + 1 WHERE _id = 'i1';",
+                &limits,
                 SqlDialect::SqlServer,
             )
             .unwrap_err()
@@ -127,8 +133,9 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
         );
 
         // Positive UPDATE OUTPUT DELETED + INSERTED AST check
-        let ur = varta_sql::parse_sql_with_dialect(
+        let ur = parse_sql_to_ir_with_dialect(
             "UPDATE items SET qty = 20 OUTPUT DELETED.qty AS old_qty, INSERTED.qty AS new_qty WHERE _id = 'i1';",
+            &limits,
             SqlDialect::SqlServer,
         )
         .unwrap();
@@ -141,8 +148,9 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
         ));
 
         // Positive DELETE OUTPUT DELETED AST check
-        let dr = varta_sql::parse_sql_with_dialect(
+        let dr = parse_sql_to_ir_with_dialect(
             "DELETE FROM items OUTPUT DELETED._id, DELETED.qty WHERE _id = 'i1';",
+            &limits,
             SqlDialect::SqlServer,
         )
         .unwrap();
@@ -155,9 +163,10 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
         ));
 
         // Non-SqlServer dialect must reject OUTPUT
-        assert!(varta_sql::parse_sql_with_dialect(
+        assert!(parse_sql_to_ir_with_dialect(
             "DELETE FROM items OUTPUT DELETED._id WHERE _id = 'i1';",
-            SqlDialect::Standard,
+            &limits,
+            SqlDialect::Native,
         )
         .is_err());
 
@@ -174,7 +183,6 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
         drop(engine);
     }
 
-    // Reopen with same key confirms durability
     let engine = Engine::open(disk_cfg(dir.clone(), key)).await.unwrap();
     engine.bootstrap_owner("owner", &pass).unwrap();
     let sess = engine
@@ -201,24 +209,16 @@ async fn sqlserver_output_insert_update_delete_rollback_and_negatives() {
 
 #[test]
 fn oracle_rownum_fail_closed_and_number_cast_validation() {
-    // Positive ROWNUM bounds
-    assert!(varta_sql::parse_sql_with_dialect(
-        "SELECT _id FROM orders WHERE ROWNUM <= 5;",
-        SqlDialect::Oracle19c
-    )
-    .is_ok());
-    assert!(varta_sql::parse_sql_with_dialect(
-        "SELECT _id FROM orders WHERE ROWNUM < 3;",
-        SqlDialect::Oracle19c
-    )
-    .is_ok());
-    assert!(varta_sql::parse_sql_with_dialect(
-        "SELECT _id FROM orders WHERE ROWNUM = 1;",
-        SqlDialect::Oracle19c
-    )
-    .is_ok());
+    let limits = VqlLimits::default();
 
-    // Fail-closed unsupported ROWNUM predicates (must NOT silently fall through!)
+    for ok in [
+        "SELECT _id FROM orders WHERE ROWNUM <= 5;",
+        "SELECT _id FROM orders WHERE ROWNUM < 3;",
+        "SELECT _id FROM orders WHERE ROWNUM = 1;",
+    ] {
+        assert!(parse_sql_to_ir_with_dialect(ok, &limits, SqlDialect::Oracle19c).is_ok());
+    }
+
     for bad in [
         "SELECT _id FROM orders WHERE ROWNUM > 2;",
         "SELECT _id FROM orders WHERE ROWNUM >= 2;",
@@ -227,7 +227,7 @@ fn oracle_rownum_fail_closed_and_number_cast_validation() {
         "SELECT _id FROM orders WHERE NOT (ROWNUM <= 5);",
     ] {
         assert_eq!(
-            varta_sql::parse_sql_with_dialect(bad, SqlDialect::Oracle19c)
+            parse_sql_to_ir_with_dialect(bad, &limits, SqlDialect::Oracle19c)
                 .unwrap_err()
                 .code,
             ErrorCode::UnsupportedFeature,
@@ -235,30 +235,23 @@ fn oracle_rownum_fail_closed_and_number_cast_validation() {
         );
     }
 
-    // CAST(... AS NUMBER(p, s))
-    assert!(varta_sql::parse_sql_with_dialect(
+    assert!(parse_sql_to_ir_with_dialect(
         "SELECT CAST(amount AS NUMBER(10, 2)) AS amt FROM orders;",
-        SqlDialect::Oracle19c
+        &limits,
+        SqlDialect::Oracle19c,
     )
     .is_ok());
-    assert_eq!(
-        varta_sql::parse_sql_with_dialect(
-            "SELECT CAST(amount AS NUMBER(0)) AS amt FROM orders;",
-            SqlDialect::Oracle19c
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidQuery
-    );
-    assert_eq!(
-        varta_sql::parse_sql_with_dialect(
-            "SELECT CAST(amount AS NUMBER(39)) AS amt FROM orders;",
-            SqlDialect::Oracle19c
-        )
-        .unwrap_err()
-        .code,
-        ErrorCode::InvalidQuery
-    );
+    for bad in [
+        "SELECT CAST(amount AS NUMBER(0)) AS amt FROM orders;",
+        "SELECT CAST(amount AS NUMBER(39)) AS amt FROM orders;",
+    ] {
+        assert_eq!(
+            parse_sql_to_ir_with_dialect(bad, &limits, SqlDialect::Oracle19c)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidQuery
+        );
+    }
 }
 
 #[tokio::test]
@@ -267,6 +260,7 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
     let key = EncryptionKey::from_bytes([0x52u8; 32]);
     let pass = SecretString::new("Wave27Cat!#1".to_string());
     let reader_pass = SecretString::new("Reader!#1".to_string());
+    let limits = VqlLimits::default();
 
     let engine = Engine::open(disk_cfg(dir.clone(), key)).await.unwrap();
     engine.bootstrap_owner("owner", &pass).unwrap();
@@ -295,10 +289,11 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
         .await
         .unwrap();
 
-    engine.create_user("reader", &reader_pass, false).unwrap();
-    engine
-        .grant("reader", "pub_tbl", &[Permission::Read])
-        .unwrap();
+    let mut grants = BTreeMap::new();
+    let mut perms = BTreeSet::new();
+    perms.insert(Permission::Read);
+    grants.insert("pub_tbl".to_string(), perms);
+    owner.create_user("reader", &reader_pass, grants).unwrap();
 
     let reader = engine
         .authenticate(Credentials {
@@ -308,7 +303,6 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
         .await
         .unwrap();
 
-    // Oracle USER_TABLES / ALL_TABLES / SYS.ALL_TABLES respect RBAC
     for sql in [
         "SELECT TABLE_NAME FROM USER_TABLES;",
         "SELECT TABLE_NAME FROM ALL_TABLES;",
@@ -330,7 +324,6 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
         assert_eq!(names, vec!["pub_tbl"], "RBAC leak in {sql}");
     }
 
-    // Db2 SYSCAT.TABLES and SYSCAT.COLUMNS respect RBAC
     let db2_tables = extract_rows(
         reader
             .query_with_language(
@@ -365,25 +358,30 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
         .all(|r| r.get("TABNAME") == Some(&Value::String("pub_tbl".to_string()))));
     assert!(!db2_cols.is_empty());
 
-    // Negative Db2 checks
     assert_eq!(
-        varta_sql::parse_sql_with_dialect("SELECT * FROM SYSCAT.ROUTINES;", SqlDialect::Db2Luw)
-            .unwrap_err()
-            .code,
+        parse_sql_to_ir_with_dialect(
+            "SELECT * FROM SYSCAT.ROUTINES;",
+            &limits,
+            SqlDialect::Db2Luw
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::UnsupportedFeature
     );
     assert_eq!(
-        varta_sql::parse_sql_with_dialect(
+        parse_sql_to_ir_with_dialect(
             "SELECT CAST(x AS DECFLOAT(20)) FROM t;",
-            SqlDialect::Db2Luw
+            &limits,
+            SqlDialect::Db2Luw,
         )
         .unwrap_err()
         .code,
         ErrorCode::InvalidQuery
     );
-    assert!(varta_sql::parse_sql_with_dialect(
+    assert!(parse_sql_to_ir_with_dialect(
         "SELECT CAST(x AS DECFLOAT(16)) FROM t;",
-        SqlDialect::Standard
+        &limits,
+        SqlDialect::Native,
     )
     .is_err());
 

@@ -3302,18 +3302,31 @@ mod tests {
             }
         }
 
-        // SQL Server OUTPUT INSERTED.* / DELETED.* -> explicit UnsupportedFeature; invalid prefix -> InvalidQuery
+        // Wave 27: SQL Server OUTPUT INSERTED.* / DELETED.* now lowers natively to IR; invalid prefix -> InvalidQuery.
         for output_sql in [
             "INSERT INTO ms_t (_id, v) OUTPUT INSERTED.* VALUES ('1', 10);",
             "UPDATE ms_t SET v = 20 OUTPUT INSERTED.v WHERE _id = '1';",
             "DELETE FROM ms_t OUTPUT DELETED.* WHERE _id = '1';",
         ] {
-            assert_eq!(
-                parse_sql_to_ir_with_dialect(output_sql, &limits, SqlDialect::SqlServer)
-                    .unwrap_err()
-                    .code,
-                ErrorCode::UnsupportedFeature,
-                "expected UnsupportedFeature for `{output_sql}`"
+            let ir = parse_sql_to_ir_with_dialect(output_sql, &limits, SqlDialect::SqlServer)
+                .unwrap_or_else(|e| {
+                    panic!("expected native OUTPUT IR for `{output_sql}`, got {e:?}")
+                });
+            assert!(
+                matches!(
+                    ir,
+                    IrStatement::Insert {
+                        output: Some(_),
+                        ..
+                    } | IrStatement::Update {
+                        output: Some(_),
+                        ..
+                    } | IrStatement::Delete {
+                        output: Some(_),
+                        ..
+                    }
+                ),
+                "expected OUTPUT clause lowered to IR for `{output_sql}`"
             );
         }
         assert_eq!(
