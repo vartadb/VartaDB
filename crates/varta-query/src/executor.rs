@@ -217,6 +217,46 @@ impl MutationContext {
     }
 }
 
+fn project_output_row(
+    items: &[varta_ir::OutputItem],
+    inserted: Option<&BTreeMap<String, Value>>,
+    deleted: Option<&BTreeMap<String, Value>>,
+) -> BTreeMap<String, Value> {
+    let mut row = BTreeMap::new();
+    for item in items {
+        let img = match item.source {
+            varta_ir::OutputSource::Inserted => inserted,
+            varta_ir::OutputSource::Deleted => deleted,
+        };
+        let Some(src_map) = img else {
+            continue;
+        };
+        match &item.column {
+            None => {
+                for (k, v) in src_map {
+                    row.insert(k.clone(), v.clone());
+                }
+            }
+            Some(col) => {
+                let out_key = item.alias.clone().unwrap_or_else(|| {
+                    if row.contains_key(col) {
+                        let prefix = match item.source {
+                            varta_ir::OutputSource::Inserted => "inserted",
+                            varta_ir::OutputSource::Deleted => "deleted",
+                        };
+                        format!("{prefix}_{col}")
+                    } else {
+                        col.clone()
+                    }
+                });
+                let val = src_map.get(col).cloned().unwrap_or(Value::Null);
+                row.insert(out_key, val);
+            }
+        }
+    }
+    row
+}
+
 fn execute_in_txn_inner(
     tx: &mut Transaction,
     plan: &PhysicalPlan,
@@ -247,6 +287,7 @@ fn execute_in_txn_with_ctx(
             collection,
             doc,
             on_conflict,
+            output,
         } => {
             if let Some(conflict_plan) = on_conflict {
                 let target_cols: &[String] = match conflict_plan {
@@ -294,7 +335,15 @@ fn execute_in_txn_with_ctx(
             }
             tx.insert(collection, doc.clone())?;
             mctx.record_single(collection, &doc.id);
-            Ok(QueryOutput::Mutated { affected: 1 })
+            if let Some(items) = output {
+                let row = project_output_row(items, Some(&doc.to_object()), None);
+                Ok(QueryOutput::Rows {
+                    chunks: vec![vec![row]],
+                    total_rows: 1,
+                })
+            } else {
+                Ok(QueryOutput::Mutated { affected: 1 })
+            }
         }
         PhysicalPlan::PrimaryKeyLookup { collection, id } => {
             let chunks = match tx.get(collection, id)? {
@@ -383,6 +432,7 @@ fn execute_in_txn_with_ctx(
             require_target,
             patch,
             check_exprs,
+            output,
         } => {
             let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
             if *require_target && matched.is_empty() {
@@ -398,6 +448,7 @@ fn execute_in_txn_with_ctx(
                 )));
             }
             mctx.record_docs(collection, &matched);
+            let mut out_rows = Vec::new();
             for doc in &matched {
                 cancel.check()?;
                 let row_obj = doc.to_object();
@@ -410,11 +461,13 @@ fn execute_in_txn_with_ctx(
                     })?;
                     resolved_patch.insert(k.clone(), val);
                 }
-                if !check_exprs.is_empty() {
-                    let mut candidate = row_obj.clone();
+                let mut candidate = row_obj.clone();
+                if !check_exprs.is_empty() || output.is_some() {
                     for (k, v) in &resolved_patch {
                         candidate.insert(k.clone(), v.clone());
                     }
+                }
+                if !check_exprs.is_empty() {
                     for chk in check_exprs {
                         if !eval_row_check(&candidate, chk)? {
                             return Err(VartaError::constraint_violation(
@@ -424,15 +477,29 @@ fn execute_in_txn_with_ctx(
                     }
                 }
                 tx.update(collection, &doc.id, resolved_patch)?;
+                if let Some(items) = output {
+                    out_rows.push(project_output_row(items, Some(&candidate), Some(&row_obj)));
+                }
             }
-            Ok(QueryOutput::Mutated {
-                affected: matched.len(),
-            })
+            if output.is_some() {
+                let total_rows = out_rows.len();
+                let chunks = if total_rows == 0 {
+                    Vec::new()
+                } else {
+                    vec![out_rows]
+                };
+                Ok(QueryOutput::Rows { chunks, total_rows })
+            } else {
+                Ok(QueryOutput::Mutated {
+                    affected: matched.len(),
+                })
+            }
         }
         PhysicalPlan::Delete {
             collection,
             scan_plan,
             require_target,
+            output,
         } => {
             let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
             if *require_target && matched.is_empty() {
@@ -448,13 +515,27 @@ fn execute_in_txn_with_ctx(
                 )));
             }
             mctx.record_docs(collection, &matched);
+            let mut out_rows = Vec::new();
             for doc in &matched {
                 cancel.check()?;
+                if let Some(items) = output {
+                    out_rows.push(project_output_row(items, None, Some(&doc.to_object())));
+                }
                 tx.delete(collection, &doc.id)?;
             }
-            Ok(QueryOutput::Mutated {
-                affected: matched.len(),
-            })
+            if output.is_some() {
+                let total_rows = out_rows.len();
+                let chunks = if total_rows == 0 {
+                    Vec::new()
+                } else {
+                    vec![out_rows]
+                };
+                Ok(QueryOutput::Rows { chunks, total_rows })
+            } else {
+                Ok(QueryOutput::Mutated {
+                    affected: matched.len(),
+                })
+            }
         }
         PhysicalPlan::Merge {
             target_collection,

@@ -1030,12 +1030,19 @@ impl<'a> SqlParser<'a> {
             }
         }
         self.expect_kind(&SqlTokenKind::RParen, "')'")?;
-        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
-            self.parse_sql_server_output_clause()?;
-            return Err(VartaError::unsupported_feature(
-                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
-            ));
-        }
+        let output = if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            let items = self.parse_sql_server_output_clause()?;
+            for item in &items {
+                if item.source == varta_ir::OutputSource::Deleted {
+                    return Err(VartaError::invalid_query(
+                        "INSERT OUTPUT cannot reference DELETED row image",
+                    ));
+                }
+            }
+            Some(items)
+        } else {
+            None
+        };
         self.expect_kw("VALUES")?;
         self.expect_kind(&SqlTokenKind::LParen, "'('")?;
         let mut vals = Vec::new();
@@ -1114,6 +1121,7 @@ impl<'a> SqlParser<'a> {
             collection: table,
             object,
             on_conflict,
+            output,
         })
     }
 
@@ -1136,12 +1144,11 @@ impl<'a> SqlParser<'a> {
                 break;
             }
         }
-        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
-            self.parse_sql_server_output_clause()?;
-            return Err(VartaError::unsupported_feature(
-                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
-            ));
-        }
+        let output = if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            Some(self.parse_sql_server_output_clause()?)
+        } else {
+            None
+        };
         if !self.consume_kw("WHERE") {
             return Err(VartaError::invalid_query(
                 "UPDATE requires a WHERE clause in SQL S1",
@@ -1155,18 +1162,26 @@ impl<'a> SqlParser<'a> {
             sort: Vec::new(),
             limit: None,
             patch,
+            output,
         })
     }
 
     fn parse_delete(&mut self, depth: usize) -> Result<IrStatement> {
         self.expect_kw("FROM")?;
         let table = self.expect_ident("table name")?;
-        if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
-            self.parse_sql_server_output_clause()?;
-            return Err(VartaError::unsupported_feature(
-                "SQL Server OUTPUT INSERTED/DELETED clause is not yet supported for execution",
-            ));
-        }
+        let output = if self.dialect == SqlDialect::SqlServer && self.consume_kw("OUTPUT") {
+            let items = self.parse_sql_server_output_clause()?;
+            for item in &items {
+                if item.source == varta_ir::OutputSource::Inserted {
+                    return Err(VartaError::invalid_query(
+                        "DELETE OUTPUT cannot reference INSERTED row image",
+                    ));
+                }
+            }
+            Some(items)
+        } else {
+            None
+        };
         if !self.consume_kw("WHERE") {
             return Err(VartaError::invalid_query(
                 "DELETE requires a WHERE clause in SQL S1",
@@ -1179,34 +1194,62 @@ impl<'a> SqlParser<'a> {
             filter: Some(filter),
             sort: Vec::new(),
             limit: None,
+            output,
         })
     }
 
-    fn parse_sql_server_output_clause(&mut self) -> Result<()> {
+    fn parse_sql_server_output_clause(&mut self) -> Result<Vec<varta_ir::OutputItem>> {
+        let mut items = Vec::new();
         loop {
             let prefix = self.expect_ident("INSERTED or DELETED")?;
             let upper = prefix.to_ascii_uppercase();
-            if upper != "INSERTED" && upper != "DELETED" {
-                return Err(VartaError::invalid_query(format!(
-                    "expected INSERTED or DELETED in OUTPUT clause, found '{prefix}'"
-                )));
-            }
+            let source = match upper.as_str() {
+                "INSERTED" => varta_ir::OutputSource::Inserted,
+                "DELETED" => varta_ir::OutputSource::Deleted,
+                _ => {
+                    return Err(VartaError::invalid_query(format!(
+                        "expected INSERTED or DELETED in OUTPUT clause, found '{prefix}'"
+                    )));
+                }
+            };
             self.expect_kind(&SqlTokenKind::Dot, "'.'")?;
-            if self.peek_kind() == Some(&SqlTokenKind::Star) {
+            let column = if self.peek_kind() == Some(&SqlTokenKind::Star) {
                 self.next();
+                None
             } else {
-                let _col = self.expect_ident("OUTPUT column name")?;
+                Some(self.expect_ident("OUTPUT column name")?)
+            };
+            let alias = if self.consume_kw("AS") {
+                Some(self.expect_ident("OUTPUT column alias")?)
+            } else {
+                None
+            };
+            if self.peek_kind() == Some(&SqlTokenKind::Plus)
+                || self.peek_kind() == Some(&SqlTokenKind::Minus)
+                || self.peek_kind() == Some(&SqlTokenKind::Star)
+                || self.peek_kind() == Some(&SqlTokenKind::Slash)
+            {
+                return Err(VartaError::unsupported_feature(
+                    "SQL Server OUTPUT arbitrary expressions are not supported; use INSERTED/DELETED column or *",
+                ));
             }
-            if self.consume_kw("AS") {
-                let _alias = self.expect_ident("OUTPUT column alias")?;
-            }
+            items.push(varta_ir::OutputItem {
+                source,
+                column,
+                alias,
+            });
             if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                 self.next();
             } else {
                 break;
             }
         }
-        Ok(())
+        if self.consume_kw("INTO") {
+            return Err(VartaError::unsupported_feature(
+                "SQL Server OUTPUT ... INTO target table/variable is not supported",
+            ));
+        }
+        Ok(items)
     }
 
     fn parse_merge(&mut self, depth: usize) -> Result<IrMerge> {

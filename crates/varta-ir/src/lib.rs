@@ -161,6 +161,26 @@ pub fn is_virtual_catalog_name(name: &str) -> bool {
         )
 }
 
+/// Source row image for SQL Server `OUTPUT` clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSource {
+    /// Post-image row (`INSERTED.*` / `INSERTED.col`).
+    Inserted,
+    /// Pre-image row (`DELETED.*` / `DELETED.col`).
+    Deleted,
+}
+
+/// A single projected item in a SQL Server `OUTPUT` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputItem {
+    /// Which row image to read from.
+    pub source: OutputSource,
+    /// Column name, or `None` for wildcard `*`.
+    pub column: Option<String>,
+    /// Optional `AS alias` override for the output column name.
+    pub alias: Option<String>,
+}
+
 /// Conflict-resolution policy for `INSERT ... ON CONFLICT` (`Wave 7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnConflictPolicy {
@@ -267,6 +287,7 @@ pub enum IrStatement {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
         on_conflict: Option<OnConflictPolicy>,
+        output: Option<Vec<OutputItem>>,
     },
     Get {
         collection: String,
@@ -280,6 +301,7 @@ pub enum IrStatement {
         sort: Vec<IrOrderKey>,
         limit: Option<LimitSpec>,
         patch: BTreeMap<String, ValueExpr>,
+        output: Option<Vec<OutputItem>>,
     },
     Delete {
         collection: String,
@@ -287,6 +309,7 @@ pub enum IrStatement {
         filter: Option<Expr>,
         sort: Vec<IrOrderKey>,
         limit: Option<LimitSpec>,
+        output: Option<Vec<OutputItem>>,
     },
     Merge(IrMerge),
     Ensure {
@@ -325,6 +348,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
             collection: collection.clone(),
             object: object.clone(),
             on_conflict: None,
+            output: None,
         },
         Statement::Get { collection, id } => IrStatement::Get {
             collection: collection.clone(),
@@ -352,6 +376,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 .collect(),
             limit: limit.clone(),
             patch: patch.clone(),
+            output: None,
         },
         Statement::Delete {
             collection,
@@ -372,6 +397,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 })
                 .collect(),
             limit: limit.clone(),
+            output: None,
         },
         Statement::Ensure { target, predicate } => IrStatement::Ensure {
             target: target.clone(),

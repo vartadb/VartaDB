@@ -171,6 +171,7 @@ pub enum PhysicalPlan {
         collection: String,
         doc: Document,
         on_conflict: Option<OnConflictPlan>,
+        output: Option<Vec<varta_ir::OutputItem>>,
     },
     PrimaryKeyLookup {
         collection: String,
@@ -241,11 +242,13 @@ pub enum PhysicalPlan {
         require_target: bool,
         patch: BTreeMap<String, BoundValueExpr>,
         check_exprs: Vec<BoundExpr>,
+        output: Option<Vec<varta_ir::OutputItem>>,
     },
     Delete {
         collection: String,
         scan_plan: Box<PhysicalPlan>,
         require_target: bool,
+        output: Option<Vec<varta_ir::OutputItem>>,
     },
     Merge {
         target_collection: String,
@@ -653,6 +656,7 @@ pub fn plan_ir_statement(
             collection,
             object,
             on_conflict,
+            output,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
@@ -700,10 +704,29 @@ pub fn plan_ir_statement(
                     })
                 }
             };
+            if let Some(items) = output {
+                for item in items {
+                    if item.source == varta_ir::OutputSource::Deleted {
+                        return Err(VartaError::invalid_query(
+                            "INSERT OUTPUT cannot reference DELETED row image",
+                        ));
+                    }
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Insert {
                 collection: collection.clone(),
                 doc,
                 on_conflict: conflict_plan,
+                output: output.clone(),
             })
         }
         IrStatement::Get { collection, id } => {
@@ -735,6 +758,7 @@ pub fn plan_ir_statement(
             sort,
             limit,
             patch,
+            output,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
@@ -795,12 +819,26 @@ pub fn plan_ir_statement(
                     false,
                 )
             };
+            if let Some(items) = output {
+                for item in items {
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Update {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
                 require_target,
                 patch: bound_patch,
                 check_exprs: Vec::new(),
+                output: output.clone(),
             })
         }
         IrStatement::Delete {
@@ -809,9 +847,10 @@ pub fn plan_ir_statement(
             filter,
             sort,
             limit,
+            output,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
-            let _ = catalog.get_collection(collection)?;
+            let coll_def = catalog.get_collection(collection)?;
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
                 let val = bind_value_expr(id_expr, params)?;
                 let id_str = match val {
@@ -855,10 +894,29 @@ pub fn plan_ir_statement(
                     false,
                 )
             };
+            if let Some(items) = output {
+                for item in items {
+                    if item.source == varta_ir::OutputSource::Inserted {
+                        return Err(VartaError::invalid_query(
+                            "DELETE OUTPUT cannot reference INSERTED row image",
+                        ));
+                    }
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Delete {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
                 require_target,
+                output: output.clone(),
             })
         }
         IrStatement::Merge(merge) => plan_ir_merge(merge, catalog, params, limits, auth),
