@@ -103,25 +103,193 @@ fn assert_wrong_key_rejected(err: varta_types::VartaError) {
     );
 }
 
+const ACK_FRAME_PREFIX: &str = "ACKV1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AckLedgerError {
+    MalformedRecord {
+        line_no: usize,
+        raw: String,
+    },
+    InvalidSequence {
+        line_no: usize,
+        raw: String,
+    },
+    ChecksumMismatch {
+        line_no: usize,
+        raw: String,
+    },
+    ConflictingDuplicate {
+        line_no: usize,
+        seq_id: i64,
+        prev: i64,
+        got: i64,
+    },
+    OutOfOrder {
+        line_no: usize,
+        seq_id: i64,
+        prev_seq_id: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AckLedgerRecovery {
+    records: Vec<(i64, i64)>,
+    duplicate_records: usize,
+    incomplete_final_record: Option<String>,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn format_ack_frame(seq_id: i64, val: i64) -> String {
+    let payload = format!("{ACK_FRAME_PREFIX}|{seq_id}|{val}");
+    let sum = fnv1a64(payload.as_bytes());
+    format!("{payload}|{sum:016x}\n")
+}
+
 fn append_ack_fsync(ack_path: &Path, seq_id: i64, val: i64) {
+    let frame = format_ack_frame(seq_id, val);
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(ack_path)
         .unwrap();
-    writeln!(f, "{seq_id},{val}").unwrap();
+    // Single write_all avoids multi-syscall fragmentation from unbuffered writeln! under SIGKILL.
+    f.write_all(frame.as_bytes()).unwrap();
     f.sync_all().unwrap();
 }
 
+fn parse_ack_ledger_strict(bytes: &[u8]) -> Result<AckLedgerRecovery, AckLedgerError> {
+    if bytes.is_empty() {
+        return Ok(AckLedgerRecovery {
+            records: Vec::new(),
+            duplicate_records: 0,
+            incomplete_final_record: None,
+        });
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|_| AckLedgerError::MalformedRecord {
+        line_no: 0,
+        raw: "<non-utf8>".to_string(),
+    })?;
+    let ends_with_newline = text.ends_with('\n');
+    let mut parts: Vec<&str> = text.split('\n').collect();
+    if ends_with_newline {
+        // Remove trailing empty segment after final '\n'.
+        parts.pop();
+    }
+
+    let incomplete_final_record = if !ends_with_newline {
+        parts.pop().filter(|s| !s.is_empty()).map(str::to_string)
+    } else {
+        None
+    };
+
+    let mut records: Vec<(i64, i64)> = Vec::new();
+    let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut prev_seq_id: Option<i64> = None;
+    let mut duplicate_records = 0usize;
+
+    for (idx, line) in parts.into_iter().enumerate() {
+        let line_no = idx + 1;
+        if line.is_empty() {
+            return Err(AckLedgerError::MalformedRecord {
+                line_no,
+                raw: line.to_string(),
+            });
+        }
+        let fields: Vec<&str> = line.split('|').collect();
+        if fields.len() != 4 || fields[0] != ACK_FRAME_PREFIX {
+            return Err(AckLedgerError::MalformedRecord {
+                line_no,
+                raw: line.to_string(),
+            });
+        }
+        let seq_id = fields[1]
+            .parse::<i64>()
+            .map_err(|_| AckLedgerError::InvalidSequence {
+                line_no,
+                raw: line.to_string(),
+            })?;
+        if seq_id <= 0 {
+            return Err(AckLedgerError::InvalidSequence {
+                line_no,
+                raw: line.to_string(),
+            });
+        }
+        let val = fields[2]
+            .parse::<i64>()
+            .map_err(|_| AckLedgerError::MalformedRecord {
+                line_no,
+                raw: line.to_string(),
+            })?;
+        if fields[3].len() != 16 {
+            return Err(AckLedgerError::ChecksumMismatch {
+                line_no,
+                raw: line.to_string(),
+            });
+        }
+        let expected_sum = fnv1a64(format!("{ACK_FRAME_PREFIX}|{seq_id}|{val}").as_bytes());
+        let got_sum =
+            u64::from_str_radix(fields[3], 16).map_err(|_| AckLedgerError::ChecksumMismatch {
+                line_no,
+                raw: line.to_string(),
+            })?;
+        if got_sum != expected_sum {
+            return Err(AckLedgerError::ChecksumMismatch {
+                line_no,
+                raw: line.to_string(),
+            });
+        }
+
+        if let Some(&prev_val) = seen.get(&seq_id) {
+            if prev_val == val {
+                duplicate_records += 1;
+                continue;
+            }
+            return Err(AckLedgerError::ConflictingDuplicate {
+                line_no,
+                seq_id,
+                prev: prev_val,
+                got: val,
+            });
+        }
+        if let Some(prev) = prev_seq_id {
+            if seq_id < prev {
+                return Err(AckLedgerError::OutOfOrder {
+                    line_no,
+                    seq_id,
+                    prev_seq_id: prev,
+                });
+            }
+        }
+        prev_seq_id = Some(seq_id);
+        seen.insert(seq_id, val);
+        records.push((seq_id, val));
+    }
+
+    Ok(AckLedgerRecovery {
+        records,
+        duplicate_records,
+        incomplete_final_record,
+    })
+}
+
 fn read_ack_ledger(ack_path: &Path) -> Vec<(i64, i64)> {
-    let text = fs::read_to_string(ack_path).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let (a, b) = l.split_once(',').unwrap();
-            (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())
-        })
-        .collect()
+    let bytes = fs::read(ack_path).unwrap_or_default();
+    let recovery = parse_ack_ledger_strict(&bytes)
+        .unwrap_or_else(|e| panic!("ack ledger strict parse failed for {ack_path:?}: {e:?}"));
+    if let Some(ref torn) = recovery.incomplete_final_record {
+        eprintln!("ack_oracle_recovery: classified incomplete final record: {torn:?}");
+    }
+    recovery.records
 }
 
 fn send_sigkill(pid: u32) {
@@ -748,4 +916,89 @@ async fn b2_sigkill_1000_txns_with_ddl_index_ack_oracle_and_repeat_restart() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ack_oracle_valid_framed_records_roundtrip() {
+    let buf = format!("{}{}", format_ack_frame(1, 7), format_ack_frame(2, 14));
+    let r = parse_ack_ledger_strict(buf.as_bytes()).unwrap();
+    assert_eq!(r.records, vec![(1, 7), (2, 14)]);
+    assert_eq!(r.duplicate_records, 0);
+    assert!(r.incomplete_final_record.is_none());
+}
+
+#[test]
+fn ack_oracle_truncated_final_record_is_classified() {
+    let mut buf = format!("{}{}", format_ack_frame(1, 7), format_ack_frame(2, 14));
+    buf.push_str("ACKV1|3|2");
+    let r = parse_ack_ledger_strict(buf.as_bytes()).unwrap();
+    assert_eq!(r.records, vec![(1, 7), (2, 14)]);
+    assert_eq!(r.incomplete_final_record.as_deref(), Some("ACKV1|3|2"));
+}
+
+#[test]
+fn ack_oracle_corrupted_complete_record_fails_closed() {
+    let frame = format_ack_frame(1, 7).replace("|7|", "|8|");
+    let err = parse_ack_ledger_strict(frame.as_bytes()).unwrap_err();
+    assert!(matches!(
+        err,
+        AckLedgerError::ChecksumMismatch { line_no: 1, .. }
+    ));
+}
+
+#[test]
+fn ack_oracle_invalid_interior_record_fails_closed() {
+    let buf = format!(
+        "{}ACKV1|bad|14|0000000000000000\n{}",
+        format_ack_frame(1, 7),
+        format_ack_frame(3, 21)
+    );
+    let err = parse_ack_ledger_strict(buf.as_bytes()).unwrap_err();
+    assert!(matches!(
+        err,
+        AckLedgerError::InvalidSequence { line_no: 2, .. }
+    ));
+}
+
+#[test]
+fn ack_oracle_duplicate_ack_does_not_inflate_and_conflict_fails_closed() {
+    let dup = format!("{}{}", format_ack_frame(1, 7), format_ack_frame(1, 7));
+    let r = parse_ack_ledger_strict(dup.as_bytes()).unwrap();
+    assert_eq!(r.records, vec![(1, 7)]);
+    assert_eq!(r.duplicate_records, 1);
+
+    let conflict = format!("{}{}", format_ack_frame(1, 7), format_ack_frame(1, 9));
+    let err = parse_ack_ledger_strict(conflict.as_bytes()).unwrap_err();
+    assert!(matches!(
+        err,
+        AckLedgerError::ConflictingDuplicate {
+            seq_id: 1,
+            prev: 7,
+            got: 9,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ack_oracle_out_of_order_ack_fails_closed() {
+    let buf = format!("{}{}", format_ack_frame(5, 35), format_ack_frame(3, 21));
+    let err = parse_ack_ledger_strict(buf.as_bytes()).unwrap_err();
+    assert!(matches!(
+        err,
+        AckLedgerError::OutOfOrder {
+            seq_id: 3,
+            prev_seq_id: 5,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn ack_oracle_missing_expected_ack_detected() {
+    let buf = format!("{}{}", format_ack_frame(1, 7), format_ack_frame(3, 21));
+    let r = parse_ack_ledger_strict(buf.as_bytes()).unwrap();
+    let seqs: Vec<i64> = r.records.iter().map(|(s, _)| *s).collect();
+    assert_eq!(seqs, vec![1, 3]);
+    assert!(!seqs.contains(&2), "missing seq 2 must remain detectable");
 }

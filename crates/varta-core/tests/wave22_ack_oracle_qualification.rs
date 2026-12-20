@@ -85,7 +85,6 @@ fn disk_engine_cfg(
             maintenance_interval_ms: 20,
             gc_min_interval_ms: 40,
             checkpoint_wal_bytes_threshold,
-            ..LifecycleConfig::default()
         },
         ..EngineConfig::default()
     }
@@ -201,7 +200,8 @@ pub enum OracleViolation {
 /// Format (for 1 transfer = 2 mutated rows):
 /// - `INTENT,<req_id>,<tx_seq>,<acct_a>,<exp_bal_a>,<acct_b>,<exp_bal_b>`
 /// - `ACK,<req_id>,<tx_seq>,<commit_seq>,<acct_a>,<exp_bal_a>,<acct_b>,<exp_bal_b>`
-/// Multi-transfer atomic transactions generalize cleanly with `2 * K` `<acct_i>,<exp_bal_i>` pairs.
+///   Multi-transfer atomic transactions generalize cleanly with `2 * K` `<acct_i>,<exp_bal_i>` pairs.
+#[derive(Debug)]
 pub struct DurableTxnAckOracle {
     ledger_path: PathBuf,
     file: File,
@@ -233,7 +233,7 @@ impl DurableTxnAckOracle {
     /// Writes and flushes `INTENT,...` to the OS file descriptor strictly BEFORE `commit_managed_idempotent`.
     pub fn record_intent(&mut self, req_id: &str, tx_seq: u64, mutations: &[AccountExpectation]) {
         assert!(
-            mutations.len() >= 2 && mutations.len() % 2 == 0,
+            mutations.len() >= 2 && mutations.len().is_multiple_of(2),
             "expected non-empty balanced mutation pairs"
         );
         let mut line = format!("INTENT,{req_id},{tx_seq}");
@@ -273,7 +273,7 @@ impl DurableTxnAckOracle {
             return None;
         }
         let mut out = Vec::with_capacity(cols.len() / 2);
-        for pair in cols.chunks_exact(2) {
+        for pair in cols.as_chunks::<2>().0 {
             let bal = pair[1].parse::<i64>().ok()?;
             out.push(AccountExpectation {
                 account_id: pair[0].to_string(),
@@ -591,6 +591,7 @@ async fn seed_accounts(sess: &Session, num_accounts: usize, initial_balance: i64
         .unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_transfer_in_txn(
     sess: &Session,
     tx_id: varta_txn::TxnId,
@@ -1280,6 +1281,7 @@ enum BenchOracleMode {
     PerTxnFsyncOracle,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct BenchRunMetrics {
     mode: &'static str,
