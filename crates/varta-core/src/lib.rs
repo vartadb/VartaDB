@@ -250,6 +250,45 @@ impl Default for EngineConfig {
     }
 }
 
+/// Maximum number of committed `request_id -> CommitSeq` idempotency markers retained in
+/// memory and persisted in checkpoints (`W22-A2-FINDING-01`). Evicts lowest `commit_seq`
+/// entries when capacity is exceeded so storage remains strictly bounded.
+pub const MAX_IDEMPOTENCY_MARKERS: usize = 100_000;
+
+fn insert_idempotency_marker_bounded(
+    map: &mut BTreeMap<String, CommitSeq>,
+    req_id: String,
+    commit_seq: CommitSeq,
+) {
+    if map.len() >= MAX_IDEMPOTENCY_MARKERS && !map.contains_key(&req_id) {
+        if let Some(evict_key) = map
+            .iter()
+            .min_by_key(|(k, v)| (**v, k.as_str()))
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&evict_key);
+        }
+    }
+    map.insert(req_id, commit_seq);
+}
+
+fn snapshot_idempotency_markers(
+    map: &BTreeMap<String, CommitSeq>,
+    max_commit_seq: CommitSeq,
+) -> Vec<(String, u64)> {
+    let mut entries: Vec<(String, u64)> = map
+        .iter()
+        .filter(|(_, &cseq)| cseq <= max_commit_seq)
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    if entries.len() > MAX_IDEMPOTENCY_MARKERS {
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(MAX_IDEMPOTENCY_MARKERS);
+    }
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    entries
+}
+
 #[derive(Debug)]
 struct CoreDurabilityHook {
     replaying: Arc<std::sync::atomic::AtomicBool>,
@@ -347,7 +386,7 @@ impl DurabilityHook for CoreDurabilityHook {
 
             if let Some(ref req_id) = record.request_id {
                 if let Ok(mut guard) = self.idempotency.lock() {
-                    guard.insert(req_id.clone(), record.seq);
+                    insert_idempotency_marker_bounded(&mut guard, req_id.clone(), record.seq);
                 }
             }
             if record.branch.is_none() {
@@ -914,6 +953,13 @@ impl Engine {
                     for rule in ckpt.rules {
                         let _ = catalog.create_rule(rule, &config.limits);
                     }
+                    if !ckpt.idempotency_markers.is_empty() {
+                        if let Ok(mut guard) = idempotency.lock() {
+                            for (req_id, cseq) in ckpt.idempotency_markers {
+                                insert_idempotency_marker_bounded(&mut guard, req_id, cseq);
+                            }
+                        }
+                    }
                 }
 
                 for entry in recovered.replayed_wal_entries {
@@ -979,7 +1025,9 @@ impl Engine {
                                 commit_seq,
                             } => {
                                 if let Ok(mut guard) = idempotency.lock() {
-                                    guard.insert(request_id, commit_seq);
+                                    insert_idempotency_marker_bounded(
+                                        &mut guard, request_id, commit_seq,
+                                    );
                                 }
                             }
                             StorageOp::CreateBranch {
@@ -1623,6 +1671,14 @@ impl Engine {
                 };
                 let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
                 let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+                let idempotency_markers = {
+                    let guard = engine
+                        .inner
+                        .idempotency
+                        .lock()
+                        .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                    snapshot_idempotency_markers(&guard, snap_seq)
+                };
                 let (ckpt_seq, dir_buf, max_frame_bytes) = {
                     let j = journal_arc
                         .lock()
@@ -1694,6 +1750,7 @@ impl Engine {
                     branches,
                     min_retained_seq,
                     rules: cat_snapshot.list_rules(),
+                    idempotency_markers,
                 };
                 let ckpt_name = varta_storage::write_checkpoint_artifact(
                     &dir_buf,
@@ -1755,6 +1812,14 @@ impl Engine {
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+            let idempotency_markers = {
+                let guard = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                snapshot_idempotency_markers(&guard, seq)
+            };
             let gc_last_seq = engine
                 .inner
                 .group_committer
@@ -1773,6 +1838,7 @@ impl Engine {
                 branches,
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
+                idempotency_markers,
             })?;
             drop(j);
 
@@ -3811,12 +3877,21 @@ impl Session {
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+            let idempotency_markers = {
+                let guard = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                snapshot_idempotency_markers(&guard, seq)
+            };
             let state = CheckpointState {
                 seq,
                 collections,
                 branches,
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
+                idempotency_markers,
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;

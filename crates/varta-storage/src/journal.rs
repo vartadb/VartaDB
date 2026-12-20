@@ -215,6 +215,10 @@ pub struct CheckpointState {
     pub min_retained_seq: u64,
     #[serde(default)]
     pub rules: Vec<varta_catalog::RuleDef>,
+    /// Committed client idempotency markers (`request_id -> commit_seq`) covered by this checkpoint
+    /// (`W22-A2-FINDING-01`). `#[serde(default)]` preserves backward compatibility with older checkpoints.
+    #[serde(default)]
+    pub idempotency_markers: Vec<(String, u64)>,
 }
 
 /// State recovered on [`DiskJournal::open`].
