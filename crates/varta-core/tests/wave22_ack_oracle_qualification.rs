@@ -1046,11 +1046,31 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
             .await
             .unwrap();
 
-        // Duplicate replay BEFORE checkpoint/reopen returns seq1 without double-debiting!
+        // Duplicate replay BEFORE checkpoint/reopen with equivalent payload returns seq1!
         let tx1_dup = sess.begin_managed().unwrap();
         apply_transfer_in_txn(
             &sess,
             tx1_dup,
+            "req-w22-idem-001",
+            "acc_000",
+            925,
+            1,
+            "acc_001",
+            1075,
+            1,
+        )
+        .await;
+        let seq1_retry = sess
+            .commit_managed_idempotent(tx1_dup, "req-w22-idem-001")
+            .await
+            .unwrap();
+        assert_eq!(seq1_retry, seq1);
+
+        // Conflicting payload under the same req_id fails closed with Conflict (40001).
+        let tx1_conflict = sess.begin_managed().unwrap();
+        apply_transfer_in_txn(
+            &sess,
+            tx1_conflict,
             "req-w22-idem-001",
             "acc_000",
             850,
@@ -1060,11 +1080,13 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
             2,
         )
         .await;
-        let seq1_retry = sess
-            .commit_managed_idempotent(tx1_dup, "req-w22-idem-001")
-            .await
-            .unwrap();
-        assert_eq!(seq1_retry, seq1);
+        assert_eq!(
+            sess.commit_managed_idempotent(tx1_conflict, "req-w22-idem-001")
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
 
         // Concurrent checkpoint folds state up to seq1, reclaiming prior WAL.
         sess.checkpoint().await.unwrap();
@@ -1089,18 +1111,18 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
             .unwrap();
         assert!(seq2 > seq1);
 
-        // Duplicate replay of WAL-tail request before reopen returns seq2 deterministically.
+        // Duplicate replay of WAL-tail request before reopen with equivalent payload returns seq2.
         let tx2_dup = sess.begin_managed().unwrap();
         apply_transfer_in_txn(
             &sess,
             tx2_dup,
             "req-w22-idem-002",
             "acc_001",
-            1025,
-            3,
-            "acc_002",
             1050,
             2,
+            "acc_002",
+            1025,
+            1,
         )
         .await;
         assert_eq!(
@@ -1147,10 +1169,11 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
         Some(seq_wal_tx)
     );
 
-    let post_reopen_dup1 = sess2.begin_managed().unwrap();
+    // Post-reopen conflicting payload for checkpointed marker fails closed with Conflict (40001).
+    let post_reopen_dup1_conflict = sess2.begin_managed().unwrap();
     apply_transfer_in_txn(
         &sess2,
-        post_reopen_dup1,
+        post_reopen_dup1_conflict,
         "req-w22-idem-001",
         "acc_000",
         100,
@@ -1158,6 +1181,29 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
         "acc_001",
         1900,
         99,
+    )
+    .await;
+    assert_eq!(
+        sess2
+            .commit_managed_idempotent(post_reopen_dup1_conflict, "req-w22-idem-001")
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // Equivalent payload after reopen returns original seq_ckpt_tx.
+    let post_reopen_dup1 = sess2.begin_managed().unwrap();
+    apply_transfer_in_txn(
+        &sess2,
+        post_reopen_dup1,
+        "req-w22-idem-001",
+        "acc_000",
+        925,
+        1,
+        "acc_001",
+        1075,
+        1,
     )
     .await;
     assert_eq!(
@@ -1174,11 +1220,11 @@ async fn a2_idempotent_duplicate_request_deduplication_across_encrypted_reopen()
         post_reopen_dup2,
         "req-w22-idem-002",
         "acc_001",
-        100,
-        99,
+        1050,
+        2,
         "acc_002",
-        1900,
-        99,
+        1025,
+        1,
     )
     .await;
     assert_eq!(

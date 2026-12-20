@@ -85,6 +85,7 @@ fn build_checkpoint_state(upto_seq: u64, note: &str) -> CheckpointState {
         min_retained_seq: 0,
         rules: Vec::new(),
         idempotency_markers: Vec::new(),
+        idempotency_fingerprints: Vec::new(),
     }
 }
 

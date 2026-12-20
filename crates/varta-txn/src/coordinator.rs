@@ -1232,6 +1232,32 @@ impl Transaction {
         self.request_id = Some(request_id.into());
     }
 
+    /// Returns a deterministic canonical length-prefixed byte representation of the staged write set
+    /// for idempotency payload fingerprinting (`OD-P3-W24-001` A2).
+    pub fn canonical_write_set_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.write_set.len() as u64).to_be_bytes());
+        // `self.write_set` is a `BTreeMap`, so iteration order is already deterministic.
+        for ((coll, id), doc_opt) in &self.write_set {
+            out.extend_from_slice(&(coll.len() as u64).to_be_bytes());
+            out.extend_from_slice(coll.as_bytes());
+            out.extend_from_slice(&(id.as_str().len() as u64).to_be_bytes());
+            out.extend_from_slice(id.as_str().as_bytes());
+            match doc_opt {
+                Some(doc) => {
+                    let doc_json = varta_types::to_canonical_json_string(
+                        &varta_types::Value::Object(doc.to_object()),
+                    )?;
+                    out.push(1);
+                    out.extend_from_slice(&(doc_json.len() as u64).to_be_bytes());
+                    out.extend_from_slice(doc_json.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns the captured snapshot sequence.
     pub fn snapshot_seq(&self) -> CommitSeq {
         self.snapshot_seq

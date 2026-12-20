@@ -86,6 +86,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
                 min_retained_seq: 0,
                 rules: Vec::new(),
                 idempotency_markers: Vec::new(),
+                idempotency_fingerprints: Vec::new(),
             })
             .expect("checkpoint");
 
@@ -326,6 +327,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
                     min_retained_seq: 0,
                     rules: Vec::new(),
                     idempotency_markers: Vec::new(),
+                    idempotency_fingerprints: Vec::new(),
                 })
                 .unwrap_err()
                 .code,

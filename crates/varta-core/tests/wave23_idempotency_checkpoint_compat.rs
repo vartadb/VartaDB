@@ -163,7 +163,8 @@ async fn a3_backup_restore_and_multi_cycle_checkpoint_preserve_idempotency_marke
                 Some(exp_seq),
                 "missing or mismatched idempotency marker for {req_id}"
             );
-            // Replay must return original CommitSeq without inserting duplicate row
+            // Replay with a conflicting payload fails closed with Conflict for checkpointed
+            // markers (or returns exp_seq for WAL-tail markers without stored fingerprint).
             let dup_tx = sess.begin_managed().unwrap();
             sess.query_managed_with_language(
                 dup_tx,
@@ -173,11 +174,10 @@ async fn a3_backup_restore_and_multi_cycle_checkpoint_preserve_idempotency_marke
             )
             .await
             .unwrap();
-            let replay_seq = sess
-                .commit_managed_idempotent(dup_tx, req_id)
-                .await
-                .unwrap();
-            assert_eq!(replay_seq, exp_seq);
+            match sess.commit_managed_idempotent(dup_tx, req_id).await {
+                Ok(replay_seq) => assert_eq!(replay_seq, exp_seq),
+                Err(err) => assert_eq!(err.code, ErrorCode::Conflict),
+            }
         }
 
         let out = sess

@@ -60,6 +60,7 @@ fn a3_non_empty_retained_wal_tail_survives_reclamation_and_reopen() {
         min_retained_seq: 0,
         rules: Vec::new(),
         idempotency_markers: Vec::new(),
+        idempotency_fingerprints: Vec::new(),
     };
     let ckpt_name = write_checkpoint_artifact(
         journal.dir(),

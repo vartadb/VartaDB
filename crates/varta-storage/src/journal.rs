@@ -219,6 +219,10 @@ pub struct CheckpointState {
     /// (`W22-A2-FINDING-01`). `#[serde(default)]` preserves backward compatibility with older checkpoints.
     #[serde(default)]
     pub idempotency_markers: Vec<(String, u64)>,
+    /// Optional SHA-256 payload fingerprints paired with `idempotency_markers`
+    /// (`OD-P3-W24-001` A2). `#[serde(default)]` preserves backward compatibility.
+    #[serde(default)]
+    pub idempotency_fingerprints: Vec<(String, String)>,
 }
 
 /// State recovered on [`DiskJournal::open`].

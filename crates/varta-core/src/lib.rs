@@ -251,42 +251,143 @@ impl Default for EngineConfig {
 }
 
 /// Maximum number of committed `request_id -> CommitSeq` idempotency markers retained in
-/// memory and persisted in checkpoints (`W22-A2-FINDING-01`). Evicts lowest `commit_seq`
-/// entries when capacity is exceeded so storage remains strictly bounded.
+/// memory and persisted in checkpoints (`W22-A2-FINDING-01`, `OD-P3-W24-001` A3).
+/// Evicts lowest `commit_seq` entries in `O(log N)` when capacity or byte budget is exceeded.
 pub const MAX_IDEMPOTENCY_MARKERS: usize = 100_000;
 
-fn insert_idempotency_marker_bounded(
-    map: &mut BTreeMap<String, CommitSeq>,
-    req_id: String,
-    commit_seq: CommitSeq,
-) {
-    if map.len() >= MAX_IDEMPOTENCY_MARKERS && !map.contains_key(&req_id) {
-        if let Some(evict_key) = map
-            .iter()
-            .min_by_key(|(k, v)| (**v, k.as_str()))
-            .map(|(k, _)| k.clone())
-        {
-            map.remove(&evict_key);
-        }
-    }
-    map.insert(req_id, commit_seq);
+/// Maximum byte length allowed for a client `request_id` (`OD-P3-W24-001` A3).
+pub const MAX_REQUEST_ID_LEN: usize = 256;
+
+/// Approximate memory/checkpoint byte budget for retained idempotency entries (`OD-P3-W24-001` A3).
+pub const MAX_IDEMPOTENCY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Observability snapshot for bounded idempotency tracking (`OD-P3-W24-001` A3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdempotencyMetrics {
+    pub utilization_count: usize,
+    pub utilization_bytes: usize,
+    pub evictions: u64,
+    pub duplicate_hits: u64,
+    pub payload_conflicts: u64,
 }
 
-fn snapshot_idempotency_markers(
-    map: &BTreeMap<String, CommitSeq>,
-    max_commit_seq: CommitSeq,
-) -> Vec<(String, u64)> {
-    let mut entries: Vec<(String, u64)> = map
-        .iter()
-        .filter(|(_, &cseq)| cseq <= max_commit_seq)
-        .map(|(k, &v)| (k.clone(), v))
-        .collect();
-    if entries.len() > MAX_IDEMPOTENCY_MARKERS {
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        entries.truncate(MAX_IDEMPOTENCY_MARKERS);
+fn scoped_request_key(tenant_id: &str, request_id: &str) -> String {
+    if tenant_id == "default" {
+        request_id.to_string()
+    } else {
+        format!("tenant:{tenant_id}:{request_id}")
     }
-    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    entries
+}
+
+fn validate_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty() {
+        return Err(VartaError::invalid_query("request_id must not be empty"));
+    }
+    if request_id.len() > MAX_REQUEST_ID_LEN {
+        return Err(VartaError::invalid_query(format!(
+            "request_id length {} exceeds MAX_REQUEST_ID_LEN ({MAX_REQUEST_ID_LEN})",
+            request_id.len()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct IdempotencyStore {
+    map: BTreeMap<String, CommitSeq>,
+    fingerprints: BTreeMap<String, String>,
+    /// Eviction order sorted by `(commit_seq, scoped_key)` for `O(log N)` eviction at 100k+.
+    order: BTreeSet<(CommitSeq, String)>,
+    bytes: usize,
+    evictions: u64,
+    duplicate_hits: u64,
+    payload_conflicts: u64,
+}
+
+type IdempotencySnapshot = (Vec<(String, u64)>, Vec<(String, String)>);
+
+impl IdempotencyStore {
+    fn entry_bytes(key: &str, fp: Option<&str>) -> usize {
+        key.len()
+            .saturating_add(fp.map_or(0, str::len))
+            .saturating_add(std::mem::size_of::<CommitSeq>())
+    }
+
+    fn evict_one_oldest(&mut self) -> bool {
+        let Some((seq, key)) = self.order.pop_first() else {
+            return false;
+        };
+        let fp = self.fingerprints.remove(&key);
+        if self.map.remove(&key).is_some() {
+            let cost = Self::entry_bytes(&key, fp.as_deref());
+            self.bytes = self.bytes.saturating_sub(cost);
+            self.evictions = self.evictions.saturating_add(1);
+            let _ = seq;
+            return true;
+        }
+        false
+    }
+
+    fn insert_bounded(&mut self, key: String, commit_seq: CommitSeq, fingerprint: Option<String>) {
+        if let Some(old_seq) = self.map.insert(key.clone(), commit_seq) {
+            self.order.remove(&(old_seq, key.clone()));
+            let old_fp = self.fingerprints.remove(&key);
+            self.bytes = self
+                .bytes
+                .saturating_sub(Self::entry_bytes(&key, old_fp.as_deref()));
+        }
+        let fp_len_ref = fingerprint.as_deref();
+        let added = Self::entry_bytes(&key, fp_len_ref);
+        if let Some(fp) = fingerprint {
+            self.fingerprints.insert(key.clone(), fp);
+        }
+        self.order.insert((commit_seq, key));
+        self.bytes = self.bytes.saturating_add(added);
+
+        while self.map.len() > MAX_IDEMPOTENCY_MARKERS
+            || (self.bytes > MAX_IDEMPOTENCY_BYTES && !self.map.is_empty())
+        {
+            if !self.evict_one_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn lookup_with_fingerprint(&self, key: &str) -> Option<(CommitSeq, Option<&str>)> {
+        self.map
+            .get(key)
+            .map(|&seq| (seq, self.fingerprints.get(key).map(String::as_str)))
+    }
+
+    fn snapshot(&self, max_commit_seq: CommitSeq) -> IdempotencySnapshot {
+        let mut markers: Vec<(String, u64)> = self
+            .order
+            .iter()
+            .filter(|(cseq, _)| *cseq <= max_commit_seq)
+            .map(|(cseq, k)| (k.clone(), *cseq))
+            .collect();
+        if markers.len() > MAX_IDEMPOTENCY_MARKERS {
+            let drop_n = markers.len() - MAX_IDEMPOTENCY_MARKERS;
+            markers.drain(0..drop_n);
+        }
+        let mut fps = Vec::new();
+        for (k, _) in &markers {
+            if let Some(fp) = self.fingerprints.get(k) {
+                fps.push((k.clone(), fp.clone()));
+            }
+        }
+        (markers, fps)
+    }
+
+    fn metrics(&self) -> IdempotencyMetrics {
+        IdempotencyMetrics {
+            utilization_count: self.map.len(),
+            utilization_bytes: self.bytes,
+            evictions: self.evictions,
+            duplicate_hits: self.duplicate_hits,
+            payload_conflicts: self.payload_conflicts,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -294,7 +395,7 @@ struct CoreDurabilityHook {
     replaying: Arc<std::sync::atomic::AtomicBool>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
     group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
-    idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
+    idempotency: Arc<Mutex<IdempotencyStore>>,
     cdc_store: Arc<CdcStore>,
 }
 
@@ -386,7 +487,7 @@ impl DurabilityHook for CoreDurabilityHook {
 
             if let Some(ref req_id) = record.request_id {
                 if let Ok(mut guard) = self.idempotency.lock() {
-                    insert_idempotency_marker_bounded(&mut guard, req_id.clone(), record.seq);
+                    guard.insert_bounded(req_id.clone(), record.seq, None);
                 }
             }
             if record.branch.is_none() {
@@ -449,7 +550,10 @@ struct EngineInner {
     hybrid_cache: Arc<HybridBlockCache>,
     data_dir: Option<PathBuf>,
     managed_txns: Mutex<HashMap<TxnId, ManagedTxn>>,
-    idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
+    idempotency: Arc<Mutex<IdempotencyStore>>,
+    /// Serializes commit-time lookup+commit for idempotent transactions so simultaneous
+    /// duplicate `request_id` submissions are strictly atomic (`OD-P3-W24-001` A1).
+    idempotency_commit_gate: Mutex<()>,
     cdc_store: Arc<CdcStore>,
     tenant_mgr: TenantManager,
     tenant_by_user: Mutex<HashMap<String, String>>,
@@ -697,7 +801,7 @@ impl Engine {
         };
         let mut catalog = Catalog::new();
 
-        let idempotency = Arc::new(Mutex::new(BTreeMap::new()));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::default()));
         let cdc_cfg = match (&config.cdc_config, &config.durability) {
             (Some(c), _) => c.clone(),
             (None, DurabilityMode::Memory) => CdcConfig::default(),
@@ -740,6 +844,7 @@ impl Engine {
                     data_dir: None,
                     managed_txns: Mutex::new(HashMap::new()),
                     idempotency,
+                    idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
                     tenant_mgr: TenantManager::new(),
                     tenant_by_user: Mutex::new(HashMap::new()),
@@ -954,9 +1059,12 @@ impl Engine {
                         let _ = catalog.create_rule(rule, &config.limits);
                     }
                     if !ckpt.idempotency_markers.is_empty() {
+                        let fp_map: BTreeMap<String, String> =
+                            ckpt.idempotency_fingerprints.into_iter().collect();
                         if let Ok(mut guard) = idempotency.lock() {
                             for (req_id, cseq) in ckpt.idempotency_markers {
-                                insert_idempotency_marker_bounded(&mut guard, req_id, cseq);
+                                let fp = fp_map.get(&req_id).cloned();
+                                guard.insert_bounded(req_id, cseq, fp);
                             }
                         }
                     }
@@ -1025,9 +1133,7 @@ impl Engine {
                                 commit_seq,
                             } => {
                                 if let Ok(mut guard) = idempotency.lock() {
-                                    insert_idempotency_marker_bounded(
-                                        &mut guard, request_id, commit_seq,
-                                    );
+                                    guard.insert_bounded(request_id, commit_seq, None);
                                 }
                             }
                             StorageOp::CreateBranch {
@@ -1171,6 +1277,7 @@ impl Engine {
                     data_dir: Some(data_dir_buf),
                     managed_txns: Mutex::new(HashMap::new()),
                     idempotency,
+                    idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
                     tenant_mgr: TenantManager::new(),
                     tenant_by_user: Mutex::new(HashMap::new()),
@@ -1671,13 +1778,13 @@ impl Engine {
                 };
                 let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
                 let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
-                let idempotency_markers = {
+                let (idempotency_markers, idempotency_fingerprints) = {
                     let guard = engine
                         .inner
                         .idempotency
                         .lock()
                         .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-                    snapshot_idempotency_markers(&guard, snap_seq)
+                    guard.snapshot(snap_seq)
                 };
                 let (ckpt_seq, dir_buf, max_frame_bytes) = {
                     let j = journal_arc
@@ -1751,6 +1858,7 @@ impl Engine {
                     min_retained_seq,
                     rules: cat_snapshot.list_rules(),
                     idempotency_markers,
+                    idempotency_fingerprints,
                 };
                 let ckpt_name = varta_storage::write_checkpoint_artifact(
                     &dir_buf,
@@ -1812,13 +1920,13 @@ impl Engine {
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
-            let idempotency_markers = {
+            let (idempotency_markers, idempotency_fingerprints) = {
                 let guard = engine
                     .inner
                     .idempotency
                     .lock()
                     .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-                snapshot_idempotency_markers(&guard, seq)
+                guard.snapshot(seq)
             };
             let gc_last_seq = engine
                 .inner
@@ -1839,6 +1947,7 @@ impl Engine {
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
                 idempotency_markers,
+                idempotency_fingerprints,
             })?;
             drop(j);
 
@@ -2548,7 +2657,27 @@ impl Engine {
             .idempotency
             .lock()
             .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-        Ok(guard.get(request_id).copied())
+        Ok(guard.map.get(request_id).copied())
+    }
+
+    /// Tenant-scoped lookup of a committed client `request_id` (`OD-P3-W24-001` A2).
+    pub fn lookup_request_id_for_tenant(
+        &self,
+        tenant_id: &str,
+        request_id: &str,
+    ) -> Result<Option<CommitSeq>> {
+        let key = scoped_request_key(tenant_id, request_id);
+        self.lookup_request_id(&key)
+    }
+
+    /// Returns bounded idempotency retention & conflict metrics (`OD-P3-W24-001` A3).
+    pub fn idempotency_metrics(&self) -> Result<IdempotencyMetrics> {
+        let guard = self
+            .inner
+            .idempotency
+            .lock()
+            .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+        Ok(guard.metrics())
     }
 }
 
@@ -3637,19 +3766,6 @@ impl Session {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(ref req_id) = request_id {
-                if let Some(prior_seq) = engine.lookup_request_id(req_id)? {
-                    let mut guard = engine
-                        .inner
-                        .managed_txns
-                        .lock()
-                        .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
-                    if let Some(m) = guard.remove(&txn_id) {
-                        m.txn.rollback();
-                    }
-                    return Ok(prior_seq);
-                }
-            }
             let mut managed = {
                 let mut guard = engine
                     .inner
@@ -3670,9 +3786,54 @@ impl Session {
                     .remove(&txn_id)
                     .ok_or_else(|| VartaError::not_found("transaction not found"))?
             };
-            if let Some(req_id) = request_id {
-                managed.txn.set_request_id(req_id);
+
+            if let Some(ref req_id) = request_id {
+                validate_request_id(req_id)?;
+                let (actor_tenant, _) = engine.user_tenant_and_roles(&principal)?;
+                let scoped_key = scoped_request_key(&actor_tenant, req_id);
+                let payload_hash =
+                    varta_security::sha256_hex(&managed.txn.canonical_write_set_bytes()?);
+
+                let _idem_guard =
+                    engine.inner.idempotency_commit_gate.lock().map_err(|_| {
+                        VartaError::internal("idempotency_commit_gate lock poisoned")
+                    })?;
+                let existing_entry: Option<(CommitSeq, Option<String>)> = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?
+                    .lookup_with_fingerprint(&scoped_key)
+                    .map(|(s, fp)| (s, fp.map(ToString::to_string)));
+                if let Some((prior_seq, prior_fp)) = existing_entry {
+                    if let Some(fp) = prior_fp {
+                        if fp != payload_hash {
+                            if let Ok(mut st) = engine.inner.idempotency.lock() {
+                                st.payload_conflicts = st.payload_conflicts.saturating_add(1);
+                            }
+                            managed.txn.rollback();
+                            return Err(VartaError::conflict(
+                                "request_id was already committed with a different payload",
+                            ));
+                        }
+                    }
+                    if let Ok(mut st) = engine.inner.idempotency.lock() {
+                        st.duplicate_hits = st.duplicate_hits.saturating_add(1);
+                    }
+                    managed.txn.rollback();
+                    return Ok(prior_seq);
+                }
+
+                managed.txn.set_request_id(scoped_key.clone());
+                let _gate = engine.checkpoint_write_read_guard()?;
+                engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
+                let cseq = managed.txn.commit()?;
+                if let Ok(mut st) = engine.inner.idempotency.lock() {
+                    st.insert_bounded(scoped_key, cseq, Some(payload_hash));
+                }
+                return Ok(cseq);
             }
+
             let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
             managed.txn.commit()
@@ -3877,13 +4038,13 @@ impl Session {
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
-            let idempotency_markers = {
+            let (idempotency_markers, idempotency_fingerprints) = {
                 let guard = engine
                     .inner
                     .idempotency
                     .lock()
                     .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-                snapshot_idempotency_markers(&guard, seq)
+                guard.snapshot(seq)
             };
             let state = CheckpointState {
                 seq,
@@ -3892,6 +4053,7 @@ impl Session {
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
                 idempotency_markers,
+                idempotency_fingerprints,
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
@@ -4582,5 +4744,61 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::ExistsSubquery { .. } => {}
         Expr::InSubquery { expr, .. } => collect_value_expr_fields(expr, out),
+    }
+}
+
+#[cfg(test)]
+mod wave24_retention_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a3_bounded_idempotency_store_retention_at_99999_100000_and_eviction() {
+        let mut store = IdempotencyStore::default();
+        let t0 = Instant::now();
+        for i in 1..=99_999u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        assert_eq!(store.map.len(), 99_999);
+        assert_eq!(store.evictions, 0);
+
+        store.insert_bounded(
+            "r_100000".to_string(),
+            100_000,
+            Some("fp_100000".to_string()),
+        );
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 0);
+
+        // Capacity + 1 must evict oldest (r_000001) in O(log N)
+        let evict_t0 = Instant::now();
+        store.insert_bounded(
+            "r_100001".to_string(),
+            100_001,
+            Some("fp_100001".to_string()),
+        );
+        let evict_us = evict_t0.elapsed().as_micros();
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 1);
+        assert!(
+            store.map.get("r_000001").is_none(),
+            "oldest entry must be evicted"
+        );
+        assert_eq!(store.map.get("r_100001"), Some(&100_001));
+
+        // Sustained eviction: push 5,000 more entries
+        for i in 100_002..=105_001u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        let m = store.metrics();
+        assert_eq!(m.utilization_count, MAX_IDEMPOTENCY_MARKERS);
+        assert_eq!(m.evictions, 5_001);
+        assert!(store.map.get("r_005001").is_none());
+        assert_eq!(store.map.get("r_005002"), Some(&5_002));
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{{\"kind\":\"a3_retention_bench\",\"inserted\":105001,\"retained\":{},\"bytes\":{},\"evictions\":{},\"single_evict_us\":{},\"total_ms\":{total_ms:.2}}}",
+            m.utilization_count, m.utilization_bytes, m.evictions, evict_us
+        );
     }
 }
