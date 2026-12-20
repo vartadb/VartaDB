@@ -1701,9 +1701,16 @@ impl<'a> SqlParser<'a> {
                     && view.eq_ignore_ascii_case("ALL_TABLES")
                 {
                     table = "sys.all_tables".to_string();
+                } else if table.eq_ignore_ascii_case("SYS")
+                    && view.eq_ignore_ascii_case("ALL_TAB_COLUMNS")
+                {
+                    table = "sys.all_tab_columns".to_string();
                 } else if table.eq_ignore_ascii_case("SYSCAT") {
                     let full_view = format!("syscat.{}", view.to_ascii_lowercase());
-                    if !matches!(full_view.as_str(), "syscat.tables" | "syscat.columns") {
+                    if !matches!(
+                        full_view.as_str(),
+                        "syscat.tables" | "syscat.columns" | "syscat.indexes"
+                    ) {
                         return Err(VartaError::unsupported_feature(format!(
                             "unsupported SYSCAT view '{full_view}'"
                         )));

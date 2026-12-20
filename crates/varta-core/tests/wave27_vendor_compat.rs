@@ -358,6 +358,59 @@ async fn oracle_and_db2_catalog_views_enforce_rbac_and_decfloat_negatives() {
         .all(|r| r.get("TABNAME") == Some(&Value::String("pub_tbl".to_string()))));
     assert!(!db2_cols.is_empty());
 
+    // Wave 28: Oracle USER_TAB_COLUMNS / ALL_TAB_COLUMNS / SYS.ALL_TAB_COLUMNS enforce RBAC
+    for sql in [
+        "SELECT TABLE_NAME, COLUMN_NAME FROM USER_TAB_COLUMNS;",
+        "SELECT TABLE_NAME, COLUMN_NAME FROM ALL_TAB_COLUMNS;",
+        "SELECT TABLE_NAME, COLUMN_NAME FROM SYS.ALL_TAB_COLUMNS;",
+    ] {
+        let rows = extract_rows(
+            reader
+                .query_with_language(sql, Params::new(), QueryLanguage::Sql)
+                .await
+                .unwrap(),
+        );
+        assert!(!rows.is_empty(), "expected visible columns in {sql}");
+        assert!(
+            rows.iter()
+                .all(|r| r.get("TABLE_NAME") == Some(&Value::String("pub_tbl".to_string()))),
+            "RBAC leak in {sql}"
+        );
+    }
+
+    // Wave 28: Db2 SYSCAT.INDEXES enforces RBAC
+    owner
+        .query_with_language(
+            "CREATE INDEX idx_pub_val ON pub_tbl (val);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    owner
+        .query_with_language(
+            "CREATE INDEX idx_secret_val ON secret_tbl (val);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let db2_idx = extract_rows(
+        reader
+            .query_with_language(
+                "SELECT TABNAME, INDNAME FROM SYSCAT.INDEXES;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(db2_idx.len(), 1);
+    assert_eq!(
+        db2_idx[0].get("TABNAME"),
+        Some(&Value::String("pub_tbl".to_string()))
+    );
+
     assert_eq!(
         parse_sql_to_ir_with_dialect(
             "SELECT * FROM SYSCAT.ROUTINES;",

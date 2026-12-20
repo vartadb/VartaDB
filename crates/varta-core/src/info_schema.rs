@@ -475,6 +475,35 @@ pub(crate) fn build_info_schema_map(
     map.insert("all_tables".to_string(), oracle_tables.clone());
     map.insert("sys.all_tables".to_string(), oracle_tables);
 
+    // Oracle 19c column dictionary projections (strictly derived from RBAC/hidden-field-filtered rows).
+    let oracle_tab_columns: Vec<BTreeMap<String, Value>> = map
+        .get("information_schema.columns")
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let tname = row.get("table_name").cloned().unwrap_or(Value::Null);
+            let cname = row.get("column_name").cloned().unwrap_or(Value::Null);
+            let dtype = row.get("data_type").cloned().unwrap_or(Value::Null);
+            let nullable = row.get("is_nullable").cloned().unwrap_or(Value::Null);
+            let mut r = BTreeMap::new();
+            r.insert(
+                "OWNER".to_string(),
+                Value::String(principal.username.clone()),
+            );
+            r.insert("TABLE_NAME".to_string(), tname.clone());
+            r.insert("table_name".to_string(), tname);
+            r.insert("COLUMN_NAME".to_string(), cname.clone());
+            r.insert("column_name".to_string(), cname);
+            r.insert("DATA_TYPE".to_string(), dtype.clone());
+            r.insert("data_type".to_string(), dtype);
+            r.insert("NULLABLE".to_string(), nullable);
+            r
+        })
+        .collect();
+    map.insert("user_tab_columns".to_string(), oracle_tab_columns.clone());
+    map.insert("all_tab_columns".to_string(), oracle_tab_columns.clone());
+    map.insert("sys.all_tab_columns".to_string(), oracle_tab_columns);
+
     // IBM Db2 LUW SYSCAT projections (strictly derived from RBAC/tenant/hidden-field-filtered rows).
     let syscat_tables: Vec<BTreeMap<String, Value>> = map
         .get("information_schema.tables")
@@ -517,6 +546,31 @@ pub(crate) fn build_info_schema_map(
         })
         .collect();
     map.insert("syscat.columns".to_string(), syscat_columns);
+
+    let mut syscat_indexes: Vec<BTreeMap<String, Value>> = Vec::new();
+    for coll in cat.list_collections() {
+        if !is_global_admin && !principal.has_permission(Permission::Read, &coll.name) {
+            continue;
+        }
+        for idx_field in &coll.indexes {
+            let mut r = BTreeMap::new();
+            r.insert("INDSCHEMA".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert(
+                "INDNAME".to_string(),
+                Value::String(format!("{}_{}_idx", coll.name, idx_field)),
+            );
+            r.insert("TABSCHEMA".to_string(), Value::String("PUBLIC".to_string()));
+            r.insert("TABNAME".to_string(), Value::String(coll.name.clone()));
+            r.insert("tabname".to_string(), Value::String(coll.name.clone()));
+            r.insert(
+                "COLNAMES".to_string(),
+                Value::String(format!("+{idx_field}")),
+            );
+            r.insert("UNIQUERULE".to_string(), Value::String("D".to_string()));
+            syscat_indexes.push(r);
+        }
+    }
+    map.insert("syscat.indexes".to_string(), syscat_indexes);
 
     populate_pg_catalog_views(&cat, principal, &mut map);
     Ok(map)
