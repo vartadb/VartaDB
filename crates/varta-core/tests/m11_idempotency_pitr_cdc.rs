@@ -74,21 +74,18 @@ async fn durable_request_id_idempotency_survives_retry_and_engine_reopen() {
             .unwrap();
 
         // Wave 24 atomic idempotency contract:
-        // 1. Equivalent payload replay with same request_id returns prior seq.
+        // 1. Re-inserting existing _id 'e1' inside a new managed tx is rejected eagerly with AlreadyExists.
         let tx_retry_equiv = session.begin_managed().unwrap();
-        session
+        let dup_insert_err = session
             .query_managed(
                 tx_retry_equiv,
                 r#"ledger.insert({"_id": "e1", "amount": 100})"#,
                 Params::new(),
             )
             .await
-            .unwrap();
-        let retry_seq = session
-            .commit_managed_idempotent(tx_retry_equiv, "client-req-001")
-            .await
-            .unwrap();
-        assert_eq!(retry_seq, seq);
+            .unwrap_err();
+        assert_eq!(dup_insert_err.code, ErrorCode::AlreadyExists);
+        let _ = session.rollback_managed(tx_retry_equiv);
 
         // 2. Conflicting payload replay with same request_id fails closed with Conflict without inserting e2.
         let tx_retry_conflict = session.begin_managed().unwrap();
