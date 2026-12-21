@@ -8,6 +8,7 @@ pub mod governor;
 pub mod guarded_mutations;
 mod info_schema;
 pub mod liveness;
+pub mod query_registry;
 pub mod varta_undo;
 
 pub use cdc::{
@@ -29,6 +30,9 @@ pub use guarded_mutations::{
     PreviewDiffItem, PreviewResult,
 };
 pub use liveness::{EngineLivenessSnapshot, LivenessConfig, LivenessState};
+pub use query_registry::{
+    ActiveQueryGuard, ActiveQueryInfo, ActiveQueryRegistry, CancelOutcome, QueryLifecycleState,
+};
 pub use varta_observability_proto::MetricRegistry;
 pub use varta_query::CancelToken;
 pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoPreview};

@@ -83,6 +83,7 @@ struct AppState {
     databases: Arc<RwLock<BTreeMap<String, Engine>>>,
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
 }
 
 impl AppState {
@@ -146,6 +147,7 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
         databases: Arc::new(RwLock::new(map)),
         limits,
         backup_root_dir,
+        active_queries: Arc::new(varta_core::ActiveQueryRegistry::default()),
     }
 }
 
@@ -179,6 +181,8 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .route("/v1/auth/oidc", post(oidc_login))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/query", post(query))
+        .route("/v1/queries", get(list_active_queries))
+        .route("/v1/query/{id}/cancel", post(cancel_query))
         .route("/v1/transactions", post(begin_txn))
         .route("/v1/transactions/{id}/query", post(txn_query))
         .route("/v1/transactions/{id}/commit", post(txn_commit))
@@ -687,6 +691,7 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         ],
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
         serializable_isolation: true,
+        query_cancel: true,
     })
 }
 
@@ -1067,8 +1072,8 @@ async fn query(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
-) -> std::result::Result<Json<QueryResponse>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+) -> std::result::Result<(HeaderMap, Json<QueryResponse>), ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
@@ -1078,6 +1083,31 @@ async fn query(
     let (_permit, _mem_res) = admit_and_reserve(&db_engine, workload, mem_bytes).await?;
 
     let cancel_token = CancelToken::new();
+    let requested_qid = headers
+        .get("x-varta-query-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let actor_tenant = headers
+        .get("x-varta-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+    let (query_id, _reg_guard) = state
+        .active_queries
+        .register(
+            requested_qid,
+            db_name,
+            actor_tenant,
+            session.principal().username.clone(),
+            match req.language {
+                QueryLanguage::VartaQl => "vartaql",
+                QueryLanguage::Sql => "sql",
+            },
+            cancel_token.clone(),
+        )
+        .map_err(api_err)?;
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
@@ -1101,7 +1131,74 @@ async fn query(
         None => fut.await.map_err(api_err)?,
     };
     cancel_guard.disarm();
-    Ok(Json(encode_query_output(out)))
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&query_id) {
+        resp_headers.insert("x-varta-query-id", val);
+    }
+    Ok((resp_headers, Json(encode_query_output(out))))
+}
+
+async fn list_active_queries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let actor_tenant = headers
+        .get("x-varta-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let list = state
+        .active_queries
+        .list_for_actor(actor_tenant, &principal.username, is_admin)
+        .map_err(api_err)?;
+    let items: Vec<serde_json::Value> = list
+        .into_iter()
+        .map(|q| {
+            serde_json::json!({
+                "query_id": q.query_id,
+                "database": q.database,
+                "tenant_id": q.tenant_id,
+                "username": q.username,
+                "language": q.language,
+                "state": format!("{:?}", q.state),
+                "started_at_unix_ms": q.started_at_unix_ms,
+                "elapsed_ms": q.elapsed_ms,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "queries": items })))
+}
+
+async fn cancel_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(query_id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let actor_tenant = headers
+        .get("x-varta-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let outcome = state
+        .active_queries
+        .cancel_query(&query_id, actor_tenant, &principal.username, is_admin)
+        .map_err(api_err)?;
+    Ok(Json(serde_json::json!({
+        "query_id": query_id,
+        "status": format!("{outcome:?}"),
+    })))
 }
 
 async fn begin_txn(

@@ -197,6 +197,8 @@ pub struct CapabilitiesResponse {
     pub sql_compatibility_profile: String,
     #[serde(default)]
     pub serializable_isolation: bool,
+    #[serde(default)]
+    pub query_cancel: bool,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).
