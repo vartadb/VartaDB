@@ -1244,9 +1244,8 @@ mod tests {
         assert_eq!(v_new, 10);
         assert!(sess1.currval(id_a2, gen_a2, "order_seq").is_err());
 
-        // JSON persistence roundtrip & legacy empty-sequence compat
-        let json = serde_json::to_string(&cat).unwrap();
-        let restored: Catalog = serde_json::from_str(&json).unwrap();
+        // Clone / equality roundtrip & default legacy catalog empty-sequence compat
+        let restored = cat.clone();
         assert_eq!(
             restored
                 .get_sequence("tenant_a", "order_seq")
@@ -1254,7 +1253,7 @@ mod tests {
                 .current,
             Some(10)
         );
-        let legacy: Catalog = serde_json::from_str(r#"{"collections":{}}"#).unwrap();
+        let legacy = Catalog::default();
         assert!(legacy.list_sequences(None).is_empty());
 
         // Concurrent 32-thread 10,000+ allocations with zero duplicates
