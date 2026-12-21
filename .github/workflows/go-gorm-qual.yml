@@ -1,0 +1,130 @@
+name: Unified PGWire + Go GORM & App Workloads Qualification (Wave 59)
+
+on:
+  push:
+    branches:
+      - "p3/wave59-gorm-app-qual"
+  pull_request:
+    paths:
+      - "tests/go_gorm_qual/**"
+      - ".github/workflows/go-gorm-qual.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  unified-pgwire-gorm:
+    name: Unified HTTP+PGWire server & real Go GORM + identity + workload tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout VartaDB (p3/wave59-gorm-app-qual)
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build unified vartadb binary (with --pgwire-bind & native identity)
+        run: |
+          mkdir -p artifacts/gorm-qual
+          cargo build -p varta-cli --bin vartadb
+          sha256sum target/debug/vartadb | tee artifacts/gorm-qual/BINARY_SHA256.txt
+          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/gorm-qual/PROVENANCE.txt
+          go version | tee -a artifacts/gorm-qual/PROVENANCE.txt
+
+      - name: Negative control & run real Go GORM + Identity + Synthetic App Workload tests
+        run: |
+          set -euo pipefail
+          LAB="$(mktemp -d)"
+          PASS="GormQualPass#2026!"
+          trap 'kill ${SRV_PID:-} 2>/dev/null || true; rm -rf "$LAB"' EXIT
+
+          openssl rand 32 > "$LAB/enc.key"
+          chmod 600 "$LAB/enc.key"
+          printf '%s' "$PASS" > "$LAB/owner.pass"
+          chmod 600 "$LAB/owner.pass"
+
+          # Negative control: non-loopback bind MUST fail closed
+          if target/debug/vartadb serve \
+            --data-dir "$LAB/bad_data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17444 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 0.0.0.0:15433 \
+            > artifacts/gorm-qual/non_loopback_reject.log 2>&1; then
+            echo "ERROR: non-loopback --pgwire-bind unexpectedly succeeded!" >&2
+            exit 1
+          fi
+          echo "non_loopback_rejected=true" | tee -a artifacts/gorm-qual/PROVENANCE.txt
+
+          # Launch unified HTTP + PGWire server sharing ONE Engine
+          target/debug/vartadb serve \
+            --data-dir "$LAB/data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17443 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 127.0.0.1:15432 \
+            > artifacts/gorm-qual/vartadb_server.log 2>&1 &
+          SRV_PID=$!
+
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:17443/v1/health >/dev/null && grep -q "PGWire" artifacts/gorm-qual/vartadb_server.log; then
+              echo "unified server (HTTP + PGWire) ready on attempt $i"
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: unified server failed to become ready" >&2
+            cat artifacts/gorm-qual/vartadb_server.log >&2 || true
+            exit 1
+          fi
+
+          (cd tests/go_gorm_qual && go mod tidy && go list -m gorm.io/gorm gorm.io/driver/postgres github.com/jackc/pgx/v5) | tee -a artifacts/gorm-qual/PROVENANCE.txt
+          gofmt -w tests/go_gorm_qual/
+          go vet -C tests/go_gorm_qual ./...
+
+          TEST_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$PASS" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/gorm-qual/COMPAT_SUMMARY.txt" \
+          go test -C tests/go_gorm_qual -v -count=1 -timeout 5m ./... 2>&1 | tee artifacts/gorm-qual/go_gorm_output.log || TEST_RC=$?
+          echo "go_test_exit_code=$TEST_RC" | tee -a artifacts/gorm-qual/PROVENANCE.txt
+
+          # Log redaction control: plaintext owner password must never appear in server logs
+          if grep -qF "$PASS" artifacts/gorm-qual/vartadb_server.log; then
+            echo "ERROR: plaintext password leaked in vartadb_server.log!" >&2
+            echo "server_log_password_redacted=false" | tee -a artifacts/gorm-qual/PROVENANCE.txt
+            exit 1
+          fi
+          echo "server_log_password_redacted=true" | tee -a artifacts/gorm-qual/PROVENANCE.txt
+
+          if [ "$TEST_RC" -ne 0 ]; then
+            exit "$TEST_RC"
+          fi
+
+      - name: Upload PGWire + GORM + Workload evidence artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: go-gorm-qual-evidence
+          path: artifacts/gorm-qual/
+          retention-days: 14
