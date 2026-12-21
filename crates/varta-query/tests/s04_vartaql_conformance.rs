@@ -564,6 +564,7 @@ fn vql04_l22_and_vl26_011_strict_schema_vartaql_and_nested_paths() {
                     required: true,
                     nullable: false,
                     nested_fields: Some(nested_address),
+                    identity: None,
                 },
             ),
         ]),
