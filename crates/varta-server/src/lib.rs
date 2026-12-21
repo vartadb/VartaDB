@@ -1087,13 +1087,7 @@ async fn query(
         .get("x-varta-query-id")
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let actor_tenant = headers
-        .get("x-varta-tenant")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_string();
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, session.principal())?;
     let (query_id, _reg_guard) = state
         .active_queries
         .register(
@@ -1142,20 +1136,15 @@ async fn list_active_queries(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal();
-    let actor_tenant = headers
-        .get("x-varta-tenant")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
     let is_admin = principal.has_permission(Permission::Admin, "*");
     let list = state
         .active_queries
-        .list_for_actor(actor_tenant, &principal.username, is_admin)
+        .list_for_actor(&actor_tenant, &principal.username, is_admin)
         .map_err(api_err)?;
     let items: Vec<serde_json::Value> = list
         .into_iter()
@@ -1180,25 +1169,42 @@ async fn cancel_query(
     headers: HeaderMap,
     Path(query_id): Path<String>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal();
-    let actor_tenant = headers
-        .get("x-varta-tenant")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
     let is_admin = principal.has_permission(Permission::Admin, "*");
     let outcome = state
         .active_queries
-        .cancel_query(&query_id, actor_tenant, &principal.username, is_admin)
+        .cancel_query(&query_id, &actor_tenant, &principal.username, is_admin)
         .map_err(api_err)?;
     Ok(Json(serde_json::json!({
         "query_id": query_id,
         "status": format!("{outcome:?}"),
     })))
+}
+
+/// Validates optional `X-Varta-Tenant` against authenticated principal authorization.
+/// Unprivileged callers cannot spoof another tenant identity via request header.
+fn resolve_verified_tenant(
+    headers: &HeaderMap,
+    db_name: &str,
+    principal: &varta_security::Principal,
+) -> std::result::Result<String, ApiError> {
+    let requested = headers
+        .get("x-varta-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match requested {
+        None => Ok(db_name.to_string()),
+        Some(t) if t == db_name => Ok(t.to_string()),
+        Some(t) if principal.has_permission(Permission::Admin, "*") => Ok(t.to_string()),
+        Some(_) => Err(api_err(VartaError::forbidden(
+            "X-Varta-Tenant does not match authorized database scope",
+        ))),
+    }
 }
 
 async fn begin_txn(

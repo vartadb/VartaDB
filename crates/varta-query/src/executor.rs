@@ -76,6 +76,10 @@ impl CancelToken {
         self.cancelled.store(true, Ordering::SeqCst);
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(VartaError::deadline_exceeded("query execution cancelled"));
