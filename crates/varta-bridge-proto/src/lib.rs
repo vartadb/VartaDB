@@ -2285,16 +2285,10 @@ mod tests {
             .await
             .unwrap();
         match output_res {
-            varta_core::QueryOutput::Rows { chunks, total_rows } => {
-                assert_eq!(total_rows, 1);
-                assert_eq!(
-                    chunks[0][0].get("_id"),
-                    Some(&Value::String("o5".to_string()))
-                );
-                assert_eq!(
-                    chunks[0][0].get("code"),
-                    Some(&Value::String("E".to_string()))
-                );
+            AdapterQueryResult::Rows { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].get("_id"), Some(&Value::String("o5".to_string())));
+                assert_eq!(rows[0].get("code"), Some(&Value::String("E".to_string())));
             }
             other => panic!("expected Rows from SQL Server OUTPUT INSERTED.*, got {other:?}"),
         }
