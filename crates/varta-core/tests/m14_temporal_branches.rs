@@ -345,7 +345,14 @@ async fn m14_branch_index_and_fk_consistency() {
 
 #[tokio::test]
 async fn m14_rbac_tenant_isolation_and_historical_masking() {
-    let (eng, owner_sess) = open_authed(EngineConfig::default()).await;
+    let cfg = EngineConfig {
+        txn_config: TxnConfig {
+            temporal_retention_seqs: 16,
+            ..TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (eng, owner_sess) = open_authed(cfg).await;
     owner_sess
         .query_with_language(
             "CREATE TABLE secrets_tbl (id BIGINT PRIMARY KEY, ssn TEXT NOT NULL);",
@@ -746,7 +753,7 @@ async fn m14_audit_and_cdc_isolation() {
 
 #[tokio::test]
 async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
-    let (_eng, sess) = open_authed(EngineConfig::default()).await;
+    let (eng, sess) = open_authed(EngineConfig::default()).await;
     sess.query_with_language(
         "CREATE TABLE t_par (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);",
         Params::new(),
@@ -761,8 +768,9 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
     )
     .await
     .unwrap();
+    // Hold the `__s1` branch pin while running AS OF parity checks so background
+    // MVCC GC cannot reclaim `s1` before the historical reads execute.
     let s1 = sess.create_branch("__s1", None).unwrap().base_seq;
-    sess.drop_branch("__s1").unwrap();
 
     sess.query_with_language(
         "UPDATE t_par SET val = 84 WHERE id = 1;",
@@ -793,6 +801,23 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
     );
     assert_eq!(sql_rows, vql_rows);
     assert_eq!(sql_rows[0].get("val"), Some(&Value::Int(42)));
+
+    // Negative control: once the branch pin is dropped and GC runs, reading the
+    // unpinned historical sequence must fail closed.
+    sess.drop_branch("__s1").unwrap();
+    let _ = eng.gc_versions().unwrap();
+    let err = sess
+        .query_with_language(
+            &format!("SELECT id, val FROM t_par AS OF SYSTEM TIME {s1} WHERE id = 1;"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("already reclaimed"),
+        "unexpected error for reclaimed AS OF sequence: {err:?}"
+    );
 
     // SQL CREATE BRANCH / SHOW BRANCHES / DROP BRANCH
     sess.query_with_language("CREATE BRANCH sql_b;", Params::new(), QueryLanguage::Sql)

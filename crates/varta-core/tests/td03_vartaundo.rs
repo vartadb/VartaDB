@@ -243,6 +243,8 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
         .await
         .unwrap();
     let seq_k1 = tx_k1.commit().await.unwrap();
+    // Pin seq_k1 so background MVCC GC cannot reclaim history before selective undo runs.
+    let _pin_k1 = owner.pin_temporal_seq(seq_k1).unwrap();
 
     // Unrelated subsequent transaction mutates k2 ONLY
     owner
@@ -322,6 +324,8 @@ async fn td03_mixed_valid_and_conflicting_records_atomic() {
     .await
     .unwrap();
     let seq_batch = tx.commit().await.unwrap();
+    // Pin seq_batch so background MVCC GC cannot reclaim history before undo preview runs.
+    let _pin_batch = owner.pin_temporal_seq(seq_batch).unwrap();
 
     // Subsequent update on r2 only
     owner
@@ -569,6 +573,7 @@ async fn td03_security_sod_tenant_masking_and_stale_race() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Writer preview redacts masked ssn field
@@ -1109,6 +1114,7 @@ async fn td03_profile_b_resource_exhaustion() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Unapproved execution denied
@@ -1146,6 +1152,7 @@ async fn td03_profile_b_resource_exhaustion() {
     owner
         .execute_undo(&prv.undo_preview_id, "pb-ok", 1_020)
         .unwrap();
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Preview registry capacity bound (MAX_UNDO_PREVIEWS = 256):
     // generating >256 previews evicts oldest entries cleanly without leaking or blocking fresh undo.
@@ -1207,6 +1214,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_main = tx.commit().await.unwrap();
 
     // Cross-tenant user with Read+Write grant on t_data but in tenant_b MUST be denied preview_undo
@@ -1230,6 +1238,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
         .preview_undo(seq_main, None, None, 1_000)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Forbidden);
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Branch-scoped undo: commit on branch "dev", preview/approve/execute with branch=Some("dev")
     owner.create_branch("dev", None).unwrap();

@@ -329,6 +329,8 @@ async fn m14_r02_failpoint_before_manifest_replace_preserves_prior_state() {
                 branches: Vec::new(),
                 min_retained_seq: 0,
                 rules: Vec::new(),
+                idempotency_markers: Vec::new(),
+                idempotency_fingerprints: Vec::new(),
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StorageError);
@@ -684,6 +686,8 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
             branches: Vec::new(),
             min_retained_seq: 0,
             rules: Vec::new(),
+            idempotency_markers: Vec::new(),
+            idempotency_fingerprints: Vec::new(),
         })
         .unwrap();
     }
@@ -715,6 +719,9 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&Value::Int(42)));
+        eng.shutdown_and_wait().await;
+        drop(sess);
+        drop(eng);
     }
 
     // 2. Legacy checkpoint WITH branches but missing version_history MUST fail closed
@@ -734,6 +741,8 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
             }],
             min_retained_seq: 0,
             rules: Vec::new(),
+            idempotency_markers: Vec::new(),
+            idempotency_fingerprints: Vec::new(),
         })
         .unwrap();
     }
