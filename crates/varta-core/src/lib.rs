@@ -423,6 +423,7 @@ struct EngineInner {
     contract_registry: Mutex<contracts::ContractRegistry>,
     guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
     undo_registry: Mutex<varta_undo::UndoRegistry>,
+    seq_locks: Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>>,
     governor: Arc<ResourceGovernor>,
     metric_registry: MetricRegistry,
     checkpoints_completed: std::sync::atomic::AtomicU64,
@@ -715,6 +716,7 @@ impl Engine {
                         guarded_mutations::GuardedMutationRegistry::default(),
                     ),
                     undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
+                    seq_locks: Mutex::new(BTreeMap::new()),
                     governor,
                     metric_registry: MetricRegistry::new(64),
                     checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
@@ -1166,6 +1168,7 @@ impl Engine {
                         guarded_mutations::GuardedMutationRegistry::default(),
                     ),
                     undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
+                    seq_locks: Mutex::new(BTreeMap::new()),
                     governor,
                     metric_registry: MetricRegistry::new(64),
                     checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
@@ -2262,13 +2265,46 @@ impl Engine {
 
     /// Advances a native sequence and durably persists `StorageOp::AdvanceSequence` to WAL
     /// before returning `Ok((seq_id, generation, value))`.
+    /// Uses a per-`(seq_id, generation)` mutex so concurrent allocations on the same sequence
+    /// serialize reservation + WAL fsync in strict order without holding the global `catalog`
+    /// lock across disk I/O or blocking unrelated sequences.
     fn advance_sequence_durable(&self, namespace: &str, name: &str) -> Result<(u64, u64, i64)> {
-        let (seq_id, generation, value) = {
+        let (seq_id, generation) = {
+            let cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let def = cat.get_sequence(namespace, name)?;
+            (def.id, def.generation)
+        };
+        let lock_arc = {
+            let mut locks = self
+                .inner
+                .seq_locks
+                .lock()
+                .map_err(|_| VartaError::internal("sequence lock map poisoned"))?;
+            Arc::clone(
+                locks
+                    .entry((seq_id, generation))
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _seq_guard = lock_arc
+            .lock()
+            .map_err(|_| VartaError::internal("per-sequence lock poisoned"))?;
+        let (cur_id, cur_gen, value) = {
             let mut cat = self
                 .inner
                 .catalog
                 .lock()
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let def = cat.get_sequence(namespace, name)?;
+            if def.id != seq_id || def.generation != generation {
+                return Err(VartaError::conflict(format!(
+                    "sequence '{namespace}.{name}' was dropped or recreated during allocation"
+                )));
+            }
             cat.advance_sequence(namespace, name)?
         };
         Session::persist_ddl_ops(
@@ -2276,12 +2312,12 @@ impl Engine {
             vec![StorageOp::AdvanceSequence {
                 namespace: namespace.to_ascii_lowercase(),
                 name: name.to_ascii_lowercase(),
-                seq_id,
-                generation,
+                seq_id: cur_id,
+                generation: cur_gen,
                 value,
             }],
         )?;
-        Ok((seq_id, generation, value))
+        Ok((cur_id, cur_gen, value))
     }
 
     fn drop_rule_internal(
@@ -2967,7 +3003,10 @@ impl Session {
                         .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
                     cat.drop_sequence(namespace, name, *if_exists)?
                 };
-                if dropped.is_some() {
+                if let Some(dropped_id) = dropped {
+                    if let Ok(mut locks) = engine.inner.seq_locks.lock() {
+                        locks.retain(|(id, _), _| *id != dropped_id);
+                    }
                     Session::persist_ddl_ops(
                         engine,
                         vec![StorageOp::DropSequence {

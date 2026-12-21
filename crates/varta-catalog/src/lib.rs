@@ -751,6 +751,8 @@ impl Catalog {
     }
 
     /// Applies a replayed WAL `AdvanceSequence` op if `(seq_id, generation)` matches the active definition.
+    /// For `NO CYCLE` sequences, enforces a strict monotonic watermark so out-of-order WAL frames
+    /// can never regress `current` and cause duplicate allocation on recovery.
     pub fn apply_sequence_advance(
         &mut self,
         namespace: &str,
@@ -762,8 +764,19 @@ impl Catalog {
         let key = normalize_seq_key(namespace, name);
         if let Some(def) = self.sequences.get_mut(&key) {
             if def.id == seq_id && def.generation == generation {
-                def.current = Some(value);
-                self.version = self.version.saturating_add(1);
+                let should_update = if def.cycle {
+                    true
+                } else {
+                    match def.current {
+                        None => true,
+                        Some(cur) if def.increment > 0 => value > cur,
+                        Some(cur) => value < cur,
+                    }
+                };
+                if should_update {
+                    def.current = Some(value);
+                    self.version = self.version.saturating_add(1);
+                }
             }
         }
     }
