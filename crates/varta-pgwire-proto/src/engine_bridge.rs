@@ -174,13 +174,43 @@ async fn handle_pg_engine_conn(
         }
     }
 
-    let creds = match username {
-        Some(u) if u == fallback_creds.username => fallback_creds.clone(),
-        Some(u) => Credentials {
-            username: u,
-            password: SecretString::new(String::new()),
-        },
-        None => fallback_creds.clone(),
+    let creds = if config.require_password.is_some() {
+        write_backend_message(
+            &mut stream,
+            &BackendMessage::AuthenticationCleartextPassword,
+        )
+        .await?;
+        stream.flush().await?;
+        let provided_pw = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
+            Ok(FrontendMessage::PasswordMessage(pw)) => pw,
+            Ok(_) => {
+                write_backend_message(
+                    &mut stream,
+                    &BackendMessage::ErrorResponse {
+                        severity: "FATAL".to_string(),
+                        sqlstate: "28P01".to_string(),
+                        message: "password authentication required".to_string(),
+                    },
+                )
+                .await?;
+                stream.flush().await?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        Credentials {
+            username: username.unwrap_or_else(|| fallback_creds.username.clone()),
+            password: SecretString::new(provided_pw),
+        }
+    } else {
+        match username {
+            Some(u) if u == fallback_creds.username => fallback_creds.clone(),
+            Some(u) => Credentials {
+                username: u,
+                password: SecretString::new(String::new()),
+            },
+            None => fallback_creds.clone(),
+        }
     };
 
     let mut session = match adapter.open_session(creds, database.as_deref(), None).await {
