@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage, QueryOutput};
-use varta_query::Params;
+use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage};
+use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, SecretString};
 use varta_storage::DiskConfig;
 use varta_types::{RecordId, Value};
