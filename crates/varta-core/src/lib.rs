@@ -4,8 +4,10 @@
 
 pub mod cdc;
 pub mod contracts;
+pub mod governor;
 pub mod guarded_mutations;
 mod info_schema;
+pub mod liveness;
 pub mod varta_undo;
 
 pub use cdc::{
@@ -18,10 +20,17 @@ pub use contracts::{
     ContractExecutionStats, ContractFieldSpec, PolicyLimits, ProvisionalStreamEvent,
     QueryContractDef, RegisteredContractInfo,
 };
+pub use governor::{
+    AdmissionController, AdmissionPermit, GovernorConfig, GovernorMetrics, MemoryBudgetTracker,
+    MemoryReservation, PressureLevel, ResourceGovernor, ResourcePressureMonitor, WorkloadClass,
+};
 pub use guarded_mutations::{
     parse_vql_guarded_mutation, GuardedMutationDef, GuardedMutationOutcome, MutationGuard,
     PreviewDiffItem, PreviewResult,
 };
+pub use liveness::{EngineLivenessSnapshot, LivenessConfig, LivenessState};
+pub use varta_observability_proto::MetricRegistry;
+pub use varta_query::CancelToken;
 pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoPreview};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -33,11 +42,14 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 pub use varta_catalog::RuleDef;
 use varta_catalog::{Catalog, CollectionSchema};
-use varta_ir::{lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage, IrStatement};
+use varta_ir::{
+    is_virtual_catalog_name, lower_vql, validate_ir_scope, EnsureTarget, IrQuery, IrStage,
+    IrStatement,
+};
 use varta_query::planner::AllowAllAuthorizer;
 use varta_query::{
     eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
-    CancelToken, ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
+    ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
     AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
@@ -45,7 +57,8 @@ use varta_security::{
     Principal, RowFieldPolicy, SecretString, SecurityConfig, SecurityManager, TenantManager,
     TenantQueryGuard, TenantQuota,
 };
-use varta_sql::parse_sql_to_ir;
+pub use varta_sql::SqlDialect;
+use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
 use varta_storage::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
     MAGIC_WAL,
@@ -143,12 +156,28 @@ fn parse_to_ir_versioned(
     language_version: Option<&str>,
     limits: &VqlLimits,
 ) -> Result<IrStatement> {
+    parse_to_ir_versioned_with_sql_dialect(
+        input,
+        language,
+        language_version,
+        SqlDialect::Native,
+        limits,
+    )
+}
+
+fn parse_to_ir_versioned_with_sql_dialect(
+    input: &str,
+    language: QueryLanguage,
+    language_version: Option<&str>,
+    sql_dialect: SqlDialect,
+    limits: &VqlLimits,
+) -> Result<IrStatement> {
     let dialect = resolve_language_version(language, language_version)?;
     match language {
         QueryLanguage::VartaQl => Ok(lower_vql(&parse_statement_with_dialect(
             input, dialect, limits,
         )?)),
-        QueryLanguage::Sql => parse_sql_to_ir(input, limits),
+        QueryLanguage::Sql => parse_sql_to_ir_with_dialect(input, limits, sql_dialect),
     }
 }
 
@@ -160,6 +189,31 @@ pub enum DurabilityMode {
         data_dir: PathBuf,
         disk_config: DiskConfig,
     },
+}
+
+/// Autonomous storage lifecycle configuration for [`Engine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleConfig {
+    pub auto_maintenance: bool,
+    pub checkpoint_wal_bytes_threshold: u64,
+    pub maintenance_interval_ms: u64,
+    pub gc_min_interval_ms: u64,
+    /// When true (and group_commit is disabled), uses a short consistency barrier +
+    /// pinned MVCC snapshot + sequence-bounded WAL reclamation instead of holding
+    /// `checkpoint_write_gate` across serialization and checkpoint fsync (`Wave 18`).
+    pub concurrent_checkpoint: bool,
+}
+
+impl Default for LifecycleConfig {
+    fn default() -> Self {
+        Self {
+            auto_maintenance: true,
+            checkpoint_wal_bytes_threshold: 16 * 1024 * 1024,
+            maintenance_interval_ms: 1000,
+            gc_min_interval_ms: 500,
+            concurrent_checkpoint: true,
+        }
+    }
 }
 
 /// Configuration for opening an [`Engine`].
@@ -174,6 +228,8 @@ pub struct EngineConfig {
     pub max_managed_txns: usize,
     pub audit_config: Option<AuditConfig>,
     pub cdc_config: Option<CdcConfig>,
+    pub lifecycle_config: LifecycleConfig,
+    pub governor_config: GovernorConfig,
 }
 
 impl Default for EngineConfig {
@@ -188,6 +244,148 @@ impl Default for EngineConfig {
             max_managed_txns: 256,
             audit_config: None,
             cdc_config: None,
+            lifecycle_config: LifecycleConfig::default(),
+            governor_config: GovernorConfig::default(),
+        }
+    }
+}
+
+/// Maximum number of committed `request_id -> CommitSeq` idempotency markers retained in
+/// memory and persisted in checkpoints (`W22-A2-FINDING-01`, `OD-P3-W24-001` A3).
+/// Evicts lowest `commit_seq` entries in `O(log N)` when capacity or byte budget is exceeded.
+pub const MAX_IDEMPOTENCY_MARKERS: usize = 100_000;
+
+/// Maximum byte length allowed for a client `request_id` (`OD-P3-W24-001` A3).
+pub const MAX_REQUEST_ID_LEN: usize = 256;
+
+/// Approximate memory/checkpoint byte budget for retained idempotency entries (`OD-P3-W24-001` A3).
+pub const MAX_IDEMPOTENCY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Observability snapshot for bounded idempotency tracking (`OD-P3-W24-001` A3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdempotencyMetrics {
+    pub utilization_count: usize,
+    pub utilization_bytes: usize,
+    pub evictions: u64,
+    pub duplicate_hits: u64,
+    pub payload_conflicts: u64,
+}
+
+fn scoped_request_key(tenant_id: &str, request_id: &str) -> String {
+    if tenant_id == "default" {
+        request_id.to_string()
+    } else {
+        format!("tenant:{tenant_id}:{request_id}")
+    }
+}
+
+fn validate_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty() {
+        return Err(VartaError::invalid_query("request_id must not be empty"));
+    }
+    if request_id.len() > MAX_REQUEST_ID_LEN {
+        return Err(VartaError::invalid_query(format!(
+            "request_id length {} exceeds MAX_REQUEST_ID_LEN ({MAX_REQUEST_ID_LEN})",
+            request_id.len()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct IdempotencyStore {
+    map: BTreeMap<String, CommitSeq>,
+    fingerprints: BTreeMap<String, String>,
+    /// Eviction order sorted by `(commit_seq, scoped_key)` for `O(log N)` eviction at 100k+.
+    order: BTreeSet<(CommitSeq, String)>,
+    bytes: usize,
+    evictions: u64,
+    duplicate_hits: u64,
+    payload_conflicts: u64,
+}
+
+type IdempotencySnapshot = (Vec<(String, u64)>, Vec<(String, String)>);
+
+impl IdempotencyStore {
+    fn entry_bytes(key: &str, fp: Option<&str>) -> usize {
+        key.len()
+            .saturating_add(fp.map_or(0, str::len))
+            .saturating_add(std::mem::size_of::<CommitSeq>())
+    }
+
+    fn evict_one_oldest(&mut self) -> bool {
+        let Some((seq, key)) = self.order.pop_first() else {
+            return false;
+        };
+        let fp = self.fingerprints.remove(&key);
+        if self.map.remove(&key).is_some() {
+            let cost = Self::entry_bytes(&key, fp.as_deref());
+            self.bytes = self.bytes.saturating_sub(cost);
+            self.evictions = self.evictions.saturating_add(1);
+            let _ = seq;
+            return true;
+        }
+        false
+    }
+
+    fn insert_bounded(&mut self, key: String, commit_seq: CommitSeq, fingerprint: Option<String>) {
+        if let Some(old_seq) = self.map.insert(key.clone(), commit_seq) {
+            self.order.remove(&(old_seq, key.clone()));
+            let old_fp = self.fingerprints.remove(&key);
+            self.bytes = self
+                .bytes
+                .saturating_sub(Self::entry_bytes(&key, old_fp.as_deref()));
+        }
+        let fp_len_ref = fingerprint.as_deref();
+        let added = Self::entry_bytes(&key, fp_len_ref);
+        if let Some(fp) = fingerprint {
+            self.fingerprints.insert(key.clone(), fp);
+        }
+        self.order.insert((commit_seq, key));
+        self.bytes = self.bytes.saturating_add(added);
+
+        while self.map.len() > MAX_IDEMPOTENCY_MARKERS
+            || (self.bytes > MAX_IDEMPOTENCY_BYTES && !self.map.is_empty())
+        {
+            if !self.evict_one_oldest() {
+                break;
+            }
+        }
+    }
+
+    fn lookup_with_fingerprint(&self, key: &str) -> Option<(CommitSeq, Option<&str>)> {
+        self.map
+            .get(key)
+            .map(|&seq| (seq, self.fingerprints.get(key).map(String::as_str)))
+    }
+
+    fn snapshot(&self, max_commit_seq: CommitSeq) -> IdempotencySnapshot {
+        let mut markers: Vec<(String, u64)> = self
+            .order
+            .iter()
+            .filter(|(cseq, _)| *cseq <= max_commit_seq)
+            .map(|(cseq, k)| (k.clone(), *cseq))
+            .collect();
+        if markers.len() > MAX_IDEMPOTENCY_MARKERS {
+            let drop_n = markers.len() - MAX_IDEMPOTENCY_MARKERS;
+            markers.drain(0..drop_n);
+        }
+        let mut fps = Vec::new();
+        for (k, _) in &markers {
+            if let Some(fp) = self.fingerprints.get(k) {
+                fps.push((k.clone(), fp.clone()));
+            }
+        }
+        (markers, fps)
+    }
+
+    fn metrics(&self) -> IdempotencyMetrics {
+        IdempotencyMetrics {
+            utilization_count: self.map.len(),
+            utilization_bytes: self.bytes,
+            evictions: self.evictions,
+            duplicate_hits: self.duplicate_hits,
+            payload_conflicts: self.payload_conflicts,
         }
     }
 }
@@ -197,7 +395,7 @@ struct CoreDurabilityHook {
     replaying: Arc<std::sync::atomic::AtomicBool>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
     group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
-    idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
+    idempotency: Arc<Mutex<IdempotencyStore>>,
     cdc_store: Arc<CdcStore>,
 }
 
@@ -289,7 +487,7 @@ impl DurabilityHook for CoreDurabilityHook {
 
             if let Some(ref req_id) = record.request_id {
                 if let Ok(mut guard) = self.idempotency.lock() {
-                    guard.insert(req_id.clone(), record.seq);
+                    guard.insert_bounded(req_id.clone(), record.seq, None);
                 }
             }
             if record.branch.is_none() {
@@ -323,7 +521,7 @@ struct RbacAuthorizer<'a> {
 
 impl QueryAuthorizer for RbacAuthorizer<'_> {
     fn authorize(&self, action: QueryAction, collection: &str) -> Result<()> {
-        if action == QueryAction::Read && collection.starts_with("information_schema.") {
+        if action == QueryAction::Read && is_virtual_catalog_name(collection) {
             return Ok(());
         }
         let perm = match action {
@@ -352,7 +550,10 @@ struct EngineInner {
     hybrid_cache: Arc<HybridBlockCache>,
     data_dir: Option<PathBuf>,
     managed_txns: Mutex<HashMap<TxnId, ManagedTxn>>,
-    idempotency: Arc<Mutex<BTreeMap<String, CommitSeq>>>,
+    idempotency: Arc<Mutex<IdempotencyStore>>,
+    /// Serializes commit-time lookup+commit for idempotent transactions so simultaneous
+    /// duplicate `request_id` submissions are strictly atomic (`OD-P3-W24-001` A1).
+    idempotency_commit_gate: Mutex<()>,
     cdc_store: Arc<CdcStore>,
     tenant_mgr: TenantManager,
     tenant_by_user: Mutex<HashMap<String, String>>,
@@ -365,7 +566,32 @@ struct EngineInner {
     contract_registry: Mutex<contracts::ContractRegistry>,
     guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
     undo_registry: Mutex<varta_undo::UndoRegistry>,
+    governor: Arc<ResourceGovernor>,
+    metric_registry: MetricRegistry,
+    checkpoints_completed: std::sync::atomic::AtomicU64,
+    gc_runs_completed: std::sync::atomic::AtomicU64,
+    gc_versions_reclaimed: std::sync::atomic::AtomicU64,
+    maintenance_errors: std::sync::atomic::AtomicU64,
+    last_maintenance_error: Mutex<Option<String>>,
+    checkpoint_mutex: tokio::sync::Mutex<()>,
+    checkpoint_write_gate: std::sync::RwLock<()>,
+    liveness: liveness::LivenessTracker,
+    maintenance_notify: Arc<tokio::sync::Notify>,
+    maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutting_down: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for EngineInner {
+    fn drop(&mut self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.maintenance_notify.notify_waiters();
+        if let Ok(mut guard) = self.maintenance_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
 }
 
 /// Core VartaDB engine handle shared across embedded sessions and network server handlers.
@@ -385,6 +611,107 @@ impl Engine {
 
     fn open_blocking(config: EngineConfig) -> Result<Self> {
         Self::open_blocking_shared(config, None, None)
+    }
+
+    fn spawn_maintenance_task(inner: &Arc<EngineInner>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(inner);
+        let notify = Arc::clone(&inner.maintenance_notify);
+        let interval_ms = inner
+            .config
+            .lifecycle_config
+            .maintenance_interval_ms
+            .max(10);
+        let gc_min_ms = inner.config.lifecycle_config.gc_min_interval_ms;
+        let wal_threshold = inner.config.lifecycle_config.checkpoint_wal_bytes_threshold;
+        let join = handle.spawn(async move {
+            let interval = std::time::Duration::from_millis(interval_ms);
+            let gc_min = std::time::Duration::from_millis(gc_min_ms);
+            let mut last_gc = std::time::Instant::now()
+                .checked_sub(gc_min)
+                .unwrap_or_else(std::time::Instant::now);
+            loop {
+                tokio::select! {
+                    _ = notify.notified() => {},
+                    _ = tokio::time::sleep(interval) => {},
+                }
+                let Some(strong) = weak.upgrade() else {
+                    break;
+                };
+                if strong
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                let engine = Engine { inner: strong };
+                engine.inner.liveness.record_maintenance_heartbeat();
+                if last_gc.elapsed() >= gc_min {
+                    let e_gc = engine.clone();
+                    match tokio::task::spawn_blocking(move || e_gc.gc_versions()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => engine.record_maintenance_error("gc", err.to_string()),
+                        Err(err) => {
+                            engine.record_maintenance_error("gc", format!("join error: {err}"))
+                        }
+                    }
+                    last_gc = std::time::Instant::now();
+                }
+                if engine.inner.journal.is_some() && engine.wal_bytes() >= wal_threshold {
+                    if let Err(err) = engine.checkpoint_internal_try().await {
+                        engine.record_maintenance_error("checkpoint", err.to_string());
+                    }
+                }
+            }
+        });
+        if let Ok(mut guard) = inner.maintenance_handle.lock() {
+            *guard = Some(join);
+        }
+    }
+
+    fn record_maintenance_error(&self, stage: &str, message: String) {
+        self.inner
+            .maintenance_errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.metric_registry.inc_counter(
+            "varta_maintenance_errors",
+            BTreeMap::from([("stage".to_string(), stage.to_string())]),
+            1,
+        );
+        if let Ok(mut guard) = self.inner.last_maintenance_error.lock() {
+            *guard = Some(format!("{stage}: {message}"));
+        }
+    }
+
+    /// Returns the most recent background maintenance error, if any.
+    pub fn last_maintenance_error(&self) -> Option<String> {
+        self.inner
+            .last_maintenance_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns the current on-disk `wal.log` size in bytes (0 in Memory mode).
+    pub fn wal_bytes(&self) -> u64 {
+        self.inner
+            .data_dir
+            .as_ref()
+            .and_then(|dir| std::fs::metadata(dir.join("wal.log")).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns a reference to the shared [`ResourceGovernor`].
+    pub fn governor(&self) -> &ResourceGovernor {
+        &self.inner.governor
+    }
+
+    /// Returns a reference to the engine's [`MetricRegistry`].
+    pub fn metric_registry(&self) -> &MetricRegistry {
+        &self.inner.metric_registry
     }
 
     /// Returns the data directory for Disk-mode engines (`GAP-09`).
@@ -474,7 +801,7 @@ impl Engine {
         };
         let mut catalog = Catalog::new();
 
-        let idempotency = Arc::new(Mutex::new(BTreeMap::new()));
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::default()));
         let cdc_cfg = match (&config.cdc_config, &config.durability) {
             (Some(c), _) => c.clone(),
             (None, DurabilityMode::Memory) => CdcConfig::default(),
@@ -505,41 +832,75 @@ impl Engine {
                     cdc_store: Arc::clone(&cdc_store),
                 });
                 let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
-                Ok(Self {
-                    inner: Arc::new(EngineInner {
-                        config,
-                        security,
-                        txn_mgr,
-                        catalog: Mutex::new(catalog),
-                        journal: None,
-                        group_committer: None,
-                        hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
-                        data_dir: None,
-                        managed_txns: Mutex::new(HashMap::new()),
-                        idempotency,
-                        cdc_store,
-                        tenant_mgr: TenantManager::new(),
-                        tenant_by_user: Mutex::new(HashMap::new()),
-                        roles_by_user: Mutex::new(HashMap::new()),
-                        collection_tenants: Mutex::new(HashMap::new()),
-                        row_policies: Mutex::new(HashMap::new()),
-                        chained_audit: Arc::clone(&chained_audit),
-                        oidc_verifier: Mutex::new(None),
-                        oidc_role_grants: Mutex::new(HashMap::new()),
-                        contract_registry: Mutex::new(contracts::ContractRegistry::default()),
-                        guarded_registry: Mutex::new(
-                            guarded_mutations::GuardedMutationRegistry::default(),
-                        ),
-                        undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
-                        shutting_down: std::sync::atomic::AtomicBool::new(false),
-                    }),
-                })
+                let governor = Arc::new(ResourceGovernor::new(config.governor_config.clone()));
+                let inner = Arc::new(EngineInner {
+                    config,
+                    security,
+                    txn_mgr,
+                    catalog: Mutex::new(catalog),
+                    journal: None,
+                    group_committer: None,
+                    hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
+                    data_dir: None,
+                    managed_txns: Mutex::new(HashMap::new()),
+                    idempotency,
+                    idempotency_commit_gate: Mutex::new(()),
+                    cdc_store,
+                    tenant_mgr: TenantManager::new(),
+                    tenant_by_user: Mutex::new(HashMap::new()),
+                    roles_by_user: Mutex::new(HashMap::new()),
+                    collection_tenants: Mutex::new(HashMap::new()),
+                    row_policies: Mutex::new(HashMap::new()),
+                    chained_audit: Arc::clone(&chained_audit),
+                    oidc_verifier: Mutex::new(None),
+                    oidc_role_grants: Mutex::new(HashMap::new()),
+                    contract_registry: Mutex::new(contracts::ContractRegistry::default()),
+                    guarded_registry: Mutex::new(
+                        guarded_mutations::GuardedMutationRegistry::default(),
+                    ),
+                    undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
+                    governor,
+                    metric_registry: MetricRegistry::new(64),
+                    checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
+                    gc_runs_completed: std::sync::atomic::AtomicU64::new(0),
+                    gc_versions_reclaimed: std::sync::atomic::AtomicU64::new(0),
+                    maintenance_errors: std::sync::atomic::AtomicU64::new(0),
+                    last_maintenance_error: Mutex::new(None),
+                    checkpoint_mutex: tokio::sync::Mutex::new(()),
+                    checkpoint_write_gate: std::sync::RwLock::new(()),
+                    liveness: liveness::LivenessTracker::new(),
+                    maintenance_notify: Arc::new(tokio::sync::Notify::new()),
+                    maintenance_handle: Mutex::new(None),
+                    shutting_down: std::sync::atomic::AtomicBool::new(false),
+                });
+                if inner.config.lifecycle_config.auto_maintenance {
+                    Self::spawn_maintenance_task(&inner);
+                }
+                Ok(Self { inner })
             }
             DurabilityMode::Disk {
                 data_dir,
                 disk_config,
             } => {
-                let (journal, recovered) = DiskJournal::open(data_dir, disk_config)?;
+                let (journal, recovered) = {
+                    let mut attempts = 0usize;
+                    loop {
+                        match DiskJournal::open(data_dir, disk_config) {
+                            Ok(res) => break res,
+                            Err(err)
+                                if err.code == varta_types::ErrorCode::StorageError
+                                    && err
+                                        .message
+                                        .contains("already locked by another process")
+                                    && attempts < 6 =>
+                            {
+                                attempts += 1;
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
                 let journal_arc = Arc::new(Mutex::new(journal));
                 let data_dir_buf = data_dir.clone();
                 let group_committer = if let Some(ref gc_cfg) = disk_config.group_commit {
@@ -697,6 +1058,16 @@ impl Engine {
                     for rule in ckpt.rules {
                         let _ = catalog.create_rule(rule, &config.limits);
                     }
+                    if !ckpt.idempotency_markers.is_empty() {
+                        let fp_map: BTreeMap<String, String> =
+                            ckpt.idempotency_fingerprints.into_iter().collect();
+                        if let Ok(mut guard) = idempotency.lock() {
+                            for (req_id, cseq) in ckpt.idempotency_markers {
+                                let fp = fp_map.get(&req_id).cloned();
+                                guard.insert_bounded(req_id, cseq, fp);
+                            }
+                        }
+                    }
                 }
 
                 for entry in recovered.replayed_wal_entries {
@@ -762,7 +1133,7 @@ impl Engine {
                                 commit_seq,
                             } => {
                                 if let Ok(mut guard) = idempotency.lock() {
-                                    guard.insert(request_id, commit_seq);
+                                    guard.insert_bounded(request_id, commit_seq, None);
                                 }
                             }
                             StorageOp::CreateBranch {
@@ -894,35 +1265,51 @@ impl Engine {
 
                 replaying.store(false, std::sync::atomic::Ordering::SeqCst);
 
-                Ok(Self {
-                    inner: Arc::new(EngineInner {
-                        config,
-                        security,
-                        txn_mgr,
-                        catalog: Mutex::new(catalog),
-                        journal: Some(journal_arc),
-                        group_committer,
-                        hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
-                        data_dir: Some(data_dir_buf),
-                        managed_txns: Mutex::new(HashMap::new()),
-                        idempotency,
-                        cdc_store,
-                        tenant_mgr: TenantManager::new(),
-                        tenant_by_user: Mutex::new(HashMap::new()),
-                        roles_by_user: Mutex::new(HashMap::new()),
-                        collection_tenants: Mutex::new(HashMap::new()),
-                        row_policies: Mutex::new(HashMap::new()),
-                        chained_audit: Arc::clone(&chained_audit),
-                        oidc_verifier: Mutex::new(None),
-                        oidc_role_grants: Mutex::new(HashMap::new()),
-                        contract_registry: Mutex::new(contracts::ContractRegistry::default()),
-                        guarded_registry: Mutex::new(
-                            guarded_mutations::GuardedMutationRegistry::default(),
-                        ),
-                        undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
-                        shutting_down: std::sync::atomic::AtomicBool::new(false),
-                    }),
-                })
+                let governor = Arc::new(ResourceGovernor::new(config.governor_config.clone()));
+                let inner = Arc::new(EngineInner {
+                    config,
+                    security,
+                    txn_mgr,
+                    catalog: Mutex::new(catalog),
+                    journal: Some(journal_arc),
+                    group_committer,
+                    hybrid_cache: Arc::new(HybridBlockCache::new(HybridCacheConfig::default())),
+                    data_dir: Some(data_dir_buf),
+                    managed_txns: Mutex::new(HashMap::new()),
+                    idempotency,
+                    idempotency_commit_gate: Mutex::new(()),
+                    cdc_store,
+                    tenant_mgr: TenantManager::new(),
+                    tenant_by_user: Mutex::new(HashMap::new()),
+                    roles_by_user: Mutex::new(HashMap::new()),
+                    collection_tenants: Mutex::new(HashMap::new()),
+                    row_policies: Mutex::new(HashMap::new()),
+                    chained_audit: Arc::clone(&chained_audit),
+                    oidc_verifier: Mutex::new(None),
+                    oidc_role_grants: Mutex::new(HashMap::new()),
+                    contract_registry: Mutex::new(contracts::ContractRegistry::default()),
+                    guarded_registry: Mutex::new(
+                        guarded_mutations::GuardedMutationRegistry::default(),
+                    ),
+                    undo_registry: Mutex::new(varta_undo::UndoRegistry::default()),
+                    governor,
+                    metric_registry: MetricRegistry::new(64),
+                    checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
+                    gc_runs_completed: std::sync::atomic::AtomicU64::new(0),
+                    gc_versions_reclaimed: std::sync::atomic::AtomicU64::new(0),
+                    maintenance_errors: std::sync::atomic::AtomicU64::new(0),
+                    last_maintenance_error: Mutex::new(None),
+                    checkpoint_mutex: tokio::sync::Mutex::new(()),
+                    checkpoint_write_gate: std::sync::RwLock::new(()),
+                    liveness: liveness::LivenessTracker::new(),
+                    maintenance_notify: Arc::new(tokio::sync::Notify::new()),
+                    maintenance_handle: Mutex::new(None),
+                    shutting_down: std::sync::atomic::AtomicBool::new(false),
+                });
+                if inner.config.lifecycle_config.auto_maintenance {
+                    Self::spawn_maintenance_task(&inner);
+                }
+                Ok(Self { inner })
             }
         }
     }
@@ -1269,7 +1656,338 @@ impl Engine {
 
     /// Reclaims superseded MVCC versions no longer visible to any active snapshot.
     pub fn gc_versions(&self) -> Result<usize> {
-        self.inner.txn_mgr.gc_versions()
+        let reclaimed = self.inner.txn_mgr.gc_versions()?;
+        self.inner
+            .gc_runs_completed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .gc_versions_reclaimed
+            .fetch_add(reclaimed as u64, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .metric_registry
+            .inc_counter("varta_gc_runs_completed", BTreeMap::new(), 1);
+        if reclaimed > 0 {
+            self.inner.metric_registry.inc_counter(
+                "varta_gc_versions_reclaimed",
+                BTreeMap::new(),
+                reclaimed as u64,
+            );
+        }
+        Ok(reclaimed)
+    }
+
+    /// Runs a single-flight consistent checkpoint in Disk mode, waiting if another checkpoint is in flight.
+    pub async fn checkpoint(&self) -> Result<u64> {
+        self.checkpoint_internal().await
+    }
+
+    async fn checkpoint_internal(&self) -> Result<u64> {
+        let _sf = self.inner.checkpoint_mutex.lock().await;
+        self.run_checkpoint_blocking().await
+    }
+
+    async fn checkpoint_internal_try(&self) -> Result<u64> {
+        let Ok(_sf) = self.inner.checkpoint_mutex.try_lock() else {
+            return Ok(0);
+        };
+        self.run_checkpoint_blocking().await
+    }
+
+    /// Returns a point-in-time liveness and checkpoint-gate telemetry snapshot (`Wave 17`).
+    pub fn liveness_snapshot(&self, cfg: LivenessConfig) -> EngineLivenessSnapshot {
+        let active_snapshots = self.inner.txn_mgr.active_snapshot_count().unwrap_or(0) as u64;
+        let maintenance_errors = self
+            .inner
+            .maintenance_errors
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.inner.liveness.snapshot(
+            cfg,
+            self.inner.config.lifecycle_config.auto_maintenance,
+            active_snapshots,
+            maintenance_errors,
+        )
+    }
+
+    pub(crate) fn checkpoint_write_read_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
+        self.inner.liveness.inc_gate_waiters();
+        let t0 = std::time::Instant::now();
+        let res = self
+            .inner
+            .checkpoint_write_gate
+            .read()
+            .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"));
+        self.inner
+            .liveness
+            .record_gate_wait_us(t0.elapsed().as_micros() as u64);
+        self.inner.liveness.dec_gate_waiters();
+        self.inner.liveness.record_commit();
+        res
+    }
+
+    async fn run_checkpoint_blocking(&self) -> Result<u64> {
+        let engine = self.clone();
+        let ckpt_seq = tokio::task::spawn_blocking(move || {
+            struct InFlightGuard<'a>(&'a liveness::LivenessTracker);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.set_checkpoint_in_flight(false);
+                }
+            }
+            let Some(ref journal_arc) = engine.inner.journal else {
+                return Err(VartaError::unsupported(
+                    "checkpoint is only supported in Disk durability mode",
+                ));
+            };
+            engine.inner.liveness.set_checkpoint_in_flight(true);
+            let _in_flight_guard = InFlightGuard(&engine.inner.liveness);
+            // Serialize checkpoint snapshot export + WAL truncation against concurrent commits
+            // so no committed WAL entry can land between export and wal_file.set_len(0).
+            let gate_wait_t0 = std::time::Instant::now();
+            let _write_gate = engine
+                .inner
+                .checkpoint_write_gate
+                .write()
+                .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))?;
+            engine
+                .inner
+                .liveness
+                .record_gate_wait_us(gate_wait_t0.elapsed().as_micros() as u64);
+            let gate_hold_t0 = std::time::Instant::now();
+            struct HoldTimer<'a>(&'a liveness::LivenessTracker, std::time::Instant);
+            impl Drop for HoldTimer<'_> {
+                fn drop(&mut self) {
+                    self.0
+                        .record_gate_hold_us(self.1.elapsed().as_micros() as u64);
+                }
+            }
+            let hold_timer = HoldTimer(&engine.inner.liveness, gate_hold_t0);
+
+            let use_concurrent = engine.inner.config.lifecycle_config.concurrent_checkpoint
+                && engine.inner.group_committer.is_none();
+
+            if use_concurrent {
+                let tx = engine.inner.txn_mgr.begin()?;
+                let snap_seq = tx.snapshot_seq();
+                let cat_snapshot = {
+                    let guard = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    guard.clone()
+                };
+                let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+                let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+                let (idempotency_markers, idempotency_fingerprints) = {
+                    let guard = engine
+                        .inner
+                        .idempotency
+                        .lock()
+                        .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                    guard.snapshot(snap_seq)
+                };
+                let (ckpt_seq, dir_buf, max_frame_bytes) = {
+                    let j = journal_arc
+                        .lock()
+                        .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                    (
+                        j.last_seq().max(snap_seq),
+                        j.dir().to_path_buf(),
+                        j.max_frame_bytes(),
+                    )
+                };
+                // Release the exclusive write gate immediately after pinning the MVCC snapshot
+                // and capturing the WAL watermark so foreground writes proceed concurrently.
+                drop(_write_gate);
+                drop(hold_timer);
+
+                struct RollbackGuard(Option<varta_txn::Transaction>);
+                impl Drop for RollbackGuard {
+                    fn drop(&mut self) {
+                        if let Some(t) = self.0.take() {
+                            t.rollback();
+                        }
+                    }
+                }
+                let _tx_pin = RollbackGuard(Some(tx));
+
+                let mut collections = BTreeMap::new();
+                for coll_name in cat_snapshot.list_collections() {
+                    let def = cat_snapshot.get_collection(coll_name)?.clone();
+                    let ver_entries = engine
+                        .inner
+                        .txn_mgr
+                        .export_retained_versions_for_checkpoint(coll_name)?;
+                    let mut version_history = Vec::with_capacity(ver_entries.len());
+                    for (rid, vseq, doc_opt) in ver_entries {
+                        if vseq > snap_seq {
+                            continue;
+                        }
+                        let doc_canonical_json = match doc_opt {
+                            Some(d) => Some(varta_types::to_canonical_json_string(
+                                &Value::Object(d.to_object()),
+                            )?),
+                            None => None,
+                        };
+                        version_history.push(CheckpointVersionEntry {
+                            id: rid.as_str().to_string(),
+                            seq: vseq,
+                            doc_canonical_json,
+                        });
+                    }
+                    collections.insert(
+                        coll_name.to_string(),
+                        CheckpointCollection {
+                            def,
+                            docs_canonical_json: Vec::new(),
+                            version_history,
+                        },
+                    );
+                }
+
+                let cipher = match &engine.inner.config.durability {
+                    DurabilityMode::Disk { disk_config, .. } => {
+                        disk_config.encryption_key.as_ref().map(AeadCipher::new)
+                    }
+                    DurabilityMode::Memory => None,
+                };
+                let state = CheckpointState {
+                    seq: ckpt_seq,
+                    collections,
+                    branches,
+                    min_retained_seq,
+                    rules: cat_snapshot.list_rules(),
+                    idempotency_markers,
+                    idempotency_fingerprints,
+                };
+                let ckpt_name = varta_storage::write_checkpoint_artifact(
+                    &dir_buf,
+                    max_frame_bytes,
+                    cipher.as_ref(),
+                    &state,
+                )?;
+                let mut j = journal_arc
+                    .lock()
+                    .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                j.publish_checkpoint_and_reclaim_wal(ckpt_seq, ckpt_name)?;
+                return Ok(ckpt_seq);
+            }
+
+            let _hold_timer = hold_timer;
+
+            let tx = engine.inner.txn_mgr.begin()?;
+            let seq = tx.snapshot_seq();
+            let cat_snapshot = {
+                let guard = engine
+                    .inner
+                    .catalog
+                    .lock()
+                    .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                guard.clone()
+            };
+
+            let mut collections = BTreeMap::new();
+            for coll_name in cat_snapshot.list_collections() {
+                let def = cat_snapshot.get_collection(coll_name)?.clone();
+                let ver_entries = engine
+                    .inner
+                    .txn_mgr
+                    .export_retained_versions_for_checkpoint(coll_name)?;
+                let mut version_history = Vec::with_capacity(ver_entries.len());
+                for (rid, vseq, doc_opt) in ver_entries {
+                    let doc_canonical_json = match doc_opt {
+                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
+                            d.to_object(),
+                        ))?),
+                        None => None,
+                    };
+                    version_history.push(CheckpointVersionEntry {
+                        id: rid.as_str().to_string(),
+                        seq: vseq,
+                        doc_canonical_json,
+                    });
+                }
+                collections.insert(
+                    coll_name.to_string(),
+                    CheckpointCollection {
+                        def,
+                        docs_canonical_json: Vec::new(),
+                        version_history,
+                    },
+                );
+            }
+            tx.rollback();
+
+            let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+            let (idempotency_markers, idempotency_fingerprints) = {
+                let guard = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                guard.snapshot(seq)
+            };
+            let gc_last_seq = engine
+                .inner
+                .group_committer
+                .as_ref()
+                .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
+                .unwrap_or(0);
+            // Acquire journal_arc strictly AFTER txn_mgr/group_committer queries to preserve
+            // lock ordering (txn_mgr -> journal) and prevent AB-BA deadlock with concurrent commits.
+            let mut j = journal_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
+            j.checkpoint(&CheckpointState {
+                seq: ckpt_seq,
+                collections,
+                branches,
+                min_retained_seq,
+                rules: cat_snapshot.list_rules(),
+                idempotency_markers,
+                idempotency_fingerprints,
+            })?;
+            drop(j);
+
+            if let (
+                Some(ref gc_slot),
+                Some(ref data_dir),
+                DurabilityMode::Disk { disk_config, .. },
+            ) = (
+                &engine.inner.group_committer,
+                &engine.inner.data_dir,
+                &engine.inner.config.durability,
+            ) {
+                if let Some(ref gc_cfg) = disk_config.group_commit {
+                    let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
+                    let fresh_gc = GroupCommitter::open(
+                        data_dir.join("wal.log"),
+                        ckpt_seq,
+                        disk_config.max_frame_bytes,
+                        cipher,
+                        *gc_cfg,
+                    )?;
+                    let mut guard = gc_slot
+                        .lock()
+                        .map_err(|_| VartaError::internal("group_committer lock poisoned"))?;
+                    *guard = Arc::new(fresh_gc);
+                }
+            }
+            Ok(ckpt_seq)
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("checkpoint panicked: {e}")))??;
+
+        self.inner
+            .checkpoints_completed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.liveness.record_checkpoint();
+        self.inner
+            .metric_registry
+            .inc_counter("varta_checkpoints_completed", BTreeMap::new(), 1);
+        Ok(ckpt_seq)
     }
 
     /// Exports a collection's committed snapshot to an encrypted `VDBS` v2 segment file (`M8`, `S09`).
@@ -1379,7 +2097,9 @@ impl Engine {
 
     fn attach_and_validate_check_constraints(&self, plan: &mut PhysicalPlan) -> Result<()> {
         match plan {
-            PhysicalPlan::Insert { collection, doc } => {
+            PhysicalPlan::Insert {
+                collection, doc, ..
+            } => {
                 let checks = self.bind_collection_check_exprs(collection)?;
                 if !checks.is_empty() {
                     let row_obj = doc.to_object();
@@ -1727,7 +2447,7 @@ impl Engine {
         let is_global_admin = principal.has_permission(Permission::Admin, "*");
 
         for coll in &collections {
-            if coll.starts_with("information_schema.") {
+            if is_virtual_catalog_name(coll) {
                 continue;
             }
             let coll_tenant = self.collection_tenant(coll)?;
@@ -1872,6 +2592,12 @@ impl Engine {
         self.inner
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.maintenance_notify.notify_waiters();
+        if let Ok(mut guard) = self.inner.maintenance_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
         if let Ok(mut guard) = self.inner.managed_txns.lock() {
             for (_, m) in guard.drain() {
                 m.txn.rollback();
@@ -1894,6 +2620,23 @@ impl Engine {
                 .inner
                 .shutting_down
                 .load(std::sync::atomic::Ordering::SeqCst),
+            checkpoints_completed: self
+                .inner
+                .checkpoints_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            gc_runs_completed: self
+                .inner
+                .gc_runs_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            gc_versions_reclaimed: self
+                .inner
+                .gc_versions_reclaimed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            maintenance_errors: self
+                .inner
+                .maintenance_errors
+                .load(std::sync::atomic::Ordering::Relaxed),
+            wal_bytes: self.wal_bytes(),
         }
     }
 
@@ -1914,7 +2657,27 @@ impl Engine {
             .idempotency
             .lock()
             .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-        Ok(guard.get(request_id).copied())
+        Ok(guard.map.get(request_id).copied())
+    }
+
+    /// Tenant-scoped lookup of a committed client `request_id` (`OD-P3-W24-001` A2).
+    pub fn lookup_request_id_for_tenant(
+        &self,
+        tenant_id: &str,
+        request_id: &str,
+    ) -> Result<Option<CommitSeq>> {
+        let key = scoped_request_key(tenant_id, request_id);
+        self.lookup_request_id(&key)
+    }
+
+    /// Returns bounded idempotency retention & conflict metrics (`OD-P3-W24-001` A3).
+    pub fn idempotency_metrics(&self) -> Result<IdempotencyMetrics> {
+        let guard = self
+            .inner
+            .idempotency
+            .lock()
+            .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+        Ok(guard.metrics())
     }
 }
 
@@ -1925,6 +2688,11 @@ pub struct EngineMetrics {
     pub latest_commit_seq: CommitSeq,
     pub write_disabled: bool,
     pub shutting_down: bool,
+    pub checkpoints_completed: u64,
+    pub gc_runs_completed: u64,
+    pub gc_versions_reclaimed: u64,
+    pub maintenance_errors: u64,
+    pub wal_bytes: u64,
 }
 
 /// Authenticated user session bound to a [`Principal`] and [`AuthToken`].
@@ -2002,6 +2770,33 @@ impl Session {
             .await
     }
 
+    /// Executes a single SQL statement under an explicit [`SqlDialect`].
+    pub async fn query_with_sql_dialect(
+        &self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<QueryOutput> {
+        let principal = self.ensure_valid()?;
+        let engine = self.engine.clone();
+        let input = input.to_string();
+        tokio::task::spawn_blocking(move || {
+            Self::execute_single_blocking_with_sql_dialect(
+                &engine,
+                &principal,
+                &input,
+                &params,
+                QueryLanguage::Sql,
+                None,
+                sql_dialect,
+                None,
+                None,
+            )
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
+    }
+
     /// Executes a single statement with explicit negotiated `language_version` (`LS03`, `LS18`).
     pub async fn query_with_language_version(
         &self,
@@ -2010,10 +2805,24 @@ impl Session {
         language: QueryLanguage,
         language_version: Option<&str>,
     ) -> Result<QueryOutput> {
+        self.query_with_language_version_cancel(input, params, language, language_version, None)
+            .await
+    }
+
+    /// Executes a single statement with explicit negotiated `language_version` and cooperative [`CancelToken`].
+    pub async fn query_with_language_version_cancel(
+        &self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
+        let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
             Self::execute_single_blocking(
                 &engine,
@@ -2023,6 +2832,7 @@ impl Session {
                 language,
                 ver.as_deref(),
                 None,
+                cancel_token.as_ref(),
             )
         })
         .await
@@ -2050,12 +2860,14 @@ impl Session {
                 language,
                 None,
                 Some(&branch),
+                None,
             )
         })
         .await
         .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_single_blocking(
         engine: &Engine,
         principal: &Principal,
@@ -2064,12 +2876,41 @@ impl Session {
         language: QueryLanguage,
         language_version: Option<&str>,
         branch: Option<&str>,
+        cancel: Option<&CancelToken>,
     ) -> Result<QueryOutput> {
+        Self::execute_single_blocking_with_sql_dialect(
+            engine,
+            principal,
+            input,
+            params,
+            language,
+            language_version,
+            SqlDialect::Native,
+            branch,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_blocking_with_sql_dialect(
+        engine: &Engine,
+        principal: &Principal,
+        input: &str,
+        params: &Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        branch: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
+        let cancel_token = cancel.cloned().unwrap_or_default();
+        cancel_token.check()?;
         let req_id = Uuid::new_v4().to_string();
-        let ir = parse_to_ir_versioned(
+        let ir = parse_to_ir_versioned_with_sql_dialect(
             input,
             language,
             language_version,
+            sql_dialect,
             &engine.inner.config.vql_limits,
         )?;
         match &ir {
@@ -2334,7 +3175,7 @@ impl Session {
                         &mut tx,
                         &plan,
                         &engine.inner.config.exec_limits,
-                        &CancelToken::new(),
+                        &cancel_token,
                         &info_map,
                     )?;
                     o
@@ -2343,12 +3184,13 @@ impl Session {
                         &mut tx,
                         &plan,
                         &engine.inner.config.exec_limits,
-                        &CancelToken::new(),
+                        &cancel_token,
                     )?
                 };
                 if matches!(out, QueryOutput::Mutated { .. })
                     || !tx.written_collections().is_empty()
                 {
+                    let _gate = engine.checkpoint_write_read_guard()?;
                     engine.enforce_rules_before_commit(principal, &mut tx)?;
                     tx.commit()?;
                 } else {
@@ -2399,6 +3241,7 @@ impl Session {
     }
 
     fn persist_ddl_ops(engine: &Engine, ops: Vec<StorageOp>) -> Result<()> {
+        let _gate = engine.checkpoint_write_read_guard()?;
         if let Some(ref gc_slot) = engine.inner.group_committer {
             let gc = {
                 let guard = gc_slot
@@ -2728,6 +3571,26 @@ impl Session {
             .await
     }
 
+    /// Executes a SQL statement under an explicit [`SqlDialect`] inside a server-managed transaction.
+    pub async fn query_managed_with_sql_dialect(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<QueryOutput> {
+        self.query_managed_inner(
+            txn_id,
+            input,
+            params,
+            QueryLanguage::Sql,
+            None,
+            sql_dialect,
+            None,
+        )
+        .await
+    }
+
     /// Executes a statement with explicit negotiated `language_version` inside a server-managed transaction.
     pub async fn query_managed_with_language_version(
         &self,
@@ -2737,18 +3600,92 @@ impl Session {
         language: QueryLanguage,
         language_version: Option<&str>,
     ) -> Result<QueryOutput> {
+        self.query_managed_with_language_version_cancel(
+            txn_id,
+            input,
+            params,
+            language,
+            language_version,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a statement with explicit negotiated `language_version` and cooperative [`CancelToken`]
+    /// inside a server-managed transaction.
+    pub async fn query_managed_with_language_version_cancel(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
+        self.query_managed_inner(
+            txn_id,
+            input,
+            params,
+            language,
+            language_version,
+            SqlDialect::Native,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_managed_inner(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
+        let cancel_token = cancel.cloned().unwrap_or_default();
         tokio::task::spawn_blocking(move || {
+            cancel_token.check()?;
             let req_id = Uuid::new_v4().to_string();
-            let ir = parse_to_ir_versioned(
+            let ir = parse_to_ir_versioned_with_sql_dialect(
                 &input,
                 language,
                 ver.as_deref(),
+                sql_dialect,
                 &engine.inner.config.vql_limits,
             )?;
+            if let Some(sp_res) = match &ir {
+                IrStatement::Savepoint(name) => Some((0u8, name.clone())),
+                IrStatement::ReleaseSavepoint(name) => Some((1u8, name.clone())),
+                IrStatement::RollbackToSavepoint(name) => Some((2u8, name.clone())),
+                _ => None,
+            } {
+                let mut guard = engine
+                    .inner
+                    .managed_txns
+                    .lock()
+                    .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
+                let managed = guard
+                    .get_mut(&txn_id)
+                    .ok_or_else(|| VartaError::not_found("transaction not found"))?;
+                if managed.owner != principal.username {
+                    return Err(VartaError::forbidden(
+                        "transaction belongs to a different principal",
+                    ));
+                }
+                match sp_res.0 {
+                    0 => managed.txn.savepoint(&sp_res.1)?,
+                    1 => managed.txn.release_savepoint(&sp_res.1)?,
+                    _ => managed.txn.rollback_to_savepoint(&sp_res.1)?,
+                }
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
             engine.ensure_direct_mutation_allowed(&ir)?;
             let (_tenant_guard, primary_coll) =
                 engine.authorize_ir_and_acquire_tenant(&principal, &ir, &req_id)?;
@@ -2785,7 +3722,7 @@ impl Session {
                         &mut managed.txn,
                         &plan,
                         &engine.inner.config.exec_limits,
-                        &CancelToken::new(),
+                        &cancel_token,
                         &info_map,
                     )?;
                     o
@@ -2794,7 +3731,7 @@ impl Session {
                         &mut managed.txn,
                         &plan,
                         &engine.inner.config.exec_limits,
-                        &CancelToken::new(),
+                        &cancel_token,
                     )?
                 }
             };
@@ -2829,19 +3766,6 @@ impl Session {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(ref req_id) = request_id {
-                if let Some(prior_seq) = engine.lookup_request_id(req_id)? {
-                    let mut guard = engine
-                        .inner
-                        .managed_txns
-                        .lock()
-                        .map_err(|_| VartaError::internal("managed_txns lock poisoned"))?;
-                    if let Some(m) = guard.remove(&txn_id) {
-                        m.txn.rollback();
-                    }
-                    return Ok(prior_seq);
-                }
-            }
             let mut managed = {
                 let mut guard = engine
                     .inner
@@ -2862,9 +3786,55 @@ impl Session {
                     .remove(&txn_id)
                     .ok_or_else(|| VartaError::not_found("transaction not found"))?
             };
-            if let Some(req_id) = request_id {
-                managed.txn.set_request_id(req_id);
+
+            if let Some(ref req_id) = request_id {
+                validate_request_id(req_id)?;
+                let (actor_tenant, _) = engine.user_tenant_and_roles(&principal)?;
+                let scoped_key = scoped_request_key(&actor_tenant, req_id);
+                let payload_hash =
+                    varta_security::sha256_hex(&managed.txn.canonical_write_set_bytes()?);
+
+                let _idem_guard =
+                    engine.inner.idempotency_commit_gate.lock().map_err(|_| {
+                        VartaError::internal("idempotency_commit_gate lock poisoned")
+                    })?;
+                let existing_entry: Option<(CommitSeq, Option<String>)> = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?
+                    .lookup_with_fingerprint(&scoped_key)
+                    .map(|(s, fp)| (s, fp.map(ToString::to_string)));
+                if let Some((prior_seq, prior_fp)) = existing_entry {
+                    if let Some(fp) = prior_fp {
+                        if fp != payload_hash {
+                            if let Ok(mut st) = engine.inner.idempotency.lock() {
+                                st.payload_conflicts = st.payload_conflicts.saturating_add(1);
+                            }
+                            managed.txn.rollback();
+                            return Err(VartaError::conflict(
+                                "request_id was already committed with a different payload",
+                            ));
+                        }
+                    }
+                    if let Ok(mut st) = engine.inner.idempotency.lock() {
+                        st.duplicate_hits = st.duplicate_hits.saturating_add(1);
+                    }
+                    managed.txn.rollback();
+                    return Ok(prior_seq);
+                }
+
+                managed.txn.set_request_id(scoped_key.clone());
+                let _gate = engine.checkpoint_write_read_guard()?;
+                engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
+                let cseq = managed.txn.commit()?;
+                if let Ok(mut st) = engine.inner.idempotency.lock() {
+                    st.insert_bounded(scoped_key, cseq, Some(payload_hash));
+                }
+                return Ok(cseq);
             }
+
+            let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
             managed.txn.commit()
         })
@@ -2981,106 +3951,7 @@ impl Session {
     pub async fn checkpoint(&self) -> Result<u64> {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
-        let engine = self.engine.clone();
-        tokio::task::spawn_blocking(move || {
-            let Some(ref journal_arc) = engine.inner.journal else {
-                return Err(VartaError::unsupported(
-                    "checkpoint is only supported in Disk durability mode",
-                ));
-            };
-
-            let tx = engine.inner.txn_mgr.begin()?;
-            let seq = tx.snapshot_seq();
-            let cat_snapshot = {
-                let guard = engine
-                    .inner
-                    .catalog
-                    .lock()
-                    .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-                guard.clone()
-            };
-
-            let mut collections = BTreeMap::new();
-            for coll_name in cat_snapshot.list_collections() {
-                let def = cat_snapshot.get_collection(coll_name)?.clone();
-                let ver_entries = engine
-                    .inner
-                    .txn_mgr
-                    .export_retained_versions_for_checkpoint(coll_name)?;
-                let mut version_history = Vec::with_capacity(ver_entries.len());
-                for (rid, vseq, doc_opt) in ver_entries {
-                    let doc_canonical_json = match doc_opt {
-                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
-                            d.to_object(),
-                        ))?),
-                        None => None,
-                    };
-                    version_history.push(CheckpointVersionEntry {
-                        id: rid.as_str().to_string(),
-                        seq: vseq,
-                        doc_canonical_json,
-                    });
-                }
-                collections.insert(
-                    coll_name.to_string(),
-                    CheckpointCollection {
-                        def,
-                        docs_canonical_json: Vec::new(),
-                        version_history,
-                    },
-                );
-            }
-            tx.rollback();
-
-            let mut j = journal_arc
-                .lock()
-                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let gc_last_seq = engine
-                .inner
-                .group_committer
-                .as_ref()
-                .and_then(|slot| slot.lock().ok().map(|g| g.stats().last_seq))
-                .unwrap_or(0);
-            let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
-            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
-            let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
-            j.checkpoint(&CheckpointState {
-                seq: ckpt_seq,
-                collections,
-                branches,
-                min_retained_seq,
-                rules: cat_snapshot.list_rules(),
-            })?;
-            drop(j);
-
-            if let (
-                Some(ref gc_slot),
-                Some(ref data_dir),
-                DurabilityMode::Disk { disk_config, .. },
-            ) = (
-                &engine.inner.group_committer,
-                &engine.inner.data_dir,
-                &engine.inner.config.durability,
-            ) {
-                if let Some(ref gc_cfg) = disk_config.group_commit {
-                    let cipher = disk_config.encryption_key.as_ref().map(AeadCipher::new);
-                    let fresh_gc = GroupCommitter::open(
-                        data_dir.join("wal.log"),
-                        ckpt_seq,
-                        disk_config.max_frame_bytes,
-                        cipher,
-                        *gc_cfg,
-                    )?;
-                    let mut guard = gc_slot
-                        .lock()
-                        .map_err(|_| VartaError::internal("group_committer lock poisoned"))?;
-                    *guard = Arc::new(fresh_gc);
-                }
-            }
-            Ok(ckpt_seq)
-        })
-        .await
-        .map_err(|e| VartaError::internal(format!("checkpoint panicked: {e}")))?
+        self.engine.checkpoint_internal().await
     }
 
     /// Creates a consistent, encrypted backup snapshot in `dest_dir` (requires `Backup` permission).
@@ -3165,14 +4036,24 @@ impl Session {
             }
             tx.rollback();
 
-            let branches = Self::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+            let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+            let (idempotency_markers, idempotency_fingerprints) = {
+                let guard = engine
+                    .inner
+                    .idempotency
+                    .lock()
+                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                guard.snapshot(seq)
+            };
             let state = CheckpointState {
                 seq,
                 collections,
                 branches,
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
+                idempotency_markers,
+                idempotency_fingerprints,
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
@@ -3305,6 +4186,33 @@ impl SessionTransaction {
             language_version,
             &self.engine.inner.config.vql_limits,
         )?;
+        match &ir {
+            IrStatement::Savepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::ReleaseSavepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.release_savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::RollbackToSavepoint(name) => {
+                let tx = self
+                    .txn
+                    .as_mut()
+                    .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+                tx.rollback_to_savepoint(name)?;
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            _ => {}
+        }
         if matches!(
             ir,
             IrStatement::CreateCollection { .. }
@@ -3386,6 +4294,7 @@ impl SessionTransaction {
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
+            let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut tx)?;
             tx.commit()
         })
@@ -3637,6 +4546,9 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         IrStatement::Begin
         | IrStatement::Commit
         | IrStatement::Rollback
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_)
         | IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
         | IrStatement::ListBranches
@@ -3832,5 +4744,61 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::ExistsSubquery { .. } => {}
         Expr::InSubquery { expr, .. } => collect_value_expr_fields(expr, out),
+    }
+}
+
+#[cfg(test)]
+mod wave24_retention_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a3_bounded_idempotency_store_retention_at_99999_100000_and_eviction() {
+        let mut store = IdempotencyStore::default();
+        let t0 = Instant::now();
+        for i in 1..=99_999u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        assert_eq!(store.map.len(), 99_999);
+        assert_eq!(store.evictions, 0);
+
+        store.insert_bounded(
+            "r_100000".to_string(),
+            100_000,
+            Some("fp_100000".to_string()),
+        );
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 0);
+
+        // Capacity + 1 must evict oldest (r_000001) in O(log N)
+        let evict_t0 = Instant::now();
+        store.insert_bounded(
+            "r_100001".to_string(),
+            100_001,
+            Some("fp_100001".to_string()),
+        );
+        let evict_us = evict_t0.elapsed().as_micros();
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 1);
+        assert!(
+            !store.map.contains_key("r_000001"),
+            "oldest entry must be evicted"
+        );
+        assert_eq!(store.map.get("r_100001"), Some(&100_001));
+
+        // Sustained eviction: push 5,000 more entries
+        for i in 100_002..=105_001u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        let m = store.metrics();
+        assert_eq!(m.utilization_count, MAX_IDEMPOTENCY_MARKERS);
+        assert_eq!(m.evictions, 5_001);
+        assert!(!store.map.contains_key("r_005001"));
+        assert_eq!(store.map.get("r_005002"), Some(&5_002));
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{{\"kind\":\"a3_retention_bench\",\"inserted\":105001,\"retained\":{},\"bytes\":{},\"evictions\":{},\"single_evict_us\":{},\"total_ms\":{total_ms:.2}}}",
+            m.utilization_count, m.utilization_bytes, m.evictions, evict_us
+        );
     }
 }

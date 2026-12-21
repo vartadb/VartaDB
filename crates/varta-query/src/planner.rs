@@ -5,8 +5,8 @@ use std::ops::Bound;
 
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{
-    lower_vql, validate_ir_scope, EnsureTarget, IrOrderKey, IrQuery, IrStage, IrStatement,
-    JoinType, LimitSpec, SemanticMode, SetOpKind,
+    is_virtual_catalog_name, lower_vql, validate_ir_scope, EnsureTarget, IrOrderKey, IrQuery,
+    IrStage, IrStatement, JoinType, LimitSpec, OnConflictPolicy, SemanticMode, SetOpKind,
 };
 use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
 use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
@@ -91,6 +91,18 @@ impl QueryAuthorizer for AllowAllAuthorizer {
     }
 }
 
+/// Bound conflict-resolution plan for `INSERT ... ON CONFLICT` (`Wave 7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnConflictPlan {
+    DoNothing {
+        target_columns: Vec<String>,
+    },
+    DoUpdate {
+        target_columns: Vec<String>,
+        patch: BTreeMap<String, Value>,
+    },
+}
+
 /// Bound and planned physical execution tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhysicalPlan {
@@ -113,6 +125,7 @@ pub enum PhysicalPlan {
     Insert {
         collection: String,
         doc: Document,
+        on_conflict: Option<OnConflictPlan>,
     },
     PrimaryKeyLookup {
         collection: String,
@@ -272,7 +285,9 @@ impl PhysicalPlan {
             PhysicalPlan::CreateIndex { collection, field } => {
                 format!("CreateIndex(collection={collection}, field={field})")
             }
-            PhysicalPlan::Insert { collection, doc } => {
+            PhysicalPlan::Insert {
+                collection, doc, ..
+            } => {
                 format!("Insert(collection={collection}, id={})", doc.id.as_str())
             }
             PhysicalPlan::PrimaryKeyLookup { collection, id } => {
@@ -571,15 +586,61 @@ pub fn plan_ir_statement(
                 field: field.clone(),
             })
         }
-        IrStatement::Insert { collection, object } => {
+        IrStatement::Insert {
+            collection,
+            object,
+            on_conflict,
+        } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
             let bound_map = bind_object(object, params)?;
             let doc = Document::from_object(bound_map, limits)?;
             coll_def.validate_document(&doc)?;
+            let conflict_plan = match on_conflict {
+                None => None,
+                Some(OnConflictPolicy::DoNothing { target_columns }) => {
+                    Some(OnConflictPlan::DoNothing {
+                        target_columns: target_columns.clone(),
+                    })
+                }
+                Some(OnConflictPolicy::DoUpdate {
+                    target_columns,
+                    assignments,
+                }) => {
+                    let mut patch = BTreeMap::new();
+                    for (col, vexpr) in assignments {
+                        if col == "_id" {
+                            return Err(VartaError::invalid_query("_id is immutable"));
+                        }
+                        let val = if let ValueExpr::Field(path) = vexpr {
+                            if let Some((prefix, field)) = path.split_once('.') {
+                                if prefix.eq_ignore_ascii_case("EXCLUDED") {
+                                    if field == "_id" {
+                                        Value::String(doc.id.as_str().to_string())
+                                    } else {
+                                        doc.fields.get(field).cloned().unwrap_or(Value::Null)
+                                    }
+                                } else {
+                                    bind_value_expr(vexpr, params)?
+                                }
+                            } else {
+                                bind_value_expr(vexpr, params)?
+                            }
+                        } else {
+                            bind_value_expr(vexpr, params)?
+                        };
+                        patch.insert(col.clone(), val);
+                    }
+                    Some(OnConflictPlan::DoUpdate {
+                        target_columns: target_columns.clone(),
+                        patch,
+                    })
+                }
+            };
             Ok(PhysicalPlan::Insert {
                 collection: collection.clone(),
                 doc,
+                on_conflict: conflict_plan,
             })
         }
         IrStatement::Get { collection, id } => {
@@ -771,8 +832,11 @@ pub fn plan_ir_statement(
         | IrStatement::ListBranches
         | IrStatement::CreateRule { .. }
         | IrStatement::DropRule { .. }
-        | IrStatement::ListRules => Err(VartaError::invalid_query(
-            "branch and rule statements must be executed via Session::query_with_language",
+        | IrStatement::ListRules
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_) => Err(VartaError::invalid_query(
+            "branch, rule, and savepoint statements must be executed via Session",
         )),
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
@@ -1009,7 +1073,9 @@ fn plan_ir_query_with_ctes(
     }
 
     let is_cte_scan = visible_ctes.contains(&q.collection);
-    let is_info_schema = !is_cte_scan && q.collection.starts_with("information_schema.");
+    let is_info_schema = !is_cte_scan
+        && is_virtual_catalog_name(&q.collection)
+        && catalog.get_collection(&q.collection).is_err();
     let is_derived = q.derived_from.is_some();
     let coll_def_opt = if is_cte_scan || is_info_schema || is_derived {
         None
@@ -1299,10 +1365,14 @@ fn plan_ir_query_with_ctes(
                 }
                 has_joined = true;
                 auth.authorize(QueryAction::Read, &join_spec.right_collection)?;
-                let right_def = catalog.get_collection(&join_spec.right_collection)?;
+                let is_right_virtual = is_virtual_catalog_name(&join_spec.right_collection)
+                    && catalog.get_collection(&join_spec.right_collection).is_err();
                 let mut right_schema_fields = Vec::new();
-                if let Some(ref schema) = right_def.schema {
-                    right_schema_fields.extend(schema.fields.keys().cloned());
+                if !is_right_virtual {
+                    let right_def = catalog.get_collection(&join_spec.right_collection)?;
+                    if let Some(ref schema) = right_def.schema {
+                        right_schema_fields.extend(schema.fields.keys().cloned());
+                    }
                 }
                 if join_spec.join_type != JoinType::Cross {
                     for seg in join_spec.left_field.split('.') {
@@ -1317,12 +1387,19 @@ fn plan_ir_query_with_ctes(
                     .right_alias
                     .clone()
                     .unwrap_or_else(|| join_spec.right_collection.clone());
-                let right_plan = PhysicalPlan::CollectionScan {
-                    collection: join_spec.right_collection.clone(),
-                    filter: None,
-                    select: None,
-                    sort: None,
-                    limit: None,
+                let right_plan = if is_right_virtual {
+                    PhysicalPlan::InfoSchemaScan {
+                        view: join_spec.right_collection.clone(),
+                        alias: join_spec.right_alias.clone(),
+                    }
+                } else {
+                    PhysicalPlan::CollectionScan {
+                        collection: join_spec.right_collection.clone(),
+                        filter: None,
+                        select: None,
+                        sort: None,
+                        limit: None,
+                    }
                 };
                 plan = PhysicalPlan::HashJoin {
                     left: Box::new(plan),
