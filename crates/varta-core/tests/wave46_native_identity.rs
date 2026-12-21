@@ -1,6 +1,7 @@
-//! Executable PostgreSQL native identity vertical slice tests (Wave 46 Track B).
+//! Executable PostgreSQL native identity vertical slice tests (Wave 46–48).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use varta_core::{Engine, EngineConfig, QueryLanguage};
 use varta_query::{Params, QueryOutput};
@@ -12,17 +13,18 @@ async fn open_authed() -> (Arc<Engine>, varta_core::Session) {
     let pass = SecretString::new("Wave46IdPass#2026!");
     eng.bootstrap_owner("owner", &pass).unwrap();
     let sess = eng
-        .authenticate(Credentials::Password {
+        .authenticate(Credentials {
             username: "owner".to_string(),
             password: pass,
         })
+        .await
         .unwrap();
     (eng, sess)
 }
 
-fn rows(out: QueryOutput) -> Vec<varta_types::Document> {
+fn rows(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
     match out {
-        QueryOutput::Rows(r) => r,
+        QueryOutput::Rows { chunks, .. } => chunks.into_iter().flatten().collect(),
         other => panic!("expected Rows, got {other:?}"),
     }
 }
@@ -72,9 +74,9 @@ async fn wave46_pg_identity_by_default_and_always() {
         .unwrap(),
     );
     assert_eq!(fetched.len(), 3);
-    assert_eq!(fetched[0].fields.get("id"), Some(&Value::Int(1)));
-    assert_eq!(fetched[1].fields.get("id"), Some(&Value::Int(2)));
-    assert_eq!(fetched[2].fields.get("id"), Some(&Value::Int(100)));
+    assert_eq!(fetched[0].get("id"), Some(&Value::Int(1)));
+    assert_eq!(fetched[1].get("id"), Some(&Value::Int(2)));
+    assert_eq!(fetched[2].get("id"), Some(&Value::Int(100)));
 
     // 2. GENERATED ALWAYS AS IDENTITY rejects explicit override
     sess.query_with_language(
