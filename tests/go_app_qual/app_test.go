@@ -224,7 +224,7 @@ func TestExplicitTransactionCommitAndRollback(t *testing.T) {
 		t.Fatalf("begin txn1 status=%d body=%s", code, string(raw))
 	}
 	var tx1 struct {
-		TxnID string `json:"txn_id"`
+		TxnID string `json:"transaction_id"`
 	}
 	if err := json.Unmarshal(raw, &tx1); err != nil || tx1.TxnID == "" {
 		t.Fatalf("decode txn1: err=%v body=%s", err, string(raw))
@@ -253,7 +253,7 @@ func TestExplicitTransactionCommitAndRollback(t *testing.T) {
 		t.Fatalf("begin txn2 status=%d body=%s", code, string(raw))
 	}
 	var tx2 struct {
-		TxnID string `json:"txn_id"`
+		TxnID string `json:"transaction_id"`
 	}
 	if err := json.Unmarshal(raw, &tx2); err != nil || tx2.TxnID == "" {
 		t.Fatalf("decode txn2: err=%v body=%s", err, string(raw))
