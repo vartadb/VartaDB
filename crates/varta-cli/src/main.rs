@@ -351,9 +351,9 @@ async fn main() -> std::process::ExitCode {
 
                 let pgwire_task = if let Some(pg_bind) = pgwire_bind {
                     if !pg_bind.ip().is_loopback() {
-                        return Err(format!(
+                        return Err(CliExit::from(format!(
                             "experimental --pgwire-bind must be a loopback address, got {pg_bind}"
-                        ));
+                        )));
                     }
                     let creds = bootstrapped_creds.ok_or_else(|| {
                         "--pgwire-bind requires --owner-user and --owner-password-file".to_string()
