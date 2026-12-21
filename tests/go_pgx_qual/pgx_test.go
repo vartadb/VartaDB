@@ -196,9 +196,10 @@ func TestPgxSecurityControlsEmptyUnknownAndRecovery(t *testing.T) {
 		t.Logf("unknown username rejected: %v", err)
 	}
 
-	// 3. Repeated failed authentication must not leak sessions/permits or break valid login
+	// 3. Repeated failed authentication (20x distinct unknown users) must not leak
+	// sessions/permits or break valid login for the owner account.
 	for i := 0; i < 20; i++ {
-		badDSN := fmt.Sprintf("postgres://varta:bad-attempt-%d@%s/default?sslmode=disable", i, addr)
+		badDSN := fmt.Sprintf("postgres://burst_unknown_%d:bad-attempt-%d@%s/default?sslmode=disable", i, i, addr)
 		if c, err := pgx.Connect(ctx, badDSN); err == nil {
 			_ = c.Close(ctx)
 			t.Fatalf("failed-auth burst iteration %d unexpectedly succeeded", i)
@@ -216,6 +217,30 @@ func TestPgxSecurityControlsEmptyUnknownAndRecovery(t *testing.T) {
 		t.Fatalf("recovery query failed: val=%d err=%v", one, err)
 	}
 	t.Logf("post-rejection recovery verified after 22 rejected attempts: SELECT qty -> %d", one)
+}
+
+func TestPgxLoginThrottlingAfterMaxFailures(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addr := os.Getenv("VARTADB_PG_ADDR")
+	throttled := false
+	for i := 0; i < 8; i++ {
+		badDSN := fmt.Sprintf("postgres://throttle_probe:wrong-%d@%s/default?sslmode=disable", i, addr)
+		conn, err := pgx.Connect(ctx, badDSN)
+		if err == nil {
+			_ = conn.Close(ctx)
+			t.Fatalf("throttle probe attempt %d unexpectedly succeeded", i)
+		}
+		if strings.Contains(err.Error(), "throttled") || strings.Contains(err.Error(), "53300") {
+			throttled = true
+			t.Logf("account login throttling triggered on attempt %d: %v", i+1, err)
+			break
+		}
+	}
+	if !throttled {
+		t.Fatal("expected login throttling (SQLSTATE 53300) after repeated failures on same username")
+	}
 }
 
 func TestPgxPoolCrudAndTransactions(t *testing.T) {
