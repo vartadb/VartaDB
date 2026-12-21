@@ -172,12 +172,20 @@ async fn run_child_loop(dir: PathBuf, key_path: PathBuf, ack_path: PathBuf, min_
     }
 }
 
-fn send_sigkill(pid: u32) {
+#[cfg(unix)]
+fn force_terminate_child(child: &mut std::process::Child) {
+    let pid = child.id();
     let status = Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status()
         .unwrap();
     assert!(status.success(), "kill -9 failed");
+}
+
+#[cfg(not(unix))]
+fn force_terminate_child(child: &mut std::process::Child) {
+    // On Windows this calls safe `TerminateProcess` via std::process::Child::kill.
+    child.kill().expect("forced child termination failed");
 }
 
 #[tokio::test]
@@ -234,7 +242,7 @@ async fn r2_sigkill_during_checkpoint_gc_and_repeat_restart() {
         }
         // Let background checkpoint + GC interleave briefly before SIGKILL.
         std::thread::sleep(Duration::from_millis(80));
-        send_sigkill(child.id());
+        force_terminate_child(&mut child);
         let exit_status = child.wait().unwrap();
         assert!(!exit_status.success(), "expected SIGKILL non-zero status");
 
