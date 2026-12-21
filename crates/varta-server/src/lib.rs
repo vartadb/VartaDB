@@ -290,12 +290,14 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
-                    if let Ok(guard) = shutdown_registry.read() {
-                        for db in guard.values() {
-                            db.shutdown();
-                        }
+                    let dbs: Vec<Engine> = shutdown_registry
+                        .read()
+                        .map(|guard| guard.values().cloned().collect())
+                        .unwrap_or_default();
+                    for db in dbs {
+                        db.shutdown_and_wait().await;
                     }
-                    engine.shutdown();
+                    engine.shutdown_and_wait().await;
                     break;
                 }
                 accept_res = listener.accept() => {
@@ -824,7 +826,7 @@ async fn databases_delete(
     };
 
     if let Some(db) = removed {
-        db.shutdown();
+        db.shutdown_and_wait().await;
     }
     if let Some(root) = state.engine.data_dir().cloned() {
         let db_dir = root.join("databases").join(&db_name);
