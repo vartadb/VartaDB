@@ -1,0 +1,33 @@
+[package]
+name = "varta-engine-adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Track C experimental engine adapter: bridges prototype tracks to real varta-core Engine/Session/Transaction APIs"
+publish = false
+
+[features]
+default = []
+# Quarantined Wave 5/6 string-rewriting SQL shim; never enabled by default or in production.
+experimental_sql = []
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+varta-core = { path = "../varta-core" }
+varta-query = { path = "../varta-query" }
+varta-security = { path = "../varta-security" }
+varta-storage = { path = "../varta-storage" }
+varta-txn = { path = "../varta-txn" }
+varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+tempfile = "3.27"

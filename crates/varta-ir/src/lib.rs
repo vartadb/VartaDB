@@ -137,6 +137,93 @@ pub struct IrQuery {
     pub stages: Vec<IrStage>,
 }
 
+/// Returns `true` if `name` refers to a built-in `information_schema.*` or `pg_catalog.*`
+/// (including standard unqualified `pg_*` catalog aliases) virtual metadata relation.
+#[must_use]
+pub fn is_virtual_catalog_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("information_schema.")
+        || lower.starts_with("pg_catalog.")
+        || matches!(
+            lower.as_str(),
+            "pg_type"
+                | "pg_namespace"
+                | "pg_class"
+                | "pg_attribute"
+                | "pg_constraint"
+                | "pg_index"
+                | "pg_database"
+                | "pg_proc"
+                | "pg_roles"
+        )
+}
+
+/// Conflict-resolution policy for `INSERT ... ON CONFLICT` (`Wave 7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnConflictPolicy {
+    DoNothing {
+        target_columns: Vec<String>,
+    },
+    DoUpdate {
+        target_columns: Vec<String>,
+        assignments: Vec<(String, ValueExpr)>,
+    },
+}
+
+/// Source relation for a SQL `MERGE INTO ... USING ...` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeSource {
+    Table {
+        collection: String,
+        alias: Option<String>,
+    },
+    Subquery {
+        query: Box<IrQuery>,
+        alias: Option<String>,
+    },
+}
+
+/// Action executed for a `WHEN MATCHED` clause in [`IrMerge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeMatchedAction {
+    Update {
+        assignments: Vec<(String, ValueExpr)>,
+    },
+    Delete,
+}
+
+/// Action executed for a `WHEN NOT MATCHED` clause in [`IrMerge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeNotMatchedAction {
+    Insert {
+        columns: Vec<String>,
+        values: Vec<ValueExpr>,
+    },
+}
+
+/// Conditional branch in a SQL `MERGE` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeWhenClause {
+    Matched {
+        condition: Option<Expr>,
+        action: MergeMatchedAction,
+    },
+    NotMatched {
+        condition: Option<Expr>,
+        action: MergeNotMatchedAction,
+    },
+}
+
+/// Typed IR representation of a SQL `MERGE INTO ... USING ... ON ...` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrMerge {
+    pub target_collection: String,
+    pub target_alias: Option<String>,
+    pub source: MergeSource,
+    pub on_condition: Expr,
+    pub when_clauses: Vec<MergeWhenClause>,
+}
+
 /// Language-independent compiled IR statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrStatement {
@@ -176,6 +263,7 @@ pub enum IrStatement {
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
+        on_conflict: Option<OnConflictPolicy>,
     },
     Get {
         collection: String,
@@ -205,6 +293,9 @@ pub enum IrStatement {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Explain(Box<IrStatement>),
 }
 
@@ -229,6 +320,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
         Statement::Insert { collection, object } => IrStatement::Insert {
             collection: collection.clone(),
             object: object.clone(),
+            on_conflict: None,
         },
         Statement::Get { collection, id } => IrStatement::Get {
             collection: collection.clone(),
@@ -362,7 +454,12 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
                 IrEffect::Read
             }
         }
-        IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => IrEffect::Transaction,
+        IrStatement::Begin
+        | IrStatement::Commit
+        | IrStatement::Rollback
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_) => IrEffect::Transaction,
         IrStatement::Explain(_) => IrEffect::Explain,
     }
 }
@@ -659,5 +756,45 @@ mod tests {
             validate_ir_scope(&lower_vql(&stmt))?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn wave16_ir_merge_structure_and_clauses() {
+        let merge = IrMerge {
+            target_collection: "ledger".to_string(),
+            target_alias: Some("t".to_string()),
+            source: MergeSource::Table {
+                collection: "staging".to_string(),
+                alias: Some("s".to_string()),
+            },
+            on_condition: Expr::Compare {
+                field: "t._id".to_string(),
+                op: varta_vql::Comparator::Eq,
+                value: ValueExpr::Field("s._id".to_string()),
+            },
+            when_clauses: vec![
+                MergeWhenClause::Matched {
+                    condition: None,
+                    action: MergeMatchedAction::Update {
+                        assignments: vec![(
+                            "t.amount".to_string(),
+                            ValueExpr::Field("s.amount".to_string()),
+                        )],
+                    },
+                },
+                MergeWhenClause::NotMatched {
+                    condition: None,
+                    action: MergeNotMatchedAction::Insert {
+                        columns: vec!["_id".to_string(), "amount".to_string()],
+                        values: vec![
+                            ValueExpr::Field("s._id".to_string()),
+                            ValueExpr::Field("s.amount".to_string()),
+                        ],
+                    },
+                },
+            ],
+        };
+        assert_eq!(merge.target_collection, "ledger");
+        assert_eq!(merge.when_clauses.len(), 2);
     }
 }
