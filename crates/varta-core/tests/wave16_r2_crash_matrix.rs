@@ -78,25 +78,126 @@ fn disk_cfg(dir: PathBuf, key: EncryptionKey, auto_lifecycle: bool) -> EngineCon
     }
 }
 
+fn fnv1a_64_hex(payload: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in payload.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn append_ack_fsync(ack_path: &Path, seq_id: i64, balance_sum: i64) {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(ack_path)
         .unwrap();
-    writeln!(f, "{seq_id},{balance_sum}").unwrap();
+    let payload = format!("ACKV1|{seq_id}|{balance_sum}");
+    let checksum = fnv1a_64_hex(&payload);
+    writeln!(f, "{payload}|{checksum}").unwrap();
     f.sync_all().unwrap();
 }
 
+/// Strictly parses newline-terminated `ACKV1|<seq_id>|<balance_sum>|<fnv1a64_hex>\n` frames.
+///
+/// - An incomplete trailing frame without `\n` (from `SIGKILL` mid-write) is explicitly ignored.
+/// - Any malformed interior frame, bad checksum, invalid integer, or duplicate `seq_id` fails closed.
+fn parse_ack_ledger_strict(raw: &str) -> std::result::Result<(Vec<(i64, i64)>, bool), String> {
+    let mut records = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut truncated_tail = false;
+
+    let mut pos = 0usize;
+    let bytes = raw.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            // Incomplete trailing frame without newline terminator.
+            truncated_tail = true;
+            break;
+        };
+        let line = &raw[pos..pos + rel_nl];
+        pos += rel_nl + 1;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return Err("malformed empty interior ACK record".to_string());
+        }
+        let mut parts = line.split('|');
+        let magic = parts.next().unwrap_or("");
+        let seq_s = parts
+            .next()
+            .ok_or_else(|| format!("missing seq_id in ACK record: {line:?}"))?;
+        let val_s = parts
+            .next()
+            .ok_or_else(|| format!("missing value in ACK record: {line:?}"))?;
+        let chk_s = parts
+            .next()
+            .ok_or_else(|| format!("missing checksum in ACK record: {line:?}"))?;
+        if parts.next().is_some() {
+            return Err(format!("unexpected extra field in ACK record: {line:?}"));
+        }
+        if magic != "ACKV1" {
+            return Err(format!("invalid ACK magic {magic:?} in record: {line:?}"));
+        }
+        let payload = format!("ACKV1|{seq_s}|{val_s}");
+        let expected_chk = fnv1a_64_hex(&payload);
+        if chk_s != expected_chk {
+            return Err(format!(
+                "ACK checksum mismatch for {payload}: got {chk_s}, expected {expected_chk}"
+            ));
+        }
+        let seq_id = seq_s
+            .parse::<i64>()
+            .map_err(|e| format!("invalid seq_id {seq_s:?}: {e}"))?;
+        let val = val_s
+            .parse::<i64>()
+            .map_err(|e| format!("invalid value {val_s:?}: {e}"))?;
+        if !seen.insert(seq_id) {
+            return Err(format!("duplicate acknowledged seq_id {seq_id}"));
+        }
+        records.push((seq_id, val));
+    }
+    Ok((records, truncated_tail))
+}
+
 fn read_ack_ledger(ack_path: &Path) -> Vec<(i64, i64)> {
-    let text = fs::read_to_string(ack_path).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let (a, b) = l.split_once(',').unwrap();
-            (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())
-        })
-        .collect()
+    let raw = fs::read_to_string(ack_path).unwrap_or_default();
+    let (records, _truncated_tail) =
+        parse_ack_ledger_strict(&raw).unwrap_or_else(|e| panic!("ACK ledger corrupted: {e}"));
+    records
+}
+
+#[test]
+fn wave38_ackv1_strict_parser_positive_and_negative_controls() {
+    let line1 = {
+        let p = "ACKV1|1|7";
+        format!("{p}|{}\n", fnv1a_64_hex(p))
+    };
+    let line2 = {
+        let p = "ACKV1|2|14";
+        format!("{p}|{}\n", fnv1a_64_hex(p))
+    };
+
+    // Valid records + incomplete trailing frame from mid-write SIGKILL.
+    let with_tail = format!("{line1}{line2}ACKV1|3|2");
+    let (recs, truncated) = parse_ack_ledger_strict(&with_tail).unwrap();
+    assert!(truncated, "expected truncated_tail=true");
+    assert_eq!(recs, vec![(1, 7), (2, 14)]);
+
+    // Negative: malformed interior empty line must fail closed.
+    let empty_mid = format!("{line1}\n{line2}");
+    assert!(parse_ack_ledger_strict(&empty_mid).is_err());
+
+    // Negative: corrupted checksum must fail closed.
+    let bad_chk = format!("{line1}ACKV1|2|14|0000000000000000\n");
+    assert!(parse_ack_ledger_strict(&bad_chk).is_err());
+
+    // Negative: duplicate seq_id must fail closed.
+    let dup = format!("{line1}{line1}");
+    assert!(parse_ack_ledger_strict(&dup).is_err());
+
+    // Negative: wrong magic / legacy CSV line must fail closed.
+    assert!(parse_ack_ledger_strict("1,7\n").is_err());
 }
 
 fn extract_rows(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
