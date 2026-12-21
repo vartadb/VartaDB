@@ -3312,7 +3312,7 @@ impl Session {
                                 namespace: "public".to_string(),
                                 name: id_spec.sequence_name.clone(),
                                 owner: principal.username.clone(),
-                                start: 1,
+                                start: Some(1),
                                 increment: 1,
                                 min_value: Some(1),
                                 max_value: Some(i64::MAX),
