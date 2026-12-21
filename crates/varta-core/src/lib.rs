@@ -400,6 +400,8 @@ struct ManagedTxn {
 }
 
 #[derive(Debug)]
+type SeqLockMap = Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>>;
+
 struct EngineInner {
     config: EngineConfig,
     security: Arc<SecurityManager>,
@@ -423,7 +425,7 @@ struct EngineInner {
     contract_registry: Mutex<contracts::ContractRegistry>,
     guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
     undo_registry: Mutex<varta_undo::UndoRegistry>,
-    seq_locks: Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>>,
+    seq_locks: SeqLockMap,
     governor: Arc<ResourceGovernor>,
     metric_registry: MetricRegistry,
     checkpoints_completed: std::sync::atomic::AtomicU64,
