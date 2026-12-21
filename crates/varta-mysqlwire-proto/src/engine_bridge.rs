@@ -503,12 +503,21 @@ async fn handle_mysql_engine_conn(
     let (_seq, auth_pkt) = read_packet(&mut stream, config.max_packet_bytes).await?;
     let resp = decode_handshake_response_41(&auth_pkt)?;
 
+    if resp.username.is_empty() {
+        let err = encode_err_packet(1045, "28000", "Access denied: username is required");
+        write_packet(&mut stream, 2, &err).await?;
+        stream.flush().await?;
+        cancels.unregister(conn_id);
+        return Ok(());
+    }
+
     if let Some(ref expected_pw) = config.require_password {
         let expected = caching_sha2_password_scramble(&nonce, expected_pw);
         if resp.auth_response.is_empty() || !constant_time_eq(&resp.auth_response, &expected) {
             let err = encode_err_packet(1045, "28000", "Access denied for user");
             write_packet(&mut stream, 2, &err).await?;
             stream.flush().await?;
+            cancels.unregister(conn_id);
             return Ok(());
         }
         write_packet(
@@ -531,7 +540,7 @@ async fn handle_mysql_engine_conn(
     }
     stream.flush().await?;
 
-    let creds = if resp.username.is_empty() || resp.username == fallback_creds.username {
+    let creds = if resp.username == fallback_creds.username {
         fallback_creds.clone()
     } else {
         Credentials {
