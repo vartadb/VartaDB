@@ -340,9 +340,20 @@ async fn main() -> std::process::ExitCode {
                 let mut bootstrapped_creds: Option<varta_security::Credentials> = None;
                 if let Some(user) = owner_user {
                     let pw = read_secret_from_file_or_stdin(owner_password_file.as_ref())?;
-                    engine
-                        .bootstrap_owner(&user, &pw)
-                        .map_err(|e| e.to_string())?;
+                    match engine.bootstrap_owner(&user, &pw) {
+                        Ok(_) => {}
+                        Err(err) if err.code == varta_types::ErrorCode::AlreadyExists => {
+                            // Verify supplied owner credentials against the persisted security catalog.
+                            let _ = engine
+                                .authenticate(varta_security::Credentials {
+                                    username: user.clone(),
+                                    password: pw.clone(),
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Err(err) => return Err(CliExit::from(err.to_string())),
+                    }
                     bootstrapped_creds = Some(varta_security::Credentials {
                         username: user,
                         password: pw,

@@ -1198,6 +1198,14 @@ fn execute_plan_rows_ctx(
                 return Ok(joined);
             }
 
+            let (eff_left_field, eff_right_field) = orient_join_fields(
+                left_field,
+                right_field,
+                left_alias,
+                right_alias,
+                &left_rows,
+                &right_rows,
+            );
             let mut left_cols: BTreeSet<String> = BTreeSet::new();
             for l in &left_rows {
                 for k in l.keys() {
@@ -1212,7 +1220,7 @@ fn execute_plan_rows_ctx(
                 for k in r.keys() {
                     right_cols.insert(k.clone());
                 }
-                if let Some(val) = resolve_join_key(r, right_field, right_alias) {
+                if let Some(val) = resolve_join_key(r, eff_right_field, right_alias) {
                     if !matches!(val, Value::Null) {
                         let key = val.to_index_key()?;
                         right_map.entry(key).or_default().push((idx, r.clone()));
@@ -1224,7 +1232,7 @@ fn execute_plan_rows_ctx(
             let mut joined = Vec::new();
             for l in &left_rows {
                 cancel.check()?;
-                let matched_rows = resolve_join_key(l, left_field, left_alias)
+                let matched_rows = resolve_join_key(l, eff_left_field, left_alias)
                     .filter(|val| !matches!(val, Value::Null))
                     .map(|val| val.to_index_key())
                     .transpose()?
@@ -1871,6 +1879,43 @@ fn project_row(row: BTreeMap<String, Value>, select: Option<&[String]>) -> BTree
             out
         }
     }
+}
+
+fn orient_join_fields<'a>(
+    left_field: &'a str,
+    right_field: &'a str,
+    left_alias: &str,
+    right_alias: &str,
+    left_rows: &[BTreeMap<String, Value>],
+    right_rows: &[BTreeMap<String, Value>],
+) -> (&'a str, &'a str) {
+    let lf_matches_left = field_has_alias_prefix(left_field, left_alias);
+    let rf_matches_right = field_has_alias_prefix(right_field, right_alias);
+    let lf_matches_right = field_has_alias_prefix(left_field, right_alias);
+    let rf_matches_left = field_has_alias_prefix(right_field, left_alias);
+
+    if (lf_matches_right || rf_matches_left) && !(lf_matches_left || rf_matches_right) {
+        return (right_field, left_field);
+    }
+    if lf_matches_left || rf_matches_right {
+        return (left_field, right_field);
+    }
+    if let (Some(l0), Some(r0)) = (left_rows.first(), right_rows.first()) {
+        let lf_on_l = resolve_join_key(l0, left_field, left_alias).is_some();
+        let rf_on_r = resolve_join_key(r0, right_field, right_alias).is_some();
+        let lf_on_r = resolve_join_key(r0, left_field, right_alias).is_some();
+        let rf_on_l = resolve_join_key(l0, right_field, left_alias).is_some();
+        if (!lf_on_l && !rf_on_r) && (lf_on_r && rf_on_l) {
+            return (right_field, left_field);
+        }
+    }
+    (left_field, right_field)
+}
+
+fn field_has_alias_prefix(field: &str, alias: &str) -> bool {
+    field
+        .split_once('.')
+        .is_some_and(|(prefix, _)| prefix == alias)
 }
 
 fn resolve_join_key<'a>(

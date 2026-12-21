@@ -1477,6 +1477,16 @@ impl<'a> SqlParser<'a> {
         } else {
             None
         };
+        let output = if self.consume_kw("RETURNING") {
+            if output.is_some() {
+                return Err(VartaError::invalid_query(
+                    "cannot combine OUTPUT and RETURNING in the same INSERT statement",
+                ));
+            }
+            Some(self.parse_pg_returning_clause(varta_ir::OutputSource::Inserted)?)
+        } else {
+            output
+        };
         Ok(IrStatement::Insert {
             collection: table,
             object,
@@ -1492,7 +1502,7 @@ impl<'a> SqlParser<'a> {
         loop {
             let col = self.expect_ident("column name")?;
             self.expect_kind(&SqlTokenKind::Eq, "'='")?;
-            let val = self.parse_value_expr()?;
+            let val = self.parse_sql_value_expr(0, true)?;
             if patch.insert(col.clone(), val).is_some() {
                 return Err(VartaError::invalid_query(format!(
                     "duplicate column '{col}' in UPDATE SET"
@@ -1515,6 +1525,16 @@ impl<'a> SqlParser<'a> {
             ));
         }
         let filter = self.parse_or_expr(depth + 1)?;
+        let output = if self.consume_kw("RETURNING") {
+            if output.is_some() {
+                return Err(VartaError::invalid_query(
+                    "cannot combine OUTPUT and RETURNING in the same UPDATE statement",
+                ));
+            }
+            Some(self.parse_pg_returning_clause(varta_ir::OutputSource::Inserted)?)
+        } else {
+            output
+        };
         Ok(IrStatement::Update {
             collection: table,
             target_id: None,
@@ -1548,6 +1568,16 @@ impl<'a> SqlParser<'a> {
             ));
         }
         let filter = self.parse_or_expr(depth + 1)?;
+        let output = if self.consume_kw("RETURNING") {
+            if output.is_some() {
+                return Err(VartaError::invalid_query(
+                    "cannot combine OUTPUT and RETURNING in the same DELETE statement",
+                ));
+            }
+            Some(self.parse_pg_returning_clause(varta_ir::OutputSource::Deleted)?)
+        } else {
+            output
+        };
         Ok(IrStatement::Delete {
             collection: table,
             target_id: None,
@@ -1556,6 +1586,59 @@ impl<'a> SqlParser<'a> {
             limit: None,
             output,
         })
+    }
+
+    fn parse_pg_returning_clause(
+        &mut self,
+        source: varta_ir::OutputSource,
+    ) -> Result<Vec<varta_ir::OutputItem>> {
+        let mut items = Vec::new();
+        loop {
+            let column = if self.peek_kind() == Some(&SqlTokenKind::Star) {
+                self.next();
+                None
+            } else {
+                let first = self.expect_ident("RETURNING column name")?;
+                // Support optional table-qualified column (e.g. tbl.id)
+                let col_name = if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                    self.next();
+                    if self.peek_kind() == Some(&SqlTokenKind::Star) {
+                        self.next();
+                        None
+                    } else {
+                        Some(self.expect_ident("RETURNING column name")?)
+                    }
+                } else {
+                    Some(first)
+                };
+                col_name
+            };
+            let alias = if self.consume_kw("AS") {
+                Some(self.expect_ident("RETURNING column alias")?)
+            } else {
+                None
+            };
+            if self.peek_kind() == Some(&SqlTokenKind::Plus)
+                || self.peek_kind() == Some(&SqlTokenKind::Minus)
+                || self.peek_kind() == Some(&SqlTokenKind::Star)
+                || self.peek_kind() == Some(&SqlTokenKind::Slash)
+            {
+                return Err(VartaError::unsupported_feature(
+                    "RETURNING arbitrary expressions are not supported; use column names or *",
+                ));
+            }
+            items.push(varta_ir::OutputItem {
+                source,
+                column,
+                alias,
+            });
+            if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn parse_sql_server_output_clause(&mut self) -> Result<Vec<varta_ir::OutputItem>> {
@@ -3185,6 +3268,11 @@ impl<'a> SqlParser<'a> {
                         Ok(acc)
                     }
                     _ if self.peek_kind() == Some(&SqlTokenKind::LParen) => {
+                        if upper == "CURRENT_SCHEMA" {
+                            self.next();
+                            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                            return Ok(ValueExpr::Literal(Value::String("public".to_string())));
+                        }
                         let func = match upper.as_str() {
                             "COALESCE" => ScalarFunc::Coalesce,
                             "NULLIF" => ScalarFunc::NullIf,

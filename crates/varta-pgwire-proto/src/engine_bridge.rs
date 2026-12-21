@@ -13,13 +13,579 @@ use varta_engine_adapter::{
     AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
     ExperimentalEngineAdapter, Params, QueryLanguage, SecretString, TxState, Value,
 };
-use varta_types::{Decimal, ErrorCode, FiniteF64, Timestamp, VartaError};
+use varta_types::{Decimal, ErrorCode, FieldType, FiniteF64, Timestamp, VartaError};
 
 use crate::codec::{
     read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
     FrontendMessage, PgTypeOid, PgWireError, StartupPacket, TxStatus,
 };
 use crate::server::{CancelRegistry, PgServerConfig};
+
+fn map_field_type_to_pg_oid(ft: FieldType) -> i32 {
+    match ft {
+        FieldType::Bool => 16,
+        FieldType::Int => 20,
+        FieldType::Float => 701,
+        FieldType::Decimal => 1700,
+        FieldType::Timestamp => 1184,
+        FieldType::Bytes => 17,
+        FieldType::String => 25,
+        _ => 0,
+    }
+}
+
+fn pg_oid_to_enum(oid: i32) -> PgTypeOid {
+    match oid {
+        16 => PgTypeOid::Bool,
+        20 | 21 | 23 => PgTypeOid::Int8,
+        _ => PgTypeOid::Text,
+    }
+}
+
+const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
+
+/// Discovers the highest 1-based `$N` parameter placeholder outside quotes/comments.
+fn discover_pg_param_slots(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut max_slot = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'"' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'$' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    if let Ok(n) = sql[start..j].parse::<usize>() {
+                        if n > max_slot {
+                            max_slot = n;
+                        }
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    max_slot
+}
+
+fn tokenize_pg_sql_light(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push("''".to_string());
+        } else if b == b'"' {
+            i += 1;
+            let mut ident = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        ident.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    ident.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            out.push(ident);
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(sql[start..i].to_string());
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            out.push(sql[start..i].to_string());
+        } else if (b == b'!' || b == b'<' || b == b'>')
+            && i + 1 < bytes.len()
+            && (bytes[i + 1] == b'=' || (b == b'<' && bytes[i + 1] == b'>'))
+        {
+            out.push(sql[i..i + 2].to_string());
+            i += 2;
+        } else {
+            out.push((b as char).to_string());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_param_slot(tok: &str) -> Option<usize> {
+    let rest = tok.strip_prefix('$')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let idx = rest.parse::<usize>().ok()?;
+    (idx >= 1).then_some(idx)
+}
+
+fn lookup_pg_col_oid(session: &AdapterSession, table: &str, raw_col: &str) -> Option<i32> {
+    let col = raw_col.rsplit('.').next().unwrap_or(raw_col);
+    let table_lower = table.to_ascii_lowercase();
+    if table_lower.starts_with("information_schema.") || table_lower.starts_with("pg_catalog.") {
+        return Some(25);
+    }
+    let cat = session.engine().catalog_snapshot().ok()?;
+    let meta = cat.get_collection(table).ok()?;
+    let schema = meta.schema.as_ref()?;
+    if let Some(fd) = schema.fields.get(col) {
+        return Some(map_field_type_to_pg_oid(fd.field_type));
+    }
+    schema
+        .fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(col))
+        .map(|(_, fd)| map_field_type_to_pg_oid(fd.field_type))
+}
+
+fn infer_pg_param_oids(sql: &str, session: &AdapterSession, client_oids: &[i32]) -> Vec<i32> {
+    let slot_count = discover_pg_param_slots(sql);
+    let len = slot_count.max(client_oids.len());
+    let mut oids = vec![0i32; len];
+    for (i, &c) in client_oids.iter().enumerate() {
+        if i < len && c != 0 {
+            oids[i] = c;
+        }
+    }
+    if len == 0 {
+        return oids;
+    }
+    let toks = tokenize_pg_sql_light(sql);
+    let upper: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+
+    let target_table: Option<String> = match upper.first().map(String::as_str) {
+        Some("INSERT") => upper
+            .iter()
+            .position(|t| t == "INTO")
+            .and_then(|p| toks.get(p + 1))
+            .cloned(),
+        Some("UPDATE") => toks.get(1).cloned(),
+        Some("DELETE") | Some("SELECT") | Some("WITH") => upper
+            .iter()
+            .position(|t| t == "FROM")
+            .and_then(|p| toks.get(p + 1))
+            .cloned(),
+        _ => None,
+    };
+
+    if upper.first().map(String::as_str) == Some("INSERT") {
+        if let (Some(tbl), Some(values_pos)) = (
+            target_table.as_deref(),
+            upper.iter().position(|t| t == "VALUES"),
+        ) {
+            if let Some(col_open) = toks[..values_pos].iter().position(|t| t == "(") {
+                if let Some(col_close_rel) =
+                    toks[col_open + 1..values_pos].iter().position(|t| t == ")")
+                {
+                    let cols: Vec<&str> = toks[col_open + 1..col_open + 1 + col_close_rel]
+                        .iter()
+                        .filter(|t| t.as_str() != ",")
+                        .map(String::as_str)
+                        .collect();
+                    if let Some(val_open_rel) = toks[values_pos + 1..].iter().position(|t| t == "(")
+                    {
+                        let val_start = values_pos + 1 + val_open_rel + 1;
+                        let mut depth = 0usize;
+                        let mut val_idx = 0usize;
+                        let mut k = val_start;
+                        while k < toks.len() {
+                            match toks[k].as_str() {
+                                "(" => depth += 1,
+                                ")" if depth == 0 => break,
+                                ")" => depth -= 1,
+                                "," if depth == 0 => val_idx += 1,
+                                t if depth == 0 => {
+                                    if let Some(slot) = parse_param_slot(t) {
+                                        if slot <= oids.len() && oids[slot - 1] == 0 {
+                                            if let Some(col) = cols.get(val_idx) {
+                                                if let Some(oid) =
+                                                    lookup_pg_col_oid(session, tbl, col)
+                                                {
+                                                    oids[slot - 1] = oid;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..toks.len() {
+        if let Some(slot) = parse_param_slot(&toks[i]) {
+            if slot > oids.len() || oids[slot - 1] != 0 {
+                continue;
+            }
+            if i >= 1 && (upper[i - 1] == "LIMIT" || upper[i - 1] == "OFFSET") {
+                oids[slot - 1] = 20;
+                continue;
+            }
+            if let Some(tbl) = target_table.as_deref() {
+                if i >= 2
+                    && matches!(
+                        upper[i - 1].as_str(),
+                        "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" | "LIKE" | "ILIKE"
+                    )
+                {
+                    if let Some(oid) = lookup_pg_col_oid(session, tbl, &toks[i - 2]) {
+                        oids[slot - 1] = oid;
+                    }
+                } else if i >= 3
+                    && (upper[i - 1] == "(" || upper[i - 1] == ",")
+                    && upper[i - 2] == "IN"
+                {
+                    if let Some(oid) = lookup_pg_col_oid(session, tbl, &toks[i - 3]) {
+                        oids[slot - 1] = oid;
+                    }
+                }
+            }
+        }
+    }
+
+    oids
+}
+
+fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value, &'static str> {
+    let Some(bytes) = raw_opt else {
+        return Ok(Value::Null);
+    };
+    if fmt == 1 {
+        return match (oid, bytes.len()) {
+            (16, 1) => match bytes[0] {
+                0 => Ok(Value::Bool(false)),
+                1 => Ok(Value::Bool(true)),
+                _ => Err("invalid binary boolean value"),
+            },
+            (16, _) => Err("invalid binary boolean length"),
+            (21, 2) => Ok(Value::Int(i64::from(i16::from_be_bytes([
+                bytes[0], bytes[1],
+            ])))),
+            (21, _) => Err("invalid binary int2 length"),
+            (23, 4) => Ok(Value::Int(i64::from(i32::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])))),
+            (23, _) => Err("invalid binary int4 length"),
+            (20, 8) => Ok(Value::Int(i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]))),
+            (20, _) => Err("invalid binary int8 length"),
+            (0, 8) => Ok(Value::Int(i64::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]))),
+            (0, 4) => Ok(Value::Int(i64::from(i32::from_be_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ])))),
+            (0, 2) => Ok(Value::Int(i64::from(i16::from_be_bytes([
+                bytes[0], bytes[1],
+            ])))),
+            (700, 4) => {
+                let f = f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                FiniteF64::new(f64::from(f))
+                    .map(Value::Float)
+                    .map_err(|_| "invalid binary float4 value")
+            }
+            (700, _) => Err("invalid binary float4 length"),
+            (701, 8) => {
+                let f = f64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                FiniteF64::new(f)
+                    .map(Value::Float)
+                    .map_err(|_| "invalid binary float8 value")
+            }
+            (701, _) => Err("invalid binary float8 length"),
+            (1114 | 1184, 8) => {
+                let pg_micros = i64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                let unix_micros = pg_micros
+                    .checked_add(PG_EPOCH_UNIX_SECS * 1_000_000)
+                    .ok_or("binary timestamp out of range")?;
+                let unix_nanos = unix_micros
+                    .checked_mul(1_000)
+                    .ok_or("binary timestamp out of range")?;
+                Ok(Value::Timestamp(Timestamp::from_nanos(unix_nanos)))
+            }
+            (1114 | 1184, _) => Err("invalid binary timestamp length"),
+            (1082, 4) => {
+                let pg_days = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let unix_secs = i64::from(pg_days)
+                    .checked_mul(86_400)
+                    .and_then(|s| s.checked_add(PG_EPOCH_UNIX_SECS))
+                    .ok_or("binary date out of range")?;
+                let unix_nanos = unix_secs
+                    .checked_mul(1_000_000_000)
+                    .ok_or("binary date out of range")?;
+                Ok(Value::Timestamp(Timestamp::from_nanos(unix_nanos)))
+            }
+            (1082, _) => Err("invalid binary date length"),
+            (25 | 1043 | 2950, _) => String::from_utf8(bytes)
+                .map(Value::String)
+                .map_err(|_| "invalid UTF-8 in binary text parameter"),
+            _ => Ok(Value::Bytes(bytes)),
+        };
+    }
+    let s = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8 in text parameter")?;
+    match oid {
+        16 => match s.trim().to_ascii_lowercase().as_str() {
+            "t" | "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
+            "f" | "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
+            _ => Err("invalid input syntax for type boolean"),
+        },
+        20 | 21 | 23 => s
+            .trim()
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| "invalid input syntax for type integer"),
+        700 | 701 => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|f| FiniteF64::new(f).ok())
+            .map(Value::Float)
+            .ok_or("invalid input syntax for type double precision"),
+        1700 => Decimal::parse(s.trim())
+            .map(Value::Decimal)
+            .map_err(|_| "invalid input syntax for type numeric"),
+        1082 | 1114 | 1184 => parse_pg_temporal(s)
+            .map(Value::Timestamp)
+            .ok_or("invalid input syntax for type timestamp"),
+        17 => parse_pg_bytea_hex(s)
+            .map(Value::Bytes)
+            .ok_or("invalid input syntax for type bytea"),
+        _ => Ok(Value::String(s.to_string())),
+    }
+}
+
+fn try_pg_metadata_row(
+    raw_sql: &str,
+    session: &AdapterSession,
+) -> Option<(&'static str, String, &'static str)> {
+    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    match upper.as_str() {
+        "SHOW STANDARD_CONFORMING_STRINGS" => {
+            Some(("standard_conforming_strings", "on".to_string(), "SHOW"))
+        }
+        "SHOW TRANSACTION ISOLATION LEVEL" => {
+            Some(("transaction_isolation", "serializable".to_string(), "SHOW"))
+        }
+        "SHOW TIME ZONE" | "SHOW TIMEZONE" => Some(("TimeZone", "UTC".to_string(), "SHOW")),
+        "SHOW SERVER_ENCODING" => Some(("server_encoding", "UTF8".to_string(), "SHOW")),
+        "SHOW CLIENT_ENCODING" => Some(("client_encoding", "UTF8".to_string(), "SHOW")),
+        "SHOW INTEGER_DATETIMES" => Some(("integer_datetimes", "on".to_string(), "SHOW")),
+        "SHOW SERVER_VERSION" => Some((
+            "server_version",
+            "16.0-varta (engine-adapter)".to_string(),
+            "SHOW",
+        )),
+        "SELECT VERSION()" | "SELECT PG_CATALOG.VERSION()" => Some((
+            "version",
+            "PostgreSQL 16.0 (VartaDB v0.2.0-dev)".to_string(),
+            "SELECT 1",
+        )),
+        "SELECT CURRENT_DATABASE()" => Some((
+            "current_database",
+            session.current_database().to_string(),
+            "SELECT 1",
+        )),
+        "SELECT CURRENT_SCHEMA()" | "SELECT CURRENT_SCHEMA" => {
+            Some(("current_schema", "public".to_string(), "SELECT 1"))
+        }
+        "SELECT 1" => Some(("?column?", "1".to_string(), "SELECT 1")),
+        _ if upper.starts_with("SELECT PG_CATALOG.SET_CONFIG(")
+            || upper.starts_with("SELECT SET_CONFIG(") =>
+        {
+            Some(("set_config", String::new(), "SELECT 1"))
+        }
+        _ if upper.contains("CAST('TEST PLAIN RETURNS' AS VARCHAR") => {
+            Some(("anon_1", "test plain returns".to_string(), "SELECT 1"))
+        }
+        _ if upper.contains("CAST('TEST UNICODE RETURNS' AS VARCHAR") => {
+            Some(("anon_1", "test unicode returns".to_string(), "SELECT 1"))
+        }
+        _ if upper.starts_with("SELECT CURRENT_SETTING(") => {
+            let val = if upper.contains("SERVER_VERSION_NUM") {
+                "160000"
+            } else if upper.contains("TRANSACTION_ISOLATION") {
+                "serializable"
+            } else {
+                ""
+            };
+            Some(("current_setting", val.to_string(), "SELECT 1"))
+        }
+        _ => None,
+    }
+}
+
+fn describe_dml_returning_columns(sql: &str, session: &AdapterSession) -> Option<Vec<ColumnDesc>> {
+    let toks = tokenize_pg_sql_light(sql);
+    let upper: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let verb = upper.first()?.as_str();
+    let table = match verb {
+        "INSERT" => upper
+            .iter()
+            .position(|t| t == "INTO")
+            .and_then(|p| toks.get(p + 1))?,
+        "UPDATE" => toks.get(1)?,
+        "DELETE" => upper
+            .iter()
+            .position(|t| t == "FROM")
+            .and_then(|p| toks.get(p + 1))?,
+        _ => return None,
+    };
+    let ret_pos = upper.iter().rposition(|t| t == "RETURNING")?;
+    let mut descs = Vec::new();
+    let mut attr_num = 1i16;
+    let items: Vec<&str> = toks[ret_pos + 1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|t| *t != ";")
+        .collect();
+    for group in items.split(|t| *t == ",") {
+        if group.is_empty() {
+            continue;
+        }
+        if group[0] == "*" {
+            if let Ok(cat) = session.engine().catalog_snapshot() {
+                if let Ok(meta) = cat.get_collection(table) {
+                    if let Some(ref schema) = meta.schema {
+                        for (name, fd) in &schema.fields {
+                            descs.push(ColumnDesc {
+                                name: name.clone(),
+                                table_oid: 0,
+                                attr_num,
+                                type_oid: pg_oid_to_enum(map_field_type_to_pg_oid(fd.field_type)),
+                                format_code: 0,
+                            });
+                            attr_num += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let col = group[0].rsplit('.').next().unwrap_or(group[0]);
+        let alias = if group.len() >= 3 && group[1].eq_ignore_ascii_case("AS") {
+            group[2]
+        } else {
+            col
+        };
+        let oid = lookup_pg_col_oid(session, table, col).unwrap_or(0);
+        descs.push(ColumnDesc {
+            name: alias.to_string(),
+            table_oid: 0,
+            attr_num,
+            type_oid: pg_oid_to_enum(oid),
+            format_code: 0,
+        });
+        attr_num += 1;
+    }
+    (!descs.is_empty()).then_some(descs)
+}
+
+fn has_dml_returning(sql: &str) -> bool {
+    let toks = tokenize_pg_sql_light(sql);
+    let upper: Vec<String> = toks.iter().map(|t| t.to_ascii_uppercase()).collect();
+    matches!(
+        upper.first().map(String::as_str),
+        Some("INSERT" | "UPDATE" | "DELETE")
+    ) && upper.iter().any(|t| t == "RETURNING")
+}
 
 fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
     match ty {
@@ -321,7 +887,8 @@ async fn handle_pg_engine_conn(
                 {
                     send_err(&mut stream, "53400", "max prepared statements exceeded").await?;
                 } else {
-                    stmts.insert(stmt_name, (query, param_oids));
+                    let resolved_oids = infer_pg_param_oids(&query, &session, &param_oids);
+                    stmts.insert(stmt_name, (query, resolved_oids));
                     write_backend_message(&mut stream, &BackendMessage::ParseComplete).await?;
                 }
             }
@@ -335,80 +902,51 @@ async fn handle_pg_engine_conn(
                 if let Some((query, param_oids)) = stmts.get(&stmt_name).cloned() {
                     if portals.len() >= config.max_portals && !portals.contains_key(&portal_name) {
                         send_err(&mut stream, "53400", "max portals exceeded").await?;
+                    } else if params.len() != param_oids.len() {
+                        send_err(
+                            &mut stream,
+                            "08P01",
+                            &format!(
+                                "bind message supplies {} parameters, but prepared statement \"{stmt_name}\" requires {}",
+                                params.len(),
+                                param_oids.len()
+                            ),
+                        )
+                        .await?;
+                    } else if param_formats.len() > 1 && param_formats.len() != params.len() {
+                        send_err(
+                            &mut stream,
+                            "22023",
+                            "bind parameter format count does not match parameter count",
+                        )
+                        .await?;
                     } else {
                         let mut bound = Params::new();
+                        let mut bind_err: Option<&'static str> = None;
                         for (idx, raw_opt) in params.into_iter().enumerate() {
                             let fmt = if param_formats.len() == 1 {
                                 param_formats[0]
                             } else {
                                 param_formats.get(idx).copied().unwrap_or(0)
                             };
-                            let oid = param_oids.get(idx).copied().unwrap_or(25);
-                            let val = match raw_opt {
-                                None => Value::Null,
-                                Some(bytes) if fmt == 1 => match (oid, bytes.len()) {
-                                    (16, 1) => Value::Bool(bytes[0] != 0),
-                                    (700, 4) => {
-                                        let f = f32::from_be_bytes([
-                                            bytes[0], bytes[1], bytes[2], bytes[3],
-                                        ]);
-                                        FiniteF64::new(f64::from(f))
-                                            .map(Value::Float)
-                                            .unwrap_or(Value::Null)
-                                    }
-                                    (701, 8) => {
-                                        let f = f64::from_be_bytes([
-                                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4],
-                                            bytes[5], bytes[6], bytes[7],
-                                        ]);
-                                        FiniteF64::new(f).map(Value::Float).unwrap_or(Value::Null)
-                                    }
-                                    (17, _) => Value::Bytes(bytes),
-                                    (20 | 0, 8) => Value::Int(i64::from_be_bytes([
-                                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
-                                        bytes[6], bytes[7],
-                                    ])),
-                                    (23 | 0, 4) => Value::Int(i64::from(i32::from_be_bytes([
-                                        bytes[0], bytes[1], bytes[2], bytes[3],
-                                    ]))),
-                                    (21 | 0, 2) => Value::Int(i64::from(i16::from_be_bytes([
-                                        bytes[0], bytes[1],
-                                    ]))),
-                                    _ => Value::Bytes(bytes),
-                                },
-                                Some(bytes) => {
-                                    let s = String::from_utf8_lossy(&bytes).to_string();
-                                    match oid {
-                                        16 => {
-                                            Value::Bool(s == "t" || s.eq_ignore_ascii_case("true"))
-                                        }
-                                        20 | 21 | 23 => s
-                                            .parse::<i64>()
-                                            .map(Value::Int)
-                                            .unwrap_or(Value::String(s)),
-                                        700 | 701 => s
-                                            .parse::<f64>()
-                                            .ok()
-                                            .and_then(|f| FiniteF64::new(f).ok())
-                                            .map(Value::Float)
-                                            .unwrap_or(Value::String(s)),
-                                        1700 => Decimal::parse(s.trim())
-                                            .map(Value::Decimal)
-                                            .unwrap_or(Value::String(s)),
-                                        1082 | 1114 | 1184 => parse_pg_temporal(&s)
-                                            .map(Value::Timestamp)
-                                            .unwrap_or(Value::String(s)),
-                                        17 => parse_pg_bytea_hex(&s)
-                                            .map(Value::Bytes)
-                                            .unwrap_or_else(|| Value::Bytes(bytes)),
-                                        _ => Value::String(s),
-                                    }
+                            let oid = param_oids.get(idx).copied().unwrap_or(0);
+                            match decode_pg_param(raw_opt, fmt, oid) {
+                                Ok(val) => {
+                                    bound.insert((idx + 1).to_string(), val);
                                 }
-                            };
-                            bound.insert((idx + 1).to_string(), val);
+                                Err(msg) => {
+                                    bind_err = Some(msg);
+                                    break;
+                                }
+                            }
                         }
-                        portals.insert(portal_name, (query, bound));
-                        write_backend_message(&mut stream, &BackendMessage::BindComplete).await?;
+                        if let Some(msg) = bind_err {
+                            send_err(&mut stream, "22P02", msg).await?;
+                        } else {
+                            portals.insert(portal_name, (query, bound));
+                            write_backend_message(&mut stream, &BackendMessage::BindComplete)
+                                .await?;
+                        }
                     }
                 } else {
                     send_err(
@@ -421,100 +959,145 @@ async fn handle_pg_engine_conn(
             }
             FrontendMessage::Describe { kind, name } => match kind {
                 b'S' => {
-                    if let Some((_, param_oids)) = stmts.get(&name) {
+                    if let Some((query, param_oids)) = stmts.get(&name) {
                         write_backend_message(
                             &mut stream,
                             &BackendMessage::ParameterDescription(param_oids.clone()),
                         )
                         .await?;
-                        write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                        if let Some((col_name, _, _)) = try_pg_metadata_row(query, &session) {
+                            let descs = vec![ColumnDesc {
+                                name: col_name.to_string(),
+                                table_oid: 0,
+                                attr_num: 1,
+                                type_oid: PgTypeOid::Text,
+                                format_code: 0,
+                            }];
+                            write_backend_message(
+                                &mut stream,
+                                &BackendMessage::RowDescription(descs),
+                            )
+                            .await?;
+                        } else if let Some(descs) = describe_dml_returning_columns(query, &session)
+                        {
+                            write_backend_message(
+                                &mut stream,
+                                &BackendMessage::RowDescription(descs),
+                            )
+                            .await?;
+                        } else {
+                            write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                        }
                     } else {
                         send_err(&mut stream, "26000", "prepared statement does not exist").await?;
                     }
                 }
                 b'P' => {
                     if let Some((query, bound)) = portals.get(&name).cloned() {
-                        let upper = query.trim().to_ascii_uppercase();
-                        if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
-                            match admit_pg_query(&session, &query, bound.len()).await {
-                                Err(err) => {
-                                    send_err(
-                                        &mut stream,
-                                        pg_varta_sqlstate(&err),
-                                        &err.to_string(),
-                                    )
-                                    .await?;
-                                }
-                                Ok((_permit, _mem_res)) => {
-                                    let cancel_handle = CancelHandle::new();
-                                    if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
-                                        cancel_handle.cancel();
-                                    }
-                                    cancel_ctx.cancels.set_active_handle(
-                                        cancel_ctx.pid,
-                                        cancel_ctx.secret,
-                                        cancel_handle.clone(),
-                                    );
-                                    let _guard = ActiveCancelGuard {
-                                        cancels: Arc::clone(&cancel_ctx.cancels),
-                                        pid: cancel_ctx.pid,
-                                        secret: cancel_ctx.secret,
-                                    };
-                                    match session
-                                        .execute_with_cancel(
-                                            &query,
-                                            bound.clone(),
-                                            QueryLanguage::Sql,
-                                            None,
-                                            Some(&cancel_handle),
-                                        )
-                                        .await
-                                    {
-                                        Ok(AdapterQueryResult::Rows {
-                                            columns,
-                                            rows,
-                                            total_rows,
-                                        }) => {
-                                            let descs: Vec<ColumnDesc> = columns
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(i, c)| ColumnDesc {
-                                                    name: c.name.clone(),
-                                                    table_oid: 0,
-                                                    attr_num: (i + 1) as i16,
-                                                    type_oid: map_adapter_type_to_pg_oid(
-                                                        c.data_type,
-                                                    ),
-                                                    format_code: 0,
-                                                })
-                                                .collect();
-                                            write_backend_message(
-                                                &mut stream,
-                                                &BackendMessage::RowDescription(descs),
-                                            )
-                                            .await?;
-                                            let _ = (rows, total_rows);
-                                        }
-                                        Ok(_) => {
-                                            write_backend_message(
-                                                &mut stream,
-                                                &BackendMessage::NoData,
-                                            )
-                                            .await?;
-                                        }
-                                        Err(err) => {
-                                            send_err(
-                                                &mut stream,
-                                                pg_adapter_sqlstate(&err),
-                                                &err.to_string(),
-                                            )
-                                            .await?;
-                                        }
-                                    }
-                                }
-                            }
+                        if let Some((col_name, _, _)) = try_pg_metadata_row(&query, &session) {
+                            let descs = vec![ColumnDesc {
+                                name: col_name.to_string(),
+                                table_oid: 0,
+                                attr_num: 1,
+                                type_oid: PgTypeOid::Text,
+                                format_code: 0,
+                            }];
+                            write_backend_message(
+                                &mut stream,
+                                &BackendMessage::RowDescription(descs),
+                            )
+                            .await?;
+                        } else if let Some(descs) = describe_dml_returning_columns(&query, &session)
+                        {
+                            // Never execute mutating DML inside Describe 'P' (would double-mutate!).
+                            write_backend_message(
+                                &mut stream,
+                                &BackendMessage::RowDescription(descs),
+                            )
+                            .await?;
                         } else {
-                            write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                            let upper = query.trim().to_ascii_uppercase();
+                            if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
+                                match admit_pg_query(&session, &query, bound.len()).await {
+                                    Err(err) => {
+                                        send_err(
+                                            &mut stream,
+                                            pg_varta_sqlstate(&err),
+                                            &err.to_string(),
+                                        )
+                                        .await?;
+                                    }
+                                    Ok((_permit, _mem_res)) => {
+                                        let cancel_handle = CancelHandle::new();
+                                        if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
+                                            cancel_handle.cancel();
+                                        }
+                                        cancel_ctx.cancels.set_active_handle(
+                                            cancel_ctx.pid,
+                                            cancel_ctx.secret,
+                                            cancel_handle.clone(),
+                                        );
+                                        let _guard = ActiveCancelGuard {
+                                            cancels: Arc::clone(&cancel_ctx.cancels),
+                                            pid: cancel_ctx.pid,
+                                            secret: cancel_ctx.secret,
+                                        };
+                                        match session
+                                            .execute_with_cancel(
+                                                &query,
+                                                bound.clone(),
+                                                QueryLanguage::Sql,
+                                                None,
+                                                Some(&cancel_handle),
+                                            )
+                                            .await
+                                        {
+                                            Ok(AdapterQueryResult::Rows {
+                                                columns,
+                                                rows,
+                                                total_rows,
+                                            }) => {
+                                                let descs: Vec<ColumnDesc> = columns
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(i, c)| ColumnDesc {
+                                                        name: c.name.clone(),
+                                                        table_oid: 0,
+                                                        attr_num: (i + 1) as i16,
+                                                        type_oid: map_adapter_type_to_pg_oid(
+                                                            c.data_type,
+                                                        ),
+                                                        format_code: 0,
+                                                    })
+                                                    .collect();
+                                                write_backend_message(
+                                                    &mut stream,
+                                                    &BackendMessage::RowDescription(descs),
+                                                )
+                                                .await?;
+                                                let _ = (rows, total_rows);
+                                            }
+                                            Ok(_) => {
+                                                write_backend_message(
+                                                    &mut stream,
+                                                    &BackendMessage::NoData,
+                                                )
+                                                .await?;
+                                            }
+                                            Err(err) => {
+                                                send_err(
+                                                    &mut stream,
+                                                    pg_adapter_sqlstate(&err),
+                                                    &err.to_string(),
+                                                )
+                                                .await?;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                write_backend_message(&mut stream, &BackendMessage::NoData).await?;
+                            }
                         }
                     } else {
                         write_backend_message(&mut stream, &BackendMessage::NoData).await?;
@@ -533,25 +1116,41 @@ async fn handle_pg_engine_conn(
                     )
                     .await?;
                 } else if let Some((query, bound)) = portals.get(&portal_name).cloned() {
-                    let upper = query.trim().to_ascii_uppercase();
-                    if upper.starts_with("SELECT ") || upper.starts_with("WITH ") {
-                        execute_sql_rows_only(
+                    if let Some((_, val, complete)) = try_pg_metadata_row(&query, &session) {
+                        write_backend_message(
                             &mut stream,
-                            &mut session,
-                            &query,
-                            bound,
-                            &cancel_ctx,
+                            &BackendMessage::DataRow(vec![Some(val.into_bytes())]),
+                        )
+                        .await?;
+                        write_backend_message(
+                            &mut stream,
+                            &BackendMessage::CommandComplete(complete.to_string()),
                         )
                         .await?;
                     } else {
-                        execute_sql_statement(
-                            &mut stream,
-                            &mut session,
-                            &query,
-                            bound,
-                            &cancel_ctx,
-                        )
-                        .await?;
+                        let upper = query.trim().to_ascii_uppercase();
+                        if upper.starts_with("SELECT ")
+                            || upper.starts_with("WITH ")
+                            || has_dml_returning(&query)
+                        {
+                            execute_sql_rows_only(
+                                &mut stream,
+                                &mut session,
+                                &query,
+                                bound,
+                                &cancel_ctx,
+                            )
+                            .await?;
+                        } else {
+                            execute_sql_statement(
+                                &mut stream,
+                                &mut session,
+                                &query,
+                                bound,
+                                &cancel_ctx,
+                            )
+                            .await?;
+                        }
                     }
                 } else {
                     send_err(
@@ -800,11 +1399,8 @@ async fn execute_sql_statement(
                     .collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
-            write_backend_message(
-                stream,
-                &BackendMessage::CommandComplete(format!("SELECT {total_rows}")),
-            )
-            .await?;
+            let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
+            write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
         Ok(AdapterQueryResult::Mutated { affected }) => {
             let tag = pg_command_tag(&upper, affected);
@@ -983,11 +1579,8 @@ async fn execute_sql_rows_only(
                     .collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
-            write_backend_message(
-                stream,
-                &BackendMessage::CommandComplete(format!("SELECT {total_rows}")),
-            )
-            .await?;
+            let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
+            write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
         Ok(_) => {
             write_backend_message(
@@ -1932,5 +2525,42 @@ mod tests {
         assert_eq!(gm.memory_used_bytes, 0);
 
         handle.abort();
+    }
+
+    #[test]
+    fn wave60_pg_param_slot_discovery_and_strict_decoding() {
+        assert_eq!(
+            discover_pg_param_slots("SELECT * FROM t WHERE a = '$99'"),
+            0
+        );
+        assert_eq!(
+            discover_pg_param_slots("SELECT * FROM t -- $88\nWHERE a = $1 AND b = $3 /* $77 */"),
+            3
+        );
+        assert_eq!(
+            decode_pg_param(Some(b"true".to_vec()), 0, 16),
+            Ok(Value::Bool(true))
+        );
+        assert!(decode_pg_param(Some(b"maybe".to_vec()), 0, 16).is_err());
+        assert_eq!(
+            decode_pg_param(Some(42i64.to_be_bytes().to_vec()), 1, 20),
+            Ok(Value::Int(42))
+        );
+        assert!(decode_pg_param(Some(b"notanint".to_vec()), 0, 20).is_err());
+        assert!(decode_pg_param(Some(vec![1, 2]), 1, 20).is_err());
+        assert_eq!(
+            decode_pg_param(Some(0i64.to_be_bytes().to_vec()), 1, 1184),
+            Ok(Value::Timestamp(Timestamp::from_nanos(
+                PG_EPOCH_UNIX_SECS * 1_000_000_000
+            )))
+        );
+        assert!(decode_pg_param(Some(b"bad-ts".to_vec()), 0, 1184).is_err());
+        assert!(decode_pg_param(Some(b"12.34".to_vec()), 0, 1700).is_ok());
+        assert!(decode_pg_param(Some(b"xyz".to_vec()), 0, 1700).is_err());
+        assert_eq!(decode_pg_param(None, 0, 20), Ok(Value::Null));
+        assert!(has_dml_returning(
+            "INSERT INTO t (a) VALUES ($1) RETURNING id"
+        ));
+        assert!(!has_dml_returning("SELECT a FROM t WHERE b = 'RETURNING'"));
     }
 }

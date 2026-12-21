@@ -234,7 +234,15 @@ pub struct EngineConfig {
     pub cdc_config: Option<CdcConfig>,
     pub lifecycle_config: LifecycleConfig,
     pub governor_config: GovernorConfig,
+    /// When `true`, persists `SecurityManager` identities/RBAC/disabled state in an
+    /// AEAD-sealed `security_catalog.vdb` (`ADR-0027`). Existing databases with
+    /// `security_catalog.vdb` or `security_catalog.initialized` always load fail-closed
+    /// regardless of this flag.
+    pub durable_security_catalog: bool,
 }
+
+pub const SECURITY_CATALOG_FILE: &str = "security_catalog.vdb";
+pub const SECURITY_CATALOG_INIT_MARKER: &str = "security_catalog.initialized";
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -250,6 +258,7 @@ impl Default for EngineConfig {
             cdc_config: None,
             lifecycle_config: LifecycleConfig::default(),
             governor_config: GovernorConfig::default(),
+            durable_security_catalog: false,
         }
     }
 }
@@ -409,6 +418,7 @@ type SeqLockMap = Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>>;
 struct EngineInner {
     config: EngineConfig,
     security: Arc<SecurityManager>,
+    security_catalog_gen: std::sync::atomic::AtomicU64,
     txn_mgr: TransactionManager,
     catalog: Mutex<Catalog>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
@@ -675,8 +685,44 @@ impl Engine {
         shared_security: Option<Arc<SecurityManager>>,
         shared_audit: Option<Arc<ChainedAuditLog>>,
     ) -> Result<Self> {
-        let security = shared_security
-            .unwrap_or_else(|| Arc::new(SecurityManager::new(config.security_config.clone())));
+        let (security, security_catalog_gen) = match shared_security {
+            Some(s) => (s, 0u64),
+            None => match &config.durability {
+                DurabilityMode::Disk {
+                    data_dir,
+                    disk_config,
+                } => {
+                    let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
+                    let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
+                    if cat_path.exists() {
+                        let Some(ref key) = disk_config.encryption_key else {
+                            return Err(VartaError::forbidden(
+                                "encryption key required to open encrypted security catalog",
+                            ));
+                        };
+                        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
+                            config.security_config.clone(),
+                            &cat_path,
+                            key,
+                        )?;
+                        (Arc::new(mgr), gen)
+                    } else if marker_path.exists() {
+                        return Err(VartaError::corruption(
+                            "security catalog missing after initialization; refusing fail-open restart",
+                        ));
+                    } else {
+                        (
+                            Arc::new(SecurityManager::new(config.security_config.clone())),
+                            0u64,
+                        )
+                    }
+                }
+                DurabilityMode::Memory => (
+                    Arc::new(SecurityManager::new(config.security_config.clone())),
+                    0u64,
+                ),
+            },
+        };
         let chained_audit = match shared_audit {
             Some(a) => a,
             None => {
@@ -737,6 +783,7 @@ impl Engine {
                 let inner = Arc::new(EngineInner {
                     config,
                     security,
+                    security_catalog_gen: std::sync::atomic::AtomicU64::new(security_catalog_gen),
                     txn_mgr,
                     catalog: Mutex::new(catalog),
                     journal: None,
@@ -1190,6 +1237,7 @@ impl Engine {
                 let inner = Arc::new(EngineInner {
                     config,
                     security,
+                    security_catalog_gen: std::sync::atomic::AtomicU64::new(security_catalog_gen),
                     txn_mgr,
                     catalog: Mutex::new(catalog),
                     journal: Some(journal_arc),
@@ -1242,7 +1290,48 @@ impl Engine {
         username: impl Into<String>,
         password: &SecretString,
     ) -> Result<Principal> {
-        self.inner.security.bootstrap_owner(username, password)
+        let principal = self.inner.security.bootstrap_owner(username, password)?;
+        self.persist_security_catalog_if_enabled()?;
+        Ok(principal)
+    }
+
+    fn persist_security_catalog_if_enabled(&self) -> Result<()> {
+        let DurabilityMode::Disk {
+            data_dir,
+            disk_config,
+        } = &self.inner.config.durability
+        else {
+            return Ok(());
+        };
+        let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
+        let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
+        if !self.inner.config.durable_security_catalog
+            && !cat_path.exists()
+            && !marker_path.exists()
+        {
+            return Ok(());
+        }
+        let Some(ref key) = disk_config.encryption_key else {
+            return Err(VartaError::forbidden(
+                "durable security catalog requires disk encryption key",
+            ));
+        };
+        let next_gen = self
+            .inner
+            .security_catalog_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        self.inner
+            .security
+            .save_encrypted_catalog(&cat_path, key, next_gen)?;
+        if !marker_path.exists() {
+            atomic_write_and_replace(
+                &data_dir.join("security_catalog.init.tmp"),
+                &marker_path,
+                b"VDBSECC1_INITIALIZED\n",
+            )?;
+        }
+        Ok(())
     }
 
     /// Deterministically advances the authentication clock (test/debug only).
@@ -2789,10 +2878,66 @@ impl Session {
     ) -> Result<Principal> {
         let actor = self.ensure_valid()?;
         let req_id = Uuid::new_v4().to_string();
+        let principal = self
+            .engine
+            .inner
+            .security
+            .create_user(&actor, username, password, grants, &req_id)?;
+        self.engine.persist_security_catalog_if_enabled()?;
+        Ok(principal)
+    }
+
+    /// Updates an existing user's RBAC grants and persists the encrypted security catalog if enabled.
+    pub fn update_user_grants(
+        &self,
+        username: &str,
+        grants: BTreeMap<String, BTreeSet<Permission>>,
+    ) -> Result<()> {
+        let actor = self.ensure_valid()?;
+        let req_id = Uuid::new_v4().to_string();
         self.engine
             .inner
             .security
-            .create_user(&actor, username, password, grants, &req_id)
+            .update_user_grants(&actor, username, grants, &req_id)?;
+        self.engine.persist_security_catalog_if_enabled()
+    }
+
+    /// Disables a user account, revokes active tokens, and persists the encrypted security catalog if enabled.
+    pub fn disable_user(&self, username: &str) -> Result<()> {
+        let actor = self.ensure_valid()?;
+        let req_id = Uuid::new_v4().to_string();
+        self.engine
+            .inner
+            .security
+            .disable_user(&actor, username, &req_id)?;
+        self.engine.persist_security_catalog_if_enabled()
+    }
+
+    /// Re-enables a disabled user account and persists the encrypted security catalog if enabled.
+    pub fn enable_user(&self, username: &str) -> Result<()> {
+        let actor = self.ensure_valid()?;
+        let req_id = Uuid::new_v4().to_string();
+        self.engine
+            .inner
+            .security
+            .enable_user(&actor, username, &req_id)?;
+        self.engine.persist_security_catalog_if_enabled()
+    }
+
+    /// Rotates a user's Argon2id password verifier, revokes active tokens, and persists if enabled.
+    pub fn rotate_password(&self, username: &str, new_password: &SecretString) -> Result<()> {
+        let actor = self.ensure_valid()?;
+        let req_id = Uuid::new_v4().to_string();
+        self.engine
+            .inner
+            .security
+            .rotate_password(&actor, username, new_password, &req_id)?;
+        self.engine.persist_security_catalog_if_enabled()
+    }
+
+    /// Returns a cloned bearer token handle (redacted in `Debug`).
+    pub fn token_clone(&self) -> AuthToken {
+        self.token.clone()
     }
 
     /// Lists all registered principals without secrets (requires `Admin`).
@@ -4324,6 +4469,23 @@ impl Session {
                 }
             }
 
+            if let Some(ref src_dir) = engine.inner.data_dir {
+                let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
+                if src_cat.exists() {
+                    if let Some(ref bk) = backup_key {
+                        let gen = engine
+                            .inner
+                            .security_catalog_gen
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        engine.inner.security.save_encrypted_catalog(
+                            &dest.join(SECURITY_CATALOG_FILE),
+                            bk,
+                            gen,
+                        )?;
+                    }
+                }
+            }
+
             Ok(seq)
         })
         .await
@@ -4717,6 +4879,26 @@ pub fn restore_pitr(
         &target_dir.join("manifest.vdb"),
         &tm_frame,
     )?;
+
+    let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
+    if backup_sec_cat.exists() {
+        let (Some(bk), Some(tk)) = (backup_key, target_key) else {
+            return Err(VartaError::forbidden(
+                "backup and target encryption keys are required to restore encrypted security catalog",
+            ));
+        };
+        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
+            SecurityConfig::default(),
+            &backup_sec_cat,
+            bk,
+        )?;
+        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
+        atomic_write_and_replace(
+            &target_dir.join("security_catalog.init.tmp"),
+            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+            b"VDBSECC1_INITIALIZED\n",
+        )?;
+    }
 
     Ok(state.seq)
 }
