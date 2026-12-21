@@ -1,0 +1,86 @@
+name: Go Application Qualification (Wave 52)
+
+on:
+  push:
+    branches:
+      - "p3/wave52-go-app-qual"
+  pull_request:
+    paths:
+      - "tests/go_app_qual/**"
+      - ".github/workflows/go-client-qual.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  go-app-qual:
+    name: Build PR #16 vartadb & execute real Go app + REST API tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout VartaDB (p3/wave52-go-app-qual)
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build vartadb binary
+        run: |
+          mkdir -p artifacts/go-app-qual
+          cargo build -p varta-cli --bin vartadb
+          sha256sum target/debug/vartadb | tee artifacts/go-app-qual/BINARY_SHA256.txt
+          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/go-app-qual/PROVENANCE.txt
+          go version | tee -a artifacts/go-app-qual/PROVENANCE.txt
+
+      - name: Launch live vartadb & execute Go application + REST API tests
+        run: |
+          set -euo pipefail
+          LAB="$(mktemp -d)"
+          PASS="GoQualPass#2026!"
+          trap 'kill ${SRV_PID:-} 2>/dev/null || true; rm -rf "$LAB"' EXIT
+
+          openssl rand 32 > "$LAB/enc.key"
+          chmod 600 "$LAB/enc.key"
+          printf '%s' "$PASS" > "$LAB/owner.pass"
+          chmod 600 "$LAB/owner.pass"
+
+          target/debug/vartadb serve \
+            --data-dir "$LAB/data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17443 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user owner \
+            --owner-password-file "$LAB/owner.pass" \
+            > artifacts/go-app-qual/vartadb_server.log 2>&1 &
+          SRV_PID=$!
+
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:17443/v1/health >/dev/null; then
+              echo "vartadb ready on attempt $i"
+              break
+            fi
+            sleep 0.5
+          done
+
+          VARTADB_URL="http://127.0.0.1:17443" \
+          VARTADB_USER="owner" \
+          VARTADB_PASSWORD="GoQualPass#2026!" \
+          go test -C tests/go_app_qual -v -count=1 ./... 2>&1 | tee artifacts/go-app-qual/go_test_output.log
+
+      - name: Upload Go app qualification evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: go-app-qual-evidence
+          path: artifacts/go-app-qual/
+          retention-days: 14
