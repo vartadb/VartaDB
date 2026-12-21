@@ -206,6 +206,9 @@ async fn wave33_sql_sequence_expressions_all_dialects_and_explain_no_advance() {
     drop(engine);
 
     let engine2 = Engine::open(disk_cfg(root.clone(), key)).await.unwrap();
+    // Current documented contract: SecurityManager is initialized in-memory per Engine::open.
+    // Re-invoke one-time owner bootstrap before authenticating against the reopened DB.
+    engine2.bootstrap_owner("owner", &pass).unwrap();
     let owner2 = engine2
         .authenticate(Credentials {
             username: "owner".to_string(),
