@@ -132,6 +132,20 @@ pub enum StorageOp {
     DropRule {
         name: String,
     },
+    CreateSequence {
+        sequence: varta_catalog::SequenceDef,
+    },
+    DropSequence {
+        namespace: String,
+        name: String,
+    },
+    AdvanceSequence {
+        namespace: String,
+        name: String,
+        seq_id: u64,
+        generation: u64,
+        value: i64,
+    },
 }
 
 impl StorageOp {
@@ -215,6 +229,8 @@ pub struct CheckpointState {
     pub min_retained_seq: u64,
     #[serde(default)]
     pub rules: Vec<varta_catalog::RuleDef>,
+    #[serde(default)]
+    pub sequences: Vec<varta_catalog::SequenceDef>,
 }
 
 /// State recovered on [`DiskJournal::open`].

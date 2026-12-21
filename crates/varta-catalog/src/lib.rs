@@ -730,6 +730,44 @@ impl Catalog {
             .collect()
     }
 
+    /// Returns an owned snapshot of all sequence definitions for checkpoint serialization.
+    pub fn all_sequences(&self) -> Vec<SequenceDef> {
+        self.sequences.values().cloned().collect()
+    }
+
+    /// Restores a sequence definition from a checkpoint or WAL `CreateSequence` entry,
+    /// advancing monotonic ID/generation watermarks so subsequent recreates never collide.
+    pub fn restore_sequence(&mut self, def: SequenceDef) {
+        let key = normalize_seq_key(&def.namespace, &def.name);
+        if def.id > self.next_sequence_id {
+            self.next_sequence_id = def.id;
+        }
+        let gen_entry = self.sequence_generations.entry(key.clone()).or_insert(0);
+        if def.generation > *gen_entry {
+            *gen_entry = def.generation;
+        }
+        self.sequences.insert(key, def);
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Applies a replayed WAL `AdvanceSequence` op if `(seq_id, generation)` matches the active definition.
+    pub fn apply_sequence_advance(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        seq_id: u64,
+        generation: u64,
+        value: i64,
+    ) {
+        let key = normalize_seq_key(namespace, name);
+        if let Some(def) = self.sequences.get_mut(&key) {
+            if def.id == seq_id && def.generation == generation {
+                def.current = Some(value);
+                self.version = self.version.saturating_add(1);
+            }
+        }
+    }
+
     /// Drops a collection (and all its index definitions). Returns `Ok(true)` if removed,
     /// `Ok(false)` when `if_exists` is true and missing, or `NotFound` otherwise (`GAP-08`).
     pub fn drop_collection(

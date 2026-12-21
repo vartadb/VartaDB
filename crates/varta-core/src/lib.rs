@@ -914,6 +914,9 @@ impl Engine {
                     for rule in ckpt.rules {
                         let _ = catalog.create_rule(rule, &config.limits);
                     }
+                    for seq in ckpt.sequences {
+                        catalog.restore_sequence(seq);
+                    }
                 }
 
                 for entry in recovered.replayed_wal_entries {
@@ -1009,6 +1012,32 @@ impl Engine {
                                     t.commit()?;
                                 }
                                 let _ = catalog.drop_rule(&name, true, &config.limits);
+                            }
+                            StorageOp::CreateSequence { sequence } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                catalog.restore_sequence(sequence);
+                            }
+                            StorageOp::DropSequence { namespace, name } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                let _ = catalog.drop_sequence(&namespace, &name, true);
+                            }
+                            StorageOp::AdvanceSequence {
+                                namespace,
+                                name,
+                                seq_id,
+                                generation,
+                                value,
+                            } => {
+                                if let Some(t) = tx.take() {
+                                    t.commit()?;
+                                }
+                                catalog.apply_sequence_advance(
+                                    &namespace, &name, seq_id, generation, value,
+                                );
                             }
                             StorageOp::BranchPutRecord {
                                 branch,
@@ -1190,6 +1219,7 @@ impl Engine {
             engine: self.clone(),
             principal,
             token,
+            seq_state: Arc::new(Mutex::new(varta_catalog::SessionSequenceState::default())),
         })
     }
 
@@ -1207,6 +1237,7 @@ impl Engine {
             engine: self.clone(),
             principal,
             token,
+            seq_state: Arc::new(Mutex::new(varta_catalog::SessionSequenceState::default())),
         })
     }
 
@@ -1398,6 +1429,7 @@ impl Engine {
             engine: self.clone(),
             principal,
             token,
+            seq_state: Arc::new(Mutex::new(varta_catalog::SessionSequenceState::default())),
         })
     }
 
@@ -1694,6 +1726,7 @@ impl Engine {
                     branches,
                     min_retained_seq,
                     rules: cat_snapshot.list_rules(),
+                    sequences: cat_snapshot.all_sequences(),
                 };
                 let ckpt_name = varta_storage::write_checkpoint_artifact(
                     &dir_buf,
@@ -1773,6 +1806,7 @@ impl Engine {
                 branches,
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
+                sequences: cat_snapshot.all_sequences(),
             })?;
             drop(j);
 
@@ -2226,6 +2260,30 @@ impl Engine {
         Ok(rule)
     }
 
+    /// Advances a native sequence and durably persists `StorageOp::AdvanceSequence` to WAL
+    /// before returning `Ok((seq_id, generation, value))`.
+    fn advance_sequence_durable(&self, namespace: &str, name: &str) -> Result<(u64, u64, i64)> {
+        let (seq_id, generation, value) = {
+            let mut cat = self
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            cat.advance_sequence(namespace, name)?
+        };
+        Session::persist_ddl_ops(
+            self,
+            vec![StorageOp::AdvanceSequence {
+                namespace: namespace.to_ascii_lowercase(),
+                name: name.to_ascii_lowercase(),
+                seq_id,
+                generation,
+                value,
+            }],
+        )?;
+        Ok((seq_id, generation, value))
+    }
+
     fn drop_rule_internal(
         &self,
         principal: &Principal,
@@ -2517,6 +2575,7 @@ pub struct Session {
     engine: Engine,
     principal: Principal,
     token: AuthToken,
+    seq_state: Arc<Mutex<varta_catalog::SessionSequenceState>>,
 }
 
 impl Session {
@@ -2528,6 +2587,44 @@ impl Session {
     /// Returns the session's bearer [`AuthToken`].
     pub fn token(&self) -> &AuthToken {
         &self.token
+    }
+
+    /// Allocates the next durable value from a native sequence in `namespace` (defaults to `"public"`).
+    /// Persists `StorageOp::AdvanceSequence` to WAL **before** returning `Ok(value)`, ensuring
+    /// rollback survival and zero lost acknowledged allocations across crashes and checkpoints.
+    pub fn sequence_nextval(&self, namespace: &str, name: &str) -> Result<i64> {
+        let actor = self.ensure_valid()?;
+        actor.require(Permission::Write, name)?;
+        let (seq_id, generation, value) = self.engine.advance_sequence_durable(namespace, name)?;
+        let mut st = self
+            .seq_state
+            .lock()
+            .map_err(|_| VartaError::internal("session sequence state lock poisoned"))?;
+        st.record_nextval(seq_id, generation, value);
+        Ok(value)
+    }
+
+    /// Reads the session-local `CURRVAL` for a native sequence in `namespace`.
+    /// Generation-fenced: fails closed if `NEXTVAL` was not called in this session for the
+    /// current sequence generation (including after `DROP` + recreate).
+    pub fn sequence_currval(&self, namespace: &str, name: &str) -> Result<i64> {
+        let actor = self.ensure_valid()?;
+        actor.require(Permission::Read, name)?;
+        let (seq_id, generation) = {
+            let cat = self
+                .engine
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let def = cat.get_sequence(namespace, name)?;
+            (def.id, def.generation)
+        };
+        let st = self
+            .seq_state
+            .lock()
+            .map_err(|_| VartaError::internal("session sequence state lock poisoned"))?;
+        st.currval(seq_id, generation, name)
     }
 
     fn ensure_valid(&self) -> Result<Principal> {
@@ -2813,10 +2910,74 @@ impl Session {
                     affected: usize::from(dropped),
                 });
             }
-            IrStatement::CreateSequence { .. } | IrStatement::DropSequence { .. } => {
-                return Err(VartaError::unsupported_feature(
-                    "native engine execution of CREATE/DROP SEQUENCE WAL persistence is staged after catalog/storage SequenceDef integration",
-                ));
+            IrStatement::CreateSequence {
+                name,
+                start,
+                increment,
+                min_value,
+                max_value,
+                cycle,
+                if_not_exists,
+            } => {
+                principal.require(Permission::Ddl, "*")?;
+                let namespace = "public";
+                let created_def = {
+                    let mut cat = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    let created = cat.create_sequence(
+                        varta_catalog::SequenceSpec {
+                            namespace: namespace.to_string(),
+                            name: name.clone(),
+                            owner: principal.username.clone(),
+                            start: *start,
+                            increment: *increment,
+                            min_value: *min_value,
+                            max_value: *max_value,
+                            cycle: *cycle,
+                        },
+                        *if_not_exists,
+                        &engine.inner.config.limits,
+                    )?;
+                    if created {
+                        Some(cat.get_sequence(namespace, name)?.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(seq_def) = created_def {
+                    Session::persist_ddl_ops(
+                        engine,
+                        vec![StorageOp::CreateSequence { sequence: seq_def }],
+                    )?;
+                    return Ok(QueryOutput::Mutated { affected: 1 });
+                }
+                return Ok(QueryOutput::Mutated { affected: 0 });
+            }
+            IrStatement::DropSequence { name, if_exists } => {
+                principal.require(Permission::Ddl, "*")?;
+                let namespace = "public";
+                let dropped = {
+                    let mut cat = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    cat.drop_sequence(namespace, name, *if_exists)?
+                };
+                if dropped.is_some() {
+                    Session::persist_ddl_ops(
+                        engine,
+                        vec![StorageOp::DropSequence {
+                            namespace: namespace.to_string(),
+                            name: name.clone(),
+                        }],
+                    )?;
+                    return Ok(QueryOutput::Mutated { affected: 1 });
+                }
+                return Ok(QueryOutput::Mutated { affected: 0 });
             }
             IrStatement::ListRules => {
                 let rules = engine.list_rules_internal(principal)?;
@@ -3833,6 +3994,7 @@ impl Session {
                 branches,
                 min_retained_seq,
                 rules: cat_snapshot.list_rules(),
+                sequences: cat_snapshot.all_sequences(),
             };
             let payload = serde_json::to_vec(&state)
                 .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
