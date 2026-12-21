@@ -85,6 +85,25 @@ async fn wave34_concurrent_open_rejected_and_50_close_reopen_cycles() {
         let e = Engine::open(disk_cfg(root.clone(), key.clone(), true))
             .await
             .unwrap_or_else(|err| panic!("cycle {i} failed to reopen: {err:?}"));
+        // Documented in-memory SecurityManager startup-bootstrap contract.
+        e.bootstrap_owner("owner", &pass).unwrap();
+        if i == 0 {
+            // Negative control: repeated owner bootstrap MUST fail closed.
+            assert!(
+                e.bootstrap_owner("attacker", &pass).is_err(),
+                "repeated bootstrap_owner must fail closed"
+            );
+            // Negative control: wrong password MUST fail closed.
+            assert!(
+                e.authenticate(Credentials {
+                    username: "owner".to_string(),
+                    password: SecretString::new("WrongPass!#999".to_string()),
+                })
+                .await
+                .is_err(),
+                "wrong password must fail closed"
+            );
+        }
         let s = e
             .authenticate(Credentials {
                 username: "owner".to_string(),
@@ -106,6 +125,30 @@ async fn wave34_concurrent_open_rejected_and_50_close_reopen_cycles() {
         drop(s);
         drop(e);
     }
+
+    // Final reopen verifies all 50 rows persisted intact across 50 shutdown/reopen cycles.
+    let e_final = Engine::open(disk_cfg(root.clone(), key, true))
+        .await
+        .unwrap();
+    e_final.bootstrap_owner("owner", &pass).unwrap();
+    let s_final = e_final
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    match s_final
+        .query_with_language("SELECT _id FROM ltest;", Params::new(), QueryLanguage::Sql)
+        .await
+        .unwrap()
+    {
+        varta_query::QueryOutput::Rows { total_rows, .. } => assert_eq!(total_rows, 50),
+        other => panic!("expected Rows output, got {other:?}"),
+    }
+    e_final.shutdown_and_wait().await;
+    drop(s_final);
+    drop(e_final);
 
     let _ = fs::remove_dir_all(&root);
 }
