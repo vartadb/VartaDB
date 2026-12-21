@@ -18,7 +18,7 @@ use crate::eval::{
     eval_expr, eval_row, eval_row_check, eval_row_with_ctx, eval_value_expr,
     eval_value_expr_with_ctx, row_get_path, BoundExpr,
 };
-use crate::planner::{BoundEnsureTarget, PhysicalPlan, PhysicalStage};
+use crate::planner::{BoundEnsureTarget, OnConflictPlan, PhysicalPlan, PhysicalStage};
 use crate::spill::EncryptedSpillSorter;
 
 /// Execution bounds enforced during query evaluation.
@@ -240,7 +240,55 @@ fn execute_in_txn_with_ctx(
         PhysicalPlan::Explain(inner) => Ok(QueryOutput::Explain {
             plan: inner.explain_string(),
         }),
-        PhysicalPlan::Insert { collection, doc } => {
+        PhysicalPlan::Insert {
+            collection,
+            doc,
+            on_conflict,
+        } => {
+            if let Some(conflict_plan) = on_conflict {
+                let target_cols: &[String] = match conflict_plan {
+                    OnConflictPlan::DoNothing { target_columns }
+                    | OnConflictPlan::DoUpdate { target_columns, .. } => target_columns,
+                };
+                let existing_id = if target_cols.is_empty()
+                    || (target_cols.len() == 1 && target_cols[0] == "_id")
+                {
+                    if tx.get(collection, &doc.id)?.is_some() {
+                        Some(doc.id.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    let docs = tx.scan(collection)?;
+                    docs.into_iter()
+                        .find(|cand| {
+                            target_cols.iter().all(|col| {
+                                if col == "_id" {
+                                    cand.id == doc.id
+                                } else {
+                                    cand.fields.get(col) == doc.fields.get(col)
+                                        && doc
+                                            .fields
+                                            .get(col)
+                                            .is_some_and(|v| !matches!(v, Value::Null))
+                                }
+                            })
+                        })
+                        .map(|d| d.id)
+                };
+                if let Some(conflict_id) = existing_id {
+                    match conflict_plan {
+                        OnConflictPlan::DoNothing { .. } => {
+                            return Ok(QueryOutput::Mutated { affected: 0 });
+                        }
+                        OnConflictPlan::DoUpdate { patch, .. } => {
+                            tx.update(collection, &conflict_id, patch.clone())?;
+                            mctx.record_single(collection, &conflict_id);
+                            return Ok(QueryOutput::Mutated { affected: 1 });
+                        }
+                    }
+                }
+            }
             tx.insert(collection, doc.clone())?;
             mctx.record_single(collection, &doc.id);
             Ok(QueryOutput::Mutated { affected: 1 })
@@ -1116,11 +1164,15 @@ fn execute_plan_rows_ctx(
             Ok(out)
         }
         PhysicalPlan::InfoSchemaScan { view, alias } => {
-            let base_rows = info_schema.get(view).ok_or_else(|| {
-                VartaError::unsupported_feature(format!(
-                    "INFORMATION_SCHEMA view '{view}' is not populated in this context"
-                ))
-            })?;
+            let view_lower = view.to_ascii_lowercase();
+            let base_rows = info_schema
+                .get(&view_lower)
+                .or_else(|| info_schema.get(view))
+                .ok_or_else(|| {
+                    VartaError::unsupported_feature(format!(
+                        "INFORMATION_SCHEMA/pg_catalog view '{view}' is not populated in this context"
+                    ))
+                })?;
             if let Some(al) = alias {
                 let mut out = Vec::with_capacity(base_rows.len());
                 for row in base_rows {

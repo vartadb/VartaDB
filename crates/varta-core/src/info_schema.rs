@@ -429,7 +429,262 @@ pub(crate) fn build_info_schema_map(
         "information_schema.sql_features".to_string(),
         sql_features_rows,
     );
+
+    populate_pg_catalog_views(&cat, principal, &mut map);
     Ok(map)
+}
+
+fn pg_type_oid_for_field(ft: varta_types::FieldType) -> (i64, &'static str, i64) {
+    match ft {
+        varta_types::FieldType::String => (25, "text", -1),
+        varta_types::FieldType::Int => (20, "int8", 8),
+        varta_types::FieldType::Float => (701, "float8", 8),
+        varta_types::FieldType::Bool => (16, "bool", 1),
+        varta_types::FieldType::Decimal => (1700, "numeric", -1),
+        varta_types::FieldType::Timestamp => (1184, "timestamptz", 8),
+        varta_types::FieldType::Bytes => (17, "bytea", -1),
+        varta_types::FieldType::Array => (1009, "_text", -1),
+        varta_types::FieldType::Object => (3802, "jsonb", -1),
+        varta_types::FieldType::Null => (25, "text", -1),
+    }
+}
+
+fn stable_pg_oid(name: &str, salt: i64) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    16384 + ((h as i64).abs() % 1_000_000) + salt
+}
+
+fn insert_pg_view(
+    map: &mut BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    name: &str,
+    rows: Vec<BTreeMap<String, Value>>,
+) {
+    map.insert(format!("pg_catalog.{name}"), rows.clone());
+    map.insert(name.to_string(), rows);
+}
+
+fn populate_pg_catalog_views(
+    cat: &varta_catalog::Catalog,
+    principal: &Principal,
+    map: &mut BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) {
+    let is_global_admin = principal.has_permission(Permission::Admin, "*");
+
+    // 1. pg_namespace
+    let mut pg_namespace = Vec::new();
+    for (oid, nspname, owner) in [
+        (11i64, "pg_catalog", 10i64),
+        (2200i64, "public", 10i64),
+        (13442i64, "information_schema", 10i64),
+    ] {
+        let mut r = BTreeMap::new();
+        r.insert("oid".to_string(), Value::Int(oid));
+        r.insert("nspname".to_string(), Value::String(nspname.to_string()));
+        r.insert("nspowner".to_string(), Value::Int(owner));
+        pg_namespace.push(r);
+    }
+    insert_pg_view(map, "pg_namespace", pg_namespace);
+
+    // 2. pg_type (native VartaDB-supported types only — never fabricate hstore or unsupported extensions)
+    let mut pg_type = Vec::new();
+    let core_types: &[(i64, &str, i64, &str, i64)] = &[
+        (16, "bool", 1, "b", 1000),
+        (17, "bytea", -1, "b", 1001),
+        (20, "int8", 8, "b", 1016),
+        (21, "int2", 2, "b", 1005),
+        (23, "int4", 4, "b", 1007),
+        (25, "text", -1, "b", 1009),
+        (700, "float4", 4, "b", 1021),
+        (701, "float8", 8, "b", 1022),
+        (1043, "varchar", -1, "b", 1015),
+        (1082, "date", 4, "b", 1182),
+        (1114, "timestamp", 8, "b", 1115),
+        (1184, "timestamptz", 8, "b", 1185),
+        (1700, "numeric", -1, "b", 1231),
+        (2950, "uuid", 16, "b", 2951),
+        (3802, "jsonb", -1, "b", 3807),
+        (1009, "_text", -1, "b", 0),
+    ];
+    for &(oid, typname, typlen, typtype, typarray) in core_types {
+        let mut r = BTreeMap::new();
+        r.insert("oid".to_string(), Value::Int(oid));
+        r.insert("typname".to_string(), Value::String(typname.to_string()));
+        r.insert("typnamespace".to_string(), Value::Int(11));
+        r.insert("typowner".to_string(), Value::Int(10));
+        r.insert("typlen".to_string(), Value::Int(typlen));
+        r.insert("typtype".to_string(), Value::String(typtype.to_string()));
+        r.insert("typbasetype".to_string(), Value::Int(0));
+        r.insert("typtypmod".to_string(), Value::Int(-1));
+        r.insert("typarray".to_string(), Value::Int(typarray));
+        r.insert("typnotnull".to_string(), Value::Bool(false));
+        pg_type.push(r);
+    }
+    insert_pg_view(map, "pg_type", pg_type);
+
+    // 3. pg_class, pg_attribute, pg_constraint, pg_index derived from actual Catalog
+    let mut pg_class = Vec::new();
+    let mut pg_attribute = Vec::new();
+    let mut pg_constraint = Vec::new();
+    let mut pg_index = Vec::new();
+
+    for coll_name in cat.list_collections() {
+        let Ok(coll) = cat.get_collection(coll_name) else {
+            continue;
+        };
+        if !is_global_admin && !principal.has_permission(Permission::Read, &coll.name) {
+            continue;
+        }
+        let rel_oid = stable_pg_oid(&coll.name, 0);
+        let mut cr = BTreeMap::new();
+        cr.insert("oid".to_string(), Value::Int(rel_oid));
+        cr.insert("relname".to_string(), Value::String(coll.name.clone()));
+        cr.insert("relnamespace".to_string(), Value::Int(2200));
+        cr.insert("relkind".to_string(), Value::String("r".to_string()));
+        cr.insert("relowner".to_string(), Value::Int(10));
+        cr.insert(
+            "relhasindex".to_string(),
+            Value::Bool(!coll.indexes.is_empty()),
+        );
+        cr.insert("relpersistence".to_string(), Value::String("p".to_string()));
+        pg_class.push(cr);
+
+        let mut attnum = 1i64;
+        let mut id_attr = BTreeMap::new();
+        id_attr.insert("attrelid".to_string(), Value::Int(rel_oid));
+        id_attr.insert("attname".to_string(), Value::String("_id".to_string()));
+        id_attr.insert("atttypid".to_string(), Value::Int(25));
+        id_attr.insert("attlen".to_string(), Value::Int(-1));
+        id_attr.insert("attnum".to_string(), Value::Int(attnum));
+        id_attr.insert("attnotnull".to_string(), Value::Bool(true));
+        id_attr.insert("atthasdef".to_string(), Value::Bool(false));
+        id_attr.insert("attisdropped".to_string(), Value::Bool(false));
+        pg_attribute.push(id_attr);
+
+        // Primary key constraint on _id
+        let mut pk_con = BTreeMap::new();
+        pk_con.insert(
+            "oid".to_string(),
+            Value::Int(stable_pg_oid(&coll.name, 100)),
+        );
+        pk_con.insert(
+            "conname".to_string(),
+            Value::String(format!("{}_pkey", coll.name)),
+        );
+        pk_con.insert("connamespace".to_string(), Value::Int(2200));
+        pk_con.insert("contype".to_string(), Value::String("p".to_string()));
+        pk_con.insert("conrelid".to_string(), Value::Int(rel_oid));
+        pk_con.insert("confrelid".to_string(), Value::Int(0));
+        pg_constraint.push(pk_con);
+
+        if let Some(ref schema) = coll.schema {
+            for (fname, fdef) in &schema.fields {
+                if fname == "_id" {
+                    continue;
+                }
+                attnum += 1;
+                let (typid, _typname, typlen) = pg_type_oid_for_field(fdef.field_type);
+                let mut ar = BTreeMap::new();
+                ar.insert("attrelid".to_string(), Value::Int(rel_oid));
+                ar.insert("attname".to_string(), Value::String(fname.clone()));
+                ar.insert("atttypid".to_string(), Value::Int(typid));
+                ar.insert("attlen".to_string(), Value::Int(typlen));
+                ar.insert("attnum".to_string(), Value::Int(attnum));
+                ar.insert(
+                    "attnotnull".to_string(),
+                    Value::Bool(fdef.required || !fdef.nullable),
+                );
+                ar.insert("atthasdef".to_string(), Value::Bool(false));
+                ar.insert("attisdropped".to_string(), Value::Bool(false));
+                pg_attribute.push(ar);
+            }
+            for (fname, fconstraints) in &schema.constraints {
+                for c in fconstraints {
+                    if let FieldConstraint::ForeignKey {
+                        target_collection, ..
+                    } = c
+                    {
+                        let mut fk = BTreeMap::new();
+                        fk.insert(
+                            "oid".to_string(),
+                            Value::Int(stable_pg_oid(&format!("{}.{fname}", coll.name), 200)),
+                        );
+                        fk.insert(
+                            "conname".to_string(),
+                            Value::String(format!("{}_{fname}_fkey", coll.name)),
+                        );
+                        fk.insert("connamespace".to_string(), Value::Int(2200));
+                        fk.insert("contype".to_string(), Value::String("f".to_string()));
+                        fk.insert("conrelid".to_string(), Value::Int(rel_oid));
+                        fk.insert(
+                            "confrelid".to_string(),
+                            Value::Int(stable_pg_oid(target_collection, 0)),
+                        );
+                        pg_constraint.push(fk);
+                    }
+                }
+            }
+        }
+
+        for (idx_i, (idx_field, idx_def)) in coll.indexes.iter().enumerate() {
+            let idx_oid =
+                stable_pg_oid(&format!("{}.{}", coll.name, idx_field), 300 + idx_i as i64);
+            let mut ir = BTreeMap::new();
+            ir.insert("indexrelid".to_string(), Value::Int(idx_oid));
+            ir.insert("indrelid".to_string(), Value::Int(rel_oid));
+            ir.insert("indisunique".to_string(), Value::Bool(idx_def.unique));
+            ir.insert("indisprimary".to_string(), Value::Bool(false));
+            pg_index.push(ir);
+
+            let mut icr = BTreeMap::new();
+            icr.insert("oid".to_string(), Value::Int(idx_oid));
+            icr.insert(
+                "relname".to_string(),
+                Value::String(format!("{}_{}_idx", coll.name, idx_field)),
+            );
+            icr.insert("relnamespace".to_string(), Value::Int(2200));
+            icr.insert("relkind".to_string(), Value::String("i".to_string()));
+            icr.insert("relowner".to_string(), Value::Int(10));
+            icr.insert("relhasindex".to_string(), Value::Bool(false));
+            icr.insert("relpersistence".to_string(), Value::String("p".to_string()));
+            pg_class.push(icr);
+        }
+    }
+
+    insert_pg_view(map, "pg_class", pg_class);
+    insert_pg_view(map, "pg_attribute", pg_attribute);
+    insert_pg_view(map, "pg_constraint", pg_constraint);
+    insert_pg_view(map, "pg_index", pg_index);
+
+    // 4. pg_database
+    let mut pg_database = Vec::new();
+    let mut db_row = BTreeMap::new();
+    db_row.insert("oid".to_string(), Value::Int(1));
+    db_row.insert("datname".to_string(), Value::String("vartadb".to_string()));
+    db_row.insert("datdba".to_string(), Value::Int(10));
+    db_row.insert("encoding".to_string(), Value::Int(6));
+    db_row.insert("datallowconn".to_string(), Value::Bool(true));
+    pg_database.push(db_row);
+    insert_pg_view(map, "pg_database", pg_database);
+
+    // 5. pg_proc (empty unless functions registered; never fabricate unsupported procs)
+    insert_pg_view(map, "pg_proc", Vec::new());
+
+    // 6. pg_roles (principal-scoped)
+    let mut pg_roles = Vec::new();
+    let mut role_row = BTreeMap::new();
+    role_row.insert("oid".to_string(), Value::Int(10));
+    role_row.insert(
+        "rolname".to_string(),
+        Value::String(principal.username.clone()),
+    );
+    role_row.insert("rolsuper".to_string(), Value::Bool(is_global_admin));
+    role_row.insert("rolcanlogin".to_string(), Value::Bool(true));
+    pg_roles.push(role_row);
+    insert_pg_view(map, "pg_roles", pg_roles);
 }
 
 fn build_sql_features_rows() -> Vec<BTreeMap<String, Value>> {
