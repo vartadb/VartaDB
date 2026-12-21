@@ -399,9 +399,9 @@ struct ManagedTxn {
     txn: Transaction,
 }
 
-#[derive(Debug)]
 type SeqLockMap = Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>>;
 
+#[derive(Debug)]
 struct EngineInner {
     config: EngineConfig,
     security: Arc<SecurityManager>,
