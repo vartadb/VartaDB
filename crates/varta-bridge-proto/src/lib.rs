@@ -2252,6 +2252,8 @@ mod tests {
             }
             other => panic!("expected Rows, got {other:?}"),
         }
+        // SQL Server OUTPUT INSERTED.* is implemented since Wave 27:
+        // unbound parameter fails closed with InvalidQuery, bound execution returns the inserted row.
         let output_err = execute_bridge_poc_query(
             &mut sess,
             BridgeDialect::SqlServer,
@@ -2263,12 +2265,39 @@ mod tests {
             matches!(
                 output_err,
                 BridgeError::Adapter(AdapterError::Engine {
-                    code: ErrorCode::UnsupportedFeature,
+                    code: ErrorCode::InvalidQuery,
                     ..
                 })
             ),
-            "expected UnsupportedFeature for SQL Server OUTPUT, got {output_err:?}"
+            "expected InvalidQuery for unbound parameter in SQL Server OUTPUT, got {output_err:?}"
         );
+        let mut out_params = Params::new();
+        out_params.insert(
+            "1".to_string(),
+            Value::Decimal(Decimal::parse("50.00").unwrap()),
+        );
+        let output_res = sess
+            .execute_sql_with_dialect(
+                "INSERT INTO ora_w16 (_id, code, note, amt) OUTPUT INSERTED.* VALUES ('o5', 'E', 'five', $1);",
+                out_params,
+                SqlDialect::SqlServer,
+            )
+            .await
+            .unwrap();
+        match output_res {
+            varta_core::QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(total_rows, 1);
+                assert_eq!(
+                    chunks[0][0].get("_id"),
+                    Some(&Value::String("o5".to_string()))
+                );
+                assert_eq!(
+                    chunks[0][0].get("code"),
+                    Some(&Value::String("E".to_string()))
+                );
+            }
+            other => panic!("expected Rows from SQL Server OUTPUT INSERTED.*, got {other:?}"),
+        }
 
         // 3. IBM Db2 LUW: DECFLOAT(16/34) CAST + SYSCAT.SCHEMATA & SYSCAT.TABCONST
         execute_bridge_poc_query(
