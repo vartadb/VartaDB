@@ -18,7 +18,10 @@ use crate::eval::{
     eval_expr, eval_row, eval_row_check, eval_row_with_ctx, eval_value_expr,
     eval_value_expr_with_ctx, row_get_path, BoundExpr,
 };
-use crate::planner::{BoundEnsureTarget, PhysicalPlan, PhysicalStage};
+use crate::planner::{
+    BoundEnsureTarget, BoundMergeMatchedAction, BoundMergeNotMatchedAction, BoundMergeSource,
+    BoundMergeWhenClause, OnConflictPlan, PhysicalPlan, PhysicalStage,
+};
 use crate::spill::EncryptedSpillSorter;
 
 /// Execution bounds enforced during query evaluation.
@@ -214,6 +217,46 @@ impl MutationContext {
     }
 }
 
+fn project_output_row(
+    items: &[varta_ir::OutputItem],
+    inserted: Option<&BTreeMap<String, Value>>,
+    deleted: Option<&BTreeMap<String, Value>>,
+) -> BTreeMap<String, Value> {
+    let mut row = BTreeMap::new();
+    for item in items {
+        let img = match item.source {
+            varta_ir::OutputSource::Inserted => inserted,
+            varta_ir::OutputSource::Deleted => deleted,
+        };
+        let Some(src_map) = img else {
+            continue;
+        };
+        match &item.column {
+            None => {
+                for (k, v) in src_map {
+                    row.insert(k.clone(), v.clone());
+                }
+            }
+            Some(col) => {
+                let out_key = item.alias.clone().unwrap_or_else(|| {
+                    if row.contains_key(col) {
+                        let prefix = match item.source {
+                            varta_ir::OutputSource::Inserted => "inserted",
+                            varta_ir::OutputSource::Deleted => "deleted",
+                        };
+                        format!("{prefix}_{col}")
+                    } else {
+                        col.clone()
+                    }
+                });
+                let val = src_map.get(col).cloned().unwrap_or(Value::Null);
+                row.insert(out_key, val);
+            }
+        }
+    }
+    row
+}
+
 fn execute_in_txn_inner(
     tx: &mut Transaction,
     plan: &PhysicalPlan,
@@ -240,10 +283,67 @@ fn execute_in_txn_with_ctx(
         PhysicalPlan::Explain(inner) => Ok(QueryOutput::Explain {
             plan: inner.explain_string(),
         }),
-        PhysicalPlan::Insert { collection, doc } => {
+        PhysicalPlan::Insert {
+            collection,
+            doc,
+            on_conflict,
+            output,
+        } => {
+            if let Some(conflict_plan) = on_conflict {
+                let target_cols: &[String] = match conflict_plan {
+                    OnConflictPlan::DoNothing { target_columns }
+                    | OnConflictPlan::DoUpdate { target_columns, .. } => target_columns,
+                };
+                let existing_id = if target_cols.is_empty()
+                    || (target_cols.len() == 1 && target_cols[0] == "_id")
+                {
+                    if tx.get(collection, &doc.id)?.is_some() {
+                        Some(doc.id.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    let docs = tx.scan(collection)?;
+                    docs.into_iter()
+                        .find(|cand| {
+                            target_cols.iter().all(|col| {
+                                if col == "_id" {
+                                    cand.id == doc.id
+                                } else {
+                                    cand.fields.get(col) == doc.fields.get(col)
+                                        && doc
+                                            .fields
+                                            .get(col)
+                                            .is_some_and(|v| !matches!(v, Value::Null))
+                                }
+                            })
+                        })
+                        .map(|d| d.id)
+                };
+                if let Some(conflict_id) = existing_id {
+                    match conflict_plan {
+                        OnConflictPlan::DoNothing { .. } => {
+                            return Ok(QueryOutput::Mutated { affected: 0 });
+                        }
+                        OnConflictPlan::DoUpdate { patch, .. } => {
+                            tx.update(collection, &conflict_id, patch.clone())?;
+                            mctx.record_single(collection, &conflict_id);
+                            return Ok(QueryOutput::Mutated { affected: 1 });
+                        }
+                    }
+                }
+            }
             tx.insert(collection, doc.clone())?;
             mctx.record_single(collection, &doc.id);
-            Ok(QueryOutput::Mutated { affected: 1 })
+            if let Some(items) = output {
+                let row = project_output_row(items, Some(&doc.to_object()), None);
+                Ok(QueryOutput::Rows {
+                    chunks: vec![vec![row]],
+                    total_rows: 1,
+                })
+            } else {
+                Ok(QueryOutput::Mutated { affected: 1 })
+            }
         }
         PhysicalPlan::PrimaryKeyLookup { collection, id } => {
             let chunks = match tx.get(collection, id)? {
@@ -332,6 +432,7 @@ fn execute_in_txn_with_ctx(
             require_target,
             patch,
             check_exprs,
+            output,
         } => {
             let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
             if *require_target && matched.is_empty() {
@@ -347,6 +448,7 @@ fn execute_in_txn_with_ctx(
                 )));
             }
             mctx.record_docs(collection, &matched);
+            let mut out_rows = Vec::new();
             for doc in &matched {
                 cancel.check()?;
                 let row_obj = doc.to_object();
@@ -359,11 +461,13 @@ fn execute_in_txn_with_ctx(
                     })?;
                     resolved_patch.insert(k.clone(), val);
                 }
-                if !check_exprs.is_empty() {
-                    let mut candidate = row_obj.clone();
+                let mut candidate = row_obj.clone();
+                if !check_exprs.is_empty() || output.is_some() {
                     for (k, v) in &resolved_patch {
                         candidate.insert(k.clone(), v.clone());
                     }
+                }
+                if !check_exprs.is_empty() {
                     for chk in check_exprs {
                         if !eval_row_check(&candidate, chk)? {
                             return Err(VartaError::constraint_violation(
@@ -373,15 +477,29 @@ fn execute_in_txn_with_ctx(
                     }
                 }
                 tx.update(collection, &doc.id, resolved_patch)?;
+                if let Some(items) = output {
+                    out_rows.push(project_output_row(items, Some(&candidate), Some(&row_obj)));
+                }
             }
-            Ok(QueryOutput::Mutated {
-                affected: matched.len(),
-            })
+            if output.is_some() {
+                let total_rows = out_rows.len();
+                let chunks = if total_rows == 0 {
+                    Vec::new()
+                } else {
+                    vec![out_rows]
+                };
+                Ok(QueryOutput::Rows { chunks, total_rows })
+            } else {
+                Ok(QueryOutput::Mutated {
+                    affected: matched.len(),
+                })
+            }
         }
         PhysicalPlan::Delete {
             collection,
             scan_plan,
             require_target,
+            output,
         } => {
             let matched = collect_docs_for_mutation(tx, collection, scan_plan, limits, cancel, stats)?;
             if *require_target && matched.is_empty() {
@@ -397,13 +515,202 @@ fn execute_in_txn_with_ctx(
                 )));
             }
             mctx.record_docs(collection, &matched);
+            let mut out_rows = Vec::new();
             for doc in &matched {
                 cancel.check()?;
+                if let Some(items) = output {
+                    out_rows.push(project_output_row(items, None, Some(&doc.to_object())));
+                }
                 tx.delete(collection, &doc.id)?;
             }
-            Ok(QueryOutput::Mutated {
-                affected: matched.len(),
-            })
+            if output.is_some() {
+                let total_rows = out_rows.len();
+                let chunks = if total_rows == 0 {
+                    Vec::new()
+                } else {
+                    vec![out_rows]
+                };
+                Ok(QueryOutput::Rows { chunks, total_rows })
+            } else {
+                Ok(QueryOutput::Mutated {
+                    affected: matched.len(),
+                })
+            }
+        }
+        PhysicalPlan::Merge {
+            target_collection,
+            target_alias,
+            source,
+            on_condition,
+            when_clauses,
+            check_exprs,
+        } => {
+            let (source_rows, source_alias, source_name) = match source {
+                BoundMergeSource::Table { collection, alias } => {
+                    let docs = tx.scan(collection)?;
+                    let mut rows = Vec::with_capacity(docs.len());
+                    for d in docs {
+                        record_scanned_row(stats, limits)?;
+                        rows.push(d.to_object());
+                    }
+                    (rows, alias.as_deref(), Some(collection.as_str()))
+                }
+                BoundMergeSource::Subquery { plan, alias } => {
+                    let rows = execute_plan_rows_ctx(
+                        tx,
+                        plan,
+                        limits,
+                        cancel,
+                        stats,
+                        &BTreeMap::new(),
+                        &[],
+                        None,
+                        info_schema,
+                    )?;
+                    (rows, alias.as_deref(), None)
+                }
+            };
+
+            let target_docs = tx.scan(target_collection)?;
+            let mut matched_target_ids: BTreeSet<RecordId> = BTreeSet::new();
+            let mut affected = 0usize;
+
+            for src_row in &source_rows {
+                cancel.check()?;
+                let mut matched_for_source: Vec<&Document> = Vec::new();
+                for tdoc in &target_docs {
+                    record_scanned_row(stats, limits)?;
+                    let t_obj = tdoc.to_object();
+                    let pair_ctx = build_merge_pair_ctx(
+                        &t_obj,
+                        target_collection,
+                        target_alias.as_deref(),
+                        src_row,
+                        source_name,
+                        source_alias,
+                    );
+                    if eval_row(&pair_ctx, on_condition)? {
+                        matched_for_source.push(tdoc);
+                    }
+                }
+
+                if !matched_for_source.is_empty() {
+                    for tdoc in matched_for_source {
+                        if !matched_target_ids.insert(tdoc.id.clone()) {
+                            return Err(VartaError::constraint_violation(format!(
+                                "MERGE cardinality violation: multiple source rows matched target record '{}'",
+                                tdoc.id.as_str()
+                            )));
+                        }
+                        let t_obj = tdoc.to_object();
+                        let pair_ctx = build_merge_pair_ctx(
+                            &t_obj,
+                            target_collection,
+                            target_alias.as_deref(),
+                            src_row,
+                            source_name,
+                            source_alias,
+                        );
+                        for clause in when_clauses {
+                            let BoundMergeWhenClause::Matched { condition, action } = clause else {
+                                continue;
+                            };
+                            let cond_ok = match condition {
+                                Some(cond) => eval_row(&pair_ctx, cond)?,
+                                None => true,
+                            };
+                            if !cond_ok {
+                                continue;
+                            }
+                            if affected.saturating_add(1) > limits.max_affected_rows {
+                                return Err(VartaError::resource_limit(format!(
+                                    "MERGE affected row count exceeds max_affected_rows ({})",
+                                    limits.max_affected_rows
+                                )));
+                            }
+                            match action {
+                                BoundMergeMatchedAction::Delete => {
+                                    tx.delete(target_collection, &tdoc.id)?;
+                                    mctx.record_single(target_collection, &tdoc.id);
+                                    affected = affected.saturating_add(1);
+                                }
+                                BoundMergeMatchedAction::Update { assignments } => {
+                                    let mut resolved_patch = BTreeMap::new();
+                                    for (col, vexpr) in assignments {
+                                        let val =
+                                            eval_value_expr(&pair_ctx, vexpr)?.unwrap_or(Value::Null);
+                                        resolved_patch.insert(col.clone(), val);
+                                    }
+                                    if !check_exprs.is_empty() {
+                                        let mut candidate = t_obj.clone();
+                                        for (k, v) in &resolved_patch {
+                                            candidate.insert(k.clone(), v.clone());
+                                        }
+                                        for chk in check_exprs {
+                                            if !eval_row_check(&candidate, chk)? {
+                                                return Err(VartaError::constraint_violation(
+                                                    "CHECK constraint violated on MERGE UPDATE",
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    tx.update(target_collection, &tdoc.id, resolved_patch)?;
+                                    mctx.record_single(target_collection, &tdoc.id);
+                                    affected = affected.saturating_add(1);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    let src_ctx = build_merge_source_only_ctx(src_row, source_name, source_alias);
+                    for clause in when_clauses {
+                        let BoundMergeWhenClause::NotMatched { condition, action } = clause else {
+                            continue;
+                        };
+                        let cond_ok = match condition {
+                            Some(cond) => eval_row(&src_ctx, cond)?,
+                            None => true,
+                        };
+                        if !cond_ok {
+                            continue;
+                        }
+                        if affected.saturating_add(1) > limits.max_affected_rows {
+                            return Err(VartaError::resource_limit(format!(
+                                "MERGE affected row count exceeds max_affected_rows ({})",
+                                limits.max_affected_rows
+                            )));
+                        }
+                        let BoundMergeNotMatchedAction::Insert { columns, values } = action;
+                        let mut obj = BTreeMap::new();
+                        for (col, vexpr) in columns.iter().zip(values.iter()) {
+                            let val = eval_value_expr(&src_ctx, vexpr)?.unwrap_or(Value::Null);
+                            obj.insert(col.clone(), val);
+                        }
+                        obj.entry("_id".to_string()).or_insert_with(|| {
+                            Value::String(RecordId::generate().as_str().to_string())
+                        });
+                        if !check_exprs.is_empty() {
+                            for chk in check_exprs {
+                                if !eval_row_check(&obj, chk)? {
+                                    return Err(VartaError::constraint_violation(
+                                        "CHECK constraint violated on MERGE INSERT",
+                                    ));
+                                }
+                            }
+                        }
+                        let doc = Document::from_object(obj, &Limits::default())?;
+                        let inserted_id = tx.insert(target_collection, doc)?;
+                        mctx.record_single(target_collection, &inserted_id);
+                        affected = affected.saturating_add(1);
+                        break;
+                    }
+                }
+            }
+            if affected > 1 {
+                mctx.multi_record = true;
+            }
+            Ok(QueryOutput::Mutated { affected })
         }
         PhysicalPlan::Ensure { target, predicate } => {
             let (coll, rec_id) = match target {
@@ -489,6 +796,58 @@ fn execute_in_txn_with_ctx(
             "DDL and transaction control statements must be executed via Session/TransactionManager",
         )),
     }
+}
+
+fn build_merge_pair_ctx(
+    target_row: &BTreeMap<String, Value>,
+    target_collection: &str,
+    target_alias: Option<&str>,
+    src_row: &BTreeMap<String, Value>,
+    source_name: Option<&str>,
+    source_alias: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let mut ctx = BTreeMap::new();
+    for (k, v) in target_row {
+        if !src_row.contains_key(k) {
+            ctx.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in src_row {
+        if !target_row.contains_key(k) {
+            ctx.insert(k.clone(), v.clone());
+        }
+    }
+    let t_obj = Value::Object(target_row.clone());
+    ctx.insert(target_collection.to_string(), t_obj.clone());
+    if let Some(ta) = target_alias {
+        ctx.insert(ta.to_string(), t_obj);
+    }
+    let s_obj = Value::Object(src_row.clone());
+    if let Some(sn) = source_name {
+        if sn != target_collection || source_alias.is_none() {
+            ctx.insert(sn.to_string(), s_obj.clone());
+        }
+    }
+    if let Some(sa) = source_alias {
+        ctx.insert(sa.to_string(), s_obj);
+    }
+    ctx
+}
+
+fn build_merge_source_only_ctx(
+    src_row: &BTreeMap<String, Value>,
+    source_name: Option<&str>,
+    source_alias: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let mut ctx = src_row.clone();
+    let s_obj = Value::Object(src_row.clone());
+    if let Some(sn) = source_name {
+        ctx.insert(sn.to_string(), s_obj.clone());
+    }
+    if let Some(sa) = source_alias {
+        ctx.insert(sa.to_string(), s_obj);
+    }
+    ctx
 }
 
 fn collect_docs_for_mutation(
@@ -1116,11 +1475,15 @@ fn execute_plan_rows_ctx(
             Ok(out)
         }
         PhysicalPlan::InfoSchemaScan { view, alias } => {
-            let base_rows = info_schema.get(view).ok_or_else(|| {
-                VartaError::unsupported_feature(format!(
-                    "INFORMATION_SCHEMA view '{view}' is not populated in this context"
-                ))
-            })?;
+            let view_lower = view.to_ascii_lowercase();
+            let base_rows = info_schema
+                .get(&view_lower)
+                .or_else(|| info_schema.get(view))
+                .ok_or_else(|| {
+                    VartaError::unsupported_feature(format!(
+                        "INFORMATION_SCHEMA/pg_catalog view '{view}' is not populated in this context"
+                    ))
+                })?;
             if let Some(al) = alias {
                 let mut out = Vec::with_capacity(base_rows.len());
                 for row in base_rows {

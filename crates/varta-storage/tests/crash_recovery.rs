@@ -85,6 +85,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
                 branches: Vec::new(),
                 min_retained_seq: 0,
                 rules: Vec::new(),
+                sequences: Vec::new(),
             })
             .expect("checkpoint");
 
@@ -324,6 +325,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
                     branches: Vec::new(),
                     min_retained_seq: 0,
                     rules: Vec::new(),
+                    sequences: Vec::new(),
                 })
                 .unwrap_err()
                 .code,
