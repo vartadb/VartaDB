@@ -2730,11 +2730,13 @@ impl Session {
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
+        let seq_state = self.seq_state.clone();
         let input = input.to_string();
         tokio::task::spawn_blocking(move || {
             Self::execute_single_blocking_with_sql_dialect(
                 &engine,
                 &principal,
+                &seq_state,
                 &input,
                 &params,
                 QueryLanguage::Sql,
@@ -2771,6 +2773,7 @@ impl Session {
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
+        let seq_state = self.seq_state.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
         let cancel_token = cancel.cloned();
@@ -2778,6 +2781,7 @@ impl Session {
             Self::execute_single_blocking(
                 &engine,
                 &principal,
+                &seq_state,
                 &input,
                 &params,
                 language,
@@ -2800,12 +2804,14 @@ impl Session {
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
+        let seq_state = self.seq_state.clone();
         let branch = branch.to_string();
         let input = input.to_string();
         tokio::task::spawn_blocking(move || {
             Self::execute_single_blocking(
                 &engine,
                 &principal,
+                &seq_state,
                 &input,
                 &params,
                 language,
@@ -2822,6 +2828,7 @@ impl Session {
     fn execute_single_blocking(
         engine: &Engine,
         principal: &Principal,
+        seq_state: &Arc<Mutex<varta_catalog::SessionSequenceState>>,
         input: &str,
         params: &Params,
         language: QueryLanguage,
@@ -2832,6 +2839,7 @@ impl Session {
         Self::execute_single_blocking_with_sql_dialect(
             engine,
             principal,
+            seq_state,
             input,
             params,
             language,
@@ -2846,6 +2854,7 @@ impl Session {
     fn execute_single_blocking_with_sql_dialect(
         engine: &Engine,
         principal: &Principal,
+        seq_state: &Arc<Mutex<varta_catalog::SessionSequenceState>>,
         input: &str,
         params: &Params,
         language: QueryLanguage,
@@ -3021,12 +3030,33 @@ impl Session {
                 return Ok(QueryOutput::Mutated { affected: 0 });
             }
             IrStatement::SequenceExpr { name, kind, alias } => {
+                let namespace = "public";
                 let (val, default_col) = match kind {
                     varta_ir::SequenceExprKind::NextVal => {
-                        (self.sequence_nextval("public", name)?, "nextval")
+                        principal.require(Permission::Write, name)?;
+                        let (seq_id, generation, value) =
+                            engine.advance_sequence_durable(namespace, name)?;
+                        let mut st = seq_state.lock().map_err(|_| {
+                            VartaError::internal("session sequence state lock poisoned")
+                        })?;
+                        st.record_nextval(seq_id, generation, value);
+                        (value, "nextval")
                     }
                     varta_ir::SequenceExprKind::CurrVal => {
-                        (self.sequence_currval("public", name)?, "currval")
+                        principal.require(Permission::Read, name)?;
+                        let (seq_id, generation) = {
+                            let cat = engine
+                                .inner
+                                .catalog
+                                .lock()
+                                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                            let def = cat.get_sequence(namespace, name)?;
+                            (def.id, def.generation)
+                        };
+                        let st = seq_state.lock().map_err(|_| {
+                            VartaError::internal("session sequence state lock poisoned")
+                        })?;
+                        (st.currval(seq_id, generation, name)?, "currval")
                     }
                 };
                 let mut row = BTreeMap::new();
