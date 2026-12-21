@@ -13,8 +13,9 @@ pub use executor::{
     ExecutionLimits, ExecutionStats, QueryOutput,
 };
 pub use planner::{
-    plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, KeysetCursor, Params,
-    PhysicalPlan, PlanCost, QueryAction, QueryAuthorizer,
+    plan_ir_statement, plan_statement, AllowAllAuthorizer, BoundMergeMatchedAction,
+    BoundMergeNotMatchedAction, BoundMergeSource, BoundMergeWhenClause, CollectionStats,
+    KeysetCursor, Params, PhysicalPlan, PlanCost, QueryAction, QueryAuthorizer,
 };
 pub use spill::EncryptedSpillSorter;
 

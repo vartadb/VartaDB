@@ -561,6 +561,7 @@ impl Engine {
                 }
             }
 
+            let _gate = self.checkpoint_write_read_guard()?;
             // Enforce TD02 VartaRules atomically before commit (never bypass!).
             if let Err(e) = self.enforce_rules_before_commit(principal, &mut tx) {
                 tx.rollback();

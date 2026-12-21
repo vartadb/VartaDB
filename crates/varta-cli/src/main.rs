@@ -63,6 +63,11 @@ enum Commands {
         /// Optional isolated root directory enabling `/v1/admin/backup` and `/v1/admin/restore`.
         #[arg(long)]
         backup_root_dir: Option<PathBuf>,
+        /// Optional loopback-only bind address for the experimental PostgreSQL v3 wire listener.
+        /// Disabled by default. Shares the single authoritative Engine instance and requires
+        /// `--owner-user` + `--owner-password-file`.
+        #[arg(long)]
+        pgwire_bind: Option<SocketAddr>,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     /// Execute a single VartaQL/SQL query or script file against a running VartaDB server.
@@ -315,6 +320,7 @@ async fn main() -> std::process::ExitCode {
             owner_user,
             owner_password_file,
             backup_root_dir,
+            pgwire_bind,
         } => {
             async {
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
@@ -331,12 +337,46 @@ async fn main() -> std::process::ExitCode {
                 .await
                 .map_err(|e| e.to_string())?;
 
+                let mut bootstrapped_creds: Option<varta_security::Credentials> = None;
                 if let Some(user) = owner_user {
                     let pw = read_secret_from_file_or_stdin(owner_password_file.as_ref())?;
                     engine
-                        .bootstrap_owner(user, &pw)
+                        .bootstrap_owner(&user, &pw)
                         .map_err(|e| e.to_string())?;
+                    bootstrapped_creds = Some(varta_security::Credentials {
+                        username: user,
+                        password: pw,
+                    });
                 }
+
+                let pgwire_task = if let Some(pg_bind) = pgwire_bind {
+                    if !pg_bind.ip().is_loopback() {
+                        return Err(CliExit::from(format!(
+                            "experimental --pgwire-bind must be a loopback address, got {pg_bind}"
+                        )));
+                    }
+                    let creds = bootstrapped_creds.ok_or_else(|| {
+                        "--pgwire-bind requires --owner-user and --owner-password-file".to_string()
+                    })?;
+                    let adapter = varta_engine_adapter::ExperimentalEngineAdapter::from_engine(
+                        engine.clone(),
+                        varta_engine_adapter::AdapterBudgets::default(),
+                    );
+                    let pg_cfg = varta_pgwire_proto::PgServerConfig {
+                        require_password: Some(creds.password.expose().to_string()),
+                        ..varta_pgwire_proto::PgServerConfig::default()
+                    };
+                    let (pg_addr, _cancels, pg_handle) =
+                        varta_pgwire_proto::engine_bridge::spawn_bound_loopback_server_with_adapter(
+                            pg_bind, pg_cfg, adapter, creds,
+                        )
+                        .await
+                        .map_err(|e| format!("failed to start PGWire listener: {e}"))?;
+                    println!("VartaDB PGWire (experimental, loopback) listening on {pg_addr}");
+                    Some(pg_handle)
+                } else {
+                    None
+                };
 
                 let tls_cert_pem = tls_cert
                     .as_ref()
@@ -363,6 +403,9 @@ async fn main() -> std::process::ExitCode {
 
                 println!("VartaDB listening on {}", handle.local_addr);
                 let _ = tokio::signal::ctrl_c().await;
+                if let Some(pg_handle) = pgwire_task {
+                    pg_handle.abort();
+                }
                 handle.shutdown();
                 Ok(())
             }

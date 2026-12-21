@@ -1,0 +1,17 @@
+[package]
+name = "varta-cache-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Track H isolated prototype: VartaCache RESP2 cache with bounded memory, LRU eviction, TTL, and optional snapshot"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
