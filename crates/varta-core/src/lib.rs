@@ -438,7 +438,23 @@ struct EngineInner {
     liveness: liveness::LivenessTracker,
     maintenance_notify: Arc<tokio::sync::Notify>,
     maintenance_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    bg_inflight: Arc<tokio::sync::watch::Sender<usize>>,
     shutting_down: std::sync::atomic::AtomicBool,
+}
+
+struct BgOpGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl BgOpGuard {
+    fn enter(tx: &Arc<tokio::sync::watch::Sender<usize>>) -> Self {
+        tx.send_modify(|n| *n += 1);
+        Self(Arc::clone(tx))
+    }
+}
+
+impl Drop for BgOpGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 impl Drop for EngineInner {
@@ -509,8 +525,21 @@ impl Engine {
                 let engine = Engine { inner: strong };
                 engine.inner.liveness.record_maintenance_heartbeat();
                 if last_gc.elapsed() >= gc_min {
+                    if engine
+                        .inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
                     let e_gc = engine.clone();
-                    match tokio::task::spawn_blocking(move || e_gc.gc_versions()).await {
+                    let bg_guard = BgOpGuard::enter(&engine.inner.bg_inflight);
+                    match tokio::task::spawn_blocking(move || {
+                        let _g = bg_guard;
+                        e_gc.gc_versions()
+                    })
+                    .await
+                    {
                         Ok(Ok(_)) => {}
                         Ok(Err(err)) => engine.record_maintenance_error("gc", err.to_string()),
                         Err(err) => {
@@ -520,6 +549,14 @@ impl Engine {
                     last_gc = std::time::Instant::now();
                 }
                 if engine.inner.journal.is_some() && engine.wal_bytes() >= wal_threshold {
+                    if engine
+                        .inner
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    let _bg_guard = BgOpGuard::enter(&engine.inner.bg_inflight);
                     if let Err(err) = engine.checkpoint_internal_try().await {
                         engine.record_maintenance_error("checkpoint", err.to_string());
                     }
@@ -731,6 +768,7 @@ impl Engine {
                     liveness: liveness::LivenessTracker::new(),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
+                    bg_inflight: Arc::new(tokio::sync::watch::channel(0usize).0),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
                 });
                 if inner.config.lifecycle_config.auto_maintenance {
@@ -1183,6 +1221,7 @@ impl Engine {
                     liveness: liveness::LivenessTracker::new(),
                     maintenance_notify: Arc::new(tokio::sync::Notify::new()),
                     maintenance_handle: Mutex::new(None),
+                    bg_inflight: Arc::new(tokio::sync::watch::channel(0usize).0),
                     shutting_down: std::sync::atomic::AtomicBool::new(false),
                 });
                 if inner.config.lifecycle_config.auto_maintenance {
@@ -2535,6 +2574,35 @@ impl Engine {
                 m.txn.rollback();
             }
         }
+    }
+
+    /// Initiates graceful shutdown and deterministically awaits exit of the background
+    /// maintenance task and all in-flight background GC/checkpoint operations before returning.
+    ///
+    /// This guarantees that no detached background task retains a strong `Arc<EngineInner>`
+    /// holding the database directory lock after the caller drops its last `Engine`/`Session`.
+    pub async fn shutdown_and_wait(&self) {
+        self.inner
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.maintenance_notify.notify_waiters();
+        let handle = self
+            .inner
+            .maintenance_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            h.abort();
+            let _ = h.await;
+        }
+        if let Ok(mut guard) = self.inner.managed_txns.lock() {
+            for (_, m) in guard.drain() {
+                m.txn.rollback();
+            }
+        }
+        let mut rx = self.inner.bg_inflight.subscribe();
+        let _ = rx.wait_for(|&n| n == 0).await;
     }
 
     /// Returns a reference to the [`SecurityManager`].

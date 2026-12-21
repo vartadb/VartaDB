@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Track I isolated prototype: VartaMigrate PostgreSQL-first schema discovery, compatibility assessment, resumable batch import, and reconciliation"
 
 [lints]

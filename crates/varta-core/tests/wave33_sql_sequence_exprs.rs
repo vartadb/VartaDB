@@ -1,4 +1,4 @@
-//! Wave 33 Program C — Native SQL sequence expression tests through the canonical
+//! Wave 33/34 Program E — Native SQL sequence expression tests through the canonical
 //! `varta-sql -> varta-ir -> varta-query -> varta-core -> varta-storage` pipeline.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage};
 use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, SecretString};
+use varta_sql::SqlDialect;
 use varta_storage::DiskConfig;
-use varta_types::{RecordId, Value};
+use varta_types::{ErrorCode, RecordId, Value};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -78,40 +79,57 @@ async fn wave33_sql_sequence_expressions_all_dialects_and_explain_no_advance() {
 
     // Negative: currval before nextval in this session must fail closed.
     let err = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT currval('ord_seq');",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await;
     assert!(err.is_err(), "currval before nextval must return error");
 
     // Negative: missing sequence must fail closed.
     let missing = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT nextval('no_such_seq');",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await;
     assert!(missing.is_err(), "missing sequence must return error");
 
+    // Negative: Db2-specific PREVIOUS VALUE FOR must be rejected in unrelated dialects.
+    for d in [
+        SqlDialect::Native,
+        SqlDialect::Postgres,
+        SqlDialect::SqlServer,
+    ] {
+        let rej = owner
+            .query_with_sql_dialect("SELECT PREVIOUS VALUE FOR ord_seq;", Params::new(), d)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rej.code,
+            ErrorCode::UnsupportedFeature,
+            "PREVIOUS VALUE FOR must be rejected in {d:?}"
+        );
+    }
+
     // 1. PostgreSQL syntax
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT nextval('ord_seq');",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "nextval"), 10);
 
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT currval('public.ord_seq') AS cur;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await
         .unwrap();
@@ -127,10 +145,10 @@ async fn wave33_sql_sequence_expressions_all_dialects_and_explain_no_advance() {
         .await
         .unwrap();
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT currval('ord_seq');",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await
         .unwrap();
@@ -142,47 +160,48 @@ async fn wave33_sql_sequence_expressions_all_dialects_and_explain_no_advance() {
 
     // 3. Oracle 19c syntax
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT ord_seq.NEXTVAL FROM DUAL;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Oracle19c,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "nextval"), 15);
 
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT ord_seq.CURRVAL AS ora_cur FROM DUAL;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Oracle19c,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "ora_cur"), 15);
 
-    // 4. SQL Server / Db2 LUW syntax
+    // 4. SQL Server & Db2 LUW syntax
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT NEXT VALUE FOR ord_seq AS sqls_next;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::SqlServer,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "sqls_next"), 20);
 
     let out = owner
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT PREVIOUS VALUE FOR ord_seq FROM SYSIBM.SYSDUMMY1;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Db2Luw,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "currval"), 20);
 
-    // Encrypted reopen preserves monotonic allocation across restarts.
+    // Deterministic shutdown & encrypted reopen preserves monotonic allocation.
+    engine.shutdown_and_wait().await;
     drop(owner);
     drop(engine);
 
@@ -195,14 +214,18 @@ async fn wave33_sql_sequence_expressions_all_dialects_and_explain_no_advance() {
         .await
         .unwrap();
     let out = owner2
-        .query_with_language(
+        .query_with_sql_dialect(
             "SELECT nextval('public.ord_seq') AS after_reopen;",
             Params::new(),
-            QueryLanguage::Sql,
+            SqlDialect::Postgres,
         )
         .await
         .unwrap();
     assert_eq!(first_int(out, "after_reopen"), 25);
+
+    engine2.shutdown_and_wait().await;
+    drop(owner2);
+    drop(engine2);
 
     let _ = fs::remove_dir_all(&root);
 }

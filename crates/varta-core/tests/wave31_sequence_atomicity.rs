@@ -128,7 +128,9 @@ async fn wave31_concurrent_32_tasks_and_checkpoint_zero_duplicates() {
     ckpt_task.await.unwrap();
     assert_eq!(seen.len(), 32 * 20);
     assert_eq!(*seen.iter().next_back().unwrap(), (32 * 20) as i64);
-    let _ = Arc::new(engine);
+    engine.shutdown_and_wait().await;
+    drop(owner);
+    drop(engine);
 
     // Reopen confirms next value strictly exceeds all previously acknowledged values.
     let reopened = Engine::open(disk_cfg(root.clone(), key)).await.unwrap();

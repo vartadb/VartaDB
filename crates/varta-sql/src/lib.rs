@@ -779,6 +779,11 @@ impl<'a> SqlParser<'a> {
             None
         };
         if let Some(kind) = for_kind {
+            if kind == SequenceExprKind::CurrVal && self.dialect != SqlDialect::Db2Luw {
+                return Err(VartaError::unsupported_feature(
+                    "PREVIOUS VALUE FOR sequence expression is only supported in Db2Luw dialect",
+                ));
+            }
             self.pos += 3;
             let mut name = self.expect_ident("sequence name")?;
             if self.peek_kind() == Some(&SqlTokenKind::Dot) {

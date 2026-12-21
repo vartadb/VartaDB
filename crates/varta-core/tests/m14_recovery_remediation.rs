@@ -717,6 +717,9 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&Value::Int(42)));
+        eng.shutdown_and_wait().await;
+        drop(sess);
+        drop(eng);
     }
 
     // 2. Legacy checkpoint WITH branches but missing version_history MUST fail closed
