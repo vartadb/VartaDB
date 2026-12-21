@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -36,7 +37,7 @@ func pgDSN(t *testing.T, password string) string {
 	if user == "" {
 		user = "varta"
 	}
-	return fmt.Sprintf("postgres://%s:%s@%s/default?sslmode=disable", user, password, addr)
+	return fmt.Sprintf("postgres://%s:%s@%s/default?sslmode=disable", url.QueryEscape(user), url.QueryEscape(password), addr)
 }
 
 func ownerPass(t *testing.T) string {
