@@ -292,6 +292,19 @@ pub enum IrStatement {
         if_exists: bool,
     },
     ListRules,
+    CreateSequence {
+        name: String,
+        start: Option<i64>,
+        increment: i64,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        cycle: bool,
+        if_not_exists: bool,
+    },
+    DropSequence {
+        name: String,
+        if_exists: bool,
+    },
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
@@ -478,7 +491,9 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         | IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
         | IrStatement::CreateRule { .. }
-        | IrStatement::DropRule { .. } => IrEffect::Catalog,
+        | IrStatement::DropRule { .. }
+        | IrStatement::CreateSequence { .. }
+        | IrStatement::DropSequence { .. } => IrEffect::Catalog,
         IrStatement::ListBranches | IrStatement::ListRules => IrEffect::Read,
         IrStatement::Insert { .. }
         | IrStatement::Update { .. }

@@ -1001,9 +1001,87 @@ impl<'a> SqlParser<'a> {
                 assertion_sql: raw_sql.to_string(),
             });
         }
+        if self.consume_kw("SEQUENCE") {
+            let if_not_exists = if self.consume_kw("IF") {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.expect_ident("sequence name")?;
+            let mut start = None;
+            let mut increment: i64 = 1;
+            let mut min_value = None;
+            let mut max_value = None;
+            let mut cycle = false;
+            loop {
+                if self.consume_kw("START") {
+                    let _ = self.consume_kw("WITH");
+                    start = Some(self.expect_signed_int("sequence START value")?);
+                } else if self.consume_kw("INCREMENT") {
+                    let _ = self.consume_kw("BY");
+                    increment = self.expect_signed_int("sequence INCREMENT value")?;
+                } else if self.consume_kw("MINVALUE") {
+                    min_value = Some(self.expect_signed_int("sequence MINVALUE")?);
+                } else if self.consume_kw("MAXVALUE") {
+                    max_value = Some(self.expect_signed_int("sequence MAXVALUE")?);
+                } else if self.consume_kw("CYCLE") {
+                    cycle = true;
+                } else if self.consume_kw("NOCYCLE") {
+                    cycle = false;
+                } else if self.consume_kw("NO") {
+                    if self.consume_kw("CYCLE") {
+                        cycle = false;
+                    } else if self.consume_kw("MINVALUE") {
+                        min_value = None;
+                    } else if self.consume_kw("MAXVALUE") {
+                        max_value = None;
+                    } else {
+                        return Err(VartaError::invalid_query(
+                            "expected CYCLE, MINVALUE, or MAXVALUE after NO in CREATE SEQUENCE",
+                        ));
+                    }
+                } else {
+                    break;
+                }
+            }
+            return Ok(IrStatement::CreateSequence {
+                name,
+                start,
+                increment,
+                min_value,
+                max_value,
+                cycle,
+                if_not_exists,
+            });
+        }
         Err(VartaError::unsupported_feature(
-            "only CREATE TABLE, CREATE INDEX, CREATE BRANCH, and CREATE RULE are supported in SQL S1/S2",
+            "only CREATE TABLE, CREATE INDEX, CREATE BRANCH, CREATE RULE, and CREATE SEQUENCE are supported in SQL S1/S2",
         ))
+    }
+
+    fn expect_signed_int(&mut self, label: &str) -> Result<i64> {
+        let neg = self.peek_kind() == Some(&SqlTokenKind::Minus);
+        if neg {
+            self.next();
+        }
+        match self.next().cloned() {
+            Some(SqlToken {
+                kind: SqlTokenKind::Int(n),
+                ..
+            }) => {
+                if neg {
+                    n.checked_neg()
+                        .ok_or_else(|| VartaError::invalid_query(format!("{label} overflows i64")))
+                } else {
+                    Ok(n)
+                }
+            }
+            _ => Err(VartaError::invalid_query(format!(
+                "expected integer for {label}"
+            ))),
+        }
     }
 
     fn parse_drop(&mut self) -> Result<IrStatement> {
@@ -1034,8 +1112,18 @@ impl<'a> SqlParser<'a> {
             let name = self.expect_ident("rule name")?;
             return Ok(IrStatement::DropRule { name, if_exists });
         }
+        if self.consume_kw("SEQUENCE") {
+            let if_exists = if self.consume_kw("IF") {
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
+            let name = self.expect_ident("sequence name")?;
+            return Ok(IrStatement::DropSequence { name, if_exists });
+        }
         Err(VartaError::unsupported_feature(
-            "only DROP TABLE [IF EXISTS] is supported in SQL",
+            "only DROP TABLE [IF EXISTS] and DROP SEQUENCE [IF EXISTS] are supported in SQL",
         ))
     }
 

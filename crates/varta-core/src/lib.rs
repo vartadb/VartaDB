@@ -2813,6 +2813,11 @@ impl Session {
                     affected: usize::from(dropped),
                 });
             }
+            IrStatement::CreateSequence { .. } | IrStatement::DropSequence { .. } => {
+                return Err(VartaError::unsupported_feature(
+                    "native engine execution of CREATE/DROP SEQUENCE WAL persistence is staged after catalog/storage SequenceDef integration",
+                ));
+            }
             IrStatement::ListRules => {
                 let rules = engine.list_rules_internal(principal)?;
                 let total_rows = rules.len();
@@ -3998,6 +4003,8 @@ impl SessionTransaction {
                 | IrStatement::ListBranches
                 | IrStatement::CreateRule { .. }
                 | IrStatement::DropRule { .. }
+                | IrStatement::CreateSequence { .. }
+                | IrStatement::DropSequence { .. }
                 | IrStatement::ListRules
                 | IrStatement::TransactionBlock(_)
                 | IrStatement::Begin
@@ -4337,6 +4344,8 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::ListBranches
         | IrStatement::CreateRule { .. }
         | IrStatement::DropRule { .. }
+        | IrStatement::CreateSequence { .. }
+        | IrStatement::DropSequence { .. }
         | IrStatement::ListRules => {}
     }
     out

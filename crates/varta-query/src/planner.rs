@@ -954,6 +954,8 @@ pub fn plan_ir_statement(
         | IrStatement::ListBranches
         | IrStatement::CreateRule { .. }
         | IrStatement::DropRule { .. }
+        | IrStatement::CreateSequence { .. }
+        | IrStatement::DropSequence { .. }
         | IrStatement::ListRules
         | IrStatement::Savepoint(_)
         | IrStatement::ReleaseSavepoint(_)
