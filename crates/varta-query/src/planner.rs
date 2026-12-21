@@ -956,6 +956,7 @@ pub fn plan_ir_statement(
         | IrStatement::DropRule { .. }
         | IrStatement::CreateSequence { .. }
         | IrStatement::DropSequence { .. }
+        | IrStatement::SequenceExpr { .. }
         | IrStatement::ListRules
         | IrStatement::Savepoint(_)
         | IrStatement::ReleaseSavepoint(_)

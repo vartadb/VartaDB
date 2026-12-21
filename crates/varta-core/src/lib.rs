@@ -3020,6 +3020,25 @@ impl Session {
                 }
                 return Ok(QueryOutput::Mutated { affected: 0 });
             }
+            IrStatement::SequenceExpr { name, kind, alias } => {
+                let (val, default_col) = match kind {
+                    varta_ir::SequenceExprKind::NextVal => {
+                        (self.sequence_nextval("public", name)?, "nextval")
+                    }
+                    varta_ir::SequenceExprKind::CurrVal => {
+                        (self.sequence_currval("public", name)?, "currval")
+                    }
+                };
+                let mut row = BTreeMap::new();
+                row.insert(
+                    alias.clone().unwrap_or_else(|| default_col.to_string()),
+                    Value::Int(val),
+                );
+                return Ok(QueryOutput::Rows {
+                    chunks: vec![vec![row]],
+                    total_rows: 1,
+                });
+            }
             IrStatement::ListRules => {
                 let rules = engine.list_rules_internal(principal)?;
                 let total_rows = rules.len();
@@ -4208,6 +4227,7 @@ impl SessionTransaction {
                 | IrStatement::DropRule { .. }
                 | IrStatement::CreateSequence { .. }
                 | IrStatement::DropSequence { .. }
+                | IrStatement::SequenceExpr { .. }
                 | IrStatement::ListRules
                 | IrStatement::TransactionBlock(_)
                 | IrStatement::Begin
@@ -4549,6 +4569,7 @@ fn collect_ir_collections(ir: &IrStatement) -> Vec<String> {
         | IrStatement::DropRule { .. }
         | IrStatement::CreateSequence { .. }
         | IrStatement::DropSequence { .. }
+        | IrStatement::SequenceExpr { .. }
         | IrStatement::ListRules => {}
     }
     out

@@ -8,7 +8,7 @@ use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, Fiel
 use varta_ir::{
     IrMerge, IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec,
     MergeMatchedAction, MergeNotMatchedAction, MergeSource, MergeWhenClause, OnConflictPolicy,
-    SemanticMode, SetOpKind,
+    SemanticMode, SequenceExprKind, SetOpKind,
 };
 use varta_types::{
     parse_prefixed_bytes, Date, Decimal, FieldType, FiniteF64, Result, Timestamp, Value, VartaError,
@@ -683,6 +683,9 @@ impl<'a> SqlParser<'a> {
             return self.parse_with_query(depth).map(IrStatement::Query);
         }
         if self.consume_kw("SELECT") {
+            if let Some(seq_stmt) = self.try_parse_sequence_select()? {
+                return Ok(seq_stmt);
+            }
             return self.parse_select_setop(depth).map(IrStatement::Query);
         }
         if let Some(SqlToken {
@@ -695,6 +698,211 @@ impl<'a> SqlParser<'a> {
             )));
         }
         Err(VartaError::invalid_query("expected SQL statement"))
+    }
+
+    /// Attempts to parse a standalone sequence expression SELECT statement:
+    /// - PostgreSQL: `SELECT nextval('seq')` / `SELECT currval('seq')`
+    /// - Oracle 19c: `SELECT seq.NEXTVAL [FROM DUAL]` / `SELECT seq.CURRVAL [FROM DUAL]`
+    /// - SQL Server / Db2 LUW: `SELECT NEXT VALUE FOR seq` / `SELECT PREVIOUS VALUE FOR seq [FROM SYSIBM.SYSDUMMY1]`
+    ///
+    /// Restores `self.pos` and returns `Ok(None)` if the SELECT is not a standalone sequence call.
+    fn try_parse_sequence_select(&mut self) -> Result<Option<IrStatement>> {
+        let saved = self.pos;
+
+        // 1. PostgreSQL: nextval('<name>') / currval('<name>')
+        let pg_kind = if self.consume_kw("NEXTVAL") {
+            Some(SequenceExprKind::NextVal)
+        } else if self.consume_kw("CURRVAL") {
+            Some(SequenceExprKind::CurrVal)
+        } else {
+            None
+        };
+        if let Some(kind) = pg_kind {
+            if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                self.next();
+                let raw_name = match self.next().cloned() {
+                    Some(SqlToken {
+                        kind: SqlTokenKind::String(s),
+                        ..
+                    }) => s,
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Ident(s),
+                        ..
+                    }) => s,
+                    Some(tok) => {
+                        return Err(VartaError::invalid_query(format!(
+                            "expected sequence name string literal in nextval/currval, found {:?} at byte {}",
+                            tok.kind, tok.offset
+                        )));
+                    }
+                    None => {
+                        return Err(VartaError::invalid_query(
+                            "expected sequence name in nextval/currval",
+                        ));
+                    }
+                };
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                let name = Self::strip_default_schema_prefix(&raw_name);
+                let alias = self.parse_optional_seq_alias();
+                self.consume_optional_dual_or_sysdummy1();
+                if self.at_seq_stmt_end() {
+                    return Ok(Some(IrStatement::SequenceExpr { name, kind, alias }));
+                }
+            }
+            self.pos = saved;
+            return Ok(None);
+        }
+
+        // 2. SQL Server / Db2 LUW: NEXT VALUE FOR <seq> / PREVIOUS VALUE FOR <seq>
+        let for_kind = if self.peek_kw("NEXT")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(SqlTokenKind::Ident(s)) if s.eq_ignore_ascii_case("VALUE")
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(SqlTokenKind::Ident(s)) if s.eq_ignore_ascii_case("FOR")
+            ) {
+            Some(SequenceExprKind::NextVal)
+        } else if self.peek_kw("PREVIOUS")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(SqlTokenKind::Ident(s)) if s.eq_ignore_ascii_case("VALUE")
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(SqlTokenKind::Ident(s)) if s.eq_ignore_ascii_case("FOR")
+            )
+        {
+            Some(SequenceExprKind::CurrVal)
+        } else {
+            None
+        };
+        if let Some(kind) = for_kind {
+            self.pos += 3;
+            let mut name = self.expect_ident("sequence name")?;
+            if self.peek_kind() == Some(&SqlTokenKind::Dot) {
+                self.next();
+                let seq = self.expect_ident("sequence name")?;
+                name = format!("{name}.{seq}");
+            }
+            let name = Self::strip_default_schema_prefix(&name);
+            let alias = self.parse_optional_seq_alias();
+            self.consume_optional_dual_or_sysdummy1();
+            if self.at_seq_stmt_end() {
+                return Ok(Some(IrStatement::SequenceExpr { name, kind, alias }));
+            }
+            self.pos = saved;
+            return Ok(None);
+        }
+
+        // 3. Oracle 19c: <seq>.NEXTVAL / <seq>.CURRVAL [FROM DUAL]
+        if let Some(SqlToken {
+            kind: SqlTokenKind::Ident(first),
+            ..
+        }) = self.peek().cloned()
+        {
+            let after_first = self.pos + 1;
+            if matches!(
+                self.tokens.get(after_first).map(|t| &t.kind),
+                Some(SqlTokenKind::Dot)
+            ) {
+                let mut name = first;
+                let mut idx = after_first + 1;
+                // Allow schema.seq.NEXTVAL as well as seq.NEXTVAL
+                if matches!(
+                    self.tokens.get(idx + 1).map(|t| &t.kind),
+                    Some(SqlTokenKind::Dot)
+                ) {
+                    if let Some(SqlToken {
+                        kind: SqlTokenKind::Ident(second),
+                        ..
+                    }) = self.tokens.get(idx).cloned()
+                    {
+                        name = format!("{name}.{second}");
+                        idx += 2;
+                    }
+                }
+                if let Some(SqlToken {
+                    kind: SqlTokenKind::Ident(member),
+                    ..
+                }) = self.tokens.get(idx)
+                {
+                    let oracle_kind = if member.eq_ignore_ascii_case("NEXTVAL") {
+                        Some(SequenceExprKind::NextVal)
+                    } else if member.eq_ignore_ascii_case("CURRVAL") {
+                        Some(SequenceExprKind::CurrVal)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = oracle_kind {
+                        self.pos = idx + 1;
+                        let name = Self::strip_default_schema_prefix(&name);
+                        let alias = self.parse_optional_seq_alias();
+                        self.consume_optional_dual_or_sysdummy1();
+                        if self.at_seq_stmt_end() {
+                            return Ok(Some(IrStatement::SequenceExpr { name, kind, alias }));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.pos = saved;
+        Ok(None)
+    }
+
+    fn strip_default_schema_prefix(raw: &str) -> String {
+        if let Some((schema, seq)) = raw.split_once('.') {
+            if schema.eq_ignore_ascii_case("public") {
+                return seq.to_string();
+            }
+        }
+        raw.to_string()
+    }
+
+    fn parse_optional_seq_alias(&mut self) -> Option<String> {
+        if self.consume_kw("AS") {
+            return match self.next().cloned() {
+                Some(SqlToken {
+                    kind: SqlTokenKind::Ident(a),
+                    ..
+                }) => Some(a),
+                _ => None,
+            };
+        }
+        if let Some(SqlToken {
+            kind: SqlTokenKind::Ident(next_kw),
+            ..
+        }) = self.peek()
+        {
+            if !next_kw.eq_ignore_ascii_case("FROM") {
+                let alias = next_kw.clone();
+                self.pos += 1;
+                return Some(alias);
+            }
+        }
+        None
+    }
+
+    fn consume_optional_dual_or_sysdummy1(&mut self) {
+        let saved = self.pos;
+        if self.consume_kw("FROM") {
+            if self.consume_kw("DUAL") {
+                return;
+            }
+            if self.consume_kw("SYSIBM") && self.peek_kind() == Some(&SqlTokenKind::Dot) && {
+                self.next();
+                self.consume_kw("SYSDUMMY1")
+            } {
+                return;
+            }
+            self.pos = saved;
+        }
+    }
+
+    fn at_seq_stmt_end(&self) -> bool {
+        matches!(self.peek_kind(), None | Some(SqlTokenKind::Semicolon))
     }
 
     fn parse_create(&mut self) -> Result<IrStatement> {

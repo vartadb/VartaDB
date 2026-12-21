@@ -170,6 +170,14 @@ pub fn is_virtual_catalog_name(name: &str) -> bool {
         )
 }
 
+/// Operation kind for typed native SQL sequence evaluation statements (`SELECT nextval(...)`,
+/// Oracle `seq.NEXTVAL`/`CURRVAL`, SQL Server/Db2 `NEXT`/`PREVIOUS VALUE FOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceExprKind {
+    NextVal,
+    CurrVal,
+}
+
 /// Source row image for SQL Server `OUTPUT` clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputSource {
@@ -304,6 +312,11 @@ pub enum IrStatement {
     DropSequence {
         name: String,
         if_exists: bool,
+    },
+    SequenceExpr {
+        name: String,
+        kind: SequenceExprKind,
+        alias: Option<String>,
     },
     Insert {
         collection: String,
@@ -495,6 +508,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         | IrStatement::CreateSequence { .. }
         | IrStatement::DropSequence { .. } => IrEffect::Catalog,
         IrStatement::ListBranches | IrStatement::ListRules => IrEffect::Read,
+        IrStatement::SequenceExpr { kind, .. } => match kind {
+            SequenceExprKind::NextVal => IrEffect::Write,
+            SequenceExprKind::CurrVal => IrEffect::Read,
+        },
         IrStatement::Insert { .. }
         | IrStatement::Update { .. }
         | IrStatement::Delete { .. }

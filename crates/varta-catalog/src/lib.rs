@@ -1247,7 +1247,7 @@ mod tests {
 
         // Session-local CURRVAL checks (before NEXTVAL, after NEXTVAL, after DROP+recreate)
         let mut sess1 = SessionSequenceState::default();
-        let mut sess2 = SessionSequenceState::default();
+        let sess2 = SessionSequenceState::default();
         assert_eq!(
             sess1.currval(id_a1, gen_a1, "order_seq").unwrap_err().code,
             ErrorCode::InvalidQuery
