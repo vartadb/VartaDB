@@ -180,11 +180,18 @@ async fn b3_sigkill_10000_acked_txns_full_oracle_reconciliation() {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(120));
-    let status = Command::new("kill")
-        .args(["-9", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    #[cfg(unix)]
+    {
+        let status = Command::new("kill")
+            .args(["-9", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().expect("forced child termination failed");
+    }
     let _ = child.wait().unwrap();
 
     // Wrong key must fail closed.

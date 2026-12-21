@@ -228,9 +228,16 @@ async fn wave31_real_sigkill_durable_sequence_never_reissues_acked() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = Command::new("kill")
-        .args(["-9", &child.id().to_string()])
-        .status();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &child.id().to_string()])
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().expect("forced child termination failed");
+    }
     let status = child.wait().unwrap();
     assert!(!status.success());
 

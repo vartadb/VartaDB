@@ -3097,6 +3097,38 @@ impl Session {
                 }
                 return Ok(QueryOutput::Mutated { affected: 0 });
             }
+            IrStatement::Explain(inner) => {
+                if let IrStatement::SequenceExpr { name, kind, alias } = inner.as_ref() {
+                    let namespace = "public";
+                    match kind {
+                        varta_ir::SequenceExprKind::NextVal => {
+                            principal.require(Permission::Write, name)?;
+                        }
+                        varta_ir::SequenceExprKind::CurrVal => {
+                            principal.require(Permission::Read, name)?;
+                        }
+                    }
+                    let cat = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    let _ = cat.get_sequence(namespace, name)?;
+                    drop(cat);
+                    let mut row = BTreeMap::new();
+                    row.insert(
+                        "plan".to_string(),
+                        Value::String(format!(
+                            "SequenceExpr({kind:?}) sequence={namespace}.{name} alias={}",
+                            alias.as_deref().unwrap_or("<default>")
+                        )),
+                    );
+                    return Ok(QueryOutput::Rows {
+                        chunks: vec![vec![row]],
+                        total_rows: 1,
+                    });
+                }
+            }
             IrStatement::SequenceExpr { name, kind, alias } => {
                 let namespace = "public";
                 let (val, default_col) = match kind {
