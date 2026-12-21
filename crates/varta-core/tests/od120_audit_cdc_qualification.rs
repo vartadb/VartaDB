@@ -112,6 +112,7 @@ fn od120_audit_beyond_65536_rotation_tamper_concurrency_and_disk_full() {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("audit_"))
+                && p.metadata().map(|m| m.len() > 16).unwrap_or(false)
         })
         .unwrap();
     let mut bytes = std::fs::read(&first_seg).unwrap();
