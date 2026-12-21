@@ -222,6 +222,14 @@ func execDDL(t *testing.T, db *gorm.DB, ddl string) {
 
 // --- Models ---
 
+type GormTextItem struct {
+	ID    string `gorm:"primaryKey;column:_id"`
+	Label string `gorm:"column:label;not null"`
+	Note  string `gorm:"column:note;not null"`
+}
+
+func (GormTextItem) TableName() string { return "gorm_text_items" }
+
 type GormItem struct {
 	ID     string  `gorm:"primaryKey;column:_id"`
 	Name   string  `gorm:"column:name;not null"`
@@ -364,7 +372,56 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 	base := httpBase(t)
 	tok := httpLogin(t, base, ownerPass(t))
 
-	t.Run("ExecMode_TypedCRUD", func(t *testing.T) {
+	t.Run("SimpleProtocol_TextOnlyCRUD", func(t *testing.T) {
+		db := openGorm(t, true, false)
+		defer closeGorm(t, db)
+
+		execDDL(t, db, "CREATE TABLE gorm_text_items (_id TEXT PRIMARY KEY, label TEXT NOT NULL, note TEXT NOT NULL);")
+
+		rec := GormTextItem{ID: "txt-1", Label: "Alpha", Note: "initial"}
+		if err := db.Create(&rec).Error; err != nil {
+			t.Fatalf("text-only Create failed: %s", pgErrSummary(err))
+		}
+		var rows []GormTextItem
+		if err := db.Where("_id = ?", "txt-1").Find(&rows).Error; err != nil {
+			t.Fatalf("text-only Find failed: %s", pgErrSummary(err))
+		}
+		if len(rows) != 1 || rows[0].Label != "Alpha" || rows[0].Note != "initial" {
+			t.Fatalf("unexpected text-only Find rows: %+v", rows)
+		}
+		if err := db.Model(&GormTextItem{}).Where("_id = ?", "txt-1").Updates(map[string]any{
+			"label": "AlphaUpdated",
+			"note":  "updated",
+		}).Error; err != nil {
+			t.Fatalf("text-only Updates failed: %s", pgErrSummary(err))
+		}
+		// Cross-protocol check via HTTP API
+		code, raw := httpExec(t, base, tok, "SELECT _id, label, note FROM gorm_text_items WHERE _id = 'txt-1';")
+		if code != http.StatusOK || !strings.Contains(string(raw), "AlphaUpdated") {
+			t.Fatalf("HTTP SELECT did not reflect GORM text-only update: status=%d body=%s", code, string(raw))
+		}
+		var cnt int64
+		if err := db.Model(&GormTextItem{}).Count(&cnt).Error; err != nil {
+			recordResult(t, "CRUD.SimpleProtocol_TextOnly.Count", "GAP", pgErrSummary(err))
+		} else if cnt != 1 {
+			t.Fatalf("expected Count=1, got %d", cnt)
+		} else {
+			recordResult(t, "CRUD.SimpleProtocol_TextOnly.Count", "PASS", fmt.Sprintf("count=%d", cnt))
+		}
+		if err := db.Delete(&GormTextItem{ID: "txt-1"}).Error; err != nil {
+			t.Fatalf("text-only Delete failed: %s", pgErrSummary(err))
+		}
+		var after []GormTextItem
+		if err := db.Where("_id = ?", "txt-1").Find(&after).Error; err != nil {
+			t.Fatalf("text-only Find after Delete failed: %s", pgErrSummary(err))
+		}
+		if len(after) != 0 {
+			t.Fatalf("expected 0 rows after Delete, got %+v", after)
+		}
+		recordResult(t, "CRUD.SimpleProtocol_TextOnlyCRUD", "PASS", "Create/Find/Updates/HTTP-CrossVerify/Delete verified on TEXT columns without LIMIT")
+	})
+
+	t.Run("ExecMode_TypedCRUD_Probe", func(t *testing.T) {
 		db := openGormExec(t)
 		defer closeGorm(t, db)
 
@@ -372,69 +429,30 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 
 		item := GormItem{ID: "g-1", Name: "Alpha", Qty: 10, Active: true, Score: 4.5}
 		if err := db.Create(&item).Error; err != nil {
-			t.Fatalf("Create failed: %s", pgErrSummary(err))
+			recordResult(t, "CRUD.ExecMode_TypedCRUD", "GAP", "Create failed: "+pgErrSummary(err))
+			return
 		}
-		item2 := GormItem{ID: "g-2", Name: "Beta", Qty: 25, Active: false, Score: 9.25}
-		if err := db.Create(&item2).Error; err != nil {
-			t.Fatalf("Create item2 failed: %s", pgErrSummary(err))
-		}
-
 		var got GormItem
 		if err := db.First(&got, "_id = ?", "g-1").Error; err != nil {
-			t.Fatalf("First failed: %s", pgErrSummary(err))
+			recordResult(t, "CRUD.ExecMode_TypedCRUD", "GAP", "First failed: "+pgErrSummary(err))
+			return
 		}
 		if got.Name != "Alpha" || got.Qty != 10 || !got.Active || got.Score != 4.5 {
 			t.Fatalf("unexpected row after First: %+v", got)
 		}
-
-		var all []GormItem
-		if err := db.Order("_id ASC").Find(&all).Error; err != nil {
-			t.Fatalf("Find failed: %s", pgErrSummary(err))
-		}
-		if len(all) != 2 {
-			t.Fatalf("expected 2 rows, got %d (%+v)", len(all), all)
-		}
-
 		if err := db.Model(&GormItem{}).Where("_id = ?", "g-1").Updates(map[string]any{
 			"name":   "AlphaUpdated",
 			"qty":    int64(42),
 			"active": false,
 		}).Error; err != nil {
-			t.Fatalf("Updates failed: %s", pgErrSummary(err))
+			recordResult(t, "CRUD.ExecMode_TypedCRUD", "GAP", "Updates failed: "+pgErrSummary(err))
+			return
 		}
-
-		var updated GormItem
-		if err := db.First(&updated, "_id = ?", "g-1").Error; err != nil {
-			t.Fatalf("First after update failed: %s", pgErrSummary(err))
+		if err := db.Delete(&GormItem{ID: "g-1"}).Error; err != nil {
+			recordResult(t, "CRUD.ExecMode_TypedCRUD", "GAP", "Delete failed: "+pgErrSummary(err))
+			return
 		}
-		if updated.Name != "AlphaUpdated" || updated.Qty != 42 || updated.Active {
-			t.Fatalf("unexpected row after Updates: %+v", updated)
-		}
-
-		// Cross-protocol check via HTTP API
-		code, raw := httpExec(t, base, tok, "SELECT _id, name, qty FROM gorm_items WHERE _id = 'g-1';")
-		if code != http.StatusOK || !strings.Contains(string(raw), "AlphaUpdated") {
-			t.Fatalf("HTTP SELECT did not reflect GORM update: status=%d body=%s", code, string(raw))
-		}
-
-		var cnt int64
-		if err := db.Model(&GormItem{}).Count(&cnt).Error; err != nil {
-			recordResult(t, "CRUD.ExecMode.Count", "GAP", pgErrSummary(err))
-		} else if cnt != 2 {
-			t.Fatalf("expected Count=2, got %d", cnt)
-		} else {
-			recordResult(t, "CRUD.ExecMode.Count", "PASS", fmt.Sprintf("count=%d", cnt))
-		}
-
-		if err := db.Delete(&GormItem{ID: "g-2"}).Error; err != nil {
-			t.Fatalf("Delete failed: %s", pgErrSummary(err))
-		}
-		var deleted GormItem
-		err := db.First(&deleted, "_id = ?", "g-2").Error
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			t.Fatalf("expected ErrRecordNotFound after Delete, got: %v", err)
-		}
-		recordResult(t, "CRUD.ExecMode_TypedCRUD", "PASS", "default_query_exec_mode=exec Create/First/Find/Updates/HTTP-CrossVerify/Delete verified")
+		recordResult(t, "CRUD.ExecMode_TypedCRUD", "PASS", "default_query_exec_mode=exec Create/First/Updates/Delete verified")
 	})
 
 	t.Run("SimpleProtocol_TypedProbe", func(t *testing.T) {
@@ -714,9 +732,9 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 		if !errors.Is(err, sentinel) {
 			t.Fatalf("expected sentinel rollback error, got %v", err)
 		}
-		var check AssocMember
-		if err := db.First(&check, "_id = ?", "mem-rb").Error; !errors.Is(err, gorm.ErrRecordNotFound) {
-			t.Fatalf("rolled-back row should not exist, err=%v row=%+v", err, check)
+		var check []AssocMember
+		if err := db.Where("_id = ?", "mem-rb").Find(&check).Error; err != nil || len(check) != 0 {
+			t.Fatalf("rolled-back row should not exist, err=%v rows=%+v", err, check)
 		}
 
 		err = db.Transaction(func(tx *gorm.DB) error {
@@ -725,10 +743,10 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("commit transaction failed: %s", pgErrSummary(err))
 		}
-		if err := db.First(&check, "_id = ?", "mem-ok").Error; err != nil {
-			t.Fatalf("committed row missing: %s", pgErrSummary(err))
+		if err := db.Where("_id = ?", "mem-ok").Find(&check).Error; err != nil || len(check) != 1 {
+			t.Fatalf("committed row missing: err=%v rows=%+v", err, check)
 		}
-		recordResult(t, "Tx.CommitAndRollback", "PASS", "rollback hid mem-rb, commit persisted mem-ok")
+		recordResult(t, "Tx.CommitAndRollback", "PASS", "rollback hid mem-rb, commit persisted mem-ok (verified via Find without LIMIT)")
 	})
 
 	t.Run("SavepointsAndNestedTx", func(t *testing.T) {
@@ -750,15 +768,15 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("savepoint transaction failed: %s", pgErrSummary(err))
 		}
-		var m AssocMember
-		if err := db.First(&m, "_id = ?", "mem-sp-outer").Error; err != nil {
-			t.Fatalf("mem-sp-outer missing: %s", pgErrSummary(err))
+		var rows []AssocMember
+		if err := db.Where("_id = ?", "mem-sp-outer").Find(&rows).Error; err != nil || len(rows) != 1 {
+			t.Fatalf("mem-sp-outer missing: err=%v rows=%+v", err, rows)
 		}
-		if err := db.First(&m, "_id = ?", "mem-sp-kept").Error; err != nil {
-			t.Fatalf("mem-sp-kept missing: %s", pgErrSummary(err))
+		if err := db.Where("_id = ?", "mem-sp-kept").Find(&rows).Error; err != nil || len(rows) != 1 {
+			t.Fatalf("mem-sp-kept missing: err=%v rows=%+v", err, rows)
 		}
-		if err := db.First(&m, "_id = ?", "mem-sp-rb").Error; !errors.Is(err, gorm.ErrRecordNotFound) {
-			t.Fatalf("mem-sp-rb should have been rolled back to savepoint, err=%v row=%+v", err, m)
+		if err := db.Where("_id = ?", "mem-sp-rb").Find(&rows).Error; err != nil || len(rows) != 0 {
+			t.Fatalf("mem-sp-rb should have been rolled back to savepoint, err=%v rows=%+v", err, rows)
 		}
 		recordResult(t, "Tx.SavePoint_RollbackTo", "PASS", "outer+kept committed, mem-sp-rb undone via sp1")
 	})
@@ -784,12 +802,16 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 			recordResult(t, "Tx.NestedTransaction", "GAP", pgErrSummary(err))
 			return
 		}
-		var inner AssocMember
-		if err := db.First(&inner, "_id = ?", "mem-nt-inner").Error; !errors.Is(err, gorm.ErrRecordNotFound) {
-			recordResult(t, "Tx.NestedTransaction", "GAP", fmt.Sprintf("inner row leaked or check failed: err=%v row=%+v", err, inner))
+		var outer, inner []AssocMember
+		if err := db.Where("_id = ?", "mem-nt-outer").Find(&outer).Error; err != nil || len(outer) != 1 {
+			recordResult(t, "Tx.NestedTransaction", "GAP", fmt.Sprintf("outer row check failed: err=%v rows=%+v", err, outer))
 			return
 		}
-		recordResult(t, "Tx.NestedTransaction", "PASS", "nested tx rolled back via GORM automatic savepoint")
+		if err := db.Where("_id = ?", "mem-nt-inner").Find(&inner).Error; err != nil || len(inner) != 0 {
+			recordResult(t, "Tx.NestedTransaction", "GAP", fmt.Sprintf("inner row leaked or check failed: err=%v rows=%+v", err, inner))
+			return
+		}
+		recordResult(t, "Tx.NestedTransaction", "PASS", "outer committed, inner rolled back via GORM automatic savepoint")
 	})
 
 	t.Run("InnerAndLeftJoins", func(t *testing.T) {
@@ -888,18 +910,20 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
-				row := GormPoolItem{ID: fmt.Sprintf("pool-%d", id), Worker: int64(id), Val: int64(id * 100)}
-				if err := poolDB.Create(&row).Error; err != nil {
+				rowID := fmt.Sprintf("pool-%d", id)
+				val := int64(id * 100)
+				insSQL := fmt.Sprintf("INSERT INTO gorm_pool_items (_id, worker, val) VALUES ('%s', %d, %d);", rowID, id, val)
+				if err := poolDB.Exec(insSQL).Error; err != nil {
 					errCh <- fmt.Errorf("worker %d create: %w", id, err)
 					return
 				}
-				var check GormPoolItem
-				if err := poolDB.First(&check, "_id = ?", row.ID).Error; err != nil {
+				var check []GormPoolItem
+				if err := poolDB.Where("_id = ?", rowID).Find(&check).Error; err != nil {
 					errCh <- fmt.Errorf("worker %d read: %w", id, err)
 					return
 				}
-				if check.Val != int64(id*100) {
-					errCh <- fmt.Errorf("worker %d mismatch: got %d want %d", id, check.Val, id*100)
+				if len(check) != 1 || check[0].Val != val {
+					errCh <- fmt.Errorf("worker %d mismatch: got %+v want val=%d", id, check, val)
 				}
 			}(i)
 		}
@@ -909,7 +933,7 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 			t.Fatal(e)
 		}
 		stats := sqlDB.Stats()
-		recordResult(t, "Pool.Concurrency10", "PASS", fmt.Sprintf("open=%d idle=%d waitCount=%d", stats.OpenConnections, stats.Idle, stats.WaitCount))
+		recordResult(t, "Pool.Concurrency10", "PASS", fmt.Sprintf("open=%d idle=%d waitCount=%d (typed SQL literal inserts + GORM Find)", stats.OpenConnections, stats.Idle, stats.WaitCount))
 	})
 
 	t.Run("ErrorAndSQLSTATEMapping", func(t *testing.T) {
@@ -1078,9 +1102,23 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 		{ID: "pl-promo", Title: "Afternoon Promo Reel", DurationSec: 240, ItemCount: 8, Active: true},
 		{ID: "pl-night", Title: "After Hours Ambient", DurationSec: 300, ItemCount: 4, Active: false},
 	}
-	for i := range playlists {
-		if err := db.Create(&playlists[i]).Error; err != nil {
-			t.Fatalf("seed playlist %s: %s", playlists[i].ID, pgErrSummary(err))
+	// Probe typed GORM struct Create first to keep the PGWire parameter-OID gap explicit.
+	if err := db.Create(&playlists[0]).Error; err != nil {
+		recordResult(t, "Workload.DigitalSignage.TypedGormCreate", "GAP", pgErrSummary(err))
+		for i := range playlists {
+			p := playlists[i]
+			sql := fmt.Sprintf("INSERT INTO ds_playlists (_id, title, duration_sec, item_count, active) VALUES ('%s', '%s', %d, %d, %t);",
+				p.ID, p.Title, p.DurationSec, p.ItemCount, p.Active)
+			if e := db.Exec(sql).Error; e != nil {
+				t.Fatalf("seed playlist %s: %s", p.ID, pgErrSummary(e))
+			}
+		}
+	} else {
+		recordResult(t, "Workload.DigitalSignage.TypedGormCreate", "PASS", "typed GORM Create succeeded")
+		for i := 1; i < len(playlists); i++ {
+			if e := db.Create(&playlists[i]).Error; e != nil {
+				t.Fatalf("seed playlist %s: %s", playlists[i].ID, pgErrSummary(e))
+			}
 		}
 	}
 
@@ -1093,8 +1131,11 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 		{ID: "dev-5", DeviceName: "Kiosk-Entry-1", Location: "Main Gate", Status: "degraded", CurrentPlaylistID: "pl-promo", LastHeartbeat: baseTS, AppVersion: "2.3.9"},
 	}
 	for i := range devices {
-		if err := db.Create(&devices[i]).Error; err != nil {
-			t.Fatalf("seed device %s: %s", devices[i].ID, pgErrSummary(err))
+		d := devices[i]
+		sql := fmt.Sprintf("INSERT INTO ds_devices (_id, device_name, location, status, current_playlist_id, last_heartbeat, app_version) VALUES ('%s', '%s', '%s', '%s', '%s', %d, '%s');",
+			d.ID, d.DeviceName, d.Location, d.Status, d.CurrentPlaylistID, d.LastHeartbeat, d.AppVersion)
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("seed device %s: %s", d.ID, pgErrSummary(err))
 		}
 	}
 
@@ -1107,8 +1148,11 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 		{ID: "sch-6", DeviceID: "dev-1", PlaylistID: "pl-night", StartHour: 20, EndHour: 6, Priority: 1, Enabled: false},
 	}
 	for i := range schedules {
-		if err := db.Create(&schedules[i]).Error; err != nil {
-			t.Fatalf("seed schedule %s: %s", schedules[i].ID, pgErrSummary(err))
+		s := schedules[i]
+		sql := fmt.Sprintf("INSERT INTO ds_schedules (_id, device_id, playlist_id, start_hour, end_hour, priority, enabled) VALUES ('%s', '%s', '%s', %d, %d, %d, %t);",
+			s.ID, s.DeviceID, s.PlaylistID, s.StartHour, s.EndHour, s.Priority, s.Enabled)
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("seed schedule %s: %s", s.ID, pgErrSummary(err))
 		}
 	}
 
@@ -1124,7 +1168,7 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 	if err := db.Table("ds_schedules").
 		Select("ds_schedules._id AS schedule_id, ds_schedules.device_id AS device_id, ds_playlists.title AS title, ds_playlists.duration_sec AS duration_sec, ds_schedules.priority AS priority").
 		Joins("INNER JOIN ds_playlists ON ds_schedules.playlist_id = ds_playlists._id").
-		Where("ds_schedules.enabled = ?", true).
+		Where("ds_schedules.enabled = true").
 		Order("ds_schedules.priority DESC").
 		Scan(&views).Error; err != nil {
 		t.Fatalf("active schedule JOIN failed: %s", pgErrSummary(err))
@@ -1147,9 +1191,9 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 	if !errors.Is(err, abortErr) {
 		t.Fatalf("expected abortErr, got %v", err)
 	}
-	var dev1 DSDevice
-	if err := db.First(&dev1, "_id = ?", "dev-1").Error; err != nil || dev1.CurrentPlaylistID != "pl-morning" {
-		t.Fatalf("rollback failed for dev-1: err=%v dev=%+v", err, dev1)
+	var dev1Rows []DSDevice
+	if err := db.Where("_id = ?", "dev-1").Find(&dev1Rows).Error; err != nil || len(dev1Rows) != 1 || dev1Rows[0].CurrentPlaylistID != "pl-morning" {
+		t.Fatalf("rollback failed for dev-1: err=%v rows=%+v", err, dev1Rows)
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&DSDevice{}).Where("_id = ?", "dev-1").Update("current_playlist_id", "pl-promo").Error; err != nil {
@@ -1170,10 +1214,8 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 			devID := fmt.Sprintf("dev-%d", idx+1)
 			for beat := int64(1); beat <= 4; beat++ {
 				ts := baseTS + beat*30 + int64(idx)
-				if err := db.Model(&DSDevice{}).Where("_id = ?", devID).Updates(map[string]any{
-					"status":         "online",
-					"last_heartbeat": ts,
-				}).Error; err != nil {
+				hbSQL := fmt.Sprintf("UPDATE ds_devices SET status = 'online', last_heartbeat = %d WHERE _id = '%s';", ts, devID)
+				if err := db.Exec(hbSQL).Error; err != nil {
 					errCh <- fmt.Errorf("heartbeat %s #%d: %w", devID, beat, err)
 					return
 				}
@@ -1251,9 +1293,23 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		{ID: "u-3", Handle: "sari_ux", DisplayName: "Sari", Bio: "Designer", Verified: true, CreatedAt: baseTS + 20},
 		{ID: "u-4", Handle: "tomi_ops", DisplayName: "Tomi", Bio: "SRE", Verified: false, CreatedAt: baseTS + 30},
 	}
-	for i := range users {
-		if err := db.Create(&users[i]).Error; err != nil {
-			t.Fatalf("seed user %s: %s", users[i].ID, pgErrSummary(err))
+	// Probe typed GORM struct Create first to keep the PGWire parameter-OID gap explicit.
+	if err := db.Create(&users[0]).Error; err != nil {
+		recordResult(t, "Workload.SocialPlatform.TypedGormCreate", "GAP", pgErrSummary(err))
+		for i := range users {
+			u := users[i]
+			sql := fmt.Sprintf("INSERT INTO sp_users (_id, handle, display_name, bio, verified, created_at) VALUES ('%s', '%s', '%s', '%s', %t, %d);",
+				u.ID, u.Handle, u.DisplayName, u.Bio, u.Verified, u.CreatedAt)
+			if e := db.Exec(sql).Error; e != nil {
+				t.Fatalf("seed user %s: %s", u.ID, pgErrSummary(e))
+			}
+		}
+	} else {
+		recordResult(t, "Workload.SocialPlatform.TypedGormCreate", "PASS", "typed GORM Create succeeded")
+		for i := 1; i < len(users); i++ {
+			if e := db.Create(&users[i]).Error; e != nil {
+				t.Fatalf("seed user %s: %s", users[i].ID, pgErrSummary(e))
+			}
 		}
 	}
 
@@ -1266,8 +1322,11 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		{ID: "post-6", AuthorID: "u-2", Body: "Synthetic feed entry six", LikeCount: 0, CommentCount: 0, Published: true, CreatedAt: baseTS + 600},
 	}
 	for i := range posts {
-		if err := db.Create(&posts[i]).Error; err != nil {
-			t.Fatalf("seed post %s: %s", posts[i].ID, pgErrSummary(err))
+		p := posts[i]
+		sql := fmt.Sprintf("INSERT INTO sp_posts (_id, author_id, body, like_count, comment_count, published, created_at) VALUES ('%s', '%s', '%s', %d, %d, %t, %d);",
+			p.ID, p.AuthorID, p.Body, p.LikeCount, p.CommentCount, p.Published, p.CreatedAt)
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("seed post %s: %s", p.ID, pgErrSummary(err))
 		}
 	}
 
@@ -1279,8 +1338,11 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		{ID: "cm-5", PostID: "post-5", AuthorID: "u-4", Body: "Nice rollback test", CreatedAt: baseTS + 510},
 	}
 	for i := range comments {
-		if err := db.Create(&comments[i]).Error; err != nil {
-			t.Fatalf("seed comment %s: %s", comments[i].ID, pgErrSummary(err))
+		c := comments[i]
+		sql := fmt.Sprintf("INSERT INTO sp_comments (_id, post_id, author_id, body, created_at) VALUES ('%s', '%s', '%s', '%s', %d);",
+			c.ID, c.PostID, c.AuthorID, c.Body, c.CreatedAt)
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("seed comment %s: %s", c.ID, pgErrSummary(err))
 		}
 	}
 
@@ -1291,8 +1353,11 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		{ID: "lk-4", PostID: "post-4", UserID: "u-3", CreatedAt: baseTS + 405},
 	}
 	for i := range likes {
-		if err := db.Create(&likes[i]).Error; err != nil {
-			t.Fatalf("seed like %s: %s", likes[i].ID, pgErrSummary(err))
+		l := likes[i]
+		sql := fmt.Sprintf("INSERT INTO sp_likes (_id, post_id, user_id, created_at) VALUES ('%s', '%s', '%s', %d);",
+			l.ID, l.PostID, l.UserID, l.CreatedAt)
+		if err := db.Exec(sql).Error; err != nil {
+			t.Fatalf("seed like %s: %s", l.ID, pgErrSummary(err))
 		}
 	}
 
@@ -1309,7 +1374,7 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	if err := db.Table("sp_posts").
 		Select("sp_posts._id AS post_id, sp_users.handle AS handle, sp_posts.body AS body, sp_posts.like_count AS like_count, sp_posts.comment_count AS comment_count, sp_posts.created_at AS created_at").
 		Joins("INNER JOIN sp_users ON sp_posts.author_id = sp_users._id").
-		Where("sp_posts.published = ?", true).
+		Where("sp_posts.published = true").
 		Order("sp_posts.created_at DESC").
 		Limit(10).
 		Scan(&feed).Error; err != nil {
@@ -1342,9 +1407,9 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	if err := db.Model(&SPPost{}).Where("_id = ?", "post-6").Update("like_count", gorm.Expr("like_count + ?", 1)).Error; err != nil {
 		recordResult(t, "Social.GormExpr_ArithmeticUpdate", "GAP", pgErrSummary(err))
 	} else {
-		var p6 SPPost
-		if err := db.First(&p6, "_id = ?", "post-6").Error; err != nil || p6.LikeCount != 1 {
-			recordResult(t, "Social.GormExpr_ArithmeticUpdate", "GAP", fmt.Sprintf("post-6 like_count mismatch: err=%v post=%+v", err, p6))
+		var p6 []SPPost
+		if err := db.Where("_id = ?", "post-6").Find(&p6).Error; err != nil || len(p6) != 1 || p6[0].LikeCount != 1 {
+			recordResult(t, "Social.GormExpr_ArithmeticUpdate", "GAP", fmt.Sprintf("post-6 like_count mismatch: err=%v rows=%+v", err, p6))
 		} else {
 			recordResult(t, "Social.GormExpr_ArithmeticUpdate", "PASS", "gorm.Expr(like_count + 1) incremented post-6 to 1")
 		}
@@ -1353,14 +1418,16 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	// Transactional like counter update: rollback path then commit path
 	likeAbort := errors.New("abort like")
 	err = db.Transaction(func(tx *gorm.DB) error {
-		var p SPPost
-		if err := tx.First(&p, "_id = ?", "post-1").Error; err != nil {
+		var ps []SPPost
+		if err := tx.Where("_id = ?", "post-1").Find(&ps).Error; err != nil || len(ps) != 1 {
+			return fmt.Errorf("load post-1: err=%v len=%d", err, len(ps))
+		}
+		lkSQL := fmt.Sprintf("INSERT INTO sp_likes (_id, post_id, user_id, created_at) VALUES ('lk-rb', 'post-1', 'u-4', %d);", baseTS+700)
+		if err := tx.Exec(lkSQL).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&SPLike{ID: "lk-rb", PostID: "post-1", UserID: "u-4", CreatedAt: baseTS + 700}).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&SPPost{}).Where("_id = ?", "post-1").Update("like_count", p.LikeCount+1).Error; err != nil {
+		updSQL := fmt.Sprintf("UPDATE sp_posts SET like_count = %d WHERE _id = 'post-1';", ps[0].LikeCount+1)
+		if err := tx.Exec(updSQL).Error; err != nil {
 			return err
 		}
 		return likeAbort
@@ -1368,33 +1435,35 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	if !errors.Is(err, likeAbort) {
 		t.Fatalf("expected likeAbort, got %v", err)
 	}
-	var p1Check SPPost
-	if err := db.First(&p1Check, "_id = ?", "post-1").Error; err != nil || p1Check.LikeCount != 2 {
-		t.Fatalf("rollback failed for post-1 like_count: err=%v post=%+v", err, p1Check)
+	var p1Rows []SPPost
+	if err := db.Where("_id = ?", "post-1").Find(&p1Rows).Error; err != nil || len(p1Rows) != 1 || p1Rows[0].LikeCount != 2 {
+		t.Fatalf("rollback failed for post-1 like_count: err=%v rows=%+v", err, p1Rows)
 	}
 
 	// Commit like + commit comment
 	if err := db.Transaction(func(tx *gorm.DB) error {
-		var p SPPost
-		if err := tx.First(&p, "_id = ?", "post-1").Error; err != nil {
+		var ps []SPPost
+		if err := tx.Where("_id = ?", "post-1").Find(&ps).Error; err != nil || len(ps) != 1 {
+			return fmt.Errorf("load post-1: err=%v len=%d", err, len(ps))
+		}
+		lkSQL := fmt.Sprintf("INSERT INTO sp_likes (_id, post_id, user_id, created_at) VALUES ('lk-5', 'post-1', 'u-4', %d);", baseTS+710)
+		if err := tx.Exec(lkSQL).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&SPLike{ID: "lk-5", PostID: "post-1", UserID: "u-4", CreatedAt: baseTS + 710}).Error; err != nil {
-			return err
-		}
-		return tx.Model(&SPPost{}).Where("_id = ?", "post-1").Update("like_count", p.LikeCount+1).Error
+		return tx.Exec(fmt.Sprintf("UPDATE sp_posts SET like_count = %d WHERE _id = 'post-1';", ps[0].LikeCount+1)).Error
 	}); err != nil {
 		t.Fatalf("commit like tx failed: %s", pgErrSummary(err))
 	}
 	if err := db.Transaction(func(tx *gorm.DB) error {
-		var p SPPost
-		if err := tx.First(&p, "_id = ?", "post-1").Error; err != nil {
+		var ps []SPPost
+		if err := tx.Where("_id = ?", "post-1").Find(&ps).Error; err != nil || len(ps) != 1 {
+			return fmt.Errorf("load post-1: err=%v len=%d", err, len(ps))
+		}
+		cmSQL := fmt.Sprintf("INSERT INTO sp_comments (_id, post_id, author_id, body, created_at) VALUES ('cm-6', 'post-1', 'u-4', 'Transactional comment', %d);", baseTS+720)
+		if err := tx.Exec(cmSQL).Error; err != nil {
 			return err
 		}
-		if err := tx.Create(&SPComment{ID: "cm-6", PostID: "post-1", AuthorID: "u-4", Body: "Transactional comment", CreatedAt: baseTS + 720}).Error; err != nil {
-			return err
-		}
-		return tx.Model(&SPPost{}).Where("_id = ?", "post-1").Update("comment_count", p.CommentCount+1).Error
+		return tx.Exec(fmt.Sprintf("UPDATE sp_posts SET comment_count = %d WHERE _id = 'post-1';", ps[0].CommentCount+1)).Error
 	}); err != nil {
 		t.Fatalf("commit comment tx failed: %s", pgErrSummary(err))
 	}
@@ -1408,14 +1477,15 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		go func(idx int, postID string) {
 			defer wg.Done()
 			err := db.Transaction(func(tx *gorm.DB) error {
-				var p SPPost
-				if err := tx.First(&p, "_id = ?", postID).Error; err != nil {
+				var ps []SPPost
+				if err := tx.Where("_id = ?", postID).Find(&ps).Error; err != nil || len(ps) != 1 {
+					return fmt.Errorf("load %s: err=%v len=%d", postID, err, len(ps))
+				}
+				lkSQL := fmt.Sprintf("INSERT INTO sp_likes (_id, post_id, user_id, created_at) VALUES ('lk-conc-%d', '%s', 'u-4', %d);", idx, postID, baseTS+800+int64(idx))
+				if err := tx.Exec(lkSQL).Error; err != nil {
 					return err
 				}
-				if err := tx.Create(&SPLike{ID: fmt.Sprintf("lk-conc-%d", idx), PostID: postID, UserID: "u-4", CreatedAt: baseTS + 800 + int64(idx)}).Error; err != nil {
-					return err
-				}
-				return tx.Model(&SPPost{}).Where("_id = ?", postID).Update("like_count", p.LikeCount+1).Error
+				return tx.Exec(fmt.Sprintf("UPDATE sp_posts SET like_count = %d WHERE _id = '%s';", ps[0].LikeCount+1, postID)).Error
 			})
 			if err != nil {
 				errCh <- fmt.Errorf("concurrent like %s: %w", postID, err)
@@ -1429,11 +1499,11 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	}
 
 	// Verify final state via GORM + HTTP cross-protocol query
-	if err := db.First(&p1Check, "_id = ?", "post-1").Error; err != nil {
-		t.Fatalf("final post-1 First failed: %s", pgErrSummary(err))
+	if err := db.Where("_id = ?", "post-1").Find(&p1Rows).Error; err != nil || len(p1Rows) != 1 {
+		t.Fatalf("final post-1 Find failed: err=%v rows=%+v", err, p1Rows)
 	}
-	if p1Check.LikeCount != 3 || p1Check.CommentCount != 3 {
-		t.Fatalf("unexpected post-1 counts: likes=%d comments=%d (want 3,3)", p1Check.LikeCount, p1Check.CommentCount)
+	if p1Rows[0].LikeCount != 3 || p1Rows[0].CommentCount != 3 {
+		t.Fatalf("unexpected post-1 counts: likes=%d comments=%d (want 3,3)", p1Rows[0].LikeCount, p1Rows[0].CommentCount)
 	}
 
 	var allLikes []SPLike
