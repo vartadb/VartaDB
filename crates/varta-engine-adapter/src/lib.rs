@@ -285,17 +285,22 @@ pub struct ExperimentalEngineAdapter {
 }
 
 impl ExperimentalEngineAdapter {
-    /// Opens an [`Engine`] with the provided [`EngineConfig`] and [`AdapterBudgets`].
-    pub async fn open(config: EngineConfig, budgets: AdapterBudgets) -> Result<Self, AdapterError> {
-        let engine = Engine::open(config).await?;
+    /// Wraps an already-opened [`Engine`] instance without reopening or re-locking its data directory.
+    pub fn from_engine(engine: Engine, budgets: AdapterBudgets) -> Self {
         let mut dbs = BTreeMap::new();
         dbs.insert("default".to_string(), engine.clone());
-        Ok(Self {
+        Self {
             primary_engine: engine,
             databases: Arc::new(Mutex::new(dbs)),
             budgets,
             active_sessions: Arc::new(AtomicUsize::new(0)),
-        })
+        }
+    }
+
+    /// Opens an [`Engine`] with the provided [`EngineConfig`] and [`AdapterBudgets`].
+    pub async fn open(config: EngineConfig, budgets: AdapterBudgets) -> Result<Self, AdapterError> {
+        let engine = Engine::open(config).await?;
+        Ok(Self::from_engine(engine, budgets))
     }
 
     /// Opens an in-memory engine with default configuration (for isolated tests).

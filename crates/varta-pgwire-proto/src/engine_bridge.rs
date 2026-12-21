@@ -1011,13 +1011,21 @@ async fn send_err(stream: &mut TcpStream, sqlstate: &str, msg: &str) -> Result<(
     .await
 }
 
-/// Spawns a loopback PostgreSQL v3 wire server backed by a real [`ExperimentalEngineAdapter`].
-pub async fn spawn_loopback_server_with_adapter(
+/// Spawns a loopback PostgreSQL v3 wire server bound to an explicit loopback address
+/// backed by a real [`ExperimentalEngineAdapter`]. Rejects non-loopback bind addresses
+/// for experimental safety.
+pub async fn spawn_bound_loopback_server_with_adapter(
+    bind_addr: SocketAddr,
     config: PgServerConfig,
     adapter: ExperimentalEngineAdapter,
     default_creds: Credentials,
 ) -> Result<(SocketAddr, Arc<CancelRegistry>, JoinHandle<()>), PgWireError> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    if !bind_addr.ip().is_loopback() {
+        return Err(PgWireError::Malformed(format!(
+            "experimental PGWire listener must bind to a loopback address, got {bind_addr}"
+        )));
+    }
+    let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?;
     let cancels = Arc::new(CancelRegistry::new());
     let cancels_srv = Arc::clone(&cancels);
@@ -1035,6 +1043,18 @@ pub async fn spawn_loopback_server_with_adapter(
     });
 
     Ok((addr, cancels, handle))
+}
+
+/// Spawns a loopback PostgreSQL v3 wire server backed by a real [`ExperimentalEngineAdapter`].
+pub async fn spawn_loopback_server_with_adapter(
+    config: PgServerConfig,
+    adapter: ExperimentalEngineAdapter,
+    default_creds: Credentials,
+) -> Result<(SocketAddr, Arc<CancelRegistry>, JoinHandle<()>), PgWireError> {
+    let bind_addr: SocketAddr = "127.0.0.1:0"
+        .parse()
+        .map_err(|e| PgWireError::Malformed(format!("invalid default loopback addr: {e}")))?;
+    spawn_bound_loopback_server_with_adapter(bind_addr, config, adapter, default_creds).await
 }
 
 #[cfg(test)]
