@@ -1392,7 +1392,7 @@ mod tests {
 
     #[test]
     fn identity_spec_serde_roundtrip_and_legacy_field_def_compat() {
-        let legacy_json = r#"{"field_type":"Int","required":true,"nullable":false}"#;
+        let legacy_json = r#"{"field_type":"int","required":true,"nullable":false}"#;
         let legacy: FieldDef = serde_json::from_str(legacy_json).expect("legacy FieldDef decode");
         assert!(legacy.identity.is_none());
         let reencoded = serde_json::to_string(&legacy).expect("legacy FieldDef encode");
