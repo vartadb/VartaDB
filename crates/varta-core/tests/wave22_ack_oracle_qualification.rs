@@ -1720,11 +1720,18 @@ async fn a2_real_sigkill_scaled_acked_transactions_with_inflight_atomicity_recon
     // Let child continue actively committing past the watermark while concurrent MVCC checkpoints run,
     // then deliver real OS SIGKILL (`kill -9`).
     std::thread::sleep(Duration::from_millis(90));
-    let kill_status = Command::new("kill")
-        .args(["-9", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(kill_status.success(), "kill -9 must succeed");
+    #[cfg(unix)]
+    {
+        let kill_status = Command::new("kill")
+            .args(["-9", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill_status.success(), "kill -9 must succeed");
+    }
+    #[cfg(not(unix))]
+    {
+        child.kill().expect("forced child termination failed");
+    }
     let exit_status = child.wait().unwrap();
     #[cfg(unix)]
     {

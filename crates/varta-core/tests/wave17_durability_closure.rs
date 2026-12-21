@@ -124,12 +124,23 @@ fn read_ack_ledger(ack_path: &Path) -> Vec<(i64, i64)> {
         .collect()
 }
 
+#[cfg(unix)]
 fn send_sigkill(pid: u32) {
     let status = Command::new("kill")
         .args(["-9", &pid.to_string()])
         .status()
         .unwrap();
     assert!(status.success(), "kill -9 failed");
+}
+
+#[cfg(not(unix))]
+fn send_sigkill(pid: u32) {
+    // Safe Windows forced termination via `taskkill /F /PID` (no unsafe code).
+    let status = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "taskkill /F failed");
 }
 
 #[tokio::test]
