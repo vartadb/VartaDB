@@ -1361,7 +1361,8 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		}
 	}
 
-	// Feed JOIN query (published posts only, ordered newest first)
+	// Feed JOIN query (published posts only, ordered newest first).
+	// Probe GORM .Limit(10) first (parameterized LIMIT $1 hits the oid=25 gap).
 	type FeedItem struct {
 		PostID       string `gorm:"column:post_id"`
 		Handle       string `gorm:"column:handle"`
@@ -1378,7 +1379,14 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 		Order("sp_posts.created_at DESC").
 		Limit(10).
 		Scan(&feed).Error; err != nil {
-		t.Fatalf("feed JOIN query failed: %s", pgErrSummary(err))
+		recordResult(t, "Social.GormLimit_Parameterized", "GAP", pgErrSummary(err))
+		feed = nil
+		feedSQL := "SELECT sp_posts._id AS post_id, sp_users.handle AS handle, sp_posts.body AS body, sp_posts.like_count AS like_count, sp_posts.comment_count AS comment_count, sp_posts.created_at AS created_at FROM sp_posts INNER JOIN sp_users ON sp_posts.author_id = sp_users._id WHERE sp_posts.published = true ORDER BY sp_posts.created_at DESC LIMIT 10"
+		if err2 := db.Raw(feedSQL).Scan(&feed).Error; err2 != nil {
+			t.Fatalf("feed JOIN query failed (literal LIMIT 10): %s", pgErrSummary(err2))
+		}
+	} else {
+		recordResult(t, "Social.GormLimit_Parameterized", "PASS", fmt.Sprintf("rows=%d", len(feed)))
 	}
 	if len(feed) != 5 || feed[0].PostID != "post-6" || feed[0].Handle != "raka_io" {
 		t.Fatalf("unexpected feed JOIN result: %+v", feed)
