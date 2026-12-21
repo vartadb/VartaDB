@@ -6,7 +6,10 @@ pub mod server;
 pub mod store;
 
 pub use resp2::{parse_resp2, RespError, RespValue};
-pub use server::{execute_resp_command, spawn_loopback_server};
+pub use server::{
+    execute_resp_command, execute_resp_command_with_auth, spawn_authenticated_loopback_server,
+    spawn_loopback_server, CacheAuthConfig,
+};
 pub use store::{CacheError, CacheIsolationPolicy, CacheOrigin, VartaCache};
 
 #[cfg(test)]
@@ -322,5 +325,78 @@ mod tests {
         let cache = VartaCache::new(4096);
         assert!(!cache.policy.authoritative);
         assert_eq!(cache.policy.origin, CacheOrigin::EphemeralCache);
+    }
+
+    #[tokio::test]
+    async fn auth_enforced_rejects_unauthenticated_and_wrong_password() {
+        let cache = Arc::new(Mutex::new(VartaCache::new(64 * 1024)));
+
+        // Empty password must fail closed on server startup
+        assert!(spawn_authenticated_loopback_server(Arc::clone(&cache), "")
+            .await
+            .is_err());
+
+        let (addr, handle) =
+            spawn_authenticated_loopback_server(Arc::clone(&cache), "CacheSecret!2026")
+                .await
+                .expect("auth server");
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = [0u8; 512];
+
+        // Pre-auth commands MUST fail closed with -NOAUTH
+        for pre_cmd in [
+            vec!["PING"],
+            vec!["GET", "secret"],
+            vec!["SET", "secret", "leak"],
+            vec!["DBSIZE"],
+            vec!["FLUSHDB"],
+        ] {
+            s.write_all(&cmd(&pre_cmd)).await.expect("write pre");
+            let n = s.read(&mut buf).await.expect("read pre");
+            let reply = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                reply.starts_with("-NOAUTH"),
+                "expected -NOAUTH for {pre_cmd:?}, got {reply:?}"
+            );
+        }
+
+        // Wrong password and empty password MUST fail closed with -WRONGPASS
+        for bad_pw in ["wrong", ""] {
+            s.write_all(&cmd(&["AUTH", bad_pw]))
+                .await
+                .expect("write bad auth");
+            let n = s.read(&mut buf).await.expect("read bad auth");
+            let reply = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                reply.starts_with("-WRONGPASS"),
+                "expected -WRONGPASS for bad auth, got {reply:?}"
+            );
+        }
+
+        // Still unauthenticated after failed AUTH
+        s.write_all(&cmd(&["GET", "secret"]))
+            .await
+            .expect("get after bad");
+        let n = s.read(&mut buf).await.expect("read after bad");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("-NOAUTH"));
+
+        // Valid AUTH succeeds and unlocks commands for this connection only
+        s.write_all(&cmd(&["AUTH", "CacheSecret!2026"]))
+            .await
+            .expect("write good auth");
+        let n = s.read(&mut buf).await.expect("read good auth");
+        assert_eq!(&buf[..n], b"+OK\r\n");
+
+        s.write_all(&cmd(&["SET", "k", "v"])).await.expect("set");
+        let n = s.read(&mut buf).await.expect("read set");
+        assert_eq!(&buf[..n], b"+OK\r\n");
+
+        // Second connection starts unauthenticated (no cross-connection auth leak)
+        let mut s2 = TcpStream::connect(addr).await.expect("connect 2");
+        s2.write_all(&cmd(&["GET", "k"])).await.expect("s2 get");
+        let n = s2.read(&mut buf).await.expect("s2 read");
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("-NOAUTH"));
+
+        handle.abort();
     }
 }

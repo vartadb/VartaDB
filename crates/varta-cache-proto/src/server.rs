@@ -9,7 +9,37 @@ use crate::resp2::{
 };
 use crate::store::VartaCache;
 
+/// Authentication settings for the isolated VartaCache RESP2 listener (`W57-CACHE-NO-AUTH`).
+#[derive(Debug, Clone, Default)]
+pub struct CacheAuthConfig {
+    /// When `Some`, every command except `AUTH` fails closed with `-NOAUTH` until the
+    /// connection authenticates with a constant-time match against this password.
+    pub require_password: Option<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub async fn execute_resp_command(cache: &Arc<Mutex<VartaCache>>, cmd: RespValue) -> RespValue {
+    let mut authenticated = true;
+    execute_resp_command_with_auth(cache, cmd, &CacheAuthConfig::default(), &mut authenticated)
+        .await
+}
+
+pub async fn execute_resp_command_with_auth(
+    cache: &Arc<Mutex<VartaCache>>,
+    cmd: RespValue,
+    auth: &CacheAuthConfig,
+    authenticated: &mut bool,
+) -> RespValue {
     let items = match cmd {
         RespValue::Array(Some(items)) if !items.is_empty() => items,
         _ => return RespValue::Error("ERR invalid command frame".to_string()),
@@ -25,6 +55,26 @@ pub async fn execute_resp_command(cache: &Arc<Mutex<VartaCache>>, cmd: RespValue
     }
 
     let op = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    if op == "AUTH" {
+        if args.len() != 2 {
+            return RespValue::Error("ERR wrong number of arguments for 'auth'".to_string());
+        }
+        let Some(ref expected) = auth.require_password else {
+            *authenticated = true;
+            return RespValue::SimpleString("OK".to_string());
+        };
+        if args[1].is_empty() || !constant_time_eq(&args[1], expected.as_bytes()) {
+            *authenticated = false;
+            return RespValue::Error("WRONGPASS invalid username-password pair".to_string());
+        }
+        *authenticated = true;
+        return RespValue::SimpleString("OK".to_string());
+    }
+
+    if auth.require_password.is_some() && !*authenticated {
+        return RespValue::Error("NOAUTH Authentication required.".to_string());
+    }
+
     let mut guard = cache.lock().await;
 
     match op.as_str() {
@@ -132,7 +182,12 @@ pub async fn execute_resp_command(cache: &Arc<Mutex<VartaCache>>, cmd: RespValue
     }
 }
 
-async fn handle_client(mut stream: TcpStream, cache: Arc<Mutex<VartaCache>>) {
+async fn handle_client(
+    mut stream: TcpStream,
+    cache: Arc<Mutex<VartaCache>>,
+    auth: Arc<CacheAuthConfig>,
+) {
+    let mut authenticated = auth.require_password.is_none();
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     loop {
@@ -144,7 +199,9 @@ async fn handle_client(mut stream: TcpStream, cache: Arc<Mutex<VartaCache>>) {
             match parse_resp2(&buf, DEFAULT_MAX_BULK_BYTES, DEFAULT_MAX_ARRAY_LEN) {
                 Ok((val, used)) => {
                     buf.drain(..used);
-                    let resp = execute_resp_command(&cache, val).await;
+                    let resp =
+                        execute_resp_command_with_auth(&cache, val, &auth, &mut authenticated)
+                            .await;
                     if stream.write_all(&resp.serialize()).await.is_err() {
                         return;
                     }
@@ -163,13 +220,43 @@ async fn handle_client(mut stream: TcpStream, cache: Arc<Mutex<VartaCache>>) {
 pub async fn spawn_loopback_server(
     cache: Arc<Mutex<VartaCache>>,
 ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
+    spawn_loopback_server_inner(cache, CacheAuthConfig::default()).await
+}
+
+/// Spawns an isolated loopback VartaCache listener requiring `AUTH` before any command.
+/// Fails closed if `required_password` is empty.
+pub async fn spawn_authenticated_loopback_server(
+    cache: Arc<Mutex<VartaCache>>,
+    required_password: &str,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
+    if required_password.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache auth password must be non-empty",
+        ));
+    }
+    spawn_loopback_server_inner(
+        cache,
+        CacheAuthConfig {
+            require_password: Some(required_password.to_string()),
+        },
+    )
+    .await
+}
+
+async fn spawn_loopback_server_inner(
+    cache: Arc<Mutex<VartaCache>>,
+    auth: CacheAuthConfig,
+) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let auth = Arc::new(auth);
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let c = Arc::clone(&cache);
+            let a = Arc::clone(&auth);
             tokio::spawn(async move {
-                handle_client(stream, c).await;
+                handle_client(stream, c, a).await;
             });
         }
     });
