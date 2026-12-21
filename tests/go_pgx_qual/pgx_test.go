@@ -196,17 +196,26 @@ func TestPgxSecurityControlsEmptyUnknownAndRecovery(t *testing.T) {
 		t.Logf("unknown username rejected: %v", err)
 	}
 
-	// 3. Valid credentials must still succeed after repeated failed auth (clean session/permit release)
+	// 3. Repeated failed authentication must not leak sessions/permits or break valid login
+	for i := 0; i < 20; i++ {
+		badDSN := fmt.Sprintf("postgres://varta:bad-attempt-%d@%s/default?sslmode=disable", i, addr)
+		if c, err := pgx.Connect(ctx, badDSN); err == nil {
+			_ = c.Close(ctx)
+			t.Fatalf("failed-auth burst iteration %d unexpectedly succeeded", i)
+		}
+	}
+
+	// 4. Valid credentials must still succeed after repeated failed auth (clean session/permit release)
 	conn, err := pgx.Connect(ctx, pgDSN(t, pass))
 	if err != nil {
 		t.Fatalf("valid auth failed after rejected attempts: %v", err)
 	}
 	defer conn.Close(ctx)
 	var one int64
-	if err := conn.QueryRow(ctx, "SELECT 1;").Scan(&one); err != nil || one != 1 {
-		t.Fatalf("SELECT 1 after recovery failed: val=%d err=%v", one, err)
+	if err := conn.QueryRow(ctx, "SELECT qty FROM xproto WHERE _id = 'xp-1';").Scan(&one); err != nil || one != 42 {
+		t.Fatalf("recovery query failed: val=%d err=%v", one, err)
 	}
-	t.Logf("post-rejection recovery verified: SELECT 1 -> %d", one)
+	t.Logf("post-rejection recovery verified after 22 rejected attempts: SELECT qty -> %d", one)
 }
 
 func TestPgxPoolCrudAndTransactions(t *testing.T) {
