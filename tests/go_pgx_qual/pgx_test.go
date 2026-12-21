@@ -171,6 +171,44 @@ func TestPgxWrongPasswordRejected(t *testing.T) {
 	t.Logf("wrong password rejected as expected: %v", err)
 }
 
+func TestPgxSecurityControlsEmptyUnknownAndRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	addr := os.Getenv("VARTADB_PG_ADDR")
+	pass := ownerPass(t)
+
+	// 1. Empty password must fail closed
+	emptyDSN := fmt.Sprintf("postgres://varta:@%s/default?sslmode=disable", addr)
+	if conn, err := pgx.Connect(ctx, emptyDSN); err == nil {
+		_ = conn.Close(ctx)
+		t.Fatal("empty password unexpectedly authenticated over PGWire")
+	} else {
+		t.Logf("empty password rejected: %v", err)
+	}
+
+	// 2. Unknown username with valid owner password must fail closed (no fallback creds!)
+	unknownDSN := fmt.Sprintf("postgres://ghost_user:%s@%s/default?sslmode=disable", url.QueryEscape(pass), addr)
+	if conn, err := pgx.Connect(ctx, unknownDSN); err == nil {
+		_ = conn.Close(ctx)
+		t.Fatal("unknown username unexpectedly authenticated over PGWire")
+	} else {
+		t.Logf("unknown username rejected: %v", err)
+	}
+
+	// 3. Valid credentials must still succeed after repeated failed auth (clean session/permit release)
+	conn, err := pgx.Connect(ctx, pgDSN(t, pass))
+	if err != nil {
+		t.Fatalf("valid auth failed after rejected attempts: %v", err)
+	}
+	defer conn.Close(ctx)
+	var one int64
+	if err := conn.QueryRow(ctx, "SELECT 1;").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("SELECT 1 after recovery failed: val=%d err=%v", one, err)
+	}
+	t.Logf("post-rejection recovery verified: SELECT 1 -> %d", one)
+}
+
 func TestPgxPoolCrudAndTransactions(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

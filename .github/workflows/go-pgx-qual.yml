@@ -96,6 +96,13 @@ jobs:
           VARTADB_PASSWORD="$PASS" \
           go test -C tests/go_pgx_qual -v -count=1 ./... 2>&1 | tee artifacts/pgx-qual/go_pgx_output.log
 
+          # Log redaction control: plaintext owner password must never appear in server logs
+          if grep -qF "$PASS" artifacts/pgx-qual/vartadb_server.log; then
+            echo "ERROR: plaintext password leaked in vartadb_server.log!" >&2
+            exit 1
+          fi
+          echo "server_log_password_redacted=true" | tee -a artifacts/pgx-qual/PROVENANCE.txt
+
       - name: Upload PGWire + pgx/v5 evidence artifacts
         uses: actions/upload-artifact@v4
         if: always()
