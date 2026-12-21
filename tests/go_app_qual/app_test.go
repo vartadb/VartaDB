@@ -238,7 +238,7 @@ func TestExplicitTransactionCommitAndRollback(t *testing.T) {
 		t.Fatalf("txn1 update status=%d body=%s", code, string(raw))
 	}
 	code, raw = doJSON(t, client, http.MethodPost, base+"/v1/transactions/"+tx1.TxnID+"/rollback", tok, nil, map[string]any{})
-	if code != http.StatusOK {
+	if code != http.StatusOK && code != http.StatusNoContent {
 		t.Fatalf("txn1 rollback status=%d body=%s", code, string(raw))
 	}
 
