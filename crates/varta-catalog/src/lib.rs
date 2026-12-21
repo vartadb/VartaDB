@@ -34,6 +34,31 @@ pub enum FieldConstraint {
     },
 }
 
+/// Dialect origin for native identity / auto-increment column metadata (Wave 42 Track D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityDialect {
+    /// PostgreSQL `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` / `SERIAL`.
+    Postgres,
+    /// MySQL `AUTO_INCREMENT`.
+    MySql,
+    /// Oracle 19c `GENERATED { ALWAYS | BY DEFAULT [ON NULL] } AS IDENTITY`.
+    Oracle19c,
+    /// SQL Server `IDENTITY(seed, increment)`.
+    SqlServer,
+    /// Db2 LUW `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
+    Db2Luw,
+}
+
+/// Durable identity / auto-increment column specification bound to a backing native sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySpec {
+    pub dialect: IdentityDialect,
+    /// When `true`, explicit user-supplied values for this column are rejected unless overridden.
+    pub always: bool,
+    /// Qualified or unqualified backing native sequence name within the table namespace.
+    pub sequence_name: String,
+}
+
 /// Definition of a single field in an optional collection schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDef {
@@ -43,17 +68,27 @@ pub struct FieldDef {
     /// Optional nested schema when `field_type == FieldType::Object` (`LS05`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fields: Option<BTreeMap<String, FieldDef>>,
+    /// Optional durable identity / auto-increment metadata backed by a native sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentitySpec>,
 }
 
 impl FieldDef {
-    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`.
+    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None` and `identity: None`.
     pub fn scalar(field_type: FieldType, required: bool, nullable: bool) -> Self {
         Self {
             field_type,
             required,
             nullable,
             nested_fields: None,
+            identity: None,
         }
+    }
+
+    /// Attaches an [`IdentitySpec`] to this [`FieldDef`].
+    pub fn with_identity(mut self, spec: IdentitySpec) -> Self {
+        self.identity = Some(spec);
+        self
     }
 }
 
@@ -1107,6 +1142,7 @@ mod tests {
                     required: false,
                     nullable: false,
                     nested_fields: Some(nested_address),
+                    identity: None,
                 },
             ),
         ]);
@@ -1352,5 +1388,35 @@ mod tests {
         assert_eq!(all.len(), 32 * 320);
         assert_eq!(*all.iter().next().unwrap(), 1);
         assert_eq!(*all.iter().next_back().unwrap(), (32 * 320) as i64);
+    }
+
+    #[test]
+    fn identity_spec_serde_roundtrip_and_legacy_field_def_compat() {
+        let legacy_json = r#"{"field_type":"int","required":true,"nullable":false}"#;
+        let legacy: FieldDef = serde_json::from_str(legacy_json).expect("legacy FieldDef decode");
+        assert!(legacy.identity.is_none());
+        let reencoded = serde_json::to_string(&legacy).expect("legacy FieldDef encode");
+        assert!(!reencoded.contains("identity"));
+
+        for dialect in [
+            IdentityDialect::Postgres,
+            IdentityDialect::MySql,
+            IdentityDialect::Oracle19c,
+            IdentityDialect::SqlServer,
+            IdentityDialect::Db2Luw,
+        ] {
+            let spec = IdentitySpec {
+                dialect,
+                always: matches!(
+                    dialect,
+                    IdentityDialect::Postgres | IdentityDialect::Oracle19c
+                ),
+                sequence_name: "orders_id_seq".to_string(),
+            };
+            let fd = FieldDef::scalar(FieldType::Int, true, false).with_identity(spec.clone());
+            let json = serde_json::to_string(&fd).expect("identity FieldDef encode");
+            let decoded: FieldDef = serde_json::from_str(&json).expect("identity FieldDef decode");
+            assert_eq!(decoded.identity, Some(spec));
+        }
     }
 }

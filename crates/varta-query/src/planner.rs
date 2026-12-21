@@ -662,7 +662,21 @@ pub fn plan_ir_statement(
             let coll_def = catalog.get_collection(collection)?;
             let bound_map = bind_object(object, params)?;
             let doc = Document::from_object(bound_map, limits)?;
-            coll_def.validate_document(&doc)?;
+            // Defer requiredness of identity columns until sequence allocation runs
+            // in `varta-core`; `varta-txn` still enforces full schema at commit time.
+            if let Some(schema) = &coll_def.schema {
+                if schema.fields.values().any(|f| f.identity.is_some()) {
+                    let mut pre_schema = schema.clone();
+                    for f in pre_schema.fields.values_mut() {
+                        if f.identity.is_some() {
+                            f.required = false;
+                        }
+                    }
+                    pre_schema.validate_document(&doc)?;
+                } else {
+                    schema.validate_document(&doc)?;
+                }
+            }
             let conflict_plan = match on_conflict {
                 None => None,
                 Some(OnConflictPolicy::DoNothing { target_columns }) => {
