@@ -91,30 +91,47 @@ func ownerPass(t *testing.T) string {
 	return p
 }
 
-func pgDSNFor(addr, user, password string) string {
-	return fmt.Sprintf("postgres://%s:%s@%s/default?sslmode=disable",
-		url.QueryEscape(user), url.QueryEscape(password), addr)
+func pgDSNFor(addr, user, password, extraQuery string) string {
+	q := "sslmode=disable"
+	if extraQuery != "" {
+		q += "&" + extraQuery
+	}
+	return fmt.Sprintf("postgres://%s:%s@%s/default?%s",
+		url.QueryEscape(user), url.QueryEscape(password), addr, q)
 }
 
 func pgDSN(t *testing.T, password string) string {
 	t.Helper()
-	return pgDSNFor(pgAddr(t), ownerUser(), password)
+	return pgDSNFor(pgAddr(t), ownerUser(), password, "")
 }
 
-func openGorm(t *testing.T, simpleProtocol bool, prepareStmt bool) *gorm.DB {
+func openGormMode(t *testing.T, simpleProtocol bool, prepareStmt bool, extraQuery string) *gorm.DB {
 	t.Helper()
 	cfg := &gorm.Config{
 		PrepareStmt: prepareStmt,
 		Logger:      logger.Default.LogMode(logger.Silent),
 	}
 	db, err := gorm.Open(postgres.New(postgres.Config{
-		DSN:                  pgDSN(t, ownerPass(t)),
+		DSN:                  pgDSNFor(pgAddr(t), ownerUser(), ownerPass(t), extraQuery),
 		PreferSimpleProtocol: simpleProtocol,
 	}), cfg)
 	if err != nil {
-		t.Fatalf("gorm.Open(simple=%v, prepare=%v): %v", simpleProtocol, prepareStmt, err)
+		t.Fatalf("gorm.Open(simple=%v, prepare=%v, query=%q): %v", simpleProtocol, prepareStmt, extraQuery, err)
 	}
 	return db
+}
+
+func openGorm(t *testing.T, simpleProtocol bool, prepareStmt bool) *gorm.DB {
+	t.Helper()
+	return openGormMode(t, simpleProtocol, prepareStmt, "")
+}
+
+// openGormExec uses pgx QueryExecModeExec (extended protocol with typed parameter OIDs
+// and without Describe 'S', avoiding both simple-protocol string quoting and the empty
+// ParameterDescription gap on VartaDB 86c3c6b199).
+func openGormExec(t *testing.T) *gorm.DB {
+	t.Helper()
+	return openGormMode(t, false, false, "default_query_exec_mode=exec")
 }
 
 func closeGorm(t *testing.T, db *gorm.DB) {
@@ -347,8 +364,8 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 	base := httpBase(t)
 	tok := httpLogin(t, base, ownerPass(t))
 
-	t.Run("SimpleProtocol_CRUD", func(t *testing.T) {
-		db := openGorm(t, true, false)
+	t.Run("ExecMode_TypedCRUD", func(t *testing.T) {
+		db := openGormExec(t)
 		defer closeGorm(t, db)
 
 		execDDL(t, db, "CREATE TABLE gorm_items (_id TEXT PRIMARY KEY, name TEXT NOT NULL, qty BIGINT NOT NULL, active BOOLEAN NOT NULL, score DOUBLE PRECISION NOT NULL);")
@@ -402,11 +419,11 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 
 		var cnt int64
 		if err := db.Model(&GormItem{}).Count(&cnt).Error; err != nil {
-			recordResult(t, "CRUD.SimpleProtocol.Count", "GAP", pgErrSummary(err))
+			recordResult(t, "CRUD.ExecMode.Count", "GAP", pgErrSummary(err))
 		} else if cnt != 2 {
 			t.Fatalf("expected Count=2, got %d", cnt)
 		} else {
-			recordResult(t, "CRUD.SimpleProtocol.Count", "PASS", fmt.Sprintf("count=%d", cnt))
+			recordResult(t, "CRUD.ExecMode.Count", "PASS", fmt.Sprintf("count=%d", cnt))
 		}
 
 		if err := db.Delete(&GormItem{ID: "g-2"}).Error; err != nil {
@@ -417,7 +434,23 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			t.Fatalf("expected ErrRecordNotFound after Delete, got: %v", err)
 		}
-		recordResult(t, "CRUD.SimpleProtocol", "PASS", "Create/First/Find/Updates/HTTP-CrossVerify/Delete verified")
+		recordResult(t, "CRUD.ExecMode_TypedCRUD", "PASS", "default_query_exec_mode=exec Create/First/Find/Updates/HTTP-CrossVerify/Delete verified")
+	})
+
+	t.Run("SimpleProtocol_TypedProbe", func(t *testing.T) {
+		db := openGorm(t, true, false)
+		defer closeGorm(t, db)
+		item := GormItem{ID: "sp-1", Name: "SimpleAlpha", Qty: 10, Active: true, Score: 4.5}
+		if err := db.Create(&item).Error; err != nil {
+			recordResult(t, "CRUD.SimpleProtocol_Typed", "GAP", "Create failed: "+pgErrSummary(err))
+			return
+		}
+		var got GormItem
+		if err := db.First(&got, "_id = ?", "sp-1").Error; err != nil {
+			recordResult(t, "CRUD.SimpleProtocol_Typed", "GAP", "First failed: "+pgErrSummary(err))
+			return
+		}
+		recordResult(t, "CRUD.SimpleProtocol_Typed", "PASS", fmt.Sprintf("row=%+v", got))
 	})
 
 	runExtendedProbe := func(t *testing.T, label string, prepareStmt bool) {
@@ -462,8 +495,8 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 		recordResult(t, label, "PASS", fmt.Sprintf("extended protocol (prepareStmt=%v) full CRUD verified", prepareStmt))
 	}
 
-	t.Run("ExtendedProtocol_Unprepared", func(t *testing.T) {
-		runExtendedProbe(t, "CRUD.ExtendedProtocol_Unprepared", false)
+	t.Run("ExtendedProtocol_CacheStatement_Default", func(t *testing.T) {
+		runExtendedProbe(t, "CRUD.ExtendedProtocol_CacheStatement_Default", false)
 	})
 
 	t.Run("ExtendedProtocol_PreparedStatements", func(t *testing.T) {
@@ -471,7 +504,7 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 	})
 
 	t.Run("TimestampColumnProbe", func(t *testing.T) {
-		db := openGorm(t, true, false)
+		db := openGormExec(t)
 		defer closeGorm(t, db)
 		if err := db.Exec("CREATE TABLE gorm_ts_items (_id TEXT PRIMARY KEY, label TEXT NOT NULL, created_at TIMESTAMP NOT NULL);").Error; err != nil {
 			recordResult(t, "CRUD.Timestamp_TimeTime", "GAP", "CREATE TABLE failed: "+pgErrSummary(err))
@@ -480,12 +513,12 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 		now := time.Date(2026, 12, 21, 12, 30, 0, 0, time.UTC)
 		rec := GormTSItem{ID: "ts-1", Label: "hello", CreatedAt: now}
 		if err := db.Create(&rec).Error; err != nil {
-			recordResult(t, "CRUD.Timestamp_TimeTime", "GAP", "Create failed: "+pgErrSummary(err))
+			recordResult(t, "CRUD.Timestamp_TimeTime", "GAP", "Create failed (exec mode): "+pgErrSummary(err))
 			return
 		}
 		var fetched GormTSItem
 		if err := db.First(&fetched, "_id = ?", "ts-1").Error; err != nil {
-			recordResult(t, "CRUD.Timestamp_TimeTime", "GAP", "First/Scan failed: "+pgErrSummary(err))
+			recordResult(t, "CRUD.Timestamp_TimeTime", "GAP", "First/Scan failed (exec mode): "+pgErrSummary(err))
 			return
 		}
 		if !fetched.CreatedAt.Equal(now) {
@@ -496,7 +529,7 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 	})
 
 	t.Run("IntegerPK_AutoReturningProbe", func(t *testing.T) {
-		db := openGorm(t, true, false)
+		db := openGormExec(t)
 		defer closeGorm(t, db)
 		if err := db.Exec("CREATE TABLE gorm_autopk_items (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name TEXT NOT NULL);").Error; err != nil {
 			recordResult(t, "CRUD.IntegerPK_AutoReturning", "GAP", "CREATE TABLE failed: "+pgErrSummary(err))
@@ -516,28 +549,23 @@ func TestGormConnectionAndBasicCRUD(t *testing.T) {
 }
 
 func TestGormAutoMigrateAndIntrospection(t *testing.T) {
-	t.Run("AutoMigrate_SimpleProtocol", func(t *testing.T) {
-		db := openGorm(t, true, false)
+	t.Run("AutoMigrate_FirstAndSecondRun", func(t *testing.T) {
+		db := openGormExec(t)
 		defer closeGorm(t, db)
 		if err := db.AutoMigrate(&AutoMigWidget{}); err != nil {
-			recordResult(t, "AutoMigrate.SimpleProtocol", "GAP", pgErrSummary(err))
-			return
+			recordResult(t, "AutoMigrate.FirstRun", "GAP", pgErrSummary(err))
+		} else {
+			recordResult(t, "AutoMigrate.FirstRun", "PASS", "created gorm_automig_widgets (note: HasTable errored on CURRENT_SCHEMA so GORM ran CREATE TABLE unconditionally)")
 		}
-		recordResult(t, "AutoMigrate.SimpleProtocol", "PASS", "AutoMigrate succeeded for AutoMigWidget")
-	})
-
-	t.Run("AutoMigrate_ExtendedProtocol", func(t *testing.T) {
-		db := openGorm(t, false, false)
-		defer closeGorm(t, db)
 		if err := db.AutoMigrate(&AutoMigWidget{}); err != nil {
-			recordResult(t, "AutoMigrate.ExtendedProtocol", "GAP", pgErrSummary(err))
-			return
+			recordResult(t, "AutoMigrate.IdempotentSecondRun", "GAP", pgErrSummary(err))
+		} else {
+			recordResult(t, "AutoMigrate.IdempotentSecondRun", "PASS", "second AutoMigrate call succeeded idempotently")
 		}
-		recordResult(t, "AutoMigrate.ExtendedProtocol", "PASS", "AutoMigrate succeeded in extended protocol")
 	})
 
 	t.Run("Migrator_HasTable", func(t *testing.T) {
-		db := openGorm(t, true, false)
+		db := openGormExec(t)
 		defer closeGorm(t, db)
 
 		sess1 := db.Session(&gorm.Session{})
@@ -545,7 +573,7 @@ func TestGormAutoMigrateAndIntrospection(t *testing.T) {
 		if sess1.Error != nil {
 			recordResult(t, "Migrator.HasTable.Existing", "GAP", pgErrSummary(sess1.Error))
 		} else if !hasExisting {
-			recordResult(t, "Migrator.HasTable.Existing", "GAP", "returned false for existing table gorm_items (no error)")
+			recordResult(t, "Migrator.HasTable.Existing", "GAP", "returned false for existing table gorm_items (GORM swallows CURRENT_SCHEMA() error)")
 		} else {
 			recordResult(t, "Migrator.HasTable.Existing", "PASS", "returned true for gorm_items")
 		}
@@ -570,7 +598,7 @@ func TestGormAutoMigrateAndIntrospection(t *testing.T) {
 		}
 		defer conn.Close(ctx)
 
-		probes := []struct {
+		metaProbes := []struct {
 			name string
 			sql  string
 		}{
@@ -578,6 +606,48 @@ func TestGormAutoMigrateAndIntrospection(t *testing.T) {
 			{"Meta.Version", "SELECT version()"},
 			{"Meta.CurrentDatabase", "SELECT current_database()"},
 			{"Meta.CurrentSchema", "SELECT current_schema()"},
+		}
+		for _, p := range metaProbes {
+			// Extended protocol (default pgx)
+			rows, qerr := conn.Query(ctx, p.sql)
+			if qerr != nil {
+				recordResult(t, p.name+".Extended", "GAP", pgErrSummary(qerr))
+			} else {
+				cnt := 0
+				for rows.Next() {
+					cnt++
+				}
+				rerr := rows.Err()
+				rows.Close()
+				if rerr != nil {
+					recordResult(t, p.name+".Extended", "GAP", pgErrSummary(rerr))
+				} else {
+					recordResult(t, p.name+".Extended", "PASS", fmt.Sprintf("rows=%d", cnt))
+				}
+			}
+			// Simple protocol (exercises engine_bridge.rs execute_sql_statement intercept)
+			rowsS, qerrS := conn.Query(ctx, p.sql, pgx.QueryExecModeSimpleProtocol)
+			if qerrS != nil {
+				recordResult(t, p.name+".Simple", "GAP", pgErrSummary(qerrS))
+			} else {
+				cnt := 0
+				for rowsS.Next() {
+					cnt++
+				}
+				rerr := rowsS.Err()
+				rowsS.Close()
+				if rerr != nil {
+					recordResult(t, p.name+".Simple", "GAP", pgErrSummary(rerr))
+				} else {
+					recordResult(t, p.name+".Simple", "PASS", fmt.Sprintf("rows=%d", cnt))
+				}
+			}
+		}
+
+		catalogProbes := []struct {
+			name string
+			sql  string
+		}{
 			{"Catalog.pg_namespace", "SELECT nspname FROM pg_catalog.pg_namespace"},
 			{"Catalog.pg_class", "SELECT relname FROM pg_catalog.pg_class"},
 			{"Catalog.pg_type", "SELECT typname FROM pg_catalog.pg_type"},
@@ -585,8 +655,7 @@ func TestGormAutoMigrateAndIntrospection(t *testing.T) {
 			{"Catalog.information_schema_tables", "SELECT table_name FROM information_schema.tables"},
 			{"Catalog.information_schema_columns", "SELECT table_name, column_name FROM information_schema.columns"},
 		}
-
-		for _, p := range probes {
+		for _, p := range catalogProbes {
 			rows, qerr := conn.Query(ctx, p.sql)
 			if qerr != nil {
 				recordResult(t, p.name, "GAP", pgErrSummary(qerr))
@@ -608,7 +677,7 @@ func TestGormAutoMigrateAndIntrospection(t *testing.T) {
 }
 
 func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
-	db := openGorm(t, true, false)
+	db := openGormExec(t)
 	defer closeGorm(t, db)
 
 	execDDL(t, db, "CREATE TABLE gorm_orgs (_id TEXT PRIMARY KEY, org_name TEXT NOT NULL);")
@@ -725,31 +794,52 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 
 	t.Run("InnerAndLeftJoins", func(t *testing.T) {
 		type JoinRow struct {
-			MemberID   string `gorm:"column:_id"`
+			MemberID   string `gorm:"column:member_id"`
 			MemberName string `gorm:"column:member_name"`
 			OrgName    string `gorm:"column:org_name"`
 		}
+		// Canonical left.col = right.col ON clause order
 		var innerRows []JoinRow
 		if err := db.Table("gorm_members").
-			Select("gorm_members._id, gorm_members.member_name, gorm_orgs.org_name").
-			Joins("INNER JOIN gorm_orgs ON gorm_orgs._id = gorm_members.org_id").
+			Select("gorm_members._id AS member_id, gorm_members.member_name AS member_name, gorm_orgs.org_name AS org_name").
+			Joins("INNER JOIN gorm_orgs ON gorm_members.org_id = gorm_orgs._id").
 			Order("gorm_members._id ASC").
 			Scan(&innerRows).Error; err != nil {
 			t.Fatalf("INNER JOIN failed: %s", pgErrSummary(err))
 		}
 		if len(innerRows) < 2 || innerRows[0].OrgName != "Acme Media" {
-			t.Fatalf("unexpected INNER JOIN results: %+v", innerRows)
+			var rawMaps []map[string]any
+			_ = db.Table("gorm_members").
+				Select("gorm_members._id AS member_id, gorm_members.member_name AS member_name, gorm_orgs.org_name AS org_name").
+				Joins("INNER JOIN gorm_orgs ON gorm_members.org_id = gorm_orgs._id").
+				Order("gorm_members._id ASC").
+				Scan(&rawMaps).Error
+			t.Fatalf("unexpected INNER JOIN results: %+v raw=%+v", innerRows, rawMaps)
+		}
+		recordResult(t, "Query.InnerJoin", "PASS", fmt.Sprintf("rows=%d first=%+v", len(innerRows), innerRows[0]))
+
+		// Probe reversed ON clause order (gorm_orgs._id = gorm_members.org_id)
+		var revRows []JoinRow
+		if err := db.Table("gorm_members").
+			Select("gorm_members._id AS member_id, gorm_members.member_name AS member_name, gorm_orgs.org_name AS org_name").
+			Joins("INNER JOIN gorm_orgs ON gorm_orgs._id = gorm_members.org_id").
+			Scan(&revRows).Error; err != nil {
+			recordResult(t, "Query.InnerJoin.ReversedOnOrder", "GAP", pgErrSummary(err))
+		} else if len(revRows) == 0 {
+			recordResult(t, "Query.InnerJoin.ReversedOnOrder", "GAP", "returned 0 rows when ON clause puts right.col = left.col")
+		} else {
+			recordResult(t, "Query.InnerJoin.ReversedOnOrder", "PASS", fmt.Sprintf("rows=%d", len(revRows)))
 		}
 
 		type LeftJoinRow struct {
-			OrgID      string  `gorm:"column:_id"`
+			OrgID      string  `gorm:"column:org_id"`
 			OrgName    string  `gorm:"column:org_name"`
 			MemberName *string `gorm:"column:member_name"`
 		}
 		var leftRows []LeftJoinRow
 		if err := db.Table("gorm_orgs").
-			Select("gorm_orgs._id, gorm_orgs.org_name, gorm_members.member_name").
-			Joins("LEFT JOIN gorm_members ON gorm_members.org_id = gorm_orgs._id").
+			Select("gorm_orgs._id AS org_id, gorm_orgs.org_name AS org_name, gorm_members.member_name AS member_name").
+			Joins("LEFT JOIN gorm_members ON gorm_orgs._id = gorm_members.org_id").
 			Order("gorm_orgs._id ASC").
 			Scan(&leftRows).Error; err != nil {
 			recordResult(t, "Query.LeftJoin", "GAP", pgErrSummary(err))
@@ -765,7 +855,6 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 			}
 			recordResult(t, "Query.LeftJoin", "PASS", fmt.Sprintf("rows=%d org-2 preserved", len(leftRows)))
 		}
-		recordResult(t, "Query.InnerJoin", "PASS", fmt.Sprintf("rows=%d first=%+v", len(innerRows), innerRows[0]))
 	})
 
 	t.Run("PreloadHasManyProbe", func(t *testing.T) {
@@ -782,7 +871,7 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 	})
 
 	t.Run("ConnectionPoolAndConcurrency", func(t *testing.T) {
-		poolDB := openGorm(t, true, false)
+		poolDB := openGormExec(t)
 		defer closeGorm(t, poolDB)
 		sqlDB, err := poolDB.DB()
 		if err != nil {
@@ -869,7 +958,7 @@ func TestGormAssociationsJoinsAndTransactions(t *testing.T) {
 		}
 
 		// 5. Wrong password on distinct throwaway username (do NOT touch owner varta throttle counter)
-		badConn, authErr := pgx.Connect(ctx, pgDSNFor(pgAddr(t), "gorm_wrong_pw_probe", "bad-pass-xyz"))
+		badConn, authErr := pgx.Connect(ctx, pgDSNFor(pgAddr(t), "gorm_wrong_pw_probe", "bad-pass-xyz", ""))
 		if authErr == nil {
 			_ = badConn.Close(ctx)
 			t.Fatal("wrong credentials unexpectedly succeeded")
@@ -968,7 +1057,7 @@ func TestPgxNativeIdentityAndReturning(t *testing.T) {
 }
 
 func TestSyntheticDigitalSignageWorkload(t *testing.T) {
-	db := openGorm(t, true, false)
+	db := openGormExec(t)
 	defer closeGorm(t, db)
 	sqlDB, err := db.DB()
 	if err != nil {
@@ -1025,7 +1114,7 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 
 	// JOIN query: enabled schedules with playlist metadata
 	type ActiveScheduleView struct {
-		ScheduleID  string `gorm:"column:_id"`
+		ScheduleID  string `gorm:"column:schedule_id"`
 		DeviceID    string `gorm:"column:device_id"`
 		Title       string `gorm:"column:title"`
 		DurationSec int64  `gorm:"column:duration_sec"`
@@ -1033,8 +1122,8 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 	}
 	var views []ActiveScheduleView
 	if err := db.Table("ds_schedules").
-		Select("ds_schedules._id, ds_schedules.device_id, ds_playlists.title, ds_playlists.duration_sec, ds_schedules.priority").
-		Joins("INNER JOIN ds_playlists ON ds_playlists._id = ds_schedules.playlist_id").
+		Select("ds_schedules._id AS schedule_id, ds_schedules.device_id AS device_id, ds_playlists.title AS title, ds_playlists.duration_sec AS duration_sec, ds_schedules.priority AS priority").
+		Joins("INNER JOIN ds_playlists ON ds_schedules.playlist_id = ds_playlists._id").
 		Where("ds_schedules.enabled = ?", true).
 		Order("ds_schedules.priority DESC").
 		Scan(&views).Error; err != nil {
@@ -1138,7 +1227,7 @@ func TestSyntheticDigitalSignageWorkload(t *testing.T) {
 }
 
 func TestSyntheticSocialPlatformWorkload(t *testing.T) {
-	db := openGorm(t, true, false)
+	db := openGormExec(t)
 	defer closeGorm(t, db)
 	sqlDB, err := db.DB()
 	if err != nil {
@@ -1209,7 +1298,7 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 
 	// Feed JOIN query (published posts only, ordered newest first)
 	type FeedItem struct {
-		PostID       string `gorm:"column:_id"`
+		PostID       string `gorm:"column:post_id"`
 		Handle       string `gorm:"column:handle"`
 		Body         string `gorm:"column:body"`
 		LikeCount    int64  `gorm:"column:like_count"`
@@ -1218,8 +1307,8 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 	}
 	var feed []FeedItem
 	if err := db.Table("sp_posts").
-		Select("sp_posts._id, sp_users.handle, sp_posts.body, sp_posts.like_count, sp_posts.comment_count, sp_posts.created_at").
-		Joins("INNER JOIN sp_users ON sp_users._id = sp_posts.author_id").
+		Select("sp_posts._id AS post_id, sp_users.handle AS handle, sp_posts.body AS body, sp_posts.like_count AS like_count, sp_posts.comment_count AS comment_count, sp_posts.created_at AS created_at").
+		Joins("INNER JOIN sp_users ON sp_posts.author_id = sp_users._id").
 		Where("sp_posts.published = ?", true).
 		Order("sp_posts.created_at DESC").
 		Limit(10).
@@ -1232,14 +1321,14 @@ func TestSyntheticSocialPlatformWorkload(t *testing.T) {
 
 	// Comments JOIN query for post-1
 	type CommentView struct {
-		CommentID string `gorm:"column:_id"`
+		CommentID string `gorm:"column:comment_id"`
 		Handle    string `gorm:"column:handle"`
 		Body      string `gorm:"column:body"`
 	}
 	var cmViews []CommentView
 	if err := db.Table("sp_comments").
-		Select("sp_comments._id, sp_users.handle, sp_comments.body").
-		Joins("INNER JOIN sp_users ON sp_users._id = sp_comments.author_id").
+		Select("sp_comments._id AS comment_id, sp_users.handle AS handle, sp_comments.body AS body").
+		Joins("INNER JOIN sp_users ON sp_comments.author_id = sp_users._id").
 		Where("sp_comments.post_id = ?", "post-1").
 		Order("sp_comments._id ASC").
 		Scan(&cmViews).Error; err != nil {
