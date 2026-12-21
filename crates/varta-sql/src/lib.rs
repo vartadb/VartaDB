@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use varta_catalog::{CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef};
+use varta_catalog::{
+    CollectionSchema, CompositeForeignKey, FieldConstraint, FieldDef, IdentityDialect, IdentitySpec,
+};
 use varta_ir::{
     IrMerge, IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, JoinType, LimitSpec,
     MergeMatchedAction, MergeNotMatchedAction, MergeSource, MergeWhenClause, OnConflictPolicy,
@@ -1077,6 +1079,7 @@ impl<'a> SqlParser<'a> {
                         }
                     };
                     let mut nullable = true;
+                    let mut col_identity: Option<IdentitySpec> = None;
                     loop {
                         if self.consume_kw("PRIMARY") {
                             self.expect_kw("KEY")?;
@@ -1091,6 +1094,35 @@ impl<'a> SqlParser<'a> {
                             nullable = false;
                         } else if self.consume_kw("NULL") {
                             nullable = true;
+                        } else if self.consume_kw("GENERATED") {
+                            let always = if self.consume_kw("ALWAYS") {
+                                true
+                            } else if self.consume_kw("BY") {
+                                self.expect_kw("DEFAULT")?;
+                                false
+                            } else {
+                                return Err(VartaError::invalid_query(
+                                    "expected ALWAYS or BY DEFAULT after GENERATED",
+                                ));
+                            };
+                            self.expect_kw("AS")?;
+                            self.expect_kw("IDENTITY")?;
+                            // Consume optional parenthesized sequence options.
+                            if self.peek_kind() == Some(&SqlTokenKind::LParen) {
+                                self.next();
+                                while self.peek_kind() != Some(&SqlTokenKind::RParen)
+                                    && self.peek_kind().is_some()
+                                {
+                                    self.next();
+                                }
+                                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                            }
+                            col_identity = Some(IdentitySpec {
+                                dialect: IdentityDialect::Postgres,
+                                always,
+                                sequence_name: format!("{table}_{col}_seq"),
+                            });
+                            nullable = false;
                         } else if self.dialect == SqlDialect::SqlServer
                             && self.consume_kw("IDENTITY")
                         {
@@ -1141,7 +1173,11 @@ impl<'a> SqlParser<'a> {
                                 "duplicate column '{col}' in CREATE TABLE"
                             )));
                         }
-                        fields.insert(col, FieldDef::scalar(field_type, !nullable, nullable));
+                        let mut fd = FieldDef::scalar(field_type, !nullable, nullable);
+                        if let Some(id_spec) = col_identity {
+                            fd = fd.with_identity(id_spec);
+                        }
+                        fields.insert(col, fd);
                     }
                 }
                 if self.peek_kind() == Some(&SqlTokenKind::Comma) {

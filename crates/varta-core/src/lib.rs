@@ -2009,6 +2009,45 @@ impl Engine {
             PhysicalPlan::Insert {
                 collection, doc, ..
             } => {
+                // Populate PostgreSQL GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY columns
+                // via the existing durable sequence subsystem before CHECK validation.
+                let identity_cols: Vec<(String, varta_catalog::IdentitySpec)> = {
+                    let cat = self
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    cat.get_collection(collection)
+                        .ok()
+                        .and_then(|meta| meta.schema.as_ref())
+                        .map(|schema| {
+                            schema
+                                .fields
+                                .iter()
+                                .filter_map(|(name, fd)| {
+                                    fd.identity
+                                        .as_ref()
+                                        .map(|spec| (name.clone(), spec.clone()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                for (col, spec) in identity_cols {
+                    let omitted = match doc.fields.get(&col) {
+                        None | Some(Value::Null) => true,
+                        Some(_) => false,
+                    };
+                    if omitted {
+                        let (_sid, _gen, next_val) =
+                            self.advance_sequence_durable("public", &spec.sequence_name)?;
+                        doc.fields.insert(col, Value::Int(next_val));
+                    } else if spec.always {
+                        return Err(VartaError::invalid_query(format!(
+                            "cannot insert a non-DEFAULT value into column '{col}' defined as GENERATED ALWAYS AS IDENTITY"
+                        )));
+                    }
+                }
                 let checks = self.bind_collection_check_exprs(collection)?;
                 if !checks.is_empty() {
                     let row_obj = doc.to_object();
@@ -3255,7 +3294,40 @@ impl Session {
                 schema,
                 unique_indexes,
             } => {
+                let identity_specs: Vec<varta_catalog::IdentitySpec> = schema
+                    .fields
+                    .values()
+                    .filter_map(|fd| fd.identity.clone())
+                    .collect();
                 Self::apply_create_collection(engine, &collection, Some(schema))?;
+                for id_spec in identity_specs {
+                    let seq_def = {
+                        let mut cat = engine
+                            .inner
+                            .catalog
+                            .lock()
+                            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                        cat.create_sequence(
+                            varta_catalog::SequenceSpec {
+                                namespace: "public".to_string(),
+                                name: id_spec.sequence_name.clone(),
+                                owner: principal.username.clone(),
+                                start: 1,
+                                increment: 1,
+                                min_value: Some(1),
+                                max_value: Some(i64::MAX),
+                                cycle: false,
+                            },
+                            false,
+                            &engine.inner.config.limits,
+                        )?;
+                        cat.get_sequence("public", &id_spec.sequence_name)?.clone()
+                    };
+                    Self::persist_ddl_ops(
+                        engine,
+                        vec![StorageOp::CreateSequence { sequence: seq_def }],
+                    )?;
+                }
                 for (idx_name, cols) in unique_indexes {
                     engine.inner.txn_mgr.build_index_online(
                         &collection,

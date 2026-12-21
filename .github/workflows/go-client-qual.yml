@@ -1,0 +1,51 @@
+name: Go Client Qualification (pgx / GORM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_ref:
+        description: "Pinned VartaDB commit SHA"
+        required: false
+        default: "1ea110a64a64f7c2cb96ee247f8e7bb5c49aeb15"
+
+permissions:
+  contents: read
+
+jobs:
+  go-client-qual:
+    name: Build vartadb & verify Go toolchain readiness
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout VartaDB
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.engine_ref || github.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build vartadb binary
+        run: |
+          mkdir -p artifacts/go-qual
+          cargo build -p varta-cli --bin vartadb
+          sha256sum target/debug/vartadb | tee artifacts/go-qual/BINARY_SHA256.txt
+          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/go-qual/PROVENANCE.txt
+          go version | tee -a artifacts/go-qual/PROVENANCE.txt
+
+      - name: Upload Go qual build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-client-qual-evidence
+          path: artifacts/go-qual/
+          retention-days: 14
