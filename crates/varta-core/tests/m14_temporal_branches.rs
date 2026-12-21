@@ -813,7 +813,7 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
             QueryLanguage::Sql,
         )
         .await
-        .expect_err("unpinned reclaimed AS OF sequence must fail closed");
+        .unwrap_err();
     assert!(
         err.message.contains("already reclaimed"),
         "unexpected error for reclaimed AS OF sequence: {err:?}"
