@@ -243,6 +243,8 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
         .await
         .unwrap();
     let seq_k1 = tx_k1.commit().await.unwrap();
+    // Pin seq_k1 so background MVCC GC cannot reclaim history before selective undo runs.
+    let _pin_k1 = owner.pin_temporal_seq(seq_k1).unwrap();
 
     // Unrelated subsequent transaction mutates k2 ONLY
     owner
@@ -322,6 +324,8 @@ async fn td03_mixed_valid_and_conflicting_records_atomic() {
     .await
     .unwrap();
     let seq_batch = tx.commit().await.unwrap();
+    // Pin seq_batch so background MVCC GC cannot reclaim history before undo preview runs.
+    let _pin_batch = owner.pin_temporal_seq(seq_batch).unwrap();
 
     // Subsequent update on r2 only
     owner
