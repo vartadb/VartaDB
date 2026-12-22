@@ -246,6 +246,36 @@ async fn wave61_metadata_comparison_multi_join_and_pg_description() {
         ErrorCode::UnsupportedFeature
     );
 
+    // Empty-table SELECT * and explicit SELECT column schema headers (GORM AutoMigrate RowDescription parity).
+    sess.query_with_language(
+        "CREATE TABLE w61_empty_hdr (_id TEXT PRIMARY KEY, qty BIGINT NOT NULL, note TEXT);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let star_hdr =
+        sess.sql_select_column_schema("SELECT * FROM w61_empty_hdr LIMIT 1;", SqlDialect::Postgres);
+    assert_eq!(
+        star_hdr,
+        vec![
+            ("_id".to_string(), varta_types::FieldType::String, false),
+            ("note".to_string(), varta_types::FieldType::String, true),
+            ("qty".to_string(), varta_types::FieldType::Int, false),
+        ]
+    );
+    let proj_hdr = sess.sql_select_column_schema(
+        "SELECT qty, note AS n FROM w61_empty_hdr LIMIT 1;",
+        SqlDialect::Postgres,
+    );
+    assert_eq!(
+        proj_hdr,
+        vec![
+            ("qty".to_string(), varta_types::FieldType::Int, false),
+            ("n".to_string(), varta_types::FieldType::String, true),
+        ]
+    );
+
     // PG-dialect quoted LIMIT '1' allowed; malformed & Native LIMIT '1' rejected.
     sess.query_with_language(
         "INSERT INTO w61_meta_tbl (_id, label, qty) VALUES ('m1', 'a', 1);",

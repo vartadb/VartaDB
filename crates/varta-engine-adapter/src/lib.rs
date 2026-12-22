@@ -916,7 +916,24 @@ impl AdapterSession {
             Vec::new()
         };
         match raw_result {
-            Ok(out) => self.normalize_output_with_order(out, &preferred_cols),
+            Ok(out) => {
+                let fallback_schema = if language == QueryLanguage::Sql
+                    && matches!(&out, QueryOutput::Rows { total_rows: 0, .. })
+                {
+                    self.session
+                        .sql_select_column_schema(input, sql_dialect)
+                        .into_iter()
+                        .map(|(name, ft, nullable)| ColumnMeta {
+                            name,
+                            data_type: adapter_type_from_field_type(ft),
+                            nullable,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.normalize_output_with_order(out, &preferred_cols, &fallback_schema)
+            }
             Err(err) => {
                 if self.active_txn.is_some() {
                     self.tx_state = TxState::Aborted;
@@ -927,13 +944,14 @@ impl AdapterSession {
     }
 
     fn normalize_output(&self, out: QueryOutput) -> Result<AdapterQueryResult, AdapterError> {
-        self.normalize_output_with_order(out, &[])
+        self.normalize_output_with_order(out, &[], &[])
     }
 
     fn normalize_output_with_order(
         &self,
         out: QueryOutput,
         preferred_order: &[String],
+        fallback_schema: &[ColumnMeta],
     ) -> Result<AdapterQueryResult, AdapterError> {
         match out {
             QueryOutput::Rows { chunks, total_rows } => {
@@ -947,7 +965,11 @@ impl AdapterSession {
                 for chunk in chunks {
                     rows.extend(chunk);
                 }
-                let columns = infer_columns_with_order(&rows, preferred_order);
+                let columns = if rows.is_empty() && !fallback_schema.is_empty() {
+                    fallback_schema.to_vec()
+                } else {
+                    infer_columns_with_order(&rows, preferred_order)
+                };
                 Ok(AdapterQueryResult::Rows {
                     columns,
                     rows,
@@ -975,6 +997,20 @@ impl AdapterSession {
     /// Returns a reference to the underlying [`Engine`] for diagnostics.
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+}
+
+fn adapter_type_from_field_type(ft: varta_types::FieldType) -> AdapterType {
+    match ft {
+        varta_types::FieldType::String => AdapterType::Text,
+        varta_types::FieldType::Int => AdapterType::Int64,
+        varta_types::FieldType::Float => AdapterType::Float64,
+        varta_types::FieldType::Bool => AdapterType::Bool,
+        varta_types::FieldType::Decimal => AdapterType::Decimal,
+        varta_types::FieldType::Timestamp => AdapterType::Timestamp,
+        varta_types::FieldType::Bytes => AdapterType::Bytes,
+        varta_types::FieldType::Array | varta_types::FieldType::Object => AdapterType::Json,
+        varta_types::FieldType::Null => AdapterType::Null,
     }
 }
 
