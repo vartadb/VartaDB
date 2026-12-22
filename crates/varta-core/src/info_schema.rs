@@ -68,6 +68,7 @@ pub(crate) fn build_info_schema_map(
     let mut columns_rows = Vec::new();
     let mut table_constraints_rows = Vec::new();
     let mut key_column_usage_rows = Vec::new();
+    let mut constraint_column_usage_rows = Vec::new();
     let mut referential_constraints_rows = Vec::new();
     let mut table_privileges_rows = Vec::new();
 
@@ -169,11 +170,36 @@ pub(crate) fn build_info_schema_map(
         table_constraints_rows.push(pk_tc);
 
         let mut pk_kcu = BTreeMap::new();
-        pk_kcu.insert("constraint_name".to_string(), Value::String(pk_name));
+        pk_kcu.insert(
+            "constraint_name".to_string(),
+            Value::String(pk_name.clone()),
+        );
         pk_kcu.insert("table_name".to_string(), Value::String(coll.name.clone()));
         pk_kcu.insert("column_name".to_string(), Value::String("_id".to_string()));
         pk_kcu.insert("ordinal_position".to_string(), Value::Int(1));
         key_column_usage_rows.push(pk_kcu);
+
+        let mut pk_ccu = BTreeMap::new();
+        pk_ccu.insert(
+            "table_catalog".to_string(),
+            Value::String("default".to_string()),
+        );
+        pk_ccu.insert(
+            "table_schema".to_string(),
+            Value::String("public".to_string()),
+        );
+        pk_ccu.insert("table_name".to_string(), Value::String(coll.name.clone()));
+        pk_ccu.insert("column_name".to_string(), Value::String("_id".to_string()));
+        pk_ccu.insert(
+            "constraint_catalog".to_string(),
+            Value::String("default".to_string()),
+        );
+        pk_ccu.insert(
+            "constraint_schema".to_string(),
+            Value::String("public".to_string()),
+        );
+        pk_ccu.insert("constraint_name".to_string(), Value::String(pk_name));
+        constraint_column_usage_rows.push(pk_ccu);
 
         if let Some(ref schema) = coll.schema {
             let mut ordinal = 2i64;
@@ -276,6 +302,41 @@ pub(crate) fn build_info_schema_map(
                             );
                             kcu.insert("ordinal_position".to_string(), Value::Int(1));
                             key_column_usage_rows.push(kcu);
+
+                            if is_global_admin
+                                || principal.has_permission(Permission::Read, target_collection)
+                            {
+                                let mut ccu = BTreeMap::new();
+                                ccu.insert(
+                                    "table_catalog".to_string(),
+                                    Value::String("default".to_string()),
+                                );
+                                ccu.insert(
+                                    "table_schema".to_string(),
+                                    Value::String("public".to_string()),
+                                );
+                                ccu.insert(
+                                    "table_name".to_string(),
+                                    Value::String(target_collection.clone()),
+                                );
+                                ccu.insert(
+                                    "column_name".to_string(),
+                                    Value::String(target_field.clone()),
+                                );
+                                ccu.insert(
+                                    "constraint_catalog".to_string(),
+                                    Value::String("default".to_string()),
+                                );
+                                ccu.insert(
+                                    "constraint_schema".to_string(),
+                                    Value::String("public".to_string()),
+                                );
+                                ccu.insert(
+                                    "constraint_name".to_string(),
+                                    Value::String(cname.clone()),
+                                );
+                                constraint_column_usage_rows.push(ccu);
+                            }
 
                             let mut rc = BTreeMap::new();
                             rc.insert("constraint_name".to_string(), Value::String(cname));
@@ -422,6 +483,28 @@ pub(crate) fn build_info_schema_map(
                 kcu.insert("column_name".to_string(), Value::String(f.clone()));
                 kcu.insert("ordinal_position".to_string(), Value::Int((pos + 1) as i64));
                 key_column_usage_rows.push(kcu);
+
+                let mut ccu = BTreeMap::new();
+                ccu.insert(
+                    "table_catalog".to_string(),
+                    Value::String("default".to_string()),
+                );
+                ccu.insert(
+                    "table_schema".to_string(),
+                    Value::String("public".to_string()),
+                );
+                ccu.insert("table_name".to_string(), Value::String(coll.name.clone()));
+                ccu.insert("column_name".to_string(), Value::String(f.clone()));
+                ccu.insert(
+                    "constraint_catalog".to_string(),
+                    Value::String("default".to_string()),
+                );
+                ccu.insert(
+                    "constraint_schema".to_string(),
+                    Value::String("public".to_string()),
+                );
+                ccu.insert("constraint_name".to_string(), Value::String(cname.clone()));
+                constraint_column_usage_rows.push(ccu);
             }
         }
 
@@ -462,6 +545,10 @@ pub(crate) fn build_info_schema_map(
     map.insert(
         "information_schema.key_column_usage".to_string(),
         key_column_usage_rows,
+    );
+    map.insert(
+        "information_schema.constraint_column_usage".to_string(),
+        constraint_column_usage_rows,
     );
     map.insert(
         "information_schema.referential_constraints".to_string(),

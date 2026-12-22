@@ -186,6 +186,34 @@ async fn wave61_metadata_comparison_multi_join_and_pg_description() {
         "all GORM AutoMigrate ColumnTypes rows must contain 12 columns (incl. NULL pd.description), got {gorm_meta:?}"
     );
 
+    // Exact GORM v1.25.12 AutoMigrate GetConstraints query (JOIN ... USING + constraint_column_usage + multi-AND ON).
+    let gorm_constraints = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT constraint_name FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage AS ccu USING (constraint_schema, constraint_catalog, table_name, constraint_name) JOIN information_schema.columns AS c ON c.table_schema = tc.constraint_schema AND tc.table_name = c.table_name AND ccu.column_name = c.column_name WHERE constraint_type IN ('PRIMARY KEY', 'UNIQUE') AND c.table_catalog = 'default' AND c.table_schema = CURRENT_SCHEMA() AND c.table_name = 'w61_meta_tbl' AND constraint_type = 'PRIMARY KEY';",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(gorm_constraints.len(), 1);
+    assert_eq!(
+        gorm_constraints[0].get("constraint_name"),
+        Some(&Value::String("pk_w61_meta_tbl".to_string()))
+    );
+    // Negative control: empty USING () must be rejected cleanly.
+    assert_eq!(
+        sess.query_with_sql_dialect(
+            "SELECT * FROM information_schema.table_constraints tc JOIN information_schema.constraint_column_usage ccu USING ();",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidQuery
+    );
+
     // PG-dialect quoted LIMIT '1' allowed; malformed & Native LIMIT '1' rejected.
     sess.query_with_language(
         "INSERT INTO w61_meta_tbl (_id, label, qty) VALUES ('m1', 'a', 1);",
