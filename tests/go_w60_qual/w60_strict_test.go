@@ -1284,7 +1284,7 @@ func TestW60_NegativeControls(t *testing.T) {
 	base := httpBase(t)
 	tok := httpLogin(t, base, ownerUser(), ownerPass(t))
 	httpMustExec(t, base, tok, "CREATE TABLE w60_neg (_id TEXT PRIMARY KEY, qty BIGINT NOT NULL, active BOOLEAN NOT NULL, created_at TIMESTAMP NOT NULL);")
-	httpMustExec(t, base, tok, "INSERT INTO w60_neg (_id, qty, active, created_at) VALUES ('n1', 5, true, '2026-12-21T12:00:00Z');")
+	httpMustExec(t, base, tok, "INSERT INTO w60_neg (_id, qty, active, created_at) VALUES ('n1', 5, true, TIMESTAMP('2026-12-21T12:00:00Z'));")
 
 	checkInvalidParam := func(name, sql string, oid uint32, val string) {
 		conn, err := pgx.Connect(ctx, pgDSNMode(t, ownerPass(t), ""))
