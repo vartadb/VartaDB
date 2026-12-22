@@ -81,7 +81,7 @@ func TestW61_NegativePGCoercion(t *testing.T) {
 	base := httpBase(t)
 	tok := httpLogin(t, base, ownerUser(), ownerPass(t))
 	httpMustExec(t, base, tok, "CREATE TABLE w61_coerce_neg (_id TEXT PRIMARY KEY, qty BIGINT NOT NULL, active BOOLEAN NOT NULL, score DOUBLE PRECISION NOT NULL, created_at TIMESTAMP NOT NULL);")
-	httpMustExec(t, base, tok, "INSERT INTO w61_coerce_neg (_id, qty, active, score, created_at) VALUES ('ok', 10, true, 1.5, TIMESTAMP('2026-12-21T12:30:00Z'));")
+	pgSeedSimple(t, ctx, "INSERT INTO w61_coerce_neg (_id, qty, active, score, created_at) VALUES ('ok', 10, true, 1.5, '2026-12-21 12:30:00Z');")
 
 	connSimple, err := pgx.Connect(ctx, pgDSNMode(t, ownerPass(t), "simple_protocol"))
 	if err != nil {

@@ -1284,7 +1284,7 @@ func TestW60_NegativeControls(t *testing.T) {
 	base := httpBase(t)
 	tok := httpLogin(t, base, ownerUser(), ownerPass(t))
 	httpMustExec(t, base, tok, "CREATE TABLE w60_neg (_id TEXT PRIMARY KEY, qty BIGINT NOT NULL, active BOOLEAN NOT NULL, created_at TIMESTAMP NOT NULL);")
-	httpMustExec(t, base, tok, "INSERT INTO w60_neg (_id, qty, active, created_at) VALUES ('n1', 5, true, TIMESTAMP('2026-12-21T12:00:00Z'));")
+	pgSeedSimple(t, ctx, "INSERT INTO w60_neg (_id, qty, active, created_at) VALUES ('n1', 5, true, '2026-12-21T12:00:00Z');")
 
 	checkInvalidParam := func(name, sql string, oid uint32, val string) {
 		conn, err := pgx.Connect(ctx, pgDSNMode(t, ownerPass(t), ""))
@@ -1988,5 +1988,18 @@ func TestW60_TrackE_RBACAndAuthSecurity(t *testing.T) {
 	}
 	if !throttled {
 		fail(t, "TrackE.Auth.Throttle53300", "SQLSTATE 53300 did not trigger within 10 failures; last="+lastErr)
+	}
+}
+
+// pgSeedSimple executes a seed statement over PGWire simple protocol (PG-dialect contextual coercion).
+func pgSeedSimple(t *testing.T, ctx context.Context, sql string) {
+	t.Helper()
+	conn, err := pgx.Connect(ctx, pgDSNMode(t, ownerPass(t), "simple_protocol"))
+	if err != nil {
+		t.Fatalf("seed connect: %s", pgErrSummary(err))
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, sql); err != nil {
+		t.Fatalf("seed exec failed: %s | sql=%s", pgErrSummary(err), sql)
 	}
 }
