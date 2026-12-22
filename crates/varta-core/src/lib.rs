@@ -3041,6 +3041,118 @@ impl Session {
         &self.principal
     }
 
+    /// Returns RBAC-, tenant-, and row-policy-filtered `(column_name, FieldType, nullable)`
+    /// headers derived from the catalog schema for a single-table SQL `SELECT` query.
+    /// Used to populate empty-result `RowDescription` metadata for `pgx`/`database/sql`/`JDBC`/`GORM`.
+    pub fn sql_select_column_schema(
+        &self,
+        input: &str,
+        sql_dialect: SqlDialect,
+    ) -> Vec<(String, varta_types::FieldType, bool)> {
+        let Ok(actor) = self.ensure_valid() else {
+            return Vec::new();
+        };
+        let Ok(IrStatement::Query(q)) =
+            parse_sql_to_ir_with_dialect(input, &VqlLimits::default(), sql_dialect)
+        else {
+            return Vec::new();
+        };
+        if q.derived_from.is_some()
+            || !q.ctes.is_empty()
+            || is_virtual_catalog_name(&q.collection)
+            || q.stages.iter().any(|s| {
+                matches!(
+                    s,
+                    IrStage::Join(_)
+                        | IrStage::GroupBy(_)
+                        | IrStage::Aggregate(_)
+                        | IrStage::Union(_)
+                        | IrStage::SetOp { .. }
+                )
+            })
+        {
+            return Vec::new();
+        }
+        let is_global_admin = actor.has_permission(Permission::Admin, "*");
+        if !is_global_admin && !actor.has_permission(Permission::Read, &q.collection) {
+            return Vec::new();
+        }
+        let Ok(coll_tenant) = self.engine.collection_tenant(&q.collection) else {
+            return Vec::new();
+        };
+        let Ok((actor_tenant, actor_roles)) = self.engine.user_tenant_and_roles(&actor) else {
+            return Vec::new();
+        };
+        if !is_global_admin && coll_tenant != actor_tenant {
+            return Vec::new();
+        }
+        let Ok(cat) = self.engine.catalog_snapshot() else {
+            return Vec::new();
+        };
+        let Ok(coll) = cat.get_collection(&q.collection) else {
+            return Vec::new();
+        };
+        let hidden_fields: std::collections::BTreeSet<String> = if is_global_admin {
+            std::collections::BTreeSet::new()
+        } else {
+            let pol_opt = self
+                .engine
+                .inner
+                .row_policies
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&coll.name).cloned());
+            match pol_opt {
+                Some(pol) => pol
+                    .field_masks
+                    .keys()
+                    .filter(|f| pol.authorize_predicate_field(f, &actor_roles).is_err())
+                    .cloned()
+                    .collect(),
+                None => std::collections::BTreeSet::new(),
+            }
+        };
+
+        let mut table_cols: Vec<(String, varta_types::FieldType, bool)> =
+            vec![("_id".to_string(), varta_types::FieldType::String, false)];
+        if let Some(ref schema) = coll.schema {
+            for (fname, fdef) in &schema.fields {
+                if fname == "_id" || hidden_fields.contains(fname) {
+                    continue;
+                }
+                table_cols.push((fname.clone(), fdef.field_type, fdef.nullable));
+            }
+        }
+
+        let mut project_items = None;
+        for stage in q.stages.iter().rev() {
+            if let IrStage::Project(items) = stage {
+                project_items = Some(items);
+                break;
+            }
+        }
+        let Some(items) = project_items else {
+            return table_cols;
+        };
+        if items.iter().any(|it| it.output_name == "*") {
+            return table_cols;
+        }
+        let by_name: BTreeMap<&str, (varta_types::FieldType, bool)> = table_cols
+            .iter()
+            .map(|(n, ty, nu)| (n.as_str(), (*ty, *nu)))
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let raw_col = item.path.rsplit('.').next().unwrap_or(item.path.as_str());
+            if let Some(&(ty, nullable)) = by_name.get(raw_col) {
+                out.push((item.output_name.clone(), ty, nullable));
+            } else {
+                out.push((item.output_name.clone(), varta_types::FieldType::Null, true));
+            }
+        }
+        out
+    }
+
     /// Returns the session's bearer [`AuthToken`].
     pub fn token(&self) -> &AuthToken {
         &self.token
