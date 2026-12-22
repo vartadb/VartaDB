@@ -10,7 +10,8 @@ use varta_ir::{
     MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
 use varta_types::{
-    Decimal, Document, FieldType, IndexKey, Limits, RecordId, Result, Timestamp, Value, VartaError,
+    Decimal, Document, FieldType, FiniteF64, IndexKey, Limits, RecordId, Result, Timestamp, Value,
+    VartaError,
 };
 use varta_vql::{AggSpec, BinaryOp, Comparator, Expr, SortSpec, Statement, ValueExpr};
 
