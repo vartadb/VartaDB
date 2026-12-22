@@ -910,8 +910,13 @@ impl AdapterSession {
             }
         };
 
+        let preferred_cols = if language == QueryLanguage::Sql {
+            varta_core::sql_select_column_order(input, sql_dialect)
+        } else {
+            Vec::new()
+        };
         match raw_result {
-            Ok(out) => self.normalize_output(out),
+            Ok(out) => self.normalize_output_with_order(out, &preferred_cols),
             Err(err) => {
                 if self.active_txn.is_some() {
                     self.tx_state = TxState::Aborted;
@@ -922,6 +927,14 @@ impl AdapterSession {
     }
 
     fn normalize_output(&self, out: QueryOutput) -> Result<AdapterQueryResult, AdapterError> {
+        self.normalize_output_with_order(out, &[])
+    }
+
+    fn normalize_output_with_order(
+        &self,
+        out: QueryOutput,
+        preferred_order: &[String],
+    ) -> Result<AdapterQueryResult, AdapterError> {
         match out {
             QueryOutput::Rows { chunks, total_rows } => {
                 if total_rows > self.budgets.max_rows {
@@ -934,7 +947,7 @@ impl AdapterSession {
                 for chunk in chunks {
                     rows.extend(chunk);
                 }
-                let columns = infer_columns(&rows);
+                let columns = infer_columns_with_order(&rows, preferred_order);
                 Ok(AdapterQueryResult::Rows {
                     columns,
                     rows,
@@ -965,7 +978,10 @@ impl AdapterSession {
     }
 }
 
-fn infer_columns(rows: &[BTreeMap<String, Value>]) -> Vec<ColumnMeta> {
+fn infer_columns_with_order(
+    rows: &[BTreeMap<String, Value>],
+    preferred_order: &[String],
+) -> Vec<ColumnMeta> {
     let mut col_types: BTreeMap<String, (AdapterType, bool)> = BTreeMap::new();
     for row in rows {
         for (k, v) in row {
@@ -984,14 +1000,30 @@ fn infer_columns(rows: &[BTreeMap<String, Value>]) -> Vec<ColumnMeta> {
                 .or_insert((ty, is_null));
         }
     }
-    col_types
-        .into_iter()
-        .map(|(name, (data_type, nullable))| ColumnMeta {
+    let mut out = Vec::with_capacity(col_types.len().max(preferred_order.len()));
+    for name in preferred_order {
+        if let Some((data_type, nullable)) = col_types.remove(name) {
+            out.push(ColumnMeta {
+                name: name.clone(),
+                data_type,
+                nullable,
+            });
+        } else if !rows.is_empty() {
+            out.push(ColumnMeta {
+                name: name.clone(),
+                data_type: AdapterType::Null,
+                nullable: true,
+            });
+        }
+    }
+    for (name, (data_type, nullable)) in col_types {
+        out.push(ColumnMeta {
             name,
             data_type,
             nullable,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 #[cfg(test)]
