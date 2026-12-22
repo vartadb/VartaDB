@@ -1,11 +1,15 @@
 //! Wave 60 Track B (`OD-P3-W60-001`): Native SQL RETURNING, CURRENT_SCHEMA(),
 //! reversed JOIN ON predicates, and arithmetic UPDATE expressions.
 
-use varta_core::{
-    DiskConfig, DurabilityMode, Engine, EngineConfig, Params, QueryLanguage, QueryOutput,
-    SyncPolicy,
-};
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+
+use uuid::Uuid;
+use varta_core::{DurabilityMode, Engine, EngineConfig, QueryLanguage};
+use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, EncryptionKey, SecretString};
+use varta_storage::DiskConfig;
 use varta_types::{ErrorCode, Value};
 
 async fn open_mem() -> (Engine, varta_core::Session) {
@@ -33,7 +37,6 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
     .await
     .expect("create");
 
-    // 1. INSERT ... RETURNING exact same-transaction generated identity
     let out1 = sess
         .query_with_language(
             "INSERT INTO items (name, qty) VALUES ('alpha', 10) RETURNING id, name, qty;",
@@ -53,7 +56,6 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
     );
     assert_eq!(chunks[0][0].get("qty"), Some(&Value::Int(10)));
 
-    // 2. UPDATE arithmetic SET qty = qty + 5 RETURNING post-image
     let out2 = sess
         .query_with_language(
             "UPDATE items SET qty = qty + 5 WHERE id = 1 RETURNING id, qty;",
@@ -69,11 +71,10 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
     assert_eq!(chunks[0][0].get("id"), Some(&Value::Int(1)));
     assert_eq!(chunks[0][0].get("qty"), Some(&Value::Int(15)));
 
-    // 3. Transactional rollback of INSERT/UPDATE RETURNING leaves state unchanged
-    let mut tx = sess.begin(None).expect("begin");
+    let tx_id = sess.begin_managed().expect("begin");
     let tx_res = sess
-        .query_in_tx_with_language(
-            &mut tx,
+        .query_managed_with_language(
+            tx_id,
             "INSERT INTO items (name, qty) VALUES ('ghost', 99) RETURNING id;",
             Params::new(),
             QueryLanguage::Sql,
@@ -84,9 +85,8 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
         panic!("expected Rows in tx");
     };
     assert_eq!(chunks[0][0].get("id"), Some(&Value::Int(2)));
-    sess.rollback(tx).expect("rollback");
+    sess.rollback_managed(tx_id).expect("rollback");
 
-    // 4. DELETE ... RETURNING exact pre-image
     let del_out = sess
         .query_with_language(
             "DELETE FROM items WHERE id = 1 RETURNING id, name, qty;",
@@ -101,7 +101,6 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
     assert_eq!(total_rows, 1);
     assert_eq!(chunks[0][0].get("qty"), Some(&Value::Int(15)));
 
-    // Table must now be empty (ghost was rolled back, alpha deleted)
     let left = sess
         .query_with_language("SELECT id FROM items;", Params::new(), QueryLanguage::Sql)
         .await
@@ -111,7 +110,6 @@ async fn wave60_insert_update_delete_returning_and_arithmetic_update() {
     };
     assert_eq!(total_rows, 0);
 
-    // 5. Negative control: arbitrary RETURNING expressions rejected cleanly
     assert_eq!(
         sess.query_with_language(
             "INSERT INTO items (name, qty) VALUES ('bad', 1) RETURNING qty + 1;",
@@ -157,7 +155,6 @@ async fn wave60_reversed_join_on_and_current_schema() {
     .await
     .expect("ins mem");
 
-    // Canonical ON left.col = right.col
     let fwd = sess
         .query_with_language(
             "SELECT m.m_name, o.org_name FROM members m INNER JOIN orgs o ON m.org_id = o._id;",
@@ -166,7 +163,6 @@ async fn wave60_reversed_join_on_and_current_schema() {
         )
         .await
         .expect("fwd join");
-    // Reversed ON right.col = left.col MUST return identical result!
     let rev = sess
         .query_with_language(
             "SELECT m.m_name, o.org_name FROM members m INNER JOIN orgs o ON o._id = m.org_id;",
@@ -189,7 +185,6 @@ async fn wave60_reversed_join_on_and_current_schema() {
     assert_eq!(fwd_n, 1);
     assert_eq!(rev_n, 1);
 
-    // CURRENT_SCHEMA() inside information_schema.tables predicate
     let info = sess
         .query_with_language(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = CURRENT_SCHEMA() AND table_name = 'members';",
@@ -206,17 +201,17 @@ async fn wave60_reversed_join_on_and_current_schema() {
 
 #[tokio::test]
 async fn wave60_returning_and_arithmetic_update_survive_encrypted_reopen() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = std::env::temp_dir().join(format!("varta_w60_ret_{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
     let key = EncryptionKey::generate();
     let pw = SecretString::new("OwnerPass#2026");
 
     {
         let engine = Engine::open(EngineConfig {
             durability: DurabilityMode::Disk {
-                data_dir: dir.path().to_path_buf(),
+                data_dir: dir.clone(),
                 disk_config: DiskConfig {
                     encryption_key: Some(key.clone()),
-                    sync_policy: SyncPolicy::Always,
                     ..DiskConfig::default()
                 },
             },
@@ -259,10 +254,9 @@ async fn wave60_returning_and_arithmetic_update_survive_encrypted_reopen() {
 
     let reopened = Engine::open(EngineConfig {
         durability: DurabilityMode::Disk {
-            data_dir: dir.path().to_path_buf(),
+            data_dir: dir.clone(),
             disk_config: DiskConfig {
                 encryption_key: Some(key),
-                sync_policy: SyncPolicy::Always,
                 ..DiskConfig::default()
             },
         },
@@ -291,4 +285,5 @@ async fn wave60_returning_and_arithmetic_update_survive_encrypted_reopen() {
     assert_eq!(total_rows, 1);
     assert_eq!(chunks[0][0].get("balance"), Some(&Value::Int(125)));
     reopened.shutdown_and_wait().await;
+    let _ = fs::remove_dir_all(&dir);
 }
