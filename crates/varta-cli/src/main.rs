@@ -68,6 +68,10 @@ enum Commands {
         /// `--owner-user` + `--owner-password-file`.
         #[arg(long)]
         pgwire_bind: Option<SocketAddr>,
+        /// Enable the encrypted durable SecurityCatalog (`VDBSECC1`, `ADR-0027`).
+        /// Default is false for legacy migration safety; auto-enforced if catalog files exist on disk.
+        #[arg(long, default_value_t = false)]
+        durable_security_catalog: bool,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     /// Execute a single VartaQL/SQL query or script file against a running VartaDB server.
@@ -321,6 +325,7 @@ async fn main() -> std::process::ExitCode {
             owner_password_file,
             backup_root_dir,
             pgwire_bind,
+            durable_security_catalog,
         } => {
             async {
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
@@ -332,6 +337,7 @@ async fn main() -> std::process::ExitCode {
                             ..DiskConfig::default()
                         },
                     },
+                    durable_security_catalog,
                     ..EngineConfig::default()
                 })
                 .await

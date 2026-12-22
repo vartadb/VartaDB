@@ -2031,7 +2031,28 @@ impl<'a> SqlParser<'a> {
                     aggs.push(AggSpec { alias, func, field });
                 } else {
                     auto_idx += 1;
-                    let val_expr = self.parse_sql_value_expr(depth + 1, true)?;
+                    let lhs_val = self.parse_sql_value_expr(depth + 1, true)?;
+                    let val_expr = match self.peek_kind() {
+                        Some(SqlTokenKind::Eq) | Some(SqlTokenKind::NotEq) => {
+                            let op = if matches!(self.peek_kind(), Some(SqlTokenKind::Eq)) {
+                                Comparator::Eq
+                            } else {
+                                Comparator::Ne
+                            };
+                            self.next();
+                            let rhs_val = self.parse_sql_value_expr(depth + 1, true)?;
+                            ValueExpr::If {
+                                cond: Box::new(Expr::CompareExpr {
+                                    lhs: lhs_val,
+                                    op,
+                                    rhs: rhs_val,
+                                }),
+                                then_expr: Box::new(ValueExpr::Literal(Value::Bool(true))),
+                                else_expr: Box::new(ValueExpr::Literal(Value::Bool(false))),
+                            }
+                        }
+                        _ => lhs_val,
+                    };
                     let (path, expr, default_name) = match val_expr {
                         ValueExpr::Field(p) => {
                             let def = p.rsplit('.').next().unwrap_or(&p).to_string();
@@ -2109,6 +2130,7 @@ impl<'a> SqlParser<'a> {
                             | "pg_catalog.pg_database"
                             | "pg_catalog.pg_proc"
                             | "pg_catalog.pg_roles"
+                            | "pg_catalog.pg_description"
                     ) {
                         return Err(VartaError::unsupported_feature(format!(
                             "unsupported pg_catalog view '{full_view}'"
@@ -2181,31 +2203,34 @@ impl<'a> SqlParser<'a> {
             stages.push(IrStage::AsOf(varta_ir::AsOfSpec::Seq(seq)));
         }
 
-        // Optional S2 / SQLC04 JOIN
-        let join_kind = if self.consume_kw("CROSS") {
-            self.expect_kw("JOIN")?;
-            Some(JoinType::Cross)
-        } else if self.consume_kw("RIGHT") {
-            let _ = self.consume_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            Some(JoinType::Right)
-        } else if self.consume_kw("FULL") {
-            let _ = self.consume_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            Some(JoinType::Full)
-        } else if self.consume_kw("LEFT") {
-            let _ = self.consume_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            Some(JoinType::Left)
-        } else if self.consume_kw("INNER") {
-            self.expect_kw("JOIN")?;
-            Some(JoinType::Inner)
-        } else if self.consume_kw("JOIN") {
-            Some(JoinType::Inner)
-        } else {
-            None
-        };
-        if let Some(join_type) = join_kind {
+        // Optional S2 / SQLC04 JOIN chain (supports single or multiple JOINs natively).
+        loop {
+            let join_kind = if self.consume_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                Some(JoinType::Cross)
+            } else if self.consume_kw("RIGHT") {
+                let _ = self.consume_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                Some(JoinType::Right)
+            } else if self.consume_kw("FULL") {
+                let _ = self.consume_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                Some(JoinType::Full)
+            } else if self.consume_kw("LEFT") {
+                let _ = self.consume_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                Some(JoinType::Left)
+            } else if self.consume_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                Some(JoinType::Inner)
+            } else if self.consume_kw("JOIN") {
+                Some(JoinType::Inner)
+            } else {
+                None
+            };
+            let Some(join_type) = join_kind else {
+                break;
+            };
             let mut right_collection = self.expect_ident("joined table")?;
             if self.peek_kind() == Some(&SqlTokenKind::Dot) {
                 self.next();

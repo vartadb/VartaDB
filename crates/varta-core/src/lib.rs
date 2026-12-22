@@ -52,8 +52,9 @@ use varta_ir::{
 };
 use varta_query::planner::AllowAllAuthorizer;
 use varta_query::{
-    eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement, BoundExpr,
-    ExecutionLimits, Params, PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
+    eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement,
+    plan_ir_statement_with_options, BoundExpr, ExecutionLimits, Params, PhysicalPlan, QueryAction,
+    QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
     AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
@@ -2984,10 +2985,23 @@ impl Session {
         params: Params,
         sql_dialect: SqlDialect,
     ) -> Result<QueryOutput> {
+        self.query_with_sql_dialect_cancel(input, params, sql_dialect, None)
+            .await
+    }
+
+    /// Executes a single SQL statement under an explicit [`SqlDialect`] with cooperative [`CancelToken`].
+    pub async fn query_with_sql_dialect_cancel(
+        &self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let seq_state = self.seq_state.clone();
         let input = input.to_string();
+        let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
             Self::execute_single_blocking_with_sql_dialect(
                 &engine,
@@ -2999,7 +3013,7 @@ impl Session {
                 None,
                 sql_dialect,
                 None,
-                None,
+                cancel_token.as_ref(),
             )
         })
         .await
@@ -3399,7 +3413,14 @@ impl Session {
                 .catalog
                 .lock()
                 .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-            plan_ir_statement(&ir, &cat_guard, params, &engine.inner.config.limits, &auth)?
+            plan_ir_statement_with_options(
+                &ir,
+                &cat_guard,
+                params,
+                &engine.inner.config.limits,
+                &auth,
+                sql_dialect == SqlDialect::Postgres,
+            )?
         };
         engine.attach_and_validate_check_constraints(&mut plan)?;
 
@@ -3972,6 +3993,20 @@ impl Session {
         params: Params,
         sql_dialect: SqlDialect,
     ) -> Result<QueryOutput> {
+        self.query_managed_with_sql_dialect_cancel(txn_id, input, params, sql_dialect, None)
+            .await
+    }
+
+    /// Executes a SQL statement under an explicit [`SqlDialect`] with cooperative [`CancelToken`]
+    /// inside a server-managed transaction.
+    pub async fn query_managed_with_sql_dialect_cancel(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+    ) -> Result<QueryOutput> {
         self.query_managed_inner(
             txn_id,
             input,
@@ -3979,7 +4014,7 @@ impl Session {
             QueryLanguage::Sql,
             None,
             sql_dialect,
-            None,
+            cancel,
         )
         .await
     }
@@ -4091,7 +4126,14 @@ impl Session {
                     .catalog
                     .lock()
                     .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-                plan_ir_statement(&ir, &cat, &params, &engine.inner.config.limits, &auth)?
+                plan_ir_statement_with_options(
+                    &ir,
+                    &cat,
+                    &params,
+                    &engine.inner.config.limits,
+                    &auth,
+                    sql_dialect == SqlDialect::Postgres,
+                )?
             };
             engine.attach_and_validate_check_constraints(&mut plan)?;
 

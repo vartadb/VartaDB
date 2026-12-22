@@ -850,11 +850,22 @@ async fn handle_pg_engine_conn(
     let mut session = match adapter.open_session(creds, database.as_deref(), None).await {
         Ok(s) => s,
         Err(err) => {
+            // Track D SQLSTATE contract: use 28P01 (invalid_password) for rejected
+            // password authentication attempts (unknown user, wrong password, empty
+            // password, disabled account all share constant "invalid credentials" to
+            // prevent user enumeration). Retain 28000 for broader authz failures.
+            let sqlstate = if config.require_password.is_some()
+                && err.error_code() == ErrorCode::Unauthenticated
+            {
+                "28P01"
+            } else {
+                pg_adapter_sqlstate(&err)
+            };
             write_backend_message(
                 &mut stream,
                 &BackendMessage::ErrorResponse {
                     severity: "FATAL".to_string(),
-                    sqlstate: pg_adapter_sqlstate(&err).to_string(),
+                    sqlstate: sqlstate.to_string(),
                     message: err.to_string(),
                 },
             )
@@ -1111,11 +1122,12 @@ async fn handle_pg_engine_conn(
                                             secret: cancel_ctx.secret,
                                         };
                                         match session
-                                            .execute_with_cancel(
+                                            .execute_with_dialect_and_cancel(
                                                 &query,
                                                 bound.clone(),
                                                 QueryLanguage::Sql,
                                                 None,
+                                                varta_core::SqlDialect::Postgres,
                                                 Some(&cancel_handle),
                                             )
                                             .await
@@ -1153,12 +1165,15 @@ async fn handle_pg_engine_conn(
                                                 .await?;
                                             }
                                             Err(err) => {
-                                                send_err(
-                                                    &mut stream,
-                                                    pg_adapter_sqlstate(&err),
-                                                    &err.to_string(),
-                                                )
-                                                .await?;
+                                                let state = pg_adapter_sqlstate(&err);
+                                                eprintln!(
+                                                    "pgwire Describe SQL error [{}]: {} | sql={}",
+                                                    state,
+                                                    err,
+                                                    query.trim()
+                                                );
+                                                send_err(&mut stream, state, &err.to_string())
+                                                    .await?;
                                             }
                                         }
                                     }
@@ -1434,11 +1449,12 @@ async fn execute_sql_statement(
     };
 
     match session
-        .execute_with_cancel(
+        .execute_with_dialect_and_cancel(
             raw_sql,
             params,
             QueryLanguage::Sql,
             None,
+            varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
@@ -1626,11 +1642,12 @@ async fn execute_sql_rows_only(
     };
 
     match session
-        .execute_with_cancel(
+        .execute_with_dialect_and_cancel(
             raw_sql,
             params,
             QueryLanguage::Sql,
             None,
+            varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
@@ -1658,7 +1675,14 @@ async fn execute_sql_rows_only(
             .await?;
         }
         Err(err) => {
-            send_err(stream, pg_adapter_sqlstate(&err), &err.to_string()).await?;
+            let state = pg_adapter_sqlstate(&err);
+            eprintln!(
+                "pgwire Execute SQL error [{}]: {} | sql={}",
+                state,
+                err,
+                raw_sql.trim()
+            );
+            send_err(stream, state, &err.to_string()).await?;
         }
     }
     Ok(())

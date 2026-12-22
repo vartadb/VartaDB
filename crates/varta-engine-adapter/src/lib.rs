@@ -791,6 +791,27 @@ impl AdapterSession {
         language_version: Option<&str>,
         cancel: Option<&CancelHandle>,
     ) -> Result<AdapterQueryResult, AdapterError> {
+        self.execute_with_dialect_and_cancel(
+            input,
+            params,
+            language,
+            language_version,
+            SqlDialect::Native,
+            cancel,
+        )
+        .await
+    }
+
+    /// Executes a statement with explicit [`SqlDialect`], parameters, and cooperative cancellation.
+    pub async fn execute_with_dialect_and_cancel(
+        &mut self,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<AdapterQueryResult, AdapterError> {
         if self.tx_state == TxState::Aborted {
             return Err(AdapterError::TransactionAborted);
         }
@@ -802,29 +823,55 @@ impl AdapterSession {
 
         let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
         let fut = async {
-            match self.active_txn {
-                Some(txn_id) => {
-                    self.session
-                        .query_managed_with_language_version_cancel(
-                            txn_id,
-                            input,
-                            params,
-                            language,
-                            language_version,
-                            Some(&cancel_token),
-                        )
-                        .await
+            if language == QueryLanguage::Sql && sql_dialect != SqlDialect::Native {
+                match self.active_txn {
+                    Some(txn_id) => {
+                        self.session
+                            .query_managed_with_sql_dialect_cancel(
+                                txn_id,
+                                input,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.session
+                            .query_with_sql_dialect_cancel(
+                                input,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
                 }
-                None => {
-                    self.session
-                        .query_with_language_version_cancel(
-                            input,
-                            params,
-                            language,
-                            language_version,
-                            Some(&cancel_token),
-                        )
-                        .await
+            } else {
+                match self.active_txn {
+                    Some(txn_id) => {
+                        self.session
+                            .query_managed_with_language_version_cancel(
+                                txn_id,
+                                input,
+                                params,
+                                language,
+                                language_version,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.session
+                            .query_with_language_version_cancel(
+                                input,
+                                params,
+                                language,
+                                language_version,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
                 }
             }
         };

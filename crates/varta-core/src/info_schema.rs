@@ -137,6 +137,14 @@ pub(crate) fn build_info_schema_map(
         id_col.insert("ordinal_position".to_string(), Value::Int(1));
         id_col.insert("is_nullable".to_string(), Value::String("NO".to_string()));
         id_col.insert("data_type".to_string(), Value::String("TEXT".to_string()));
+        id_col.insert("udt_name".to_string(), Value::String("text".to_string()));
+        id_col.insert("character_maximum_length".to_string(), Value::Null);
+        id_col.insert("numeric_precision".to_string(), Value::Null);
+        id_col.insert("numeric_precision_radix".to_string(), Value::Null);
+        id_col.insert("numeric_scale".to_string(), Value::Null);
+        id_col.insert("datetime_precision".to_string(), Value::Null);
+        id_col.insert("column_default".to_string(), Value::Null);
+        id_col.insert("identity_increment".to_string(), Value::Null);
         columns_rows.push(id_col);
 
         let pk_name = format!("pk_{}", coll.name);
@@ -192,6 +200,40 @@ pub(crate) fn build_info_schema_map(
                 col_row.insert(
                     "data_type".to_string(),
                     Value::String(format!("{:?}", def.field_type).to_ascii_uppercase()),
+                );
+                let (_, udt_name, _) = pg_type_oid_for_field(def.field_type);
+                col_row.insert("udt_name".to_string(), Value::String(udt_name.to_string()));
+                col_row.insert("character_maximum_length".to_string(), Value::Null);
+                let (num_prec, num_radix, num_scale, dt_prec) = match def.field_type {
+                    varta_types::FieldType::Int => {
+                        (Value::Int(64), Value::Int(2), Value::Int(0), Value::Null)
+                    }
+                    varta_types::FieldType::Float => {
+                        (Value::Int(53), Value::Int(2), Value::Null, Value::Null)
+                    }
+                    varta_types::FieldType::Decimal => {
+                        (Value::Int(38), Value::Int(10), Value::Int(10), Value::Null)
+                    }
+                    varta_types::FieldType::Timestamp => {
+                        (Value::Null, Value::Null, Value::Null, Value::Int(6))
+                    }
+                    _ => (Value::Null, Value::Null, Value::Null, Value::Null),
+                };
+                col_row.insert("numeric_precision".to_string(), num_prec);
+                col_row.insert("numeric_precision_radix".to_string(), num_radix);
+                col_row.insert("numeric_scale".to_string(), num_scale);
+                col_row.insert("datetime_precision".to_string(), dt_prec);
+                col_row.insert("column_default".to_string(), Value::Null);
+                col_row.insert(
+                    "identity_increment".to_string(),
+                    match &def.identity {
+                        Some(id_def) => cat
+                            .get_sequence("public", &id_def.sequence_name)
+                            .ok()
+                            .map(|seq| Value::String(seq.increment.to_string()))
+                            .unwrap_or(Value::Null),
+                        None => Value::Null,
+                    },
                 );
                 columns_rows.push(col_row);
                 ordinal += 1;
@@ -817,6 +859,9 @@ fn populate_pg_catalog_views(
 
     // 5. pg_proc (empty unless functions registered; never fabricate unsupported procs)
     insert_pg_view(map, "pg_proc", Vec::new());
+
+    // 5b. pg_description (empty unless column/table comments are stored)
+    insert_pg_view(map, "pg_description", Vec::new());
 
     // 6. pg_roles (principal-scoped)
     let mut pg_roles = Vec::new();
