@@ -2403,7 +2403,7 @@ impl<'a> SqlParser<'a> {
                             .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
                     ),
                     Some(SqlToken {
-                        kind: SqlTokenKind::Str(ref s),
+                        kind: SqlTokenKind::String(ref s),
                         ..
                     }) if self.dialect == SqlDialect::Postgres => {
                         let trimmed = s.trim();
@@ -2438,7 +2438,7 @@ impl<'a> SqlParser<'a> {
                             .map_err(|_| VartaError::resource_limit("OFFSET exceeds usize"))?,
                     ),
                     Some(SqlToken {
-                        kind: SqlTokenKind::Str(ref s),
+                        kind: SqlTokenKind::String(ref s),
                         ..
                     }) if self.dialect == SqlDialect::Postgres => {
                         let trimmed = s.trim();
