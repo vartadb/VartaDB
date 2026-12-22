@@ -56,6 +56,10 @@ fn disk_cfg(dir: &Path, key: EncryptionKey, auto_maint: bool) -> EngineConfig {
             checkpoint_wal_bytes_threshold: 32 * 1024 * 1024,
             ..LifecycleConfig::default()
         },
+        exec_limits: varta_query::ExecutionLimits {
+            max_result_rows: 2_000_000,
+            ..varta_query::ExecutionLimits::default()
+        },
         ..EngineConfig::default()
     }
 }
