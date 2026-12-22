@@ -305,6 +305,7 @@ fn main() {
                         branches: Vec::new(),
                         min_retained_seq: 0,
                         rules: Vec::new(),
+                        sequences: Vec::new(),
                     })
                     .unwrap();
                 drop(journal);

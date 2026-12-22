@@ -21,6 +21,8 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 varta-client = { path = "../varta-client" }
 varta-core = { path = "../varta-core" }
+varta-engine-adapter = { path = "../varta-engine-adapter" }
+varta-pgwire-proto = { path = "../varta-pgwire-proto" }
 varta-protocol = { path = "../varta-protocol" }
 varta-security = { path = "../varta-security" }
 varta-server = { path = "../varta-server" }
