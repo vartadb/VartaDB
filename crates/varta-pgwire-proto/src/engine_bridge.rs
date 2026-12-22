@@ -906,6 +906,9 @@ async fn handle_pg_engine_conn(
 
     let mut stmts: HashMap<String, (String, Vec<i32>)> = HashMap::new();
     let mut portals: HashMap<String, (String, Params)> = HashMap::new();
+    // PostgreSQL extended-protocol error recovery: after an ErrorResponse for Parse/Bind/
+    // Describe/Execute/Close, the backend discards all further extended messages until Sync.
+    let mut skip_until_sync = false;
 
     loop {
         let msg = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
@@ -918,6 +921,17 @@ async fn handle_pg_engine_conn(
                 return Err(e);
             }
         };
+        if skip_until_sync {
+            match &msg {
+                FrontendMessage::Parse { .. }
+                | FrontendMessage::Bind { .. }
+                | FrontendMessage::Describe { .. }
+                | FrontendMessage::Execute { .. }
+                | FrontendMessage::Close { .. } => continue,
+                FrontendMessage::Sync => skip_until_sync = false,
+                _ => {}
+            }
+        }
 
         match msg {
             FrontendMessage::Terminate => break,
@@ -965,6 +979,7 @@ async fn handle_pg_engine_conn(
                 if stmts.len() >= config.max_prepared_statements && !stmts.contains_key(&stmt_name)
                 {
                     send_err(&mut stream, "53400", "max prepared statements exceeded").await?;
+                    skip_until_sync = true;
                 } else {
                     let resolved_oids = infer_pg_param_oids(&query, &session, &param_oids);
                     stmts.insert(stmt_name, (query, resolved_oids));
@@ -981,6 +996,7 @@ async fn handle_pg_engine_conn(
                 if let Some((query, param_oids)) = stmts.get(&stmt_name).cloned() {
                     if portals.len() >= config.max_portals && !portals.contains_key(&portal_name) {
                         send_err(&mut stream, "53400", "max portals exceeded").await?;
+                        skip_until_sync = true;
                     } else if params.len() != param_oids.len() {
                         send_err(
                             &mut stream,
@@ -992,6 +1008,7 @@ async fn handle_pg_engine_conn(
                             ),
                         )
                         .await?;
+                        skip_until_sync = true;
                     } else if param_formats.len() > 1 && param_formats.len() != params.len() {
                         send_err(
                             &mut stream,
@@ -999,6 +1016,7 @@ async fn handle_pg_engine_conn(
                             "bind parameter format count does not match parameter count",
                         )
                         .await?;
+                        skip_until_sync = true;
                     } else {
                         let mut bound = Params::new();
                         let mut bind_err: Option<&'static str> = None;
@@ -1021,6 +1039,7 @@ async fn handle_pg_engine_conn(
                         }
                         if let Some(msg) = bind_err {
                             send_err(&mut stream, "22P02", msg).await?;
+                            skip_until_sync = true;
                         } else {
                             portals.insert(portal_name, (query, bound));
                             write_backend_message(&mut stream, &BackendMessage::BindComplete)
@@ -1034,6 +1053,7 @@ async fn handle_pg_engine_conn(
                         &format!("prepared statement \"{stmt_name}\" does not exist"),
                     )
                     .await?;
+                    skip_until_sync = true;
                 }
             }
             FrontendMessage::Describe { kind, name } => match kind {
@@ -1242,6 +1262,7 @@ async fn handle_pg_engine_conn(
                         &format!("portal \"{portal_name}\" does not exist"),
                     )
                     .await?;
+                    skip_until_sync = true;
                 }
             }
             FrontendMessage::Close { kind, name } => {
