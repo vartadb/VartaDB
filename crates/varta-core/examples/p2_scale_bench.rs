@@ -306,6 +306,8 @@ fn main() {
                         min_retained_seq: 0,
                         rules: Vec::new(),
                         sequences: Vec::new(),
+                        idempotency_markers: Vec::new(),
+                        idempotency_fingerprints: Vec::new(),
                     })
                     .unwrap();
                 drop(journal);
