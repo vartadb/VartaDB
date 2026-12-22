@@ -2108,6 +2108,7 @@ impl<'a> SqlParser<'a> {
                             | "information_schema.columns"
                             | "information_schema.table_constraints"
                             | "information_schema.key_column_usage"
+                            | "information_schema.constraint_column_usage"
                             | "information_schema.referential_constraints"
                             | "information_schema.table_privileges"
                             | "information_schema.sql_features"
@@ -2202,6 +2203,7 @@ impl<'a> SqlParser<'a> {
         if let Some(seq) = as_of_seq {
             stages.push(IrStage::AsOf(varta_ir::AsOfSpec::Seq(seq)));
         }
+        let mut prev_join_qual = alias.clone().unwrap_or_else(|| table.clone());
 
         // Optional S2 / SQLC04 JOIN chain (supports single or multiple JOINs natively).
         loop {
@@ -2250,8 +2252,49 @@ impl<'a> SqlParser<'a> {
                 }
             }
             let right_alias = self.parse_optional_table_alias()?;
+            let right_qual = right_alias
+                .clone()
+                .unwrap_or_else(|| right_collection.clone());
             let (left_field, right_field, extra_on) = if join_type == JoinType::Cross {
                 (String::new(), String::new(), None)
+            } else if self.consume_kw("USING") {
+                self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+                let mut cols = Vec::new();
+                if self.peek_kind() == Some(&SqlTokenKind::RParen) {
+                    return Err(VartaError::invalid_query(
+                        "JOIN USING (...) requires at least one column name",
+                    ));
+                }
+                loop {
+                    cols.push(self.expect_ident("USING join column")?);
+                    if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                let first = cols.remove(0);
+                let lf = format!("{prev_join_qual}.{first}");
+                let rf = format!("{right_qual}.{first}");
+                let extra = if cols.is_empty() {
+                    None
+                } else {
+                    let cmps: Vec<Expr> = cols
+                        .into_iter()
+                        .map(|col| Expr::CompareExpr {
+                            lhs: ValueExpr::Field(format!("{prev_join_qual}.{col}")),
+                            op: Comparator::Eq,
+                            rhs: ValueExpr::Field(format!("{right_qual}.{col}")),
+                        })
+                        .collect();
+                    if cmps.len() == 1 {
+                        cmps.into_iter().next()
+                    } else {
+                        Some(Expr::And(cmps))
+                    }
+                };
+                (lf, rf, extra)
             } else {
                 self.expect_kw("ON")?;
                 let lf = self.parse_dotted_name("left join column")?;
@@ -2264,6 +2307,7 @@ impl<'a> SqlParser<'a> {
                 };
                 (lf, rf, extra)
             };
+            prev_join_qual = right_qual;
             stages.push(IrStage::Join(JoinSpec {
                 right_collection,
                 right_alias,
