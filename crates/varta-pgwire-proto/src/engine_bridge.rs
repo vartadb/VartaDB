@@ -688,9 +688,9 @@ fn format_pg_timestamp(t: Timestamp) -> String {
         y += 1;
     }
     if micros == 0 {
-        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}+00")
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
     } else {
-        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{micros:06}+00")
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{micros:06}")
     }
 }
 
