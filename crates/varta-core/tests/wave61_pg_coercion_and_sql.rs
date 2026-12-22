@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use varta_core::{Engine, EngineConfig, QueryLanguage, SqlDialect};
 use varta_query::{Params, QueryOutput};
 use varta_security::{Credentials, SecretString};
-use varta_types::{ErrorCode, Value};
+use varta_types::{ErrorCode, FiniteF64, Value};
 
 fn rows_of(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
     match out {
@@ -86,7 +86,10 @@ async fn wave61_pg_contextual_coercion_positive_negative_and_native_strict() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("qty"), Some(&Value::Int(20)));
     assert_eq!(rows[0].get("active"), Some(&Value::Bool(false)));
-    assert_eq!(rows[0].get("score"), Some(&Value::Float(4.5f64.to_bits())));
+    assert_eq!(
+        rows[0].get("score"),
+        Some(&Value::Float(FiniteF64::new(4.5).unwrap()))
+    );
 
     // 3. Negative controls under Postgres dialect MUST fail closed.
     let bad_cases = [
