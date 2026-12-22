@@ -1102,6 +1102,7 @@ async fn query(
         .get("x-varta-query-id")
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
+    let trace_cancel = requested_qid.is_some();
     let actor_tenant = resolve_verified_tenant(&headers, &db_name, session.principal())?;
     let (query_id, _reg_guard) = state
         .active_queries
@@ -1122,7 +1123,6 @@ async fn query(
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
     }
     let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
-    let trace_cancel = requested_qid.is_some();
     let t_srv0 = std::time::Instant::now();
     if trace_cancel {
         eprintln!(
