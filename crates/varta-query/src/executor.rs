@@ -1144,6 +1144,7 @@ fn execute_plan_rows_ctx(
             left_field,
             right_field,
             join_type,
+            extra_on,
             mode,
             right_schema_fields,
             select,
@@ -1238,9 +1239,9 @@ fn execute_plan_rows_ctx(
                     .transpose()?
                     .and_then(|key| right_map.get(&key));
 
+                let mut matched_any = false;
                 if let Some(matches) = matched_rows {
                     for (idx, r) in matches {
-                        right_matched[*idx] = true;
                         let mut merged = l.clone();
                         merged
                             .entry(left_alias.clone())
@@ -1249,6 +1250,41 @@ fn execute_plan_rows_ctx(
                         for (k, v) in r {
                             merged.entry(k.clone()).or_insert_with(|| v.clone());
                         }
+                        if let Some(ref pred) = extra_on {
+                            let mut run_sub =
+                                |sub_idx: usize, cur_outer: Option<&BTreeMap<String, Value>>| {
+                                    let (sub_plan, outer_alias) =
+                                        subqueries.get(sub_idx).ok_or_else(|| {
+                                            VartaError::invalid_query(format!(
+                                                "missing subquery at index {sub_idx}"
+                                            ))
+                                        })?;
+                                    let eff_outer = cur_outer.or(outer_row).map(|row| {
+                                        let mut m = row.clone();
+                                        if let Some(al) = outer_alias {
+                                            m.entry(al.clone())
+                                                .or_insert_with(|| Value::Object(row.clone()));
+                                        }
+                                        m
+                                    });
+                                    execute_plan_rows_ctx(
+                                        tx,
+                                        sub_plan,
+                                        limits,
+                                        cancel,
+                                        stats,
+                                        ctes,
+                                        subqueries,
+                                        eff_outer.as_ref(),
+                                        info_schema,
+                                    )
+                                };
+                            if !eval_row_with_ctx(&merged, outer_row, pred, &mut run_sub)? {
+                                continue;
+                            }
+                        }
+                        matched_any = true;
+                        right_matched[*idx] = true;
                         joined.push(merged);
                         if joined.len() > limits.max_result_rows {
                             return Err(VartaError::resource_limit(format!(
@@ -1257,7 +1293,8 @@ fn execute_plan_rows_ctx(
                             )));
                         }
                     }
-                } else if matches!(*join_type, JoinType::Left | JoinType::Full) {
+                }
+                if !matched_any && matches!(*join_type, JoinType::Left | JoinType::Full) {
                     let mut merged = l.clone();
                     merged
                         .entry(left_alias.clone())

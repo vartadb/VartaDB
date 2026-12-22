@@ -51,7 +51,7 @@ pub(crate) fn build_info_schema_map(
         let mut r = BTreeMap::new();
         r.insert(
             "catalog_name".to_string(),
-            Value::String("vartadb".to_string()),
+            Value::String("default".to_string()),
         );
         r.insert(
             "schema_name".to_string(),
@@ -109,7 +109,7 @@ pub(crate) fn build_info_schema_map(
         let mut tbl = BTreeMap::new();
         tbl.insert(
             "table_catalog".to_string(),
-            Value::String("vartadb".to_string()),
+            Value::String("default".to_string()),
         );
         tbl.insert(
             "table_schema".to_string(),
@@ -126,7 +126,7 @@ pub(crate) fn build_info_schema_map(
         let mut id_col = BTreeMap::new();
         id_col.insert(
             "table_catalog".to_string(),
-            Value::String("vartadb".to_string()),
+            Value::String("default".to_string()),
         );
         id_col.insert(
             "table_schema".to_string(),
@@ -151,7 +151,7 @@ pub(crate) fn build_info_schema_map(
         let mut pk_tc = BTreeMap::new();
         pk_tc.insert(
             "constraint_catalog".to_string(),
-            Value::String("vartadb".to_string()),
+            Value::String("default".to_string()),
         );
         pk_tc.insert(
             "constraint_schema".to_string(),
@@ -184,7 +184,7 @@ pub(crate) fn build_info_schema_map(
                 let mut col_row = BTreeMap::new();
                 col_row.insert(
                     "table_catalog".to_string(),
-                    Value::String("vartadb".to_string()),
+                    Value::String("default".to_string()),
                 );
                 col_row.insert(
                     "table_schema".to_string(),
@@ -253,7 +253,7 @@ pub(crate) fn build_info_schema_map(
                             let mut tc = BTreeMap::new();
                             tc.insert(
                                 "constraint_catalog".to_string(),
-                                Value::String("vartadb".to_string()),
+                                Value::String("default".to_string()),
                             );
                             tc.insert(
                                 "constraint_schema".to_string(),
@@ -301,7 +301,7 @@ pub(crate) fn build_info_schema_map(
                             let mut tc = BTreeMap::new();
                             tc.insert(
                                 "constraint_catalog".to_string(),
-                                Value::String("vartadb".to_string()),
+                                Value::String("default".to_string()),
                             );
                             tc.insert(
                                 "constraint_schema".to_string(),
@@ -327,7 +327,7 @@ pub(crate) fn build_info_schema_map(
                 let mut tc = BTreeMap::new();
                 tc.insert(
                     "constraint_catalog".to_string(),
-                    Value::String("vartadb".to_string()),
+                    Value::String("default".to_string()),
                 );
                 tc.insert(
                     "constraint_schema".to_string(),
@@ -373,7 +373,7 @@ pub(crate) fn build_info_schema_map(
                 let mut tc = BTreeMap::new();
                 tc.insert(
                     "constraint_catalog".to_string(),
-                    Value::String("vartadb".to_string()),
+                    Value::String("default".to_string()),
                 );
                 tc.insert(
                     "constraint_schema".to_string(),
@@ -401,7 +401,7 @@ pub(crate) fn build_info_schema_map(
             let mut tc = BTreeMap::new();
             tc.insert(
                 "constraint_catalog".to_string(),
-                Value::String("vartadb".to_string()),
+                Value::String("default".to_string()),
             );
             tc.insert(
                 "constraint_schema".to_string(),
@@ -850,7 +850,7 @@ fn populate_pg_catalog_views(
     let mut pg_database = Vec::new();
     let mut db_row = BTreeMap::new();
     db_row.insert("oid".to_string(), Value::Int(1));
-    db_row.insert("datname".to_string(), Value::String("vartadb".to_string()));
+    db_row.insert("datname".to_string(), Value::String("default".to_string()));
     db_row.insert("datdba".to_string(), Value::Int(10));
     db_row.insert("encoding".to_string(), Value::Int(6));
     db_row.insert("datallowconn".to_string(), Value::Bool(true));

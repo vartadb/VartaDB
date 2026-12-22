@@ -1112,6 +1112,7 @@ fn vql07_vl26_017_left_join_missing_vartaql_vs_null_sql_and_null_keys() {
             left_field: "o.cust_id".to_string(),
             right_field: "c._id".to_string(),
             join_type: JoinType::Left,
+            extra_on: None,
         })],
         subqueries: Vec::new(),
     });
