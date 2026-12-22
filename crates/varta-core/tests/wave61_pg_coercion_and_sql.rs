@@ -214,6 +214,38 @@ async fn wave61_metadata_comparison_multi_join_and_pg_description() {
         ErrorCode::InvalidQuery
     );
 
+    // Exact GORM v1.25.12 AutoMigrate pg_attribute + format_type() query.
+    let fmt_rows = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT a.attname as column_name, format_type(a.atttypid, a.atttypmod) AS data_type FROM pg_attribute a JOIN pg_class b ON a.attrelid = b.oid AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = CURRENT_SCHEMA()) WHERE a.attnum > 0 -- hide internal columns\nAND NOT a.attisdropped -- hide deleted columns\nAND b.relname = 'w61_meta_tbl';",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(fmt_rows.len(), 3);
+    let qty_fmt = fmt_rows
+        .iter()
+        .find(|r| r.get("column_name") == Some(&Value::String("qty".to_string())))
+        .expect("qty format_type row");
+    assert_eq!(
+        qty_fmt.get("data_type"),
+        Some(&Value::String("bigint".to_string()))
+    );
+    // Negative control: format_type() is PG-dialect only (rejected in Native SQL).
+    assert_eq!(
+        sess.query_with_sql_dialect(
+            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a LIMIT 1;",
+            Params::new(),
+            SqlDialect::Native,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::UnsupportedFeature
+    );
+
     // PG-dialect quoted LIMIT '1' allowed; malformed & Native LIMIT '1' rejected.
     sess.query_with_language(
         "INSERT INTO w61_meta_tbl (_id, label, qty) VALUES ('m1', 'a', 1);",

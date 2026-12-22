@@ -831,6 +831,7 @@ fn populate_pg_catalog_views(
         id_attr.insert("attrelid".to_string(), Value::Int(rel_oid));
         id_attr.insert("attname".to_string(), Value::String("_id".to_string()));
         id_attr.insert("atttypid".to_string(), Value::Int(25));
+        id_attr.insert("atttypmod".to_string(), Value::Int(-1));
         id_attr.insert("attlen".to_string(), Value::Int(-1));
         id_attr.insert("attnum".to_string(), Value::Int(attnum));
         id_attr.insert("attnotnull".to_string(), Value::Bool(true));
@@ -865,6 +866,7 @@ fn populate_pg_catalog_views(
                 ar.insert("attrelid".to_string(), Value::Int(rel_oid));
                 ar.insert("attname".to_string(), Value::String(fname.clone()));
                 ar.insert("atttypid".to_string(), Value::Int(typid));
+                ar.insert("atttypmod".to_string(), Value::Int(-1));
                 ar.insert("attlen".to_string(), Value::Int(typlen));
                 ar.insert("attnum".to_string(), Value::Int(attnum));
                 ar.insert(
