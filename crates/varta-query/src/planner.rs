@@ -9,8 +9,10 @@ use varta_ir::{
     IrQuery, IrStage, IrStatement, JoinType, LimitSpec, MergeMatchedAction, MergeNotMatchedAction,
     MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
-use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
+use varta_types::{
+    Decimal, Document, FieldType, IndexKey, Limits, RecordId, Result, Timestamp, Value, VartaError,
+};
+use varta_vql::{AggSpec, BinaryOp, Comparator, Expr, SortSpec, Statement, ValueExpr};
 
 use crate::eval::{BoundExpr, BoundValueExpr};
 
@@ -593,13 +595,34 @@ pub fn plan_ir_statement(
     limits: &Limits,
     auth: &dyn QueryAuthorizer,
 ) -> Result<PhysicalPlan> {
+    plan_ir_statement_with_options(ir, catalog, params, limits, auth, false)
+}
+
+/// Binds and plans an [`IrStatement`] with optional PostgreSQL-dialect contextual coercion of
+/// quoted scalar literals (`INSERT` values and `UPDATE SET` RHS) against the target column's
+/// strict schema type. Native SQL S1/S2 and VartaQL keep `pg_quoted_literal_coercion = false`.
+pub fn plan_ir_statement_with_options(
+    ir: &IrStatement,
+    catalog: &Catalog,
+    params: &Params,
+    limits: &Limits,
+    auth: &dyn QueryAuthorizer,
+    pg_quoted_literal_coercion: bool,
+) -> Result<PhysicalPlan> {
     validate_ir_scope(ir)?;
     match ir {
         IrStatement::Begin => Ok(PhysicalPlan::Begin),
         IrStatement::Commit => Ok(PhysicalPlan::Commit),
         IrStatement::Rollback => Ok(PhysicalPlan::Rollback),
         IrStatement::Explain(inner) => {
-            let inner_plan = plan_ir_statement(inner, catalog, params, limits, auth)?;
+            let inner_plan = plan_ir_statement_with_options(
+                inner,
+                catalog,
+                params,
+                limits,
+                auth,
+                pg_quoted_literal_coercion,
+            )?;
             Ok(PhysicalPlan::Explain(Box::new(inner_plan)))
         }
         IrStatement::CreateCollection { collection } => {
@@ -660,7 +683,11 @@ pub fn plan_ir_statement(
         } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
-            let bound_map = bind_object(object, params)?;
+            let bound_map = if pg_quoted_literal_coercion {
+                bind_object_pg_coerced(object, coll_def.schema.as_ref(), params)?
+            } else {
+                bind_object(object, params)?
+            };
             let doc = Document::from_object(bound_map, limits)?;
             // Defer requiredness of identity columns until sequence allocation runs
             // in `varta-core`; `varta-txn` still enforces full schema at commit time.
@@ -788,7 +815,12 @@ pub fn plan_ir_statement(
                 }
                 validate_strict_schema_field(k, coll_def, collection, None, &BTreeSet::new())?;
                 validate_strict_value_expr(v, coll_def, collection, None, &BTreeSet::new())?;
-                bound_patch.insert(k.clone(), bind_value_expr_to_bound(v, params, limits)?);
+                let bound_rhs = if pg_quoted_literal_coercion {
+                    bind_pg_update_value_expr(v, k, coll_def.schema.as_ref(), params, limits)?
+                } else {
+                    bind_value_expr_to_bound(v, params, limits)?
+                };
+                bound_patch.insert(k.clone(), bound_rhs);
             }
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
                 let val = bind_value_expr(id_expr, params)?;
@@ -2313,6 +2345,180 @@ fn bind_object(
         out.insert(k.clone(), bind_value_expr(v, params)?);
     }
     Ok(out)
+}
+
+fn bind_object_pg_coerced(
+    obj: &BTreeMap<String, ValueExpr>,
+    schema: Option<&CollectionSchema>,
+    params: &Params,
+) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let val = bind_value_expr(v, params)?;
+        let final_val = match (schema.and_then(|s| s.fields.get(k)), &val, v) {
+            (Some(fdef), Value::String(s), ValueExpr::Literal(Value::String(_))) => {
+                coerce_pg_quoted_literal(s, fdef.field_type)?
+            }
+            _ => val,
+        };
+        out.insert(k.clone(), final_val);
+    }
+    Ok(out)
+}
+
+fn bind_pg_update_value_expr(
+    expr: &ValueExpr,
+    target_col: &str,
+    schema: Option<&CollectionSchema>,
+    params: &Params,
+    limits: &Limits,
+) -> Result<BoundValueExpr> {
+    let Some(schema) = schema else {
+        return bind_value_expr_to_bound(expr, params, limits);
+    };
+    match expr {
+        ValueExpr::Literal(Value::String(s)) => {
+            if let Some(fdef) = schema.fields.get(target_col) {
+                return Ok(BoundValueExpr::Literal(coerce_pg_quoted_literal(
+                    s,
+                    fdef.field_type,
+                )?));
+            }
+            Ok(BoundValueExpr::Literal(Value::String(s.clone())))
+        }
+        ValueExpr::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+            ) =>
+        {
+            // Only coerce a quoted scalar literal when paired with an explicitly typed column.
+            // Never coerce `'4' + '5'` (ambiguous string vs numeric literal).
+            let bound_lhs = match (lhs.as_ref(), rhs.as_ref()) {
+                (ValueExpr::Literal(Value::String(s)), ValueExpr::Field(rf)) => {
+                    let f_ty = schema.fields.get(rf.as_str()).map(|f| f.field_type);
+                    match f_ty {
+                        Some(ty @ (FieldType::Int | FieldType::Float | FieldType::Decimal)) => {
+                            BoundValueExpr::Literal(coerce_pg_quoted_literal(s, ty)?)
+                        }
+                        _ => bind_value_expr_to_bound(lhs, params, limits)?,
+                    }
+                }
+                _ => bind_value_expr_to_bound(lhs, params, limits)?,
+            };
+            let bound_rhs = match (lhs.as_ref(), rhs.as_ref()) {
+                (ValueExpr::Field(lf), ValueExpr::Literal(Value::String(s))) => {
+                    let f_ty = schema.fields.get(lf.as_str()).map(|f| f.field_type);
+                    match f_ty {
+                        Some(ty @ (FieldType::Int | FieldType::Float | FieldType::Decimal)) => {
+                            BoundValueExpr::Literal(coerce_pg_quoted_literal(s, ty)?)
+                        }
+                        _ => bind_value_expr_to_bound(rhs, params, limits)?,
+                    }
+                }
+                _ => bind_value_expr_to_bound(rhs, params, limits)?,
+            };
+            Ok(BoundValueExpr::Binary {
+                op: *op,
+                lhs: Box::new(bound_lhs),
+                rhs: Box::new(bound_rhs),
+            })
+        }
+        _ => bind_value_expr_to_bound(expr, params, limits),
+    }
+}
+
+/// Strictly coerces a PostgreSQL-dialect quoted scalar literal into `target` (`Track A`).
+///
+/// Rejects malformed values, overflows, NaN/Inf, ambiguous tokens, and invalid calendar dates.
+fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
+    let trimmed = raw.trim_ascii();
+    match target {
+        FieldType::String => Ok(Value::String(raw.to_string())),
+        FieldType::Int => {
+            if trimmed.is_empty() {
+                return Err(VartaError::type_error(
+                    "invalid input syntax for type bigint: \"\"",
+                ));
+            }
+            match trimmed.parse::<i64>() {
+                Ok(n) => Ok(Value::Int(n)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("too large") || msg.contains("too small") {
+                        Err(VartaError::numeric_overflow(format!(
+                            "value \"{raw}\" is out of range for type bigint"
+                        )))
+                    } else {
+                        Err(VartaError::type_error(format!(
+                            "invalid input syntax for type bigint: \"{raw}\""
+                        )))
+                    }
+                }
+            }
+        }
+        FieldType::Float => {
+            if trimmed.is_empty() {
+                return Err(VartaError::type_error(
+                    "invalid input syntax for type double precision: \"\"",
+                ));
+            }
+            let f = trimmed.parse::<f64>().map_err(|_| {
+                VartaError::type_error(format!(
+                    "invalid input syntax for type double precision: \"{raw}\""
+                ))
+            })?;
+            if !f.is_finite() {
+                return Err(VartaError::type_error(format!(
+                    "non-finite double precision literal \"{raw}\" is rejected"
+                )));
+            }
+            Ok(Value::Float(f.to_bits()))
+        }
+        FieldType::Decimal => Ok(Value::Decimal(Decimal::parse(trimmed)?)),
+        FieldType::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "no" | "n" | "off" | "0" => Ok(Value::Bool(false)),
+            _ => Err(VartaError::type_error(format!(
+                "invalid input syntax for type boolean: \"{raw}\""
+            ))),
+        },
+        FieldType::Timestamp => {
+            // Accept RFC-3339 or PostgreSQL space-separated ISO timestamp (e.g. "2026-12-21 12:30:00Z").
+            let mut normalized = if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ')
+            {
+                let mut s = String::with_capacity(trimmed.len() + 1);
+                s.push_str(&trimmed[..10]);
+                s.push('T');
+                s.push_str(&trimmed[11..]);
+                s
+            } else {
+                trimmed.to_string()
+            };
+            // Naive timestamp without offset (e.g. "2026-12-21 12:30:00" or ".123") normalizes to UTC.
+            let has_tz = normalized.ends_with('Z')
+                || normalized.ends_with('z')
+                || (normalized.len() >= 25
+                    && matches!(
+                        normalized.as_bytes().get(normalized.len() - 6),
+                        Some(b'+' | b'-')
+                    ));
+            if !has_tz
+                && normalized.len() >= 19
+                && normalized.as_bytes().get(10) == Some(&b'T')
+                && normalized[19..]
+                    .bytes()
+                    .all(|b| b == b'.' || b.is_ascii_digit())
+            {
+                normalized.push('Z');
+            }
+            let ts = Timestamp::parse_rfc3339(&normalized)?;
+            Ok(Value::Timestamp(ts))
+        }
+        FieldType::Bytes | FieldType::Array | FieldType::Object | FieldType::Null => {
+            Ok(Value::String(raw.to_string()))
+        }
+    }
 }
 
 fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {

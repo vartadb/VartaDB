@@ -193,6 +193,19 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
             "/v1/admin/users",
             get(admin_list_users).post(admin_create_user),
         )
+        .route(
+            "/v1/admin/users/{username}/disable",
+            post(admin_disable_user),
+        )
+        .route("/v1/admin/users/{username}/enable", post(admin_enable_user))
+        .route(
+            "/v1/admin/users/{username}/password",
+            post(admin_rotate_user_password),
+        )
+        .route(
+            "/v1/admin/users/{username}/grants",
+            axum::routing::put(admin_update_user_grants),
+        )
         .route("/v1/admin/audit", get(admin_audit))
         .route("/v1/admin/backup", post(admin_backup))
         .route("/v1/admin/restore", post(admin_restore))
@@ -1415,6 +1428,97 @@ async fn admin_create_user(
         .create_user(req.username, &SecretString::new(req.password), grants)
         .map_err(api_err)?;
     Ok(StatusCode::CREATED)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RotatePasswordRequest {
+    password: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UpdateGrantsRequest {
+    grants: BTreeMap<String, Vec<String>>,
+}
+
+fn parse_grant_map(
+    raw: BTreeMap<String, Vec<String>>,
+) -> std::result::Result<BTreeMap<String, BTreeSet<Permission>>, ApiError> {
+    let mut grants: BTreeMap<String, BTreeSet<Permission>> = BTreeMap::new();
+    for (coll, perms) in raw {
+        let mut set = BTreeSet::new();
+        for p in perms {
+            let perm = match p.as_str() {
+                "read" => Permission::Read,
+                "write" => Permission::Write,
+                "ddl" => Permission::Ddl,
+                "backup" => Permission::Backup,
+                "admin" => Permission::Admin,
+                other => {
+                    return Err(api_err(VartaError::invalid_query(format!(
+                        "unknown permission '{other}'"
+                    ))));
+                }
+            };
+            set.insert(perm);
+        }
+        grants.insert(coll, set);
+    }
+    Ok(grants)
+}
+
+async fn admin_disable_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session.disable_user(&username).map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_enable_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session.enable_user(&username).map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_rotate_user_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<RotatePasswordRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session
+        .rotate_password(&username, &SecretString::new(req.password))
+        .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_update_user_grants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<UpdateGrantsRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    let grants = parse_grant_map(req.grants)?;
+    session
+        .update_user_grants(&username, grants)
+        .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn admin_checkpoint(
