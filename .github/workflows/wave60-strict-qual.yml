@@ -1,0 +1,135 @@
+name: Wave 60 Strict PGWire + GORM + pgx + Track E RBAC Qualification
+
+on:
+  push:
+    branches:
+      - "p3/wave60-strict-gorm-pgx-qual"
+
+permissions:
+  contents: read
+
+jobs:
+  wave60-strict-qual:
+    name: Unified HTTP+PGWire strict GORM/pgx/workload/RBAC qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout VartaDB (p3/wave60-strict-gorm-pgx-qual)
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build unified vartadb binary
+        run: |
+          mkdir -p artifacts/w60-strict
+          cargo build -p varta-cli --bin vartadb
+          sha256sum target/debug/vartadb | tee artifacts/w60-strict/BINARY_SHA256.txt
+          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/w60-strict/PROVENANCE.txt
+          go version | tee -a artifacts/w60-strict/PROVENANCE.txt
+
+      - name: Launch unified server, run negative controls & strict Go GORM/pgx/RBAC suite
+        run: |
+          set -euo pipefail
+          LAB="$(mktemp -d)"
+          PASS="W60OwnerQual#2026!"
+          VIEWER_PASS="W60ViewerQual#2026!"
+          trap 'kill ${SRV_PID:-} 2>/dev/null || true; rm -rf "$LAB"' EXIT
+
+          openssl rand 32 > "$LAB/enc.key"
+          chmod 600 "$LAB/enc.key"
+          printf '%s' "$PASS" > "$LAB/owner.pass"
+          chmod 600 "$LAB/owner.pass"
+
+          # Negative control: non-loopback --pgwire-bind MUST fail closed
+          if target/debug/vartadb serve \
+            --data-dir "$LAB/bad_data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17444 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 0.0.0.0:15433 \
+            > artifacts/w60-strict/non_loopback_reject.log 2>&1; then
+            echo "ERROR: non-loopback --pgwire-bind unexpectedly succeeded!" >&2
+            exit 1
+          fi
+          echo "non_loopback_rejected=true" | tee -a artifacts/w60-strict/PROVENANCE.txt
+
+          # Launch unified HTTP + loopback PGWire server
+          target/debug/vartadb serve \
+            --data-dir "$LAB/data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17443 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 127.0.0.1:15432 \
+            > artifacts/w60-strict/vartadb_server.log 2>&1 &
+          SRV_PID=$!
+
+          READY=0
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:17443/v1/health >/dev/null && grep -q "PGWire" artifacts/w60-strict/vartadb_server.log; then
+              echo "unified server (HTTP + PGWire) ready on attempt $i"
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: unified server failed to become ready" >&2
+            cat artifacts/w60-strict/vartadb_server.log >&2 || true
+            exit 1
+          fi
+
+          (cd tests/go_w60_qual && go mod tidy && go list -m gorm.io/gorm gorm.io/driver/postgres github.com/jackc/pgx/v5) | tee -a artifacts/w60-strict/PROVENANCE.txt
+          gofmt -w tests/go_w60_qual/
+          go vet -C tests/go_w60_qual ./...
+
+          TEST_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$PASS" \
+          VARTADB_VIEWER_PASSWORD="$VIEWER_PASS" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/w60-strict/COMPAT_SUMMARY.txt" \
+          go test -C tests/go_w60_qual -v -count=1 -timeout 5m ./... 2>&1 | tee artifacts/w60-strict/go_w60_output.log || TEST_RC=$?
+          echo "go_test_exit_code=$TEST_RC" | tee -a artifacts/w60-strict/PROVENANCE.txt
+
+          # Log redaction control: neither owner nor viewer plaintext password may appear in server logs
+          if grep -qF "$PASS" artifacts/w60-strict/vartadb_server.log; then
+            echo "ERROR: plaintext owner password leaked in vartadb_server.log!" >&2
+            echo "server_log_owner_password_redacted=false" | tee -a artifacts/w60-strict/PROVENANCE.txt
+            exit 1
+          fi
+          echo "server_log_owner_password_redacted=true" | tee -a artifacts/w60-strict/PROVENANCE.txt
+
+          if grep -qF "$VIEWER_PASS" artifacts/w60-strict/vartadb_server.log; then
+            echo "ERROR: plaintext viewer password leaked in vartadb_server.log!" >&2
+            echo "server_log_viewer_password_redacted=false" | tee -a artifacts/w60-strict/PROVENANCE.txt
+            exit 1
+          fi
+          echo "server_log_viewer_password_redacted=true" | tee -a artifacts/w60-strict/PROVENANCE.txt
+
+          if [ "$TEST_RC" -ne 0 ]; then
+            exit "$TEST_RC"
+          fi
+
+      - name: Upload Wave 60 strict qualification evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wave60-strict-qual-evidence
+          path: artifacts/w60-strict/
+          retention-days: 14
