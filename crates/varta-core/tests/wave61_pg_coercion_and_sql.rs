@@ -181,6 +181,10 @@ async fn wave61_metadata_comparison_multi_join_and_pg_description() {
         .unwrap(),
     );
     assert_eq!(gorm_meta.len(), 3);
+    assert!(
+        gorm_meta.iter().all(|r| r.len() == 12),
+        "all GORM AutoMigrate ColumnTypes rows must contain 12 columns (incl. NULL pd.description), got {gorm_meta:?}"
+    );
 
     // PG-dialect quoted LIMIT '1' allowed; malformed & Native LIMIT '1' rejected.
     sess.query_with_language(

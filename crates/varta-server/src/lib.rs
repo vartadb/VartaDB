@@ -1122,6 +1122,14 @@ async fn query(
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
     }
     let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
+    let trace_cancel = requested_qid.is_some();
+    let t_srv0 = std::time::Instant::now();
+    if trace_cancel {
+        eprintln!(
+            "[cancel-trace] srv-enter qid={query_id} cancelled={}",
+            cancel_token.is_cancelled()
+        );
+    }
     let fut = session.query_with_language_version_cancel(
         &req.vql,
         params,
@@ -1129,16 +1137,25 @@ async fn query(
         req.language_version.as_deref(),
         Some(&cancel_token),
     );
-    let out = match timeout_opt {
+    let out_res = match timeout_opt {
         Some(dur) => match tokio::time::timeout(dur, fut).await {
-            Ok(res) => res.map_err(api_err)?,
+            Ok(res) => res.map_err(api_err),
             Err(_) => {
                 cancel_token.cancel();
-                return Err(api_err(VartaError::cancelled("request timeout exceeded")));
+                Err(api_err(VartaError::cancelled("request timeout exceeded")))
             }
         },
-        None => fut.await.map_err(api_err)?,
+        None => fut.await.map_err(api_err),
     };
+    if trace_cancel {
+        eprintln!(
+            "[cancel-trace] srv-exit qid={query_id} elapsed_ms={} cancelled={} ok={}",
+            t_srv0.elapsed().as_millis(),
+            cancel_token.is_cancelled(),
+            out_res.is_ok()
+        );
+    }
+    let out = out_res?;
     cancel_guard.disarm();
     let mut resp_headers = HeaderMap::new();
     if let Ok(val) = axum::http::HeaderValue::from_str(&query_id) {
@@ -1194,6 +1211,7 @@ async fn cancel_query(
         .active_queries
         .cancel_query(&query_id, &actor_tenant, &principal.username, is_admin)
         .map_err(api_err)?;
+    eprintln!("[cancel-trace] srv-cancel qid={query_id} outcome={outcome:?}");
     Ok(Json(serde_json::json!({
         "query_id": query_id,
         "status": format!("{outcome:?}"),
