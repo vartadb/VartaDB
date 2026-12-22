@@ -38,6 +38,9 @@ fn pg_oid_to_enum(oid: i32) -> PgTypeOid {
     match oid {
         16 => PgTypeOid::Bool,
         20 | 21 | 23 => PgTypeOid::Int8,
+        700 | 701 => PgTypeOid::Float8,
+        1700 => PgTypeOid::Numeric,
+        1082 | 1114 | 1184 => PgTypeOid::Timestamp,
         _ => PgTypeOid::Text,
     }
 }
@@ -301,6 +304,39 @@ fn infer_pg_param_oids(sql: &str, session: &AdapterSession, client_oids: &[i32])
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if upper.first().map(String::as_str) == Some("UPDATE") {
+        if let (Some(tbl), Some(set_pos)) = (
+            target_table.as_deref(),
+            upper.iter().position(|t| t == "SET"),
+        ) {
+            let mut k = set_pos + 1;
+            let mut current_col_oid: Option<i32> = None;
+            let mut expect_lhs = true;
+            while k < toks.len() {
+                let u = upper[k].as_str();
+                if matches!(u, "WHERE" | "RETURNING" | "FROM" | ";") {
+                    break;
+                }
+                if expect_lhs {
+                    if u != "," && u != "=" {
+                        current_col_oid = lookup_pg_col_oid(session, tbl, &toks[k]);
+                        expect_lhs = false;
+                    }
+                } else if u == "," {
+                    current_col_oid = None;
+                    expect_lhs = true;
+                } else if let Some(slot) = parse_param_slot(&toks[k]) {
+                    if slot <= oids.len() && oids[slot - 1] == 0 {
+                        if let Some(oid) = current_col_oid {
+                            oids[slot - 1] = oid;
+                        }
+                    }
+                }
+                k += 1;
             }
         }
     }
@@ -591,6 +627,9 @@ fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
     match ty {
         AdapterType::Int64 => PgTypeOid::Int8,
         AdapterType::Bool => PgTypeOid::Bool,
+        AdapterType::Float64 => PgTypeOid::Float8,
+        AdapterType::Decimal => PgTypeOid::Numeric,
+        AdapterType::Timestamp | AdapterType::Date => PgTypeOid::Timestamp,
         _ => PgTypeOid::Text,
     }
 }
@@ -626,6 +665,35 @@ fn parse_pg_bytea_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn format_pg_timestamp(t: Timestamp) -> String {
+    let total_nanos = i128::from(t.as_nanos());
+    let secs = total_nanos.div_euclid(1_000_000_000) as i64;
+    let micros = (total_nanos.rem_euclid(1_000_000_000) / 1_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC, proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    if micros == 0 {
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}+00")
+    } else {
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{micros:06}+00")
+    }
+}
+
 fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
     match val {
         Value::Null => None,
@@ -633,7 +701,7 @@ fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
         Value::Int(i) => Some(i.to_string().into_bytes()),
         Value::Float(f) => Some(f.get().to_string().into_bytes()),
         Value::Decimal(d) => Some(d.to_string().into_bytes()),
-        Value::Timestamp(t) => Some(t.as_nanos().to_string().into_bytes()),
+        Value::Timestamp(t) => Some(format_pg_timestamp(*t).into_bytes()),
         Value::String(s) => Some(s.as_bytes().to_vec()),
         Value::Bytes(b) => Some(format!("\\x{}", hex_encode(b)).into_bytes()),
         Value::Array(_) | Value::Object(_) => Some(format!("{val:?}").into_bytes()),
