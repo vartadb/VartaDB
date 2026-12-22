@@ -1712,6 +1712,8 @@ fn execute_plan_rows_ctx(
                                     }
                                 } else if let Some(v) = row_get_path(&row, &p.path) {
                                     out.insert(p.output_name.clone(), v.clone());
+                                } else if *mode == SemanticMode::Sql {
+                                    out.insert(p.output_name.clone(), Value::Null);
                                 }
                             }
                             projected.push((tie, out));

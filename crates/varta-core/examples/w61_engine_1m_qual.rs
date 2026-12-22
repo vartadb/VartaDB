@@ -37,11 +37,16 @@ fn rss_kib() -> u64 {
 }
 
 fn disk_cfg(dir: &Path, key: EncryptionKey, auto_maint: bool) -> EngineConfig {
+    let max_frame_mb: usize = std::env::var("VARTA_MAX_FRAME_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     EngineConfig {
         durability: DurabilityMode::Disk {
             data_dir: dir.to_path_buf(),
             disk_config: DiskConfig {
                 encryption_key: Some(key),
+                max_frame_bytes: max_frame_mb * 1024 * 1024,
                 ..DiskConfig::default()
             },
         },
