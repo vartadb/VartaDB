@@ -167,6 +167,7 @@ pub fn is_virtual_catalog_name(name: &str) -> bool {
                 | "pg_database"
                 | "pg_proc"
                 | "pg_roles"
+                | "pg_description"
         )
 }
 

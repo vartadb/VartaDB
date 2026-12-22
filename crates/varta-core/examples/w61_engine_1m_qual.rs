@@ -144,14 +144,12 @@ async fn main() {
             for i in inserted..end {
                 let b = i % 100;
                 let amt = i % 1000;
-                let mut params = Params::new();
-                params.insert("id".to_string(), Value::String(format!("d{i:07}")));
-                params.insert("b".to_string(), Value::Int(b));
-                params.insert("amt".to_string(), Value::Int(amt));
                 sess.query_managed_with_language(
                     tx_id,
-                    "INSERT INTO items (_id, bucket, amount) VALUES ($id, $b, $amt);",
-                    params,
+                    &format!(
+                        "INSERT INTO items (_id, bucket, amount) VALUES ('d{i:07}', {b}, {amt});"
+                    ),
+                    Params::new(),
                     QueryLanguage::Sql,
                 )
                 .await

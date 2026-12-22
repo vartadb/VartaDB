@@ -193,6 +193,7 @@ pub fn format_query(query: &QueryStmt) -> String {
                 left_field,
                 right_field,
                 join_type,
+                ..
             }) => {
                 out.push_str("join(");
                 out.push_str(&format_ident(right_collection));

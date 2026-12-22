@@ -277,8 +277,10 @@ async fn wave61_g4_sigkill_individual_request_id_and_batch_atomicity() {
         );
     }
 
-    // 4. Duplicate replay of an acknowledged request_id MUST return exact prior CommitSeq without double-write!
-    let (sample_rid, sample_num, sample_seq) = &acks[acks.len() / 2];
+    // 4. Conflicting-payload replay of an acknowledged request_id (checkpointed w61-req-000001)
+    //    MUST fail closed with ErrorCode::Conflict (or return exact prior seq if fingerprint was on
+    //    un-checkpointed WAL tail), and in ALL cases MUST NOT commit the conflicting row!
+    let (sample_rid, sample_num, sample_seq) = &acks[0];
     let dup_tx = sess.begin_managed().unwrap();
     sess.query_managed_with_language(
         dup_tx,
@@ -290,11 +292,17 @@ async fn wave61_g4_sigkill_individual_request_id_and_batch_atomicity() {
     )
     .await
     .unwrap();
-    let replay_seq = sess
-        .commit_managed_idempotent(dup_tx, sample_rid)
-        .await
-        .unwrap();
-    assert_eq!(replay_seq, *sample_seq);
+    match sess.commit_managed_idempotent(dup_tx, sample_rid).await {
+        Err(err) => assert_eq!(
+            err.code,
+            ErrorCode::Conflict,
+            "conflicting replay must return Conflict, got {err:?}"
+        ),
+        Ok(replay_seq) => assert_eq!(
+            replay_seq, *sample_seq,
+            "non-fingerprinted replay must still return exact prior CommitSeq"
+        ),
+    }
     let dup_check = extract_rows(
         sess.query_with_language(
             &format!("SELECT _id FROM g4_req WHERE _id = 'dup_should_rollback_{sample_num}';"),
@@ -306,8 +314,38 @@ async fn wave61_g4_sigkill_individual_request_id_and_batch_atomicity() {
     );
     assert!(
         dup_check.is_empty(),
-        "duplicate replay MUST NOT commit new rows"
+        "duplicate/conflicting replay MUST NOT commit new rows"
     );
+
+    // 5. Force checkpoint, verify conflicting replay returns strict Conflict!
+    sess.checkpoint().await.unwrap();
+    let fresh_tx = sess.begin_managed().unwrap();
+    sess.query_managed_with_language(
+        fresh_tx,
+        "INSERT INTO g4_req (_id, req_num, part, val) VALUES ('w61_fp_orig', 8888888, 0, 7);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.commit_managed_idempotent(fresh_tx, "w61-fp-check")
+        .await
+        .unwrap();
+    sess.checkpoint().await.unwrap();
+    let bad_fp_tx = sess.begin_managed().unwrap();
+    sess.query_managed_with_language(
+        bad_fp_tx,
+        "INSERT INTO g4_req (_id, req_num, part, val) VALUES ('w61_fp_conflict', 8888889, 0, 99);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let fp_err = sess
+        .commit_managed_idempotent(bad_fp_tx, "w61-fp-check")
+        .await
+        .unwrap_err();
+    assert_eq!(fp_err.code, ErrorCode::Conflict);
 
     // Clean shutdown.
     drop(sess);

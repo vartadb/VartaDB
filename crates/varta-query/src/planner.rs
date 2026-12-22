@@ -215,6 +215,7 @@ pub enum PhysicalPlan {
         left_field: String,
         right_field: String,
         join_type: JoinType,
+        extra_on: Option<BoundExpr>,
         mode: SemanticMode,
         right_schema_fields: Vec<String>,
         select: Option<Vec<String>>,
@@ -1862,6 +1863,11 @@ fn plan_ir_query_with_ctes(
                         limit: None,
                     }
                 };
+                let bound_extra_on = join_spec
+                    .extra_on
+                    .as_ref()
+                    .map(|e| bind_expr(e, params, limits))
+                    .transpose()?;
                 plan = PhysicalPlan::HashJoin {
                     left: Box::new(plan),
                     right: Box::new(right_plan),
@@ -1870,6 +1876,7 @@ fn plan_ir_query_with_ctes(
                     left_field: join_spec.left_field.clone(),
                     right_field: join_spec.right_field.clone(),
                     join_type: join_spec.join_type,
+                    extra_on: bound_extra_on,
                     mode: q.mode,
                     right_schema_fields,
                     select: None,

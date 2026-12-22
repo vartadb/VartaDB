@@ -169,4 +169,66 @@ async fn wave61_metadata_comparison_multi_join_and_pg_description() {
     );
     assert_eq!(qty_row.get("numeric_precision"), Some(&Value::Int(64)));
     assert_eq!(qty_row.get("typlen"), Some(&Value::Int(8)));
+
+    // Exact GORM v1.25.12 AutoMigrate ColumnTypes query (multi-JOIN, LEFT JOIN ... AND scalar subquery, 8 * typlen, table_catalog='default').
+    let gorm_meta = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT c.column_name, c.is_nullable = 'YES', c.udt_name, c.character_maximum_length, c.numeric_precision, c.numeric_precision_radix, c.numeric_scale, c.datetime_precision, 8 * typlen, c.column_default, pd.description, c.identity_increment FROM information_schema.columns AS c JOIN pg_type AS pgt ON c.udt_name = pgt.typname LEFT JOIN pg_catalog.pg_description as pd ON pd.objsubid = c.ordinal_position AND pd.objoid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = c.table_name AND relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = c.table_schema)) where table_catalog = 'default' AND table_schema = CURRENT_SCHEMA() AND table_name = 'w61_meta_tbl';",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(gorm_meta.len(), 3);
+
+    // PG-dialect quoted LIMIT '1' allowed; malformed & Native LIMIT '1' rejected.
+    sess.query_with_language(
+        "INSERT INTO w61_meta_tbl (_id, label, qty) VALUES ('m1', 'a', 1);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    sess.query_with_language(
+        "INSERT INTO w61_meta_tbl (_id, label, qty) VALUES ('m2', 'b', 2);",
+        Params::new(),
+        QueryLanguage::Sql,
+    )
+    .await
+    .unwrap();
+    let lim_ok = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT _id FROM w61_meta_tbl ORDER BY _id ASC LIMIT '1';",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(lim_ok.len(), 1);
+    for bad_sql in [
+        "SELECT _id FROM w61_meta_tbl LIMIT '1.5';",
+        "SELECT _id FROM w61_meta_tbl LIMIT '-1';",
+        "SELECT _id FROM w61_meta_tbl LIMIT 'abc';",
+    ] {
+        assert_eq!(
+            sess.query_with_sql_dialect(bad_sql, Params::new(), SqlDialect::Postgres)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidQuery
+        );
+    }
+    assert_eq!(
+        sess.query_with_sql_dialect(
+            "SELECT _id FROM w61_meta_tbl LIMIT '1';",
+            Params::new(),
+            SqlDialect::Native,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidQuery
+    );
 }

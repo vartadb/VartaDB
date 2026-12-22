@@ -2250,14 +2250,19 @@ impl<'a> SqlParser<'a> {
                 }
             }
             let right_alias = self.parse_optional_table_alias()?;
-            let (left_field, right_field) = if join_type == JoinType::Cross {
-                (String::new(), String::new())
+            let (left_field, right_field, extra_on) = if join_type == JoinType::Cross {
+                (String::new(), String::new(), None)
             } else {
                 self.expect_kw("ON")?;
                 let lf = self.parse_dotted_name("left join column")?;
                 self.expect_kind(&SqlTokenKind::Eq, "'='")?;
                 let rf = self.parse_dotted_name("right join column")?;
-                (lf, rf)
+                let extra = if self.consume_kw("AND") {
+                    Some(self.parse_and_expr(depth + 1)?)
+                } else {
+                    None
+                };
+                (lf, rf, extra)
             };
             stages.push(IrStage::Join(JoinSpec {
                 right_collection,
@@ -2265,6 +2270,7 @@ impl<'a> SqlParser<'a> {
                 left_field,
                 right_field,
                 join_type,
+                extra_on,
             }));
         }
 
@@ -2397,6 +2403,21 @@ impl<'a> SqlParser<'a> {
                             .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?,
                     ),
                     Some(SqlToken {
+                        kind: SqlTokenKind::Str(ref s),
+                        ..
+                    }) if self.dialect == SqlDialect::Postgres => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(VartaError::invalid_query(
+                                "expected non-negative integer LIMIT",
+                            ));
+                        }
+                        let n = trimmed
+                            .parse::<usize>()
+                            .map_err(|_| VartaError::resource_limit("LIMIT exceeds usize"))?;
+                        LimitSpec::Literal(n)
+                    }
+                    Some(SqlToken {
                         kind: SqlTokenKind::Param(p),
                         ..
                     }) => LimitSpec::Param(p),
@@ -2416,6 +2437,21 @@ impl<'a> SqlParser<'a> {
                         usize::try_from(n)
                             .map_err(|_| VartaError::resource_limit("OFFSET exceeds usize"))?,
                     ),
+                    Some(SqlToken {
+                        kind: SqlTokenKind::Str(ref s),
+                        ..
+                    }) if self.dialect == SqlDialect::Postgres => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                            return Err(VartaError::invalid_query(
+                                "expected non-negative integer OFFSET",
+                            ));
+                        }
+                        let n = trimmed
+                            .parse::<usize>()
+                            .map_err(|_| VartaError::resource_limit("OFFSET exceeds usize"))?;
+                        LimitSpec::Literal(n)
+                    }
                     Some(SqlToken {
                         kind: SqlTokenKind::Param(p),
                         ..
