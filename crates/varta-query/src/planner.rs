@@ -2468,12 +2468,8 @@ fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
                     "invalid input syntax for type double precision: \"{raw}\""
                 ))
             })?;
-            if !f.is_finite() {
-                return Err(VartaError::type_error(format!(
-                    "non-finite double precision literal \"{raw}\" is rejected"
-                )));
-            }
-            Ok(Value::Float(f.to_bits()))
+            let ff = FiniteF64::new(f)?;
+            Ok(Value::Float(ff))
         }
         FieldType::Decimal => Ok(Value::Decimal(Decimal::parse(trimmed)?)),
         FieldType::Bool => match trimmed.to_ascii_lowercase().as_str() {
