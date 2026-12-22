@@ -186,6 +186,29 @@ fn parse_to_ir_versioned_with_sql_dialect(
     }
 }
 
+/// Returns declared output column names in source order for a SQL `SELECT` query
+/// (empty for `SELECT *`, non-query statements, or parse errors).
+pub fn sql_select_column_order(input: &str, sql_dialect: SqlDialect) -> Vec<String> {
+    let Ok(IrStatement::Query(q)) =
+        parse_sql_to_ir_with_dialect(input, &VqlLimits::default(), sql_dialect)
+    else {
+        return Vec::new();
+    };
+    let mut order = Vec::new();
+    for stage in q.stages.iter().rev() {
+        if let IrStage::Project(items) = stage {
+            for item in items {
+                if item.output_name == "*" {
+                    return Vec::new();
+                }
+                order.push(item.output_name.clone());
+            }
+            break;
+        }
+    }
+    order
+}
+
 /// Storage durability mode for [`Engine`].
 #[derive(Debug, Clone)]
 pub enum DurabilityMode {
