@@ -1,0 +1,176 @@
+name: Wave 61 Strict PGWire + GORM + Track D + ERP Qualification
+
+on:
+  push:
+    branches:
+      - "p3/wave61-strict-gorm-pgx-qual"
+
+permissions:
+  contents: read
+
+jobs:
+  wave61-strict-qual:
+    name: Unified HTTP+PGWire strict GORM/pgx/TrackD/ERP/RBAC qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout VartaDB (p3/wave61-strict-gorm-pgx-qual)
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Build unified vartadb binary
+        run: |
+          mkdir -p artifacts/w61-strict
+          cargo build -p varta-cli --bin vartadb
+          sha256sum target/debug/vartadb | tee artifacts/w61-strict/BINARY_SHA256.txt
+          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/w61-strict/PROVENANCE.txt
+          go version | tee -a artifacts/w61-strict/PROVENANCE.txt
+
+      - name: Launch unified server (--durable-security-catalog), run strict suite + restart persistence
+        run: |
+          set -euo pipefail
+          LAB="$(mktemp -d)"
+          PASS="W61OwnerQual#2026!"
+          VIEWER_PASS="W61ViewerQual#2026!"
+          TRACKD_PASS_OLD="W61TrackDOld#2026!"
+          TRACKD_PASS_NEW="W61TrackDNew#2026!"
+          SRV_PID=""
+          cleanup() {
+            if [ -n "${SRV_PID:-}" ] && kill -0 "$SRV_PID" 2>/dev/null; then
+              kill -TERM "$SRV_PID" 2>/dev/null || true
+              wait "$SRV_PID" 2>/dev/null || true
+            fi
+            rm -rf "$LAB"
+          }
+          trap cleanup EXIT
+
+          openssl rand 32 > "$LAB/enc.key"
+          chmod 600 "$LAB/enc.key"
+          printf '%s' "$PASS" > "$LAB/owner.pass"
+          chmod 600 "$LAB/owner.pass"
+
+          # Negative control: non-loopback --pgwire-bind MUST fail closed
+          if target/debug/vartadb serve \
+            --data-dir "$LAB/bad_data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17444 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 0.0.0.0:15433 \
+            > artifacts/w61-strict/non_loopback_reject.log 2>&1; then
+            echo "ERROR: non-loopback --pgwire-bind unexpectedly succeeded!" >&2
+            exit 1
+          fi
+          echo "non_loopback_rejected=true" | tee -a artifacts/w61-strict/PROVENANCE.txt
+
+          start_server() {
+            local log_file="$1"
+            target/debug/vartadb serve \
+              --data-dir "$LAB/data" \
+              --key-file "$LAB/enc.key" \
+              --bind 127.0.0.1:17443 \
+              --allow-insecure-loopback-plaintext \
+              --owner-user varta \
+              --owner-password-file "$LAB/owner.pass" \
+              --pgwire-bind 127.0.0.1:15432 \
+              --durable-security-catalog \
+              > "$log_file" 2>&1 &
+            SRV_PID=$!
+            local ready=0
+            for i in $(seq 1 60); do
+              if curl -sf http://127.0.0.1:17443/v1/health >/dev/null && grep -q "PGWire" "$log_file"; then
+                echo "unified server ready ($log_file) on attempt $i"
+                ready=1
+                break
+              fi
+              if ! kill -0 "$SRV_PID" 2>/dev/null; then
+                echo "ERROR: vartadb exited early" >&2
+                cat "$log_file" >&2 || true
+                exit 1
+              fi
+              sleep 0.5
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "ERROR: unified server failed to become ready" >&2
+              cat "$log_file" >&2 || true
+              exit 1
+            fi
+          }
+
+          start_server artifacts/w61-strict/vartadb_server_phase1.log
+
+          (cd tests/go_w60_qual && go mod tidy && go list -m gorm.io/gorm gorm.io/driver/postgres github.com/jackc/pgx/v5) | tee -a artifacts/w61-strict/PROVENANCE.txt
+          gofmt -w tests/go_w60_qual/
+          go vet -C tests/go_w60_qual ./...
+
+          TEST_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$PASS" \
+          VARTADB_VIEWER_PASSWORD="$VIEWER_PASS" \
+          VARTADB_TRACKD_PASS_OLD="$TRACKD_PASS_OLD" \
+          VARTADB_TRACKD_PASS_NEW="$TRACKD_PASS_NEW" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/w61-strict/COMPAT_SUMMARY_PHASE1.txt" \
+          go test -C tests/go_w60_qual -v -count=1 -timeout 5m ./... 2>&1 | tee artifacts/w61-strict/go_w61_phase1.log || TEST_RC=$?
+          echo "go_test_phase1_exit_code=$TEST_RC" | tee -a artifacts/w61-strict/PROVENANCE.txt
+
+          # Phase 2: Graceful restart with same data-dir, key-file, and --durable-security-catalog
+          kill -TERM "$SRV_PID"
+          wait "$SRV_PID" || true
+          SRV_PID=""
+
+          start_server artifacts/w61-strict/vartadb_server_phase2.log
+
+          RESTART_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$PASS" \
+          VARTADB_VIEWER_PASSWORD="$VIEWER_PASS" \
+          VARTADB_TRACKD_PASS_OLD="$TRACKD_PASS_OLD" \
+          VARTADB_TRACKD_PASS_NEW="$TRACKD_PASS_NEW" \
+          VARTADB_RUN_POST_RESTART="1" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/w61-strict/COMPAT_SUMMARY_PHASE2.txt" \
+          go test -C tests/go_w60_qual -v -count=1 -run TestW61_TrackD_PostRestartPersistence -timeout 2m ./... 2>&1 | tee artifacts/w61-strict/go_w61_phase2_restart.log || RESTART_RC=$?
+          echo "go_test_phase2_exit_code=$RESTART_RC" | tee -a artifacts/w61-strict/PROVENANCE.txt
+
+          # Log redaction control across BOTH server logs for ALL credentials
+          LEAKED=0
+          for secret_name in PASS VIEWER_PASS TRACKD_PASS_OLD TRACKD_PASS_NEW; do
+            val="${!secret_name}"
+            if grep -qF "$val" artifacts/w61-strict/vartadb_server_phase1.log artifacts/w61-strict/vartadb_server_phase2.log; then
+              echo "ERROR: plaintext secret $secret_name leaked in server logs!" >&2
+              LEAKED=1
+            fi
+          done
+          if [ "$LEAKED" -ne 0 ]; then
+            echo "server_log_secrets_redacted=false" | tee -a artifacts/w61-strict/PROVENANCE.txt
+            exit 1
+          fi
+          echo "server_log_secrets_redacted=true" | tee -a artifacts/w61-strict/PROVENANCE.txt
+
+          if [ "$TEST_RC" -ne 0 ] || [ "$RESTART_RC" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload Wave 61 strict qualification evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wave61-strict-qual-evidence
+          path: artifacts/w61-strict/
+          retention-days: 14

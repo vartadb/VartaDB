@@ -1106,16 +1106,23 @@ func TestW60_JoinsArithmeticUpdateAndTx(t *testing.T) {
 	})
 
 	t.Run("AtomicArithmeticUpdate", func(t *testing.T) {
-		if err := db.Create(&CounterRow{ID: "c1", Val: 10}).Error; err != nil {
-			fail(t, "ArithmeticUpdate.Seed", pgErrSummary(err))
-			return
+		seeds := []CounterRow{
+			{ID: "c_ext", Val: 10},
+			{ID: "c_simp", Val: 11},
+			{ID: "c_prep", Val: 15},
 		}
-		// Extended gorm.Expr + 1
-		if err := db.Model(&CounterRow{}).Where("_id = ?", "c1").Update("val", gorm.Expr("val + ?", 1)).Error; err != nil {
+		for i := range seeds {
+			if err := db.Create(&seeds[i]).Error; err != nil {
+				fail(t, "ArithmeticUpdate.Seed", pgErrSummary(err))
+				return
+			}
+		}
+		// Extended gorm.Expr + 1 (independent row c_ext)
+		if err := db.Model(&CounterRow{}).Where("_id = ?", "c_ext").Update("val", gorm.Expr("val + ?", 1)).Error; err != nil {
 			fail(t, "ArithmeticUpdate.Extended.Plus1", pgErrSummary(err))
 		} else {
 			var c CounterRow
-			_ = db.Where("_id = ?", "c1").First(&c).Error
+			_ = db.Where("_id = ?", "c_ext").First(&c).Error
 			if c.Val != 11 {
 				fail(t, "ArithmeticUpdate.Extended.Plus1", fmt.Sprintf("expected 11, got %d", c.Val))
 			} else {
@@ -1123,17 +1130,17 @@ func TestW60_JoinsArithmeticUpdateAndTx(t *testing.T) {
 			}
 		}
 
-		// Simple protocol gorm.Expr + 4
+		// Simple protocol gorm.Expr + 4 (independent row c_simp)
 		dbSimple, err := openGormMode(t, true, false, "")
 		if err != nil {
 			fail(t, "ArithmeticUpdate.Simple.Open", pgErrSummary(err))
 		} else {
 			defer closeGorm(dbSimple)
-			if err := dbSimple.Model(&CounterRow{}).Where("_id = ?", "c1").Update("val", gorm.Expr("val + ?", 4)).Error; err != nil {
+			if err := dbSimple.Model(&CounterRow{}).Where("_id = ?", "c_simp").Update("val", gorm.Expr("val + ?", 4)).Error; err != nil {
 				fail(t, "ArithmeticUpdate.Simple.Plus4", pgErrSummary(err))
 			} else {
 				var c CounterRow
-				_ = dbSimple.Where("_id = ?", "c1").First(&c).Error
+				_ = dbSimple.Where("_id = ?", "c_simp").First(&c).Error
 				if c.Val != 15 {
 					fail(t, "ArithmeticUpdate.Simple.Plus4", fmt.Sprintf("expected 15, got %d", c.Val))
 				} else {
@@ -1142,17 +1149,17 @@ func TestW60_JoinsArithmeticUpdateAndTx(t *testing.T) {
 			}
 		}
 
-		// PrepareStmt gorm.Expr - 5
+		// PrepareStmt gorm.Expr - 5 (independent row c_prep)
 		dbPrep, err := openGormMode(t, false, true, "")
 		if err != nil {
 			fail(t, "ArithmeticUpdate.PrepareStmt.Open", pgErrSummary(err))
 		} else {
 			defer closeGorm(dbPrep)
-			if err := dbPrep.Model(&CounterRow{}).Where("_id = ?", "c1").Update("val", gorm.Expr("val - ?", 5)).Error; err != nil {
+			if err := dbPrep.Model(&CounterRow{}).Where("_id = ?", "c_prep").Update("val", gorm.Expr("val - ?", 5)).Error; err != nil {
 				fail(t, "ArithmeticUpdate.PrepareStmt.Minus5", pgErrSummary(err))
 			} else {
 				var c CounterRow
-				_ = dbPrep.Where("_id = ?", "c1").First(&c).Error
+				_ = dbPrep.Where("_id = ?", "c_prep").First(&c).Error
 				if c.Val != 10 {
 					fail(t, "ArithmeticUpdate.PrepareStmt.Minus5", fmt.Sprintf("expected 10, got %d", c.Val))
 				} else {
@@ -1911,26 +1918,32 @@ func TestW60_TrackE_RBACAndAuthSecurity(t *testing.T) {
 	checkViewer("Extended", "")
 	checkViewer("Simple", "default_query_exec_mode=simple_protocol")
 
-	// 3. Single wrong password check on viewer (verifies password is checked, not bypassed; won't hit max=5 lockout)
+	// 3. Single wrong password check on viewer (must return SQLSTATE 28P01; won't hit max=5 lockout)
 	if badV, err := pgx.Connect(ctx, pgDSNFor(pgAddr(t), "viewer", "wrong-viewer-pass", "")); err == nil {
 		_ = badV.Close(ctx)
 		fail(t, "TrackE.Auth.ViewerWrongPassword", "wrong password unexpectedly succeeded")
+	} else if pgErrCode(err) != "28P01" {
+		fail(t, "TrackE.Auth.ViewerWrongPassword", "expected SQLSTATE 28P01, got "+pgErrSummary(err))
 	} else {
 		pass(t, "TrackE.Auth.ViewerWrongPassword", pgErrSummary(err))
 	}
 
-	// 4. Empty password rejected
+	// 4. Empty password rejected with SQLSTATE 28P01
 	if c, err := pgx.Connect(ctx, pgDSNFor(pgAddr(t), ownerUser(), "", "")); err == nil {
 		_ = c.Close(ctx)
 		fail(t, "TrackE.Auth.EmptyPassword", "empty password unexpectedly succeeded")
+	} else if pgErrCode(err) != "28P01" {
+		fail(t, "TrackE.Auth.EmptyPassword", "expected SQLSTATE 28P01, got "+pgErrSummary(err))
 	} else {
 		pass(t, "TrackE.Auth.EmptyPassword", pgErrSummary(err))
 	}
 
-	// 5. Unknown username with valid owner password rejected
+	// 5. Unknown username with valid owner password rejected with SQLSTATE 28P01
 	if c, err := pgx.Connect(ctx, pgDSNFor(pgAddr(t), "ghost_user", ownerPass(t), "")); err == nil {
 		_ = c.Close(ctx)
 		fail(t, "TrackE.Auth.UnknownUserWithOwnerPass", "unknown user unexpectedly succeeded")
+	} else if pgErrCode(err) != "28P01" {
+		fail(t, "TrackE.Auth.UnknownUserWithOwnerPass", "expected SQLSTATE 28P01, got "+pgErrSummary(err))
 	} else {
 		pass(t, "TrackE.Auth.UnknownUserWithOwnerPass", pgErrSummary(err))
 	}
