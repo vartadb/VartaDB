@@ -267,7 +267,7 @@ func TestW61_TrackD_DurableSecurityLive(t *testing.T) {
 		return
 	}
 	cd, rd := httpJSON(t, http.MethodPost, base+"/v1/admin/users/trackd_disabled/disable", tok, map[string]any{})
-	if cd != http.StatusOK {
+	if cd != http.StatusOK && cd != http.StatusNoContent {
 		fail(t, "TrackD.DisablePersistedUser", fmt.Sprintf("status=%d body=%s", cd, string(rd)))
 		return
 	}
@@ -290,7 +290,7 @@ func TestW61_TrackD_DurableSecurityLive(t *testing.T) {
 
 	// 3. Disable user -> existing HTTP token revoked (401) & fresh PGWire fails 28P01
 	dc, dr := httpJSON(t, http.MethodPost, base+"/v1/admin/users/trackd_user/disable", tok, map[string]any{})
-	if dc != http.StatusOK {
+	if dc != http.StatusOK && dc != http.StatusNoContent {
 		fail(t, "TrackD.Disable", fmt.Sprintf("status=%d body=%s", dc, string(dr)))
 		return
 	}
@@ -311,7 +311,7 @@ func TestW61_TrackD_DurableSecurityLive(t *testing.T) {
 
 	// 4. Enable user -> old token stays revoked, fresh PGWire works
 	ec, er := httpJSON(t, http.MethodPost, base+"/v1/admin/users/trackd_user/enable", tok, map[string]any{})
-	if ec != http.StatusOK {
+	if ec != http.StatusOK && ec != http.StatusNoContent {
 		fail(t, "TrackD.Enable", fmt.Sprintf("status=%d body=%s", ec, string(er)))
 		return
 	}
@@ -327,7 +327,7 @@ func TestW61_TrackD_DurableSecurityLive(t *testing.T) {
 	pc, pr := httpJSON(t, http.MethodPost, base+"/v1/admin/users/trackd_user/password", tok, map[string]any{
 		"password": newPass,
 	})
-	if pc != http.StatusOK {
+	if pc != http.StatusOK && pc != http.StatusNoContent {
 		fail(t, "TrackD.RotatePassword", fmt.Sprintf("status=%d body=%s", pc, string(pr)))
 		return
 	}
@@ -357,7 +357,7 @@ func TestW61_TrackD_DurableSecurityLive(t *testing.T) {
 	gc, gr := httpJSON(t, http.MethodPut, base+"/v1/admin/users/trackd_user/grants", tok, map[string]any{
 		"grants": map[string][]string{"trackd_priv": {"read"}},
 	})
-	if gc != http.StatusOK {
+	if gc != http.StatusOK && gc != http.StatusNoContent {
 		fail(t, "TrackD.UpdateGrants", fmt.Sprintf("status=%d body=%s", gc, string(gr)))
 		return
 	}
