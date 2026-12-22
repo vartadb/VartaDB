@@ -2985,6 +2985,44 @@ impl<'a> SqlParser<'a> {
             ));
         }
 
+        if !pred_negated {
+            let is_pred_end = matches!(
+                self.peek_kind(),
+                None | Some(SqlTokenKind::RParen | SqlTokenKind::Semicolon)
+            ) || matches!(
+                self.peek_kind(),
+                Some(SqlTokenKind::Ident(s))
+                    if matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "AND"
+                            | "OR"
+                            | "ORDER"
+                            | "GROUP"
+                            | "HAVING"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "FETCH"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
+                            | "WHEN"
+                            | "THEN"
+                            | "ELSE"
+                            | "END"
+                            | "RETURNING"
+                    )
+            );
+            if is_pred_end {
+                if let ValueExpr::Field(field) = lhs {
+                    return Ok(Expr::Compare {
+                        field,
+                        op: Comparator::Eq,
+                        value: ValueExpr::Literal(Value::Bool(true)),
+                    });
+                }
+            }
+        }
+
         let op = match self.next().cloned() {
             Some(SqlToken {
                 kind: SqlTokenKind::Eq,
@@ -3389,6 +3427,9 @@ impl<'a> SqlParser<'a> {
                             "DECIMAL" => ScalarFunc::Decimal,
                             "DATE" => ScalarFunc::Date,
                             "TIMESTAMP" => ScalarFunc::Timestamp,
+                            "FORMAT_TYPE" if self.dialect == SqlDialect::Postgres => {
+                                ScalarFunc::FormatType
+                            }
                             other => {
                                 return Err(VartaError::unsupported_feature(format!(
                                     "unsupported SQL scalar function '{other}'"

@@ -243,6 +243,7 @@ pub enum ScalarFunc {
     NullIf,
     Date,
     Timestamp,
+    FormatType,
 }
 
 /// Comparison operators supported in P1/P2.
