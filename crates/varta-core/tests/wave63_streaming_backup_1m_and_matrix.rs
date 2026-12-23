@@ -542,7 +542,24 @@ async fn wave63_streaming_backup_1m_docs_throughput_rss_rpo_rto() {
     let rst_copy_s = t_rst.elapsed().as_secs_f64();
     assert_eq!(r_seq, bak_seq);
 
-    let eng = Engine::open(disk_cfg_max_frame(rst_dir, rst_key, true, 256))
+    // Wave 64 Track C: restored 1M-doc backup MUST reopen with default 16 MiB max_frame_bytes!
+    let mut live_rst_chunks = 0usize;
+    for e in fs::read_dir(&rst_dir).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("ckpt_") && name.ends_with(".vdb") && name.contains("_c") {
+            let len = e.metadata().unwrap().len();
+            assert!(
+                len <= 16 * 1024 * 1024,
+                "restored live chunk '{name}' ({len} B) exceeded default 16 MiB"
+            );
+            live_rst_chunks += 1;
+        }
+    }
+    assert!(
+        live_rst_chunks >= 20,
+        "expected >=20 chunked live checkpoint files in restored dir, got {live_rst_chunks}"
+    );
+    let eng = Engine::open(disk_cfg_max_frame(rst_dir, rst_key, true, 16))
         .await
         .unwrap();
     assert_eq!(

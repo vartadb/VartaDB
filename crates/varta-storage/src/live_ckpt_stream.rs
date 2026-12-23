@@ -16,7 +16,8 @@ use crate::format::{
     decode_frame_with_version, encode_frame_with_version, FrameRead, FORMAT_VERSION_V2,
     MAGIC_MANIFEST,
 };
-use crate::journal::{sync_dir, CheckpointState};
+use crate::journal::CheckpointState;
+use crate::platform::sync_dir;
 
 /// Magic bytes for live checkpoint chunk frames.
 pub const MAGIC_LIVE_CKPT_CHUNK: [u8; 4] = *b"VDLC";

@@ -65,7 +65,8 @@ use varta_security::{
 pub use varta_sql::SqlDialect;
 use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
 use varta_storage::format::{
-    decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
+    decode_frame, encode_frame, encode_frame_with_version, FrameRead, FORMAT_VERSION,
+    FORMAT_VERSION_V2, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
@@ -5296,6 +5297,8 @@ pub fn restore_pitr(
                 checkpoint_seq: 0,
                 checkpoint_file: None,
                 wal_file: "wal.log".to_string(),
+                checkpoint_generation: 0,
+                checkpoint_chunked: false,
             };
             let tm_payload = serde_json::to_vec(&target_manifest)
                 .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
@@ -5315,37 +5318,34 @@ pub fn restore_pitr(
         }
     }
 
-    let restored_ckpt_name = format!("ckpt_{}.vdb", state.seq);
-    let ckpt_payload = serde_json::to_vec(&state)
-        .map_err(|e| VartaError::internal(format!("restore encode error: {e}")))?;
-    let ckpt_max_frame = ckpt_payload.len().max(max_frame);
-    let ckpt_frame = encode_frame(
-        MAGIC_CHECKPOINT,
-        state.seq,
-        &ckpt_payload,
-        ckpt_max_frame,
+    let live_max_frame = DiskConfig::default().max_frame_bytes;
+    let restored_gen = 1u64;
+    let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
+        target_dir,
+        live_max_frame,
         target_cipher.as_ref(),
-    )?;
-    atomic_write_and_replace(
-        &target_dir.join("ckpt.tmp"),
-        &target_dir.join(&restored_ckpt_name),
-        &ckpt_frame,
+        &state,
+        restored_gen,
+        varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
     )?;
 
     let target_manifest = Manifest {
-        format_version: FORMAT_VERSION,
+        format_version: FORMAT_VERSION_V2,
         encrypted: target_cipher.is_some(),
         checkpoint_seq: state.seq,
-        checkpoint_file: Some(restored_ckpt_name),
+        checkpoint_file: Some(restored_idx_name),
         wal_file: "wal.log".to_string(),
+        checkpoint_generation: restored_gen,
+        checkpoint_chunked: true,
     };
     let tm_payload = serde_json::to_vec(&target_manifest)
         .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
-    let tm_frame = encode_frame(
+    let tm_frame = encode_frame_with_version(
         MAGIC_MANIFEST,
+        FORMAT_VERSION_V2,
         state.seq,
         &tm_payload,
-        max_frame,
+        live_max_frame,
         target_cipher.as_ref(),
     )?;
     atomic_write_and_replace(
