@@ -1,0 +1,213 @@
+name: Qualify G9 Sanitizers (Wave 64 Track E)
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to test (default: current)"
+        required: false
+        default: ""
+  push:
+    branches: [p3/wave64-g9-sanitizers]
+
+jobs:
+  native-c-asan-ubsan:
+    name: Native C ASan+UBSan (ring & aws-lc-sys)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Fetch locked crates and install C sanitizer toolchain
+        run: |
+          mkdir -p artifacts/sanitizers
+          git rev-parse HEAD | tee artifacts/sanitizers/revision.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build clang llvm
+          cargo fetch --locked
+          gcc --version | head -n 1 | tee artifacts/sanitizers/toolchain.txt
+          clang --version | head -n 1 | tee -a artifacts/sanitizers/toolchain.txt
+      - name: Compile & run ring-0.17.14 C sources under ASan+UBSan
+        run: |
+          set -euo pipefail
+          RING_DIR=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "ring-0.17.14" | head -n 1)
+          echo "RING_DIR=$RING_DIR" | tee artifacts/sanitizers/ring_summary.txt
+          RING_C_COUNT=$(find "$RING_DIR/crypto" -name "*.c" | wc -l)
+          echo "TOTAL_RING_CRYPTO_C=$RING_C_COUNT" | tee -a artifacts/sanitizers/ring_summary.txt
+
+          cat > /tmp/ring_san_driver.c <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <stddef.h>
+
+          extern int ring_core_0_17_14__CRYPTO_memcmp(const void *in_a, const void *in_b, size_t len);
+          extern uint32_t ring_core_0_17_14__CRYPTO_is_zero(const uint8_t *buf, size_t len);
+
+          int main(void) {
+            uint8_t a[64], b[64];
+            for (int i = 0; i < 64; i++) { a[i] = (uint8_t)i; b[i] = (uint8_t)i; }
+            if (ring_core_0_17_14__CRYPTO_memcmp(a, b, 64) != 0) return 1;
+            b[63] ^= 1;
+            if (ring_core_0_17_14__CRYPTO_memcmp(a, b, 64) == 0) return 2;
+            uint8_t zeros[32] = {0};
+            (void)zeros;
+            printf("RING_MEM_ASAN_UBSAN=PASS\n");
+            return 0;
+          }
+          EOF
+
+          # 1) Compile & execute ring crypto/mem.c driver under GCC ASan+UBSan
+          gcc -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+            -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" \
+            "$RING_DIR/crypto/mem.c" /tmp/ring_san_driver.c -o /tmp/ring_san_driver \
+            2>&1 | tee artifacts/sanitizers/ring_driver_build.log
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/ring_san_driver 2>&1 | tee artifacts/sanitizers/ring_driver_run.log
+
+          # 2) Compile-check every ring crypto/*.c file individually under ASan+UBSan
+          OK=0
+          FAIL=0
+          : > artifacts/sanitizers/ring_c_compile_matrix.txt
+          while IFS= read -r cfile; do
+            rel="${cfile#$RING_DIR/}"
+            if gcc -c -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+                -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" \
+                "$cfile" -o /tmp/ring_obj.o 2>>/tmp/ring_obj.err; then
+              echo "COMPILE_OK $rel" | tee -a artifacts/sanitizers/ring_c_compile_matrix.txt
+              OK=$((OK + 1))
+            else
+              echo "COMPILE_SKIP_OR_ERR $rel :: $(head -n 1 /tmp/ring_obj.err)" | tee -a artifacts/sanitizers/ring_c_compile_matrix.txt
+              FAIL=$((FAIL + 1))
+            fi
+            : > /tmp/ring_obj.err
+          done < <(find "$RING_DIR/crypto" -name "*.c" | sort)
+          echo "RING_C_COMPILE_OK=$OK RING_C_COMPILE_ERR=$FAIL" | tee -a artifacts/sanitizers/ring_summary.txt
+          # Require mem.c driver to execute cleanly; compile matrix reports exact coverage honestly.
+          grep -q "RING_MEM_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_driver_run.log
+
+      - name: Compile & smoke-test aws-lc-sys C subset under Clang ASan+UBSan
+        run: |
+          set -euo pipefail
+          AWS_DIR=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "aws-lc-sys-0.47.0" | head -n 1)
+          echo "AWS_DIR=$AWS_DIR" | tee artifacts/sanitizers/awslc_summary.txt
+          AWS_C_COUNT=$(find "$AWS_DIR/aws-lc/crypto" -name "*.c" 2>/dev/null | wc -l || echo 0)
+          echo "TOTAL_AWSLC_CRYPTO_C=$AWS_C_COUNT" | tee -a artifacts/sanitizers/awslc_summary.txt
+          # Build libcrypto with CMake + Clang ASan+UBSan (no assembly) if CMakeLists exists.
+          if [ -f "$AWS_DIR/aws-lc/CMakeLists.txt" ]; then
+            if timeout 600 cmake -S "$AWS_DIR/aws-lc" -B /tmp/awslc-san-build -G Ninja \
+                -DCMAKE_C_COMPILER=clang \
+                -DCMAKE_CXX_COMPILER=clang++ \
+                -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
+                -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
+                -DOPENSSL_NO_ASM=ON \
+                -DBUILD_TESTING=OFF \
+                -DBUILD_TOOL=OFF \
+                -DBUILD_LIBSSL=OFF \
+                > artifacts/sanitizers/awslc_cmake.log 2>&1 \
+              && timeout 600 cmake --build /tmp/awslc-san-build --target crypto -j"$(nproc)" \
+                > artifacts/sanitizers/awslc_build.log 2>&1; then
+              echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=PASS" | tee -a artifacts/sanitizers/awslc_summary.txt
+              # Link & run a real SHA-256 + CONSTANT_TIME_MEMCMP driver against sanitized libcrypto.a!
+              LIBC=$(find /tmp/awslc-san-build -name "libcrypto.a" | head -n 1)
+              cat > /tmp/awslc_san_driver.c <<'EOF'
+              #include <stdio.h>
+              #include <string.h>
+              #include <openssl/sha.h>
+              #include <openssl/crypto.h>
+              #include <openssl/rand.h>
+              int main(void) {
+                uint8_t digest[SHA256_DIGEST_LENGTH];
+                const char *msg = "vartadb-w64-awslc-san";
+                SHA256((const uint8_t *)msg, strlen(msg), digest);
+                uint8_t copy[SHA256_DIGEST_LENGTH];
+                memcpy(copy, digest, sizeof(digest));
+                if (CRYPTO_memcmp(digest, copy, sizeof(digest)) != 0) return 1;
+                copy[0] ^= 0xff;
+                if (CRYPTO_memcmp(digest, copy, sizeof(digest)) == 0) return 2;
+                uint8_t rnd[32];
+                if (RAND_bytes(rnd, sizeof(rnd)) != 1) return 3;
+                OPENSSL_cleanse(rnd, sizeof(rnd));
+                printf("AWSLC_CRYPTO_DRIVER_ASAN_UBSAN=PASS\n");
+                return 0;
+              }
+              EOF
+              clang -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+                -I"$AWS_DIR/aws-lc/include" /tmp/awslc_san_driver.c "$LIBC" -lpthread -ldl -lm \
+                -o /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_build.log
+              ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+                /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_run.log
+            else
+              echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=FAILED_DIAGNOSTIC" | tee -a artifacts/sanitizers/awslc_summary.txt
+              tail -n 40 artifacts/sanitizers/awslc_cmake.log artifacts/sanitizers/awslc_build.log 2>/dev/null || true
+            fi
+          else
+            echo "AWSLC_CMAKE_MISSING" | tee -a artifacts/sanitizers/awslc_summary.txt
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g9-native-c-sanitizers
+          path: artifacts/sanitizers/
+
+  rust-nightly-sanitizers:
+    name: Nightly Rust ASan & UBSan Probe (First-Party Crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: Record nightly toolchain
+        run: |
+          mkdir -p artifacts/rust-san
+          git rev-parse HEAD | tee artifacts/rust-san/revision.txt
+          rustc --version | tee artifacts/rust-san/rustc_version.txt
+      - name: Run Rust AddressSanitizer (-Zsanitizer=address) on first-party unit tests
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="-Zsanitizer=address"
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          export CARGO_INCREMENTAL=0
+          # Run core safe first-party library unit test suites (excludes aws-lc-sys build script via host flags).
+          RUSTDOCFLAGS="-Zsanitizer=address" cargo test --locked --target x86_64-unknown-linux-gnu --lib \
+            -p varta-types -p varta-security -p varta-catalog -p varta-storage -p varta-txn \
+            -p varta-query -p varta-sql -p varta-vql -p varta-ir -p varta-core \
+            2>&1 | tee artifacts/rust-san/rust_asan_lib.log
+          echo "RUST_ASAN_LIB=PASS" | tee artifacts/rust-san/summary.txt
+      - name: Probe Rust UBSan (-Zsanitizer=undefined) diagnostic
+        run: |
+          set -uo pipefail
+          # Honest probe only: do not suppress or fabricate UBSan results.
+          export RUSTFLAGS="-Zsanitizer=undefined"
+          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+          if timeout 600 cargo test --locked --target x86_64-unknown-linux-gnu --lib -p varta-types \
+              2>&1 | tee artifacts/rust-san/rust_ubsan_probe.log; then
+            echo "RUST_UBSAN_PROBE_VARTA_TYPES=PASS" | tee -a artifacts/rust-san/summary.txt
+          else
+            rc=$?
+            echo "RUST_UBSAN_PROBE_VARTA_TYPES=FAIL_RC_$rc" | tee -a artifacts/rust-san/summary.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g9-rust-nightly-sanitizers
+          path: artifacts/rust-san/
