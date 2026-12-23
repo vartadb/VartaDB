@@ -283,6 +283,7 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
@@ -323,6 +324,7 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
@@ -1027,6 +1029,7 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
             expected_collection_epoch: None,
             branch: branch.to_string(),
@@ -1187,6 +1190,8 @@ impl TransactionManager {
     }
 }
 
+type WriteSetSnapshot = BTreeMap<(String, RecordId), Option<Document>>;
+
 /// Active snapshot-isolated transaction with local write buffering (read-own-writes).
 #[derive(Debug)]
 pub struct Transaction {
@@ -1197,7 +1202,8 @@ pub struct Transaction {
     config: TxnConfig,
     durability: Arc<dyn DurabilityHook>,
     inner: Arc<Mutex<CoordinatorInner>>,
-    write_set: BTreeMap<(String, RecordId), Option<Document>>,
+    write_set: WriteSetSnapshot,
+    savepoints: Vec<(String, WriteSetSnapshot)>,
     request_id: Option<String>,
     expected_collection_epoch: Option<(String, u64)>,
     branch: String,
@@ -1224,6 +1230,32 @@ impl Transaction {
     /// Associates a durable client `request_id` for idempotent commit reconciliation (`M11-01`).
     pub fn set_request_id(&mut self, request_id: impl Into<String>) {
         self.request_id = Some(request_id.into());
+    }
+
+    /// Returns a deterministic canonical length-prefixed byte representation of the staged write set
+    /// for idempotency payload fingerprinting (`OD-P3-W24-001` A2).
+    pub fn canonical_write_set_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.write_set.len() as u64).to_be_bytes());
+        // `self.write_set` is a `BTreeMap`, so iteration order is already deterministic.
+        for ((coll, id), doc_opt) in &self.write_set {
+            out.extend_from_slice(&(coll.len() as u64).to_be_bytes());
+            out.extend_from_slice(coll.as_bytes());
+            out.extend_from_slice(&(id.as_str().len() as u64).to_be_bytes());
+            out.extend_from_slice(id.as_str().as_bytes());
+            match doc_opt {
+                Some(doc) => {
+                    let doc_json = varta_types::to_canonical_json_string(
+                        &varta_types::Value::Object(doc.to_object()),
+                    )?;
+                    out.push(1);
+                    out.extend_from_slice(&(doc_json.len() as u64).to_be_bytes());
+                    out.extend_from_slice(doc_json.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        Ok(out)
     }
 
     /// Returns the captured snapshot sequence.
@@ -1281,6 +1313,53 @@ impl Transaction {
             set.insert(coll.clone());
         }
         set.into_iter().collect()
+    }
+
+    /// Creates a named savepoint capturing the current staged write-set (`Wave 7`).
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(VartaError::invalid_query("savepoint name cannot be empty"));
+        }
+        self.savepoints
+            .push((trimmed.to_string(), self.write_set.clone()));
+        Ok(())
+    }
+
+    /// Releases the most recent savepoint matching `name` and any nested savepoints after it (`Wave 7`).
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!("savepoint '{trimmed}' does not exist"))
+            })?;
+        self.savepoints.truncate(pos);
+        Ok(())
+    }
+
+    /// Rolls back the staged write-set to the most recent savepoint matching `name` (`Wave 7`).
+    ///
+    /// Preserves the target savepoint (for repeated `ROLLBACK TO`) while discarding
+    /// any nested savepoints created after it, matching PostgreSQL semantics.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!("savepoint '{trimmed}' does not exist"))
+            })?;
+        let snapshot = self.savepoints[pos].1.clone();
+        self.write_set = snapshot;
+        self.savepoints.truncate(pos + 1);
+        Ok(())
     }
 
     /// Reads a document by `_id`, honoring staged own writes before the MVCC snapshot.

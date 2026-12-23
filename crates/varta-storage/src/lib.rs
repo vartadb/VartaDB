@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_stream;
 pub mod format;
 pub mod group_commit;
 pub mod journal;
@@ -11,10 +12,18 @@ pub mod segment;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+pub use backup_stream::{
+    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
+    write_backup_manifest_v2, BackupChunkMeta, BackupManifestV2, BackupStreamSummary,
+    ChunkedBackupReader, ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
+    MAGIC_BACKUP_CHUNK, MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES, MIN_BACKUP_CHUNK_BYTES,
+};
+
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};
 pub use journal::{
-    CheckpointBranch, CheckpointCollection, CheckpointState, CheckpointVersionEntry, DiskConfig,
-    DiskJournal, Failpoint, Manifest, RecoveredJournalState, StorageOp, WalEntry,
+    write_checkpoint_artifact, CheckpointBranch, CheckpointCollection, CheckpointState,
+    CheckpointVersionEntry, DiskConfig, DiskJournal, Failpoint, Manifest, RecoveredJournalState,
+    StorageOp, WalEntry,
 };
 pub use platform::DirectoryLock;
 pub use segment::{
