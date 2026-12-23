@@ -14,8 +14,8 @@ use std::time::Instant;
 use uuid::Uuid;
 use varta_core::{restore_backup, DurabilityMode, Engine, EngineConfig, QueryLanguage};
 use varta_query::{Params, QueryOutput};
-use varta_security::{Credentials, EncryptionKey, Permission, SecretString};
-use varta_storage::{read_backup_manifest_v2, AeadCipher, DiskConfig};
+use varta_security::{AeadCipher, Credentials, EncryptionKey, Permission, SecretString};
+use varta_storage::{read_backup_manifest_v2, DiskConfig};
 use varta_types::{ErrorCode, Value};
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -25,11 +25,21 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn disk_cfg(dir: PathBuf, key: EncryptionKey, durable_sec: bool) -> EngineConfig {
+    disk_cfg_max_frame(dir, key, durable_sec, 16)
+}
+
+fn disk_cfg_max_frame(
+    dir: PathBuf,
+    key: EncryptionKey,
+    durable_sec: bool,
+    max_frame_mb: usize,
+) -> EngineConfig {
     EngineConfig {
         durability: DurabilityMode::Disk {
             data_dir: dir,
             disk_config: DiskConfig {
                 encryption_key: Some(key),
+                max_frame_bytes: max_frame_mb * 1024 * 1024,
                 ..DiskConfig::default()
             },
         },
@@ -134,19 +144,28 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
             .unwrap();
         owner.disable_user("bak_disabled").unwrap();
 
-        // G4 request_id with payload fingerprint.
+        // G4 request_id with payload fingerprint (use UPSERT-free row creation + UPDATE for
+        // idempotent replay testing without colliding on PK during statement execution).
+        owner
+            .query_with_language(
+                "INSERT INTO items (_id, grp, note) VALUES ('g4_doc', 7, 'initial');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
         let tx = owner.begin_managed().unwrap();
         owner
             .query_managed_with_language(
                 tx,
-                "INSERT INTO items (_id, grp, note) VALUES ('g4_doc', 7, 'alpha_payload');",
+                "UPDATE items SET note = 'alpha_payload' WHERE _id = 'g4_doc';",
                 Params::new(),
                 QueryLanguage::Sql,
             )
             .await
             .unwrap();
         let req_s = owner
-            .commit_managed_idempotent(tx, Some("w63-bak-req-001"))
+            .commit_managed_idempotent(tx, "w63-bak-req-001")
             .await
             .unwrap();
 
@@ -232,24 +251,27 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
     let pre_exist = root.join("out_exists");
     fs::create_dir_all(&pre_exist).unwrap();
     fs::write(pre_exist.join("sentinel.dat"), b"keep").unwrap();
-    assert!(restore_backup(
-        &bak_dir,
-        &pre_exist,
-        Some(&bak_key),
-        Some(&rst_key),
-        false
-    )
-    .is_err());
+    assert!(restore_backup(&bak_dir, &pre_exist, Some(&bak_key), Some(&rst_key), false).is_err());
 
     // Positive: clean restore into fresh encrypted directory.
-    let r_seq = restore_backup(&bak_dir, &restored_dir, Some(&bak_key), Some(&rst_key), false)
-        .unwrap();
+    let r_seq = restore_backup(
+        &bak_dir,
+        &restored_dir,
+        Some(&bak_key),
+        Some(&rst_key),
+        false,
+    )
+    .unwrap();
     assert_eq!(r_seq, bak_seq);
 
     let eng = Engine::open(disk_cfg(restored_dir, rst_key, true))
         .await
         .unwrap();
-    eng.bootstrap_owner("owner", &owner_pw).unwrap();
+    // Durable SecurityCatalog was restored — re-bootstrapping owner MUST fail closed.
+    assert_eq!(
+        eng.bootstrap_owner("owner", &owner_pw).unwrap_err().code,
+        ErrorCode::AlreadyExists
+    );
     let owner = eng
         .authenticate(Credentials {
             username: "owner".to_string(),
@@ -280,7 +302,7 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
     owner
         .query_managed_with_language(
             tx_ok,
-            "INSERT INTO items (_id, grp, note) VALUES ('g4_doc', 7, 'alpha_payload');",
+            "UPDATE items SET note = 'alpha_payload' WHERE _id = 'g4_doc';",
             Params::new(),
             QueryLanguage::Sql,
         )
@@ -288,7 +310,7 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
         .unwrap();
     assert_eq!(
         owner
-            .commit_managed_idempotent(tx_ok, Some("w63-bak-req-001"))
+            .commit_managed_idempotent(tx_ok, "w63-bak-req-001")
             .await
             .unwrap(),
         req_seq
@@ -297,14 +319,14 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
     owner
         .query_managed_with_language(
             tx_bad,
-            "INSERT INTO items (_id, grp, note) VALUES ('g4_doc', 7, 'DIFFERENT_PAYLOAD');",
+            "UPDATE items SET note = 'DIFFERENT_PAYLOAD' WHERE _id = 'g4_doc';",
             Params::new(),
             QueryLanguage::Sql,
         )
         .await
         .unwrap();
     let conflict = owner
-        .commit_managed_idempotent(tx_bad, Some("w63-bak-req-001"))
+        .commit_managed_idempotent(tx_bad, "w63-bak-req-001")
         .await
         .unwrap_err();
     assert_eq!(conflict.code, ErrorCode::Conflict);
@@ -325,8 +347,8 @@ async fn wave63_streaming_backup_concurrent_g4_seq_idx_sec_and_interrupted() {
         other => panic!("expected int nextval, got {other:?}"),
     };
     assert!(
-        post_val > pre_val,
-        "sequence regressed across backup/restore: pre={pre_val} post={post_val}"
+        post_val > pre_seq_val,
+        "sequence regressed across backup/restore: pre={pre_seq_val} post={post_val}"
     );
 
     // Verify durable SecurityCatalog recovery.
@@ -404,7 +426,7 @@ async fn wave63_streaming_backup_1m_docs_throughput_rss_rpo_rto() {
     let mut peak_rss = rss_kib();
 
     let (bak_seq, latest_seq, pre_seq_val, req_seq, backup_elapsed_s) = {
-        let engine = Engine::open(disk_cfg(src_dir.clone(), key.clone(), true))
+        let engine = Engine::open(disk_cfg_max_frame(src_dir.clone(), key.clone(), true, 256))
             .await
             .unwrap();
         engine.bootstrap_owner("owner", &owner_pw).unwrap();
@@ -468,7 +490,7 @@ async fn wave63_streaming_backup_1m_docs_throughput_rss_rpo_rto() {
             .await
             .unwrap();
         let req_s = owner
-            .commit_managed_idempotent(tx0, Some("w63-1m-g4-req"))
+            .commit_managed_idempotent(tx0, "w63-1m-g4-req")
             .await
             .unwrap();
 
@@ -516,15 +538,17 @@ async fn wave63_streaming_backup_1m_docs_throughput_rss_rpo_rto() {
     let rpo_seq_delta = latest_seq.saturating_sub(bak_seq);
 
     let t_rst = Instant::now();
-    let r_seq =
-        restore_backup(&bak_dir, &rst_dir, Some(&bak_key), Some(&rst_key), false).unwrap();
+    let r_seq = restore_backup(&bak_dir, &rst_dir, Some(&bak_key), Some(&rst_key), false).unwrap();
     let rst_copy_s = t_rst.elapsed().as_secs_f64();
     assert_eq!(r_seq, bak_seq);
 
-    let eng = Engine::open(disk_cfg(rst_dir, rst_key, true))
+    let eng = Engine::open(disk_cfg_max_frame(rst_dir, rst_key, true, 256))
         .await
         .unwrap();
-    eng.bootstrap_owner("owner", &owner_pw).unwrap();
+    assert_eq!(
+        eng.bootstrap_owner("owner", &owner_pw).unwrap_err().code,
+        ErrorCode::AlreadyExists
+    );
     let owner = eng
         .authenticate(Credentials {
             username: "owner".to_string(),

@@ -5162,9 +5162,21 @@ pub fn restore_pitr(
     validate_safe_path(backup_dir)?;
     validate_safe_path(target_dir)?;
 
-    if target_dir.join("manifest.vdb").exists() || target_dir.join("wal.log").exists() {
+    if target_dir.join("manifest.vdb").exists()
+        || target_dir.join("wal.log").exists()
+        || (target_dir.exists()
+            && fs::read_dir(target_dir)
+                .map_err(|e| {
+                    VartaError::storage_error(format!(
+                        "failed inspecting restore target directory '{}': {e}",
+                        target_dir.display()
+                    ))
+                })?
+                .next()
+                .is_some())
+    {
         return Err(VartaError::already_exists(format!(
-            "target directory '{}' already contains a database; restore refuses to overwrite live data",
+            "target directory '{}' is non-empty or already contains a database; restore refuses to overwrite existing files",
             target_dir.display()
         )));
     }
