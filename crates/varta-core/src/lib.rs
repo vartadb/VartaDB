@@ -448,6 +448,7 @@ impl DurabilityHook for CoreDurabilityHook {
                 ops.push(StorageOp::IdempotencyMarker {
                     request_id: req_id.clone(),
                     commit_seq: record.seq,
+                    payload_sha256: record.payload_sha256.clone(),
                 });
             }
             for m in &record.mutations {
@@ -524,7 +525,7 @@ impl DurabilityHook for CoreDurabilityHook {
 
             if let Some(ref req_id) = record.request_id {
                 if let Ok(mut guard) = self.idempotency.lock() {
-                    guard.insert_bounded(req_id.clone(), record.seq, None);
+                    guard.insert_bounded(req_id.clone(), record.seq, record.payload_sha256.clone());
                 }
             }
             if record.branch.is_none() {
@@ -1251,9 +1252,10 @@ impl Engine {
                             StorageOp::IdempotencyMarker {
                                 request_id,
                                 commit_seq,
+                                payload_sha256,
                             } => {
                                 if let Ok(mut guard) = idempotency.lock() {
-                                    guard.insert_bounded(request_id, commit_seq, None);
+                                    guard.insert_bounded(request_id, commit_seq, payload_sha256);
                                 }
                             }
                             StorageOp::CreateBranch {
@@ -4571,25 +4573,41 @@ impl Session {
                     .lookup_with_fingerprint(&scoped_key)
                     .map(|(s, fp)| (s, fp.map(ToString::to_string)));
                 if let Some((prior_seq, prior_fp)) = existing_entry {
-                    if let Some(fp) = prior_fp {
-                        if fp != payload_hash {
+                    match prior_fp {
+                        Some(fp) => {
+                            if fp != payload_hash {
+                                if let Ok(mut st) = engine.inner.idempotency.lock() {
+                                    st.payload_conflicts = st.payload_conflicts.saturating_add(1);
+                                }
+                                managed.txn.rollback();
+                                return Err(VartaError::conflict(
+                                    "request_id was already committed with a different payload",
+                                ));
+                            }
+                            if let Ok(mut st) = engine.inner.idempotency.lock() {
+                                st.duplicate_hits = st.duplicate_hits.saturating_add(1);
+                            }
+                            managed.txn.rollback();
+                            return Ok(prior_seq);
+                        }
+                        None => {
+                            // Fail-closed legacy handling (`ADR-0028`): recovered markers without a
+                            // stored SHA-256 fingerprint cannot safely verify payload equivalence.
                             if let Ok(mut st) = engine.inner.idempotency.lock() {
                                 st.payload_conflicts = st.payload_conflicts.saturating_add(1);
                             }
                             managed.txn.rollback();
                             return Err(VartaError::conflict(
-                                "request_id was already committed with a different payload",
+                                "request_id was already committed under a legacy record without a payload fingerprint; replay rejected (fail-closed)",
                             ));
                         }
                     }
-                    if let Ok(mut st) = engine.inner.idempotency.lock() {
-                        st.duplicate_hits = st.duplicate_hits.saturating_add(1);
-                    }
-                    managed.txn.rollback();
-                    return Ok(prior_seq);
                 }
 
                 managed.txn.set_request_id(scoped_key.clone());
+                managed
+                    .txn
+                    .set_request_payload_sha256(payload_hash.clone());
                 let _gate = engine.checkpoint_write_read_guard()?;
                 engine.enforce_rules_before_commit(&principal, &mut managed.txn)?;
                 let cseq = managed.txn.commit()?;
@@ -5602,5 +5620,61 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
         }
         Expr::ExistsSubquery { .. } => {}
         Expr::InSubquery { expr, .. } => collect_value_expr_fields(expr, out),
+    }
+}
+
+#[cfg(test)]
+mod wave24_retention_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a3_bounded_idempotency_store_retention_at_99999_100000_and_eviction() {
+        let mut store = IdempotencyStore::default();
+        let t0 = Instant::now();
+        for i in 1..=99_999u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        assert_eq!(store.map.len(), 99_999);
+        assert_eq!(store.evictions, 0);
+
+        store.insert_bounded(
+            "r_100000".to_string(),
+            100_000,
+            Some("fp_100000".to_string()),
+        );
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 0);
+
+        // Capacity + 1 must evict oldest (r_000001) in O(log N)
+        let evict_t0 = Instant::now();
+        store.insert_bounded(
+            "r_100001".to_string(),
+            100_001,
+            Some("fp_100001".to_string()),
+        );
+        let evict_us = evict_t0.elapsed().as_micros();
+        assert_eq!(store.map.len(), 100_000);
+        assert_eq!(store.evictions, 1);
+        assert!(
+            !store.map.contains_key("r_000001"),
+            "oldest entry must be evicted"
+        );
+        assert_eq!(store.map.get("r_100001"), Some(&100_001));
+
+        // Sustained eviction: push 5,000 more entries
+        for i in 100_002..=105_001u64 {
+            store.insert_bounded(format!("r_{i:06}"), i, Some(format!("fp_{i:06}")));
+        }
+        let m = store.metrics();
+        assert_eq!(m.utilization_count, MAX_IDEMPOTENCY_MARKERS);
+        assert_eq!(m.evictions, 5_001);
+        assert!(!store.map.contains_key("r_005001"));
+        assert_eq!(store.map.get("r_005002"), Some(&5_002));
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{{\"kind\":\"a3_retention_bench\",\"inserted\":105001,\"retained\":{},\"bytes\":{},\"evictions\":{},\"single_evict_us\":{},\"total_ms\":{total_ms:.2}}}",
+            m.utilization_count, m.utilization_bytes, m.evictions, evict_us
+        );
     }
 }

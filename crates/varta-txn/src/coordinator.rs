@@ -81,6 +81,9 @@ pub struct WalRecord {
     pub seq: CommitSeq,
     pub txn_id: TxnId,
     pub request_id: Option<String>,
+    /// Canonical SHA-256 hex digest of the committed write set paired with `request_id`
+    /// (`ADR-0028`, Wave 62 G4 closure).
+    pub payload_sha256: Option<String>,
     pub branch: Option<String>,
     pub mutations: Vec<WalMutation>,
 }
@@ -285,6 +288,7 @@ impl TransactionManager {
             write_set: BTreeMap::new(),
             savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
             read_only: false,
@@ -326,6 +330,7 @@ impl TransactionManager {
             write_set: BTreeMap::new(),
             savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
             read_only: true,
@@ -1031,6 +1036,7 @@ impl TransactionManager {
             write_set: BTreeMap::new(),
             savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: branch.to_string(),
             read_only: false,
@@ -1205,6 +1211,7 @@ pub struct Transaction {
     write_set: WriteSetSnapshot,
     savepoints: Vec<(String, WriteSetSnapshot)>,
     request_id: Option<String>,
+    request_payload_sha256: Option<String>,
     expected_collection_epoch: Option<(String, u64)>,
     branch: String,
     read_only: bool,
@@ -1230,6 +1237,12 @@ impl Transaction {
     /// Associates a durable client `request_id` for idempotent commit reconciliation (`M11-01`).
     pub fn set_request_id(&mut self, request_id: impl Into<String>) {
         self.request_id = Some(request_id.into());
+    }
+
+    /// Associates a canonical write-set SHA-256 hex fingerprint persisted atomically in the WAL
+    /// alongside `request_id` (`ADR-0028`, Wave 62 G4 closure).
+    pub fn set_request_payload_sha256(&mut self, sha256_hex: impl Into<String>) {
+        self.request_payload_sha256 = Some(sha256_hex.into());
     }
 
     /// Returns a deterministic canonical length-prefixed byte representation of the staged write set
@@ -2271,6 +2284,7 @@ impl Transaction {
             seq: next_seq,
             txn_id: self.id,
             request_id: self.request_id.clone(),
+            payload_sha256: self.request_payload_sha256.clone(),
             branch: if self.branch == "main" {
                 None
             } else {

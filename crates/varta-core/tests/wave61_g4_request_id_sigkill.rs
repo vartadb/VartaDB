@@ -280,7 +280,7 @@ async fn wave61_g4_sigkill_individual_request_id_and_batch_atomicity() {
     // 4. Conflicting-payload replay of an acknowledged request_id (checkpointed w61-req-000001)
     //    MUST fail closed with ErrorCode::Conflict (or return exact prior seq if fingerprint was on
     //    un-checkpointed WAL tail), and in ALL cases MUST NOT commit the conflicting row!
-    let (sample_rid, sample_num, sample_seq) = &acks[0];
+    let (sample_rid, sample_num, _sample_seq) = &acks[0];
     let dup_tx = sess.begin_managed().unwrap();
     sess.query_managed_with_language(
         dup_tx,
@@ -292,17 +292,15 @@ async fn wave61_g4_sigkill_individual_request_id_and_batch_atomicity() {
     )
     .await
     .unwrap();
-    match sess.commit_managed_idempotent(dup_tx, sample_rid).await {
-        Err(err) => assert_eq!(
-            err.code,
-            ErrorCode::Conflict,
-            "conflicting replay must return Conflict, got {err:?}"
-        ),
-        Ok(replay_seq) => assert_eq!(
-            replay_seq, *sample_seq,
-            "non-fingerprinted replay must still return exact prior CommitSeq"
-        ),
-    }
+    let conflict_err = sess
+        .commit_managed_idempotent(dup_tx, sample_rid)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        conflict_err.code,
+        ErrorCode::Conflict,
+        "conflicting replay must strictly return Conflict (ADR-0028), got {conflict_err:?}"
+    );
     let dup_check = extract_rows(
         sess.query_with_language(
             &format!("SELECT _id FROM g4_req WHERE _id = 'dup_should_rollback_{sample_num}';"),
