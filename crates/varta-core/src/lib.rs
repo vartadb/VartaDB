@@ -70,10 +70,12 @@ use varta_storage::format::{
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    CheckpointBranch, CheckpointCollection, CheckpointState, CheckpointVersionEntry, DiskConfig,
+    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
+    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointCollection,
+    CheckpointState, CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig,
     DiskJournal, Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
     HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
-    StorageOp, WalEntry,
+    StorageOp, WalEntry, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
@@ -4743,13 +4745,32 @@ impl Session {
         self.engine.checkpoint_internal().await
     }
 
-    /// Creates a consistent, encrypted backup snapshot in `dest_dir` (requires `Backup` permission).
+    /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
+    /// in `dest_dir` (requires `Backup` permission).
     /// Fails if `dest_dir` already contains a backup or live database.
     pub async fn backup(
         &self,
         dest_dir: impl AsRef<Path>,
         backup_key: Option<EncryptionKey>,
         allow_unencrypted: bool,
+    ) -> Result<CommitSeq> {
+        self.backup_chunked(
+            dest_dir,
+            backup_key,
+            allow_unencrypted,
+            DEFAULT_BACKUP_CHUNK_BYTES,
+        )
+        .await
+    }
+
+    /// Creates a consistent, encrypted chunked backup snapshot using an explicit chunk size
+    /// (`MIN_BACKUP_CHUNK_BYTES..=MAX_BACKUP_CHUNK_BYTES`, `ADR-0029`).
+    pub async fn backup_chunked(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        backup_key: Option<EncryptionKey>,
+        allow_unencrypted: bool,
+        chunk_size_bytes: usize,
     ) -> Result<CommitSeq> {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
@@ -4845,68 +4866,39 @@ impl Session {
                 idempotency_markers,
                 idempotency_fingerprints,
             };
-            let payload = serde_json::to_vec(&state)
-                .map_err(|e| VartaError::internal(format!("backup encode error: {e}")))?;
-            let max_frame = 64 * 1024 * 1024;
-            let frame = encode_frame(MAGIC_CHECKPOINT, seq, &payload, max_frame, cipher.as_ref())?;
-            atomic_write_and_replace(&dest.join("backup.tmp"), &dest.join("backup.vdb"), &frame)?;
 
-            let manifest = Manifest {
-                format_version: FORMAT_VERSION,
-                encrypted: cipher.is_some(),
-                checkpoint_seq: seq,
-                checkpoint_file: Some("backup.vdb".to_string()),
-                wal_file: "wal.log".to_string(),
-            };
-            let m_payload = serde_json::to_vec(&manifest)
-                .map_err(|e| VartaError::internal(format!("backup manifest error: {e}")))?;
-            let m_frame =
-                encode_frame(MAGIC_MANIFEST, seq, &m_payload, max_frame, cipher.as_ref())?;
-            atomic_write_and_replace(
-                &dest.join("manifest.tmp"),
-                &dest.join("manifest.vdb"),
-                &m_frame,
-            )?;
+            let mut chunk_writer =
+                ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
+            serde_json::to_writer(&mut chunk_writer, &state)
+                .map_err(|e| VartaError::internal(format!("backup chunk encode error: {e}")))?;
+            let summary = chunk_writer.finish()?;
 
-            // Archive WAL frames for PITR if running in Disk mode (`M11-02`).
+            // Stream WAL frames for PITR without buffering the entire archive in RAM (`ADR-0029`).
+            let mut wal_archive_file = None;
             if let Some(ref src_dir) = engine.inner.data_dir {
                 let src_wal = src_dir.join("wal.log");
                 if src_wal.exists() {
-                    let src_cipher = match &engine.inner.config.durability {
-                        DurabilityMode::Disk { disk_config, .. } => {
-                            disk_config.encryption_key.as_ref().map(AeadCipher::new)
-                        }
-                        DurabilityMode::Memory => None,
+                    let (src_cipher, max_wal_frame) = match &engine.inner.config.durability {
+                        DurabilityMode::Disk { disk_config, .. } => (
+                            disk_config.encryption_key.as_ref().map(AeadCipher::new),
+                            disk_config.max_frame_bytes.max(64 * 1024 * 1024),
+                        ),
+                        DurabilityMode::Memory => (None, 64 * 1024 * 1024),
                     };
-                    let f = fs::File::open(&src_wal).map_err(|e| {
-                        VartaError::storage_error(format!("failed opening WAL for archive: {e}"))
-                    })?;
-                    let mut reader = BufReader::new(f);
-                    let mut archived_bytes = Vec::new();
-                    while let FrameRead::Ok {
-                        seq: frame_seq,
-                        payload,
-                    } = decode_frame(&mut reader, MAGIC_WAL, max_frame, src_cipher.as_ref())?
-                    {
-                        let re_framed = encode_frame(
-                            MAGIC_WAL,
-                            frame_seq,
-                            &payload,
-                            max_frame,
-                            cipher.as_ref(),
-                        )?;
-                        archived_bytes.extend_from_slice(&re_framed);
-                    }
-                    if !archived_bytes.is_empty() {
-                        atomic_write_and_replace(
-                            &dest.join("wal_archive.tmp"),
-                            &dest.join("wal_archive.log"),
-                            &archived_bytes,
-                        )?;
+                    let copied = stream_wal_archive(
+                        &src_wal,
+                        &dest.join("wal_archive.log"),
+                        src_cipher.as_ref(),
+                        cipher.as_ref(),
+                        max_wal_frame,
+                    )?;
+                    if copied > 0 {
+                        wal_archive_file = Some("wal_archive.log".to_string());
                     }
                 }
             }
 
+            let mut has_security_catalog = false;
             if let Some(ref src_dir) = engine.inner.data_dir {
                 let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
                 if src_cat.exists() {
@@ -4920,9 +4912,23 @@ impl Session {
                             bk,
                             gen,
                         )?;
+                        has_security_catalog = true;
                     }
                 }
             }
+
+            let manifest = BackupManifestV2 {
+                format_version: BACKUP_FORMAT_CHUNKED_V2,
+                encrypted: cipher.is_some(),
+                checkpoint_seq: seq,
+                chunk_size_bytes,
+                total_payload_bytes: summary.total_payload_bytes,
+                chunk_chain_sha256: summary.chunk_chain_sha256,
+                chunks: summary.chunks,
+                wal_archive_file,
+                has_security_catalog,
+            };
+            write_backup_manifest_v2(&dest, &manifest, cipher.as_ref())?;
 
             Ok(seq)
         })
@@ -5184,45 +5190,76 @@ pub fn restore_pitr(
     };
 
     let max_frame = 64 * 1024 * 1024;
-    let m_file = fs::File::open(backup_dir.join("manifest.vdb"))
-        .map_err(|e| VartaError::not_found(format!("backup manifest not found: {e}")))?;
-    let mut m_reader = BufReader::new(m_file);
-    let manifest: Manifest = match decode_frame(
-        &mut m_reader,
-        MAGIC_MANIFEST,
-        max_frame,
-        backup_cipher.as_ref(),
-    )? {
-        FrameRead::Ok { payload, .. } => serde_json::from_slice(&payload)
-            .map_err(|e| VartaError::corruption(format!("corrupt backup manifest: {e}")))?,
-        FrameRead::Eof | FrameRead::TornTrailingWrite => {
-            return Err(VartaError::corruption("backup manifest is truncated"));
+    let manifest_path = backup_dir.join("manifest.vdb");
+    let manifest_ver = peek_manifest_version(&manifest_path)?;
+    let (ckpt_seq, state, wal_archive_name): (u64, CheckpointState, String) = match manifest_ver {
+        FORMAT_VERSION => {
+            let m_file = fs::File::open(&manifest_path)
+                .map_err(|e| VartaError::not_found(format!("backup manifest not found: {e}")))?;
+            let mut m_reader = BufReader::new(m_file);
+            let manifest: Manifest = match decode_frame(
+                &mut m_reader,
+                MAGIC_MANIFEST,
+                max_frame,
+                backup_cipher.as_ref(),
+            )? {
+                FrameRead::Ok { payload, .. } => serde_json::from_slice(&payload)
+                    .map_err(|e| VartaError::corruption(format!("corrupt backup manifest: {e}")))?,
+                FrameRead::Eof | FrameRead::TornTrailingWrite => {
+                    return Err(VartaError::corruption("backup manifest is truncated"));
+                }
+            };
+            let ckpt_name = manifest.checkpoint_file.as_deref().unwrap_or("backup.vdb");
+            let b_file = fs::File::open(backup_dir.join(ckpt_name)).map_err(|e| {
+                VartaError::corruption(format!("backup payload '{ckpt_name}' missing: {e}"))
+            })?;
+            let mut b_reader = BufReader::new(b_file);
+            let st: CheckpointState = match decode_frame(
+                &mut b_reader,
+                MAGIC_CHECKPOINT,
+                max_frame,
+                backup_cipher.as_ref(),
+            )? {
+                FrameRead::Ok { seq, payload } => {
+                    let st: CheckpointState = serde_json::from_slice(&payload).map_err(|e| {
+                        VartaError::corruption(format!("corrupt backup state: {e}"))
+                    })?;
+                    if seq != manifest.checkpoint_seq || st.seq != manifest.checkpoint_seq {
+                        return Err(VartaError::corruption("backup sequence mismatch"));
+                    }
+                    st
+                }
+                FrameRead::Eof | FrameRead::TornTrailingWrite => {
+                    return Err(VartaError::corruption("backup checkpoint is truncated"));
+                }
+            };
+            (manifest.checkpoint_seq, st, "wal_archive.log".to_string())
         }
-    };
-
-    let ckpt_name = manifest.checkpoint_file.as_deref().unwrap_or("backup.vdb");
-    let b_file = fs::File::open(backup_dir.join(ckpt_name)).map_err(|e| {
-        VartaError::corruption(format!("backup payload '{ckpt_name}' missing: {e}"))
-    })?;
-    let mut b_reader = BufReader::new(b_file);
-    let state: CheckpointState = match decode_frame(
-        &mut b_reader,
-        MAGIC_CHECKPOINT,
-        max_frame,
-        backup_cipher.as_ref(),
-    )? {
-        FrameRead::Ok { seq, payload } => {
-            let st: CheckpointState = serde_json::from_slice(&payload)
-                .map_err(|e| VartaError::corruption(format!("corrupt backup state: {e}")))?;
-            if seq != manifest.checkpoint_seq || st.seq != manifest.checkpoint_seq {
-                return Err(VartaError::corruption("backup sequence mismatch"));
+        BACKUP_FORMAT_CHUNKED_V2 => {
+            let manifest = read_backup_manifest_v2(backup_dir, backup_cipher.as_ref())?;
+            let mut chunk_reader =
+                ChunkedBackupReader::new(backup_dir, &manifest, backup_cipher.as_ref())?;
+            let st: CheckpointState = serde_json::from_reader(&mut chunk_reader).map_err(|e| {
+                VartaError::corruption(format!("corrupt chunked backup payload: {e}"))
+            })?;
+            chunk_reader.verify_complete()?;
+            if st.seq != manifest.checkpoint_seq {
+                return Err(VartaError::corruption(
+                    "chunked backup checkpoint sequence mismatch",
+                ));
             }
-            st
+            let wal_name = manifest
+                .wal_archive_file
+                .unwrap_or_else(|| "wal_archive.log".to_string());
+            (manifest.checkpoint_seq, st, wal_name)
         }
-        FrameRead::Eof | FrameRead::TornTrailingWrite => {
-            return Err(VartaError::corruption("backup checkpoint is truncated"));
+        other => {
+            return Err(VartaError::unsupported(format!(
+                "unsupported backup manifest version {other}"
+            )));
         }
     };
+    let _ = ckpt_seq;
 
     fs::create_dir_all(target_dir).map_err(|e| {
         VartaError::storage_error(format!(
@@ -5231,29 +5268,16 @@ pub fn restore_pitr(
         ))
     })?;
 
-    let wal_archive = backup_dir.join("wal_archive.log");
+    let wal_archive = backup_dir.join(wal_archive_name);
     if let Some(target) = target_seq {
         if wal_archive.exists() {
-            let wf = fs::File::open(&wal_archive).map_err(|e| {
-                VartaError::storage_error(format!("failed opening WAL archive for PITR: {e}"))
-            })?;
-            let mut w_reader = BufReader::new(wf);
-            let mut wal_out = Vec::new();
-            let mut last_seq = 0u64;
-            while let FrameRead::Ok { seq, payload } =
-                decode_frame(&mut w_reader, MAGIC_WAL, max_frame, backup_cipher.as_ref())?
-            {
-                if seq <= target {
-                    let frame =
-                        encode_frame(MAGIC_WAL, seq, &payload, max_frame, target_cipher.as_ref())?;
-                    wal_out.extend_from_slice(&frame);
-                    last_seq = seq;
-                }
-            }
-            atomic_write_and_replace(
-                &target_dir.join("wal.tmp"),
+            let last_seq = stream_pitr_wal_restore(
+                &wal_archive,
                 &target_dir.join("wal.log"),
-                &wal_out,
+                target,
+                backup_cipher.as_ref(),
+                target_cipher.as_ref(),
+                max_frame,
             )?;
             let target_manifest = Manifest {
                 format_version: FORMAT_VERSION,
@@ -5283,11 +5307,12 @@ pub fn restore_pitr(
     let restored_ckpt_name = format!("ckpt_{}.vdb", state.seq);
     let ckpt_payload = serde_json::to_vec(&state)
         .map_err(|e| VartaError::internal(format!("restore encode error: {e}")))?;
+    let ckpt_max_frame = ckpt_payload.len().max(max_frame);
     let ckpt_frame = encode_frame(
         MAGIC_CHECKPOINT,
         state.seq,
         &ckpt_payload,
-        max_frame,
+        ckpt_max_frame,
         target_cipher.as_ref(),
     )?;
     atomic_write_and_replace(
