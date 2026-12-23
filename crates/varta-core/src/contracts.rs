@@ -1068,6 +1068,7 @@ impl Engine {
                     )));
                 }
                 if matches!(pair.0, QueryOutput::Mutated { .. }) {
+                    let _gate = self.checkpoint_write_read_guard()?;
                     self.enforce_rules_before_commit(principal, &mut tx)?;
                     tx.commit()?;
                 } else {

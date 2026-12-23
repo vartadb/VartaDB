@@ -193,6 +193,7 @@ pub fn format_query(query: &QueryStmt) -> String {
                 left_field,
                 right_field,
                 join_type,
+                ..
             }) => {
                 out.push_str("join(");
                 out.push_str(&format_ident(right_collection));
@@ -497,6 +498,7 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 ScalarFunc::NullIf => "nullif",
                 ScalarFunc::Date => "date",
                 ScalarFunc::Timestamp => "timestamp",
+                ScalarFunc::FormatType => "format_type",
             };
             let rendered: Vec<String> = args.iter().map(format_value_expr).collect();
             format!("{fname}({})", rendered.join(", "))

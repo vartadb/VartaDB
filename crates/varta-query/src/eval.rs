@@ -1004,6 +1004,66 @@ fn eval_scalar_call(
                 ))),
             }
         }
+        ScalarFunc::FormatType => {
+            let [oid_arg, typmod_arg] = evaluated.as_slice() else {
+                return Err(VartaError::invalid_query(
+                    "format_type() expects 2 arguments",
+                ));
+            };
+            let oid = match oid_arg {
+                None | Some(Value::Null) => return Ok(Some(Value::Null)),
+                Some(Value::Int(n)) => *n,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "format_type() expects integer OID as argument 1, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            let typmod = match typmod_arg {
+                None | Some(Value::Null) => -1,
+                Some(Value::Int(n)) => *n,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "format_type() expects integer typmod as argument 2, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            let formatted = match oid {
+                16 => "boolean".to_string(),
+                17 => "bytea".to_string(),
+                20 => "bigint".to_string(),
+                21 => "smallint".to_string(),
+                23 => "integer".to_string(),
+                25 => "text".to_string(),
+                700 => "real".to_string(),
+                701 => "double precision".to_string(),
+                1009 => "text[]".to_string(),
+                1042 => {
+                    if typmod >= 4 {
+                        format!("character({})", typmod - 4)
+                    } else {
+                        "character".to_string()
+                    }
+                }
+                1043 => {
+                    if typmod >= 4 {
+                        format!("character varying({})", typmod - 4)
+                    } else {
+                        "character varying".to_string()
+                    }
+                }
+                1082 => "date".to_string(),
+                1114 => "timestamp without time zone".to_string(),
+                1184 => "timestamp with time zone".to_string(),
+                1700 => "numeric".to_string(),
+                2950 => "uuid".to_string(),
+                3802 => "jsonb".to_string(),
+                _ => "???".to_string(),
+            };
+            Ok(Some(Value::String(formatted)))
+        }
     }
 }
 
