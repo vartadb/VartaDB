@@ -4,7 +4,7 @@ on:
   push:
     branches:
       - "p3/wave61-strict-gorm-pgx-qual"
-      - "p3/wave62-strict-gorm-pgx-qual"
+      - "p3/wave63-strict-gorm-pgx-qual"
 
 permissions:
   contents: read
