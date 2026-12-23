@@ -101,6 +101,12 @@ pub enum StorageOp {
     IdempotencyMarker {
         request_id: String,
         commit_seq: u64,
+        /// Optional canonical write-set SHA-256 hex digest recorded atomically in the same WAL
+        /// frame as the transaction's mutations (`ADR-0028`, Wave 62 G4 closure).
+        /// `#[serde(default)]` preserves backward-compatible recovery of legacy WAL entries
+        /// (which replay fail-closed with `ErrorCode::Conflict` on subsequent retry).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_sha256: Option<String>,
     },
     CreateBranch {
         name: String,
