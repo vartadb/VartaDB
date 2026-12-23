@@ -342,9 +342,9 @@ async fn chunked_backup_exceeds_64mib_single_frame_limit() {
     let bak_key = EncryptionKey::generate();
     let pass = SecretString::new("Wave62BigBak#2026!".to_string());
 
-    // ~75 MiB payload (> legacy 64 MiB single-frame backup ceiling!) with each doc < 1 MiB default limit.
-    let doc_count = 300usize;
-    let body = "A".repeat(256 * 1024);
+    // ~70.3 MiB payload (> legacy 64 MiB single-frame backup ceiling!) with each SQL query < 64 KiB default limit.
+    let doc_count = 1200usize;
+    let body = "A".repeat(60 * 1024);
 
     let seq = {
         let engine = Engine::open(disk_cfg(src_dir.clone(), key.clone(), 128 * 1024 * 1024))
