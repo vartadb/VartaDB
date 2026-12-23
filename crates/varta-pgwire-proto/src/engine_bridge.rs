@@ -4,10 +4,12 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
 use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
     AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
@@ -1750,6 +1752,200 @@ async fn send_err(stream: &mut TcpStream, sqlstate: &str, msg: &str) -> Result<(
 /// Spawns a loopback PostgreSQL v3 wire server bound to an explicit loopback address
 /// backed by a real [`ExperimentalEngineAdapter`]. Rejects non-loopback bind addresses
 /// for experimental safety.
+/// Summary reported after draining and shutting down the PGWire listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgWireShutdownReport {
+    pub drained_connections: usize,
+    pub forced_connections: usize,
+    pub drained_cleanly: bool,
+    pub cancelled_queries: usize,
+}
+
+/// Cloneable force-cancel trigger for repeated shutdown signals on PGWire.
+#[derive(Debug, Clone)]
+pub struct PgWireForceCancel {
+    force_tx: watch::Sender<bool>,
+}
+
+impl PgWireForceCancel {
+    /// Signals immediate cancellation of active PGWire queries and remaining connection tasks.
+    pub fn trigger(&self) {
+        let _ = self.force_tx.send(true);
+    }
+}
+
+/// Graceful shutdown handle for the loopback PostgreSQL v3 wire listener.
+#[derive(Debug)]
+pub struct PgWireServerHandle {
+    pub local_addr: SocketAddr,
+    pub cancels: Arc<CancelRegistry>,
+    shutdown_tx: watch::Sender<bool>,
+    force_tx: watch::Sender<bool>,
+    deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
+    task: Option<JoinHandle<PgWireShutdownReport>>,
+}
+
+impl PgWireServerHandle {
+    /// Immediately instructs the listener to stop accepting new connections and release the socket.
+    pub fn begin_shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Returns a cloneable trigger to force-cancel active connections on repeated shutdown signals.
+    pub fn force_cancel_trigger(&self) -> PgWireForceCancel {
+        PgWireForceCancel {
+            force_tx: self.force_tx.clone(),
+        }
+    }
+
+    /// Stops accepting new connections, drains active connections up to `drain_timeout`, and
+    /// cancels/aborts any remaining connections on timeout or repeated signal.
+    pub async fn shutdown_and_wait(&mut self, drain_timeout: Duration) -> PgWireShutdownReport {
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let _ = self.deadline_tx.send(Some(deadline));
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.await.unwrap_or(PgWireShutdownReport {
+                drained_connections: 0,
+                forced_connections: 0,
+                drained_cleanly: false,
+                cancelled_queries: 0,
+            })
+        } else {
+            PgWireShutdownReport {
+                drained_connections: 0,
+                forced_connections: 0,
+                drained_cleanly: true,
+                cancelled_queries: 0,
+            }
+        }
+    }
+}
+
+/// Spawns a loopback PostgreSQL v3 wire server backed by [`ExperimentalEngineAdapter`] with
+/// bounded graceful shutdown, connection draining, and repeated-signal cancellation.
+pub async fn spawn_bound_loopback_server_with_adapter_graceful(
+    bind_addr: SocketAddr,
+    config: PgServerConfig,
+    adapter: ExperimentalEngineAdapter,
+    default_creds: Credentials,
+) -> Result<PgWireServerHandle, PgWireError> {
+    if !bind_addr.ip().is_loopback() {
+        return Err(PgWireError::Malformed(format!(
+            "experimental PGWire listener must bind to a loopback address, got {bind_addr}"
+        )));
+    }
+    let listener = TcpListener::bind(bind_addr).await?;
+    let addr = listener.local_addr()?;
+    let cancels = Arc::new(CancelRegistry::new());
+    let cancels_srv = Arc::clone(&cancels);
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (force_tx, mut force_rx) = watch::channel(false);
+    let (deadline_tx, mut deadline_rx) = watch::channel::<Option<tokio::time::Instant>>(None);
+
+    let task = tokio::spawn(async move {
+        let mut conns: JoinSet<()> = JoinSet::new();
+        let mut drained_connections = 0usize;
+
+        loop {
+            while conns.try_join_next().is_some() {
+                drained_connections += 1;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((stream, _peer)) => {
+                            let cfg = config.clone();
+                            let adp = adapter.clone();
+                            let creds = default_creds.clone();
+                            let reg = Arc::clone(&cancels_srv);
+                            conns.spawn(async move {
+                                let _ = handle_pg_engine_conn(stream, cfg, adp, creds, reg).await;
+                            });
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+        }
+
+        // Stop accepting immediately and release the listening socket before draining.
+        drop(listener);
+
+        let drain_deadline = (*deadline_rx.borrow_and_update())
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10));
+        let mut forced_connections = 0usize;
+        let mut cancelled_queries = 0usize;
+        let mut drained_cleanly = true;
+
+        loop {
+            if conns.is_empty() {
+                break;
+            }
+            if *force_rx.borrow() {
+                drained_cleanly = false;
+                cancelled_queries = cancels_srv.cancel_all().await;
+                forced_connections = conns.len();
+                conns.abort_all();
+                while conns.join_next().await.is_some() {}
+                break;
+            }
+            let sleep_fut = tokio::time::sleep_until(drain_deadline);
+            tokio::pin!(sleep_fut);
+            tokio::select! {
+                joined = conns.join_next() => {
+                    if joined.is_some() {
+                        drained_connections += 1;
+                    } else {
+                        break;
+                    }
+                }
+                _ = force_rx.changed() => {
+                    if *force_rx.borrow() {
+                        drained_cleanly = false;
+                        cancelled_queries = cancels_srv.cancel_all().await;
+                        forced_connections = conns.len();
+                        conns.abort_all();
+                        while conns.join_next().await.is_some() {}
+                        break;
+                    }
+                }
+                _ = &mut sleep_fut => {
+                    drained_cleanly = false;
+                    cancelled_queries = cancels_srv.cancel_all().await;
+                    forced_connections = conns.len();
+                    conns.abort_all();
+                    while conns.join_next().await.is_some() {}
+                    break;
+                }
+            }
+        }
+
+        PgWireShutdownReport {
+            drained_connections,
+            forced_connections,
+            drained_cleanly,
+            cancelled_queries,
+        }
+    });
+
+    Ok(PgWireServerHandle {
+        local_addr: addr,
+        cancels,
+        shutdown_tx,
+        force_tx,
+        deadline_tx,
+        task: Some(task),
+    })
+}
+
+/// Spawns a loopback PostgreSQL v3 wire server backed by a real [`ExperimentalEngineAdapter`].
 pub async fn spawn_bound_loopback_server_with_adapter(
     bind_addr: SocketAddr,
     config: PgServerConfig,

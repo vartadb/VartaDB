@@ -97,6 +97,25 @@ impl CancelRegistry {
         self.sessions.lock().await.remove(&(pid, secret));
         self.clear_active_handle(pid, secret);
     }
+
+    /// Signals cancellation on all active PGWire sessions and running adapter queries.
+    ///
+    /// Used during bounded graceful shutdown (deadline expiry or repeated shutdown signal).
+    pub async fn cancel_all(&self) -> usize {
+        let flags: Vec<Arc<AtomicBool>> = self.sessions.lock().await.values().cloned().collect();
+        for flag in &flags {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let handles: Vec<varta_engine_adapter::CancelHandle> = self
+            .active_handles
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        for handle in &handles {
+            handle.cancel();
+        }
+        flags.len().max(handles.len())
+    }
 }
 
 #[derive(Debug, Clone)]

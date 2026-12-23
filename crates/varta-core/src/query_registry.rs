@@ -221,6 +221,29 @@ impl ActiveQueryRegistry {
         token.cancel();
         Ok(outcome)
     }
+
+    /// Signals cooperative cancellation on all currently registered queries.
+    ///
+    /// Used during bounded graceful shutdown (deadline expiry or repeated shutdown signal).
+    pub fn cancel_all(&self) -> usize {
+        let tokens: Vec<CancelToken> = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return 0;
+            };
+            guard
+                .values_mut()
+                .map(|entry| {
+                    entry.state = QueryLifecycleState::CancelRequested;
+                    entry.cancel.clone()
+                })
+                .collect()
+        };
+        let count = tokens.len();
+        for token in tokens {
+            token.cancel();
+        }
+        count
+    }
 }
 
 /// RAII guard that deregisters a query from [`ActiveQueryRegistry`] on drop.
