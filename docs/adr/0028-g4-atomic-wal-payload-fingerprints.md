@@ -1,6 +1,6 @@
 # ADR-0028 — Atomic WAL Payload Fingerprints & Fail-Closed Legacy Idempotency (G4 Closure)
 
-- **Status:** Implemented on `p3/wave62-alpha2-rc3-closure` (Draft PR #23, pending Owner review)
+- **Status:** Implemented on `p3/wave62-alpha2-rc3-closure` (Draft PR #24, pending Owner review)
 - **Wave:** Wave 62 (`VARTADB_PARALLEL_IMPLEMENTATION_WAVE_62_OWNER_REVIEW_GATE`)
 - **Related:** `W22-A2-FINDING-01`, Wave 23 (`7bd4161`), Wave 24 (`1a0c764`), Wave 25 (`de5de22`), Wave 61 G4 Audit (`WAVE61_G4_AUDIT.md`)
 

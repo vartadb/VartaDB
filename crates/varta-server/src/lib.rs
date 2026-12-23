@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -19,7 +21,8 @@ use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -84,6 +87,7 @@ struct AppState {
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    draining: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -148,6 +152,7 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
         limits,
         backup_root_dir,
         active_queries: Arc::new(varta_core::ActiveQueryRegistry::default()),
+        draining: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -239,19 +244,123 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .with_state(state)
 }
 
-/// Running server handle with bound address and graceful shutdown trigger.
+/// Summary reported after draining HTTP connections and shutting down engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerShutdownReport {
+    pub drained_connections: usize,
+    pub forced_connections: usize,
+    pub drained_cleanly: bool,
+    pub cancelled_queries: usize,
+    pub engines_shutdown: usize,
+}
+
+/// Cloneable force-cancel trigger for repeated shutdown signals on the HTTP server.
+#[derive(Debug, Clone)]
+pub struct ServerForceCancel {
+    force_tx: watch::Sender<bool>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
+}
+
+impl ServerForceCancel {
+    /// Cooperatively cancels active HTTP queries and signals transport tasks to abort.
+    pub fn trigger(&self) -> usize {
+        let cancelled = self.active_queries.cancel_all();
+        let _ = self.force_tx.send(true);
+        cancelled
+    }
+}
+
+/// Running server handle with bound address and bounded graceful shutdown controls.
 #[derive(Debug)]
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    draining: Arc<AtomicBool>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    shutdown_tx: watch::Sender<bool>,
+    force_tx: watch::Sender<bool>,
+    deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
+    accept_task: Option<JoinHandle<ServerShutdownReport>>,
+    shutdown_registry: Arc<RwLock<BTreeMap<String, Engine>>>,
+    primary_engine: Engine,
+    engines_shut_down: bool,
 }
 
 impl ServerHandle {
-    /// Signals the server to stop accepting connections and drain.
+    /// Immediately marks the server draining, stops accepting new connections, and initiates
+    /// graceful close of idle keep-alive connections.
+    pub fn begin_shutdown(&mut self) {
+        self.draining.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Legacy non-blocking trigger: stops accepting new connections and begins draining.
+    /// Call [`Self::shutdown_and_wait`] when a bounded, deterministic lock release is required.
     pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+        self.begin_shutdown();
+    }
+
+    /// Returns a cloneable trigger to force-cancel active queries on repeated shutdown signals.
+    pub fn force_cancel_trigger(&self) -> ServerForceCancel {
+        ServerForceCancel {
+            force_tx: self.force_tx.clone(),
+            active_queries: Arc::clone(&self.active_queries),
         }
+    }
+
+    /// Stops accepting new HTTP connections and drains in-flight connections up to
+    /// `drain_timeout`, keeping the shared [`Engine`] alive (e.g., while PGWire drains in parallel).
+    pub async fn drain_listeners_and_wait(
+        &mut self,
+        drain_timeout: Duration,
+    ) -> ServerShutdownReport {
+        self.draining.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let _ = self.deadline_tx.send(Some(deadline));
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.accept_task.take() {
+            task.await.unwrap_or(ServerShutdownReport {
+                drained_connections: 0,
+                forced_connections: 0,
+                drained_cleanly: false,
+                cancelled_queries: 0,
+                engines_shutdown: 0,
+            })
+        } else {
+            ServerShutdownReport {
+                drained_connections: 0,
+                forced_connections: 0,
+                drained_cleanly: true,
+                cancelled_queries: 0,
+                engines_shutdown: 0,
+            }
+        }
+    }
+
+    /// Deterministically shuts down all secondary databases and the primary engine via
+    /// `shutdown_and_wait().await`, releasing storage directory locks. Idempotent.
+    pub async fn shutdown_engines(&mut self) -> usize {
+        if self.engines_shut_down {
+            return 0;
+        }
+        self.engines_shut_down = true;
+        let dbs: Vec<Engine> = self
+            .shutdown_registry
+            .read()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        let count = dbs.len();
+        for db in dbs {
+            db.shutdown_and_wait().await;
+        }
+        self.primary_engine.shutdown_and_wait().await;
+        count
+    }
+
+    /// Drains HTTP connections up to `drain_timeout` and then shuts down all engines.
+    pub async fn shutdown_and_wait(&mut self, drain_timeout: Duration) -> ServerShutdownReport {
+        let mut report = self.drain_listeners_and_wait(drain_timeout).await;
+        report.engines_shutdown = self.shutdown_engines().await;
+        report
     }
 }
 
@@ -300,22 +409,35 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         config.backup_root_dir.clone(),
     );
     let shutdown_registry = Arc::clone(&state.databases);
+    let draining = Arc::clone(&state.draining);
+    let active_queries = Arc::clone(&state.active_queries);
+    let active_queries_srv = Arc::clone(&active_queries);
+    let primary_engine_handle = engine.clone();
     let app = build_router_from_state(state, config.max_body_bytes);
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (force_tx, mut force_rx) = watch::channel(false);
+    let (deadline_tx, mut deadline_rx) = watch::channel::<Option<tokio::time::Instant>>(None);
 
-    tokio::spawn(async move {
+    let accept_task = tokio::spawn(async move {
+        let mut conns: JoinSet<bool> = JoinSet::new();
+        let mut drained_connections = 0usize;
+        let mut forced_connections = 0usize;
+        let mut drained_cleanly = true;
+
         loop {
+            while let Some(res) = conns.try_join_next() {
+                if res.unwrap_or(false) {
+                    drained_connections += 1;
+                } else {
+                    forced_connections += 1;
+                    drained_cleanly = false;
+                }
+            }
             tokio::select! {
-                _ = &mut shutdown_rx => {
-                    let dbs: Vec<Engine> = shutdown_registry
-                        .read()
-                        .map(|guard| guard.values().cloned().collect())
-                        .unwrap_or_default();
-                    for db in dbs {
-                        db.shutdown_and_wait().await;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
                     }
-                    engine.shutdown_and_wait().await;
-                    break;
                 }
                 accept_res = listener.accept() => {
                     let (stream, _peer) = match accept_res {
@@ -324,7 +446,9 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
                     };
                     let app_clone = app.clone();
                     let acceptor = tls_acceptor.clone();
-                    tokio::spawn(async move {
+                    let mut conn_shutdown_rx = shutdown_rx.clone();
+                    let mut conn_force_rx = force_rx.clone();
+                    conns.spawn(async move {
                         let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                             let mut app = app_clone.clone();
                             async move {
@@ -333,27 +457,123 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
                         });
                         match acceptor {
                             Some(tls) => {
-                                if let Ok(tls_stream) = tls.accept(stream).await {
-                                    let _ = HyperBuilder::new(TokioExecutor::new())
-                                        .serve_connection(TokioIo::new(tls_stream), service)
-                                        .await;
+                                let tls_stream = tokio::select! {
+                                    res = tls.accept(stream) => match res {
+                                        Ok(s) => s,
+                                        Err(_) => return true,
+                                    },
+                                    _ = conn_force_rx.changed() => return false,
+                                };
+                                let builder = HyperBuilder::new(TokioExecutor::new());
+                                let conn = builder.serve_connection(TokioIo::new(tls_stream), service);
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    _ = &mut conn => true,
+                                    _ = conn_shutdown_rx.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        tokio::select! {
+                                            _ = &mut conn => true,
+                                            _ = conn_force_rx.changed() => false,
+                                        }
+                                    }
+                                    _ = conn_force_rx.changed() => false,
                                 }
                             }
                             None => {
-                                let _ = HyperBuilder::new(TokioExecutor::new())
-                                    .serve_connection(TokioIo::new(stream), service)
-                                    .await;
+                                let builder = HyperBuilder::new(TokioExecutor::new());
+                                let conn = builder.serve_connection(TokioIo::new(stream), service);
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    _ = &mut conn => true,
+                                    _ = conn_shutdown_rx.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        tokio::select! {
+                                            _ = &mut conn => true,
+                                            _ = conn_force_rx.changed() => false,
+                                        }
+                                    }
+                                    _ = conn_force_rx.changed() => false,
+                                }
                             }
                         }
                     });
                 }
             }
         }
+
+        // Stop accepting new HTTP connections immediately and release listening socket.
+        drop(listener);
+
+        let drain_deadline = (*deadline_rx.borrow_and_update())
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(10));
+        let mut cancelled_queries = 0usize;
+
+        loop {
+            if conns.is_empty() {
+                break;
+            }
+            if *force_rx.borrow() {
+                drained_cleanly = false;
+                cancelled_queries = active_queries_srv.cancel_all();
+                forced_connections += conns.len();
+                conns.abort_all();
+                while conns.join_next().await.is_some() {}
+                break;
+            }
+            let sleep_fut = tokio::time::sleep_until(drain_deadline);
+            tokio::pin!(sleep_fut);
+            tokio::select! {
+                joined = conns.join_next() => {
+                    match joined {
+                        Some(Ok(true)) => drained_connections += 1,
+                        Some(_) => {
+                            forced_connections += 1;
+                            drained_cleanly = false;
+                        }
+                        None => break,
+                    }
+                }
+                _ = force_rx.changed() => {
+                    if *force_rx.borrow() {
+                        drained_cleanly = false;
+                        cancelled_queries = active_queries_srv.cancel_all();
+                        forced_connections += conns.len();
+                        conns.abort_all();
+                        while conns.join_next().await.is_some() {}
+                        break;
+                    }
+                }
+                _ = &mut sleep_fut => {
+                    drained_cleanly = false;
+                    cancelled_queries = active_queries_srv.cancel_all();
+                    forced_connections += conns.len();
+                    conns.abort_all();
+                    while conns.join_next().await.is_some() {}
+                    break;
+                }
+            }
+        }
+
+        ServerShutdownReport {
+            drained_connections,
+            forced_connections,
+            drained_cleanly,
+            cancelled_queries,
+            engines_shutdown: 0,
+        }
     });
 
     Ok(ServerHandle {
         local_addr,
-        shutdown_tx: Some(shutdown_tx),
+        draining,
+        active_queries,
+        shutdown_tx,
+        force_tx,
+        deadline_tx,
+        accept_task: Some(accept_task),
+        shutdown_registry,
+        primary_engine: primary_engine_handle,
+        engines_shut_down: false,
     })
 }
 
@@ -431,11 +651,12 @@ fn build_tls_acceptor(
 struct ApiError {
     err: VartaError,
     request_id: String,
+    status_override: Option<StatusCode>,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match self.err.code {
+        let status = self.status_override.unwrap_or(match self.err.code {
             ErrorCode::InvalidQuery
             | ErrorCode::TypeError
             | ErrorCode::UnknownField
@@ -460,7 +681,7 @@ impl IntoResponse for ApiError {
             | ErrorCode::Corruption
             | ErrorCode::UnknownCommit
             | ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-        };
+        });
 
         let message = match self.err.code {
             ErrorCode::Internal | ErrorCode::StorageError | ErrorCode::Corruption => {
@@ -489,10 +710,19 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn api_draining() -> ApiError {
+    ApiError {
+        err: VartaError::new(ErrorCode::Cancelled, "server is shutting down"),
+        request_id: Uuid::new_v4().to_string(),
+        status_override: Some(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
 fn api_err(err: VartaError) -> ApiError {
     ApiError {
         err,
         request_id: Uuid::new_v4().to_string(),
+        status_override: None,
     }
 }
 
@@ -1009,6 +1239,16 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
 }
 
 async fn ready(State(state): State<AppState>) -> Response {
+    if state.draining.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(StatusResponse {
+                status: "draining".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }),
+        )
+            .into_response();
+    }
     if state.engine.is_ready() {
         (
             StatusCode::OK,
@@ -1088,6 +1328,9 @@ async fn query(
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<(HeaderMap, Json<QueryResponse>), ApiError> {
+    if state.draining.load(Ordering::Acquire) {
+        return Err(api_draining());
+    }
     let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
@@ -1227,6 +1470,9 @@ async fn begin_txn(
     headers: HeaderMap,
     body: Option<Json<BeginTxnRequest>>,
 ) -> std::result::Result<Json<BeginTxnResponse>, ApiError> {
+    if state.draining.load(Ordering::Acquire) {
+        return Err(api_draining());
+    }
     let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
