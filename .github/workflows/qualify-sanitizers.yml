@@ -131,28 +131,28 @@ jobs:
               echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=PASS" | tee -a artifacts/sanitizers/awslc_summary.txt
               # Link & run a real SHA-256 + CONSTANT_TIME_MEMCMP driver against sanitized libcrypto.a!
               LIBC=$(find /tmp/awslc-san-build -name "libcrypto.a" | head -n 1)
-              cat > /tmp/awslc_san_driver.c <<'EOF'
-              #include <stdio.h>
-              #include <string.h>
-              #include <openssl/sha.h>
-              #include <openssl/crypto.h>
-              #include <openssl/rand.h>
-              int main(void) {
-                uint8_t digest[SHA256_DIGEST_LENGTH];
-                const char *msg = "vartadb-w64-awslc-san";
-                SHA256((const uint8_t *)msg, strlen(msg), digest);
-                uint8_t copy[SHA256_DIGEST_LENGTH];
-                memcpy(copy, digest, sizeof(digest));
-                if (CRYPTO_memcmp(digest, copy, sizeof(digest)) != 0) return 1;
-                copy[0] ^= 0xff;
-                if (CRYPTO_memcmp(digest, copy, sizeof(digest)) == 0) return 2;
-                uint8_t rnd[32];
-                if (RAND_bytes(rnd, sizeof(rnd)) != 1) return 3;
-                OPENSSL_cleanse(rnd, sizeof(rnd));
-                printf("AWSLC_CRYPTO_DRIVER_ASAN_UBSAN=PASS\n");
-                return 0;
-              }
-              EOF
+              cat > /tmp/awslc_san_driver.c <<'AWS_EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include <openssl/sha.h>
+          #include <openssl/crypto.h>
+          #include <openssl/rand.h>
+          int main(void) {
+            uint8_t digest[SHA256_DIGEST_LENGTH];
+            const char *msg = "vartadb-w64-awslc-san";
+            SHA256((const uint8_t *)msg, strlen(msg), digest);
+            uint8_t copy[SHA256_DIGEST_LENGTH];
+            memcpy(copy, digest, sizeof(digest));
+            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) != 0) return 1;
+            copy[0] ^= 0xff;
+            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) == 0) return 2;
+            uint8_t rnd[32];
+            if (RAND_bytes(rnd, sizeof(rnd)) != 1) return 3;
+            OPENSSL_cleanse(rnd, sizeof(rnd));
+            printf("AWSLC_CRYPTO_DRIVER_ASAN_UBSAN=PASS\n");
+            return 0;
+          }
+          AWS_EOF
               clang -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
                 -I"$AWS_DIR/aws-lc/include" /tmp/awslc_san_driver.c "$LIBC" -lpthread -ldl -lm \
                 -o /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_build.log
