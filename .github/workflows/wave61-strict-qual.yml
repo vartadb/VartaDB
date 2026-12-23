@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "p3/wave61-strict-gorm-pgx-qual"
+      - "p3/wave62-strict-gorm-pgx-qual"
 
 permissions:
   contents: read
@@ -33,7 +34,7 @@ jobs:
       - name: Build unified vartadb binary
         run: |
           mkdir -p artifacts/w61-strict
-          cargo build -p varta-cli --bin vartadb
+          cargo build --locked -p varta-cli --bin vartadb
           sha256sum target/debug/vartadb | tee artifacts/w61-strict/BINARY_SHA256.txt
           echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/w61-strict/PROVENANCE.txt
           go version | tee -a artifacts/w61-strict/PROVENANCE.txt
