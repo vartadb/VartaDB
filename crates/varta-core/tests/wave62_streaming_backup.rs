@@ -312,6 +312,8 @@ async fn chunked_backup_positive_negative_tamper_and_legacy_v1_restore() {
         checkpoint_seq: 7,
         checkpoint_file: Some("backup.vdb".to_string()),
         wal_file: "wal.log".to_string(),
+        checkpoint_generation: 0,
+        checkpoint_chunked: false,
     };
     let m_frame = encode_frame(
         MAGIC_MANIFEST,
