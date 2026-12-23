@@ -1981,12 +1981,13 @@ impl Engine {
                         .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
                     guard.snapshot(snap_seq)
                 };
-                let (ckpt_seq, dir_buf, max_frame_bytes) = {
+                let (ckpt_seq, next_gen, dir_buf, max_frame_bytes) = {
                     let j = journal_arc
                         .lock()
                         .map_err(|_| VartaError::internal("journal lock poisoned"))?;
                     (
                         j.last_seq().max(snap_seq),
+                        j.next_checkpoint_generation(),
                         j.dir().to_path_buf(),
                         j.max_frame_bytes(),
                     )
@@ -2056,16 +2057,18 @@ impl Engine {
                     idempotency_markers,
                     idempotency_fingerprints,
                 };
-                let ckpt_name = varta_storage::write_checkpoint_artifact(
+                let (idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
                     &dir_buf,
                     max_frame_bytes,
                     cipher.as_ref(),
                     &state,
+                    next_gen,
+                    varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
                 )?;
                 let mut j = journal_arc
                     .lock()
                     .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-                j.publish_checkpoint_and_reclaim_wal(ckpt_seq, ckpt_name)?;
+                j.publish_chunked_checkpoint_and_reclaim_wal(ckpt_seq, next_gen, idx_name)?;
                 return Ok(ckpt_seq);
             }
 
@@ -2136,16 +2139,19 @@ impl Engine {
                 .lock()
                 .map_err(|_| VartaError::internal("journal lock poisoned"))?;
             let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
-            j.checkpoint(&CheckpointState {
-                seq: ckpt_seq,
-                collections,
-                branches,
-                min_retained_seq,
-                rules: cat_snapshot.list_rules(),
-                sequences: cat_snapshot.all_sequences(),
-                idempotency_markers,
-                idempotency_fingerprints,
-            })?;
+            j.checkpoint_chunked(
+                &CheckpointState {
+                    seq: ckpt_seq,
+                    collections,
+                    branches,
+                    min_retained_seq,
+                    rules: cat_snapshot.list_rules(),
+                    sequences: cat_snapshot.all_sequences(),
+                    idempotency_markers,
+                    idempotency_fingerprints,
+                },
+                varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+            )?;
             drop(j);
 
             if let (

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -14,10 +14,14 @@ use varta_types::{
 };
 
 use crate::format::{
-    decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
-    MAGIC_WAL,
+    decode_frame, decode_frame_with_version, encode_frame, encode_frame_with_version, FrameRead,
+    FORMAT_VERSION, FORMAT_VERSION_V2, MAGIC_CHECKPOINT, MAGIC_MANIFEST, MAGIC_WAL,
 };
 use crate::group_commit::GroupCommitConfig;
+use crate::live_ckpt_stream::{
+    cleanup_orphan_live_checkpoints, peek_live_manifest_version, read_chunked_live_checkpoint,
+    write_chunked_live_checkpoint, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+};
 use crate::platform::{atomic_write_and_replace, sync_dir, sync_file, DirectoryLock};
 
 const MANIFEST_FILE: &str = "manifest.vdb";
@@ -193,6 +197,12 @@ pub struct Manifest {
     pub checkpoint_seq: u64,
     pub checkpoint_file: Option<String>,
     pub wal_file: String,
+    /// Monotonic generation counter for `ADR-0031` chunked live checkpoints (`0` for legacy v1).
+    #[serde(default)]
+    pub checkpoint_generation: u64,
+    /// True when `checkpoint_file` points to a `VDLI` v2 chunked live checkpoint index.
+    #[serde(default)]
+    pub checkpoint_chunked: bool,
 }
 
 /// Serializable MVCC version entry (preserving original commit sequence and tombstones).
@@ -292,6 +302,7 @@ impl DiskJournal {
 
         let manifest_path = dir.join(MANIFEST_FILE);
         let manifest = if manifest_path.exists() {
+            let manifest_ver = peek_live_manifest_version(&manifest_path)?;
             let f = File::open(&manifest_path).map_err(|e| {
                 VartaError::storage_error(format!(
                     "failed to open manifest '{}': {e}",
@@ -299,21 +310,42 @@ impl DiskJournal {
                 ))
             })?;
             let mut reader = BufReader::new(f);
-            match decode_frame(
-                &mut reader,
-                MAGIC_MANIFEST,
-                config.max_frame_bytes,
-                cipher.as_ref(),
-            )? {
+            let frame_res = match manifest_ver {
+                FORMAT_VERSION => decode_frame(
+                    &mut reader,
+                    MAGIC_MANIFEST,
+                    config.max_frame_bytes,
+                    cipher.as_ref(),
+                )?,
+                FORMAT_VERSION_V2 => decode_frame_with_version(
+                    &mut reader,
+                    MAGIC_MANIFEST,
+                    FORMAT_VERSION_V2,
+                    config.max_frame_bytes,
+                    cipher.as_ref(),
+                )?,
+                other => {
+                    return Err(VartaError::unsupported(format!(
+                        "unsupported manifest version {other}"
+                    )));
+                }
+            };
+            match frame_res {
                 FrameRead::Ok { payload, .. } => {
                     let m: Manifest = serde_json::from_slice(&payload).map_err(|e| {
                         VartaError::corruption(format!("corrupt manifest payload: {e}"))
                     })?;
-                    if m.format_version != FORMAT_VERSION {
-                        return Err(VartaError::unsupported(format!(
-                            "unsupported manifest version {}",
-                            m.format_version
-                        )));
+                    if m.format_version != manifest_ver {
+                        return Err(VartaError::corruption(
+                            "manifest inner version mismatch against frame header",
+                        ));
+                    }
+                    if m.format_version == FORMAT_VERSION_V2
+                        && (!m.checkpoint_chunked || m.checkpoint_generation == 0)
+                    {
+                        return Err(VartaError::corruption(
+                            "v2 manifest requires checkpoint_chunked=true and generation >= 1",
+                        ));
                     }
                     if m.encrypted != encrypted {
                         return Err(VartaError::corruption(
@@ -335,41 +367,56 @@ impl DiskJournal {
                 checkpoint_seq: 0,
                 checkpoint_file: None,
                 wal_file: WAL_FILE.to_string(),
+                checkpoint_generation: 0,
+                checkpoint_chunked: false,
             };
             write_manifest_file(&dir, &m, config.max_frame_bytes, cipher.as_ref())?;
             m
         };
 
         let checkpoint = if let Some(ref ckpt_name) = manifest.checkpoint_file {
-            let ckpt_path = dir.join(ckpt_name);
-            let f = File::open(&ckpt_path).map_err(|e| {
-                VartaError::corruption(format!(
-                    "missing referenced checkpoint '{}': {e}",
-                    ckpt_path.display()
-                ))
-            })?;
-            let mut reader = BufReader::new(f);
-            match decode_frame(
-                &mut reader,
-                MAGIC_CHECKPOINT,
-                config.max_frame_bytes,
-                cipher.as_ref(),
-            )? {
-                FrameRead::Ok { seq, payload } => {
-                    let state: CheckpointState = serde_json::from_slice(&payload).map_err(|e| {
-                        VartaError::corruption(format!("corrupt checkpoint payload: {e}"))
-                    })?;
-                    if seq != manifest.checkpoint_seq || state.seq != manifest.checkpoint_seq {
+            if manifest.checkpoint_chunked || manifest.format_version == FORMAT_VERSION_V2 {
+                let state = read_chunked_live_checkpoint(
+                    &dir,
+                    ckpt_name,
+                    manifest.checkpoint_seq,
+                    manifest.checkpoint_generation,
+                    config.max_frame_bytes,
+                    cipher.as_ref(),
+                )?;
+                Some(state)
+            } else {
+                let ckpt_path = dir.join(ckpt_name);
+                let f = File::open(&ckpt_path).map_err(|e| {
+                    VartaError::corruption(format!(
+                        "missing referenced checkpoint '{}': {e}",
+                        ckpt_path.display()
+                    ))
+                })?;
+                let mut reader = BufReader::new(f);
+                match decode_frame(
+                    &mut reader,
+                    MAGIC_CHECKPOINT,
+                    config.max_frame_bytes,
+                    cipher.as_ref(),
+                )? {
+                    FrameRead::Ok { seq, payload } => {
+                        let state: CheckpointState =
+                            serde_json::from_slice(&payload).map_err(|e| {
+                                VartaError::corruption(format!("corrupt checkpoint payload: {e}"))
+                            })?;
+                        if seq != manifest.checkpoint_seq || state.seq != manifest.checkpoint_seq {
+                            return Err(VartaError::corruption(
+                                "checkpoint sequence mismatch against manifest",
+                            ));
+                        }
+                        Some(state)
+                    }
+                    FrameRead::Eof | FrameRead::TornTrailingWrite => {
                         return Err(VartaError::corruption(
-                            "checkpoint sequence mismatch against manifest",
+                            "checkpoint file is truncated or empty",
                         ));
                     }
-                    Some(state)
-                }
-                FrameRead::Eof | FrameRead::TornTrailingWrite => {
-                    return Err(VartaError::corruption(
-                        "checkpoint file is truncated or empty",
-                    ));
                 }
             }
         } else {
@@ -563,6 +610,8 @@ impl DiskJournal {
             checkpoint_seq: state.seq,
             checkpoint_file: Some(ckpt_name),
             wal_file: WAL_FILE.to_string(),
+            checkpoint_generation: self.manifest.checkpoint_generation,
+            checkpoint_chunked: false,
         };
         write_manifest_file(
             &self.dir,
@@ -600,6 +649,72 @@ impl DiskJournal {
         self.max_frame_bytes
     }
 
+    /// Returns the next monotonic live checkpoint generation counter (`ADR-0031`).
+    pub fn next_checkpoint_generation(&self) -> u64 {
+        self.manifest.checkpoint_generation.saturating_add(1)
+    }
+
+    /// Writes a chunked, AEAD-authenticated live checkpoint (`VDLC`/`VDLI` v2, `ADR-0031`) and
+    /// atomically publishes it in `manifest.vdb` v2 before retiring old WAL and orphan files.
+    pub fn checkpoint_chunked(
+        &mut self,
+        state: &CheckpointState,
+        chunk_size_bytes: usize,
+    ) -> Result<()> {
+        let gen = self.next_checkpoint_generation();
+        let (idx_name, _idx) = write_chunked_live_checkpoint(
+            &self.dir,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+            state,
+            gen,
+            chunk_size_bytes,
+        )?;
+        self.publish_chunked_checkpoint_and_reclaim_wal(state.seq, gen, idx_name)
+    }
+
+    /// Atomically publishes a pre-written `VDLI` v2 chunked checkpoint index in `manifest.vdb` v2,
+    /// performs sequence-bounded WAL reclamation preserving `seq > ckpt_seq`, and prunes orphaned
+    /// temp / superseded-generation files strictly after the manifest becomes authoritative.
+    pub fn publish_chunked_checkpoint_and_reclaim_wal(
+        &mut self,
+        ckpt_seq: u64,
+        generation: u64,
+        index_file_name: String,
+    ) -> Result<()> {
+        if generation == 0 || generation <= self.manifest.checkpoint_generation {
+            return Err(VartaError::corruption(format!(
+                "non-monotonic checkpoint generation {generation} <= {}",
+                self.manifest.checkpoint_generation
+            )));
+        }
+        if self.current_failpoint() == Failpoint::BeforeManifestReplace {
+            return Err(VartaError::storage_error(
+                "injected failpoint: BeforeManifestReplace",
+            ));
+        }
+        let new_manifest = Manifest {
+            format_version: FORMAT_VERSION_V2,
+            encrypted: self.cipher.is_some(),
+            checkpoint_seq: ckpt_seq,
+            checkpoint_file: Some(index_file_name.clone()),
+            wal_file: WAL_FILE.to_string(),
+            checkpoint_generation: generation,
+            checkpoint_chunked: true,
+        };
+        write_manifest_file(
+            &self.dir,
+            &new_manifest,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+        )?;
+        self.manifest = new_manifest;
+        self.last_seq = self.last_seq.max(ckpt_seq);
+        self.reclaim_wal_after_seq(ckpt_seq)?;
+        let _ = cleanup_orphan_live_checkpoints(&self.dir, generation, Some(&index_file_name));
+        Ok(())
+    }
+
     /// Atomically publishes a pre-written checkpoint artifact in `manifest.vdb` and performs
     /// sequence-bounded WAL reclamation, preserving all committed WAL entries with `seq > ckpt_seq`.
     pub fn publish_checkpoint_and_reclaim_wal(
@@ -619,6 +734,8 @@ impl DiskJournal {
             checkpoint_seq: ckpt_seq,
             checkpoint_file: Some(ckpt_name),
             wal_file: WAL_FILE.to_string(),
+            checkpoint_generation: self.manifest.checkpoint_generation,
+            checkpoint_chunked: false,
         };
         write_manifest_file(
             &self.dir,
@@ -628,34 +745,50 @@ impl DiskJournal {
         )?;
         self.manifest = new_manifest;
         self.last_seq = self.last_seq.max(ckpt_seq);
+        self.reclaim_wal_after_seq(ckpt_seq)
+    }
 
-        // Sequence-bounded WAL reclamation: preserve any committed WAL entries with seq > ckpt_seq
-        // that landed concurrently while the checkpoint artifact was written outside the gate.
+    fn reclaim_wal_after_seq(&mut self, ckpt_seq: u64) -> Result<()> {
         self.wal_file
             .seek(SeekFrom::Start(0))
             .map_err(|e| VartaError::storage_error(format!("WAL seek error: {e}")))?;
-        let mut retained_bytes = Vec::new();
-        while let FrameRead::Ok { seq, payload } = decode_frame(
-            &mut self.wal_file,
-            MAGIC_WAL,
-            self.max_frame_bytes,
-            self.cipher.as_ref(),
-        )? {
-            if seq > ckpt_seq {
-                let frame = encode_frame(
-                    MAGIC_WAL,
-                    seq,
-                    &payload,
-                    self.max_frame_bytes,
-                    self.cipher.as_ref(),
-                )?;
-                retained_bytes.extend_from_slice(&frame);
-            }
-        }
-
         let wal_path = self.dir.join(WAL_FILE);
         let wal_tmp = self.dir.join(format!("{WAL_FILE}.reclaim.tmp"));
-        atomic_write_and_replace(&wal_tmp, &wal_path, &retained_bytes)?;
+        {
+            let tmp_file = File::create(&wal_tmp).map_err(|e| {
+                VartaError::storage_error(format!("failed creating WAL reclaim temp file: {e}"))
+            })?;
+            let mut writer = BufWriter::new(tmp_file);
+            while let FrameRead::Ok { seq, payload } = decode_frame(
+                &mut self.wal_file,
+                MAGIC_WAL,
+                self.max_frame_bytes,
+                self.cipher.as_ref(),
+            )? {
+                if seq > ckpt_seq {
+                    let frame = encode_frame(
+                        MAGIC_WAL,
+                        seq,
+                        &payload,
+                        self.max_frame_bytes,
+                        self.cipher.as_ref(),
+                    )?;
+                    writer.write_all(&frame).map_err(|e| {
+                        VartaError::storage_error(format!("failed writing reclaimed WAL: {e}"))
+                    })?;
+                }
+            }
+            writer.flush().map_err(|e| {
+                VartaError::storage_error(format!("failed flushing reclaimed WAL: {e}"))
+            })?;
+            let inner = writer.into_inner().map_err(|e| {
+                VartaError::storage_error(format!("failed finalizing reclaimed WAL writer: {e}"))
+            })?;
+            sync_file(&inner)?;
+        }
+        std::fs::rename(&wal_tmp, &wal_path).map_err(|e| {
+            VartaError::storage_error(format!("failed replacing reclaimed WAL: {e}"))
+        })?;
         let mut reopened = OpenOptions::new()
             .create(true)
             .read(true)
@@ -707,12 +840,18 @@ fn write_manifest_file(
 ) -> Result<()> {
     let payload = serde_json::to_vec(manifest)
         .map_err(|e| VartaError::internal(format!("failed to encode manifest: {e}")))?;
-    let frame = encode_frame(
+    let frame = encode_frame_with_version(
         MAGIC_MANIFEST,
+        manifest.format_version,
         manifest.checkpoint_seq,
         &payload,
         max_frame_bytes,
         cipher,
     )?;
     atomic_write_and_replace(&dir.join(MANIFEST_TMP), &dir.join(MANIFEST_FILE), &frame)
+}
+
+/// Convenience helper returning the default chunk size (`4 MiB`) for chunked live checkpoints.
+pub const fn default_live_ckpt_chunk_bytes() -> usize {
+    DEFAULT_LIVE_CKPT_CHUNK_BYTES
 }
