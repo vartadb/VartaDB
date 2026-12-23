@@ -45,6 +45,15 @@ jobs:
           echo "RING_DIR=$RING_DIR" | tee artifacts/sanitizers/ring_summary.txt
           RING_C_COUNT=$(find "$RING_DIR/crypto" -name "*.c" | wc -l)
           echo "TOTAL_RING_CRYPTO_C=$RING_C_COUNT" | tee -a artifacts/sanitizers/ring_summary.txt
+          RING_GEN_INC=$(find "$RING_DIR" -name "prefix_symbols.h" | head -n 1)
+          if [ -n "$RING_GEN_INC" ]; then
+            RING_GEN_DIR=$(dirname "$(dirname "$RING_GEN_INC")")
+          else
+            cargo check --locked -p ring >/dev/null 2>&1 || true
+            RING_GEN_INC=$(find target -name "prefix_symbols.h" | head -n 1)
+            RING_GEN_DIR=$(dirname "$(dirname "$RING_GEN_INC")")
+          fi
+          echo "RING_GEN_DIR=$RING_GEN_DIR" | tee -a artifacts/sanitizers/ring_summary.txt
 
           cat > /tmp/ring_san_driver.c <<'EOF'
           #include <stdint.h>
@@ -70,7 +79,7 @@ jobs:
 
           # 1) Compile & execute ring crypto/mem.c driver under GCC ASan+UBSan
           gcc -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
-            -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" \
+            -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" -I"$RING_GEN_DIR" \
             "$RING_DIR/crypto/mem.c" /tmp/ring_san_driver.c -o /tmp/ring_san_driver \
             2>&1 | tee artifacts/sanitizers/ring_driver_build.log
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
@@ -84,7 +93,7 @@ jobs:
           while IFS= read -r cfile; do
             rel="${cfile#$RING_DIR/}"
             if gcc -c -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
-                -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" \
+                -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" -I"$RING_GEN_DIR" \
                 "$cfile" -o /tmp/ring_obj.o 2>>/tmp/ring_obj.err; then
               echo "COMPILE_OK $rel" | tee -a artifacts/sanitizers/ring_c_compile_matrix.txt
               OK=$((OK + 1))
@@ -180,7 +189,7 @@ jobs:
         run: |
           mkdir -p artifacts/rust-san
           git rev-parse HEAD | tee artifacts/rust-san/revision.txt
-          rustc --version | tee artifacts/rust-san/rustc_version.txt
+          rustc +nightly --version | tee artifacts/rust-san/rustc_version.txt
       - name: Run Rust AddressSanitizer (-Zsanitizer=address) on first-party unit tests
         run: |
           set -euo pipefail
@@ -188,7 +197,7 @@ jobs:
           export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1"
           export CARGO_INCREMENTAL=0
           # Run core safe first-party library unit test suites (excludes aws-lc-sys build script via host flags).
-          RUSTDOCFLAGS="-Zsanitizer=address" cargo test --locked --target x86_64-unknown-linux-gnu --lib \
+          RUSTDOCFLAGS="-Zsanitizer=address" cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib \
             -p varta-types -p varta-security -p varta-catalog -p varta-storage -p varta-txn \
             -p varta-query -p varta-sql -p varta-vql -p varta-ir -p varta-core \
             2>&1 | tee artifacts/rust-san/rust_asan_lib.log
@@ -199,7 +208,7 @@ jobs:
           # Honest probe only: do not suppress or fabricate UBSan results.
           export RUSTFLAGS="-Zsanitizer=undefined"
           export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
-          if timeout 600 cargo test --locked --target x86_64-unknown-linux-gnu --lib -p varta-types \
+          if timeout 600 cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib -p varta-types \
               2>&1 | tee artifacts/rust-san/rust_ubsan_probe.log; then
             echo "RUST_UBSAN_PROBE_VARTA_TYPES=PASS" | tee -a artifacts/rust-san/summary.txt
           else
