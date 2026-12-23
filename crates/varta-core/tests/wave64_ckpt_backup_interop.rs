@@ -207,7 +207,7 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
     fs::write(bad_extra_bak.join("backup_chunk_999999.vdb"), b"EXTRA").unwrap();
     assert!(restore_backup(
         &bad_extra_bak,
-        &root.join("rst_extra"),
+        root.join("rst_extra"),
         Some(&bak_key),
         Some(&rst_key),
         false
