@@ -4857,6 +4857,8 @@ impl Session {
                 checkpoint_seq: seq,
                 checkpoint_file: Some("backup.vdb".to_string()),
                 wal_file: "wal.log".to_string(),
+                checkpoint_generation: 0,
+                checkpoint_chunked: false,
             };
             let m_payload = serde_json::to_vec(&manifest)
                 .map_err(|e| VartaError::internal(format!("backup manifest error: {e}")))?;
@@ -5261,6 +5263,8 @@ pub fn restore_pitr(
                 checkpoint_seq: 0,
                 checkpoint_file: None,
                 wal_file: "wal.log".to_string(),
+                checkpoint_generation: 0,
+                checkpoint_chunked: false,
             };
             let tm_payload = serde_json::to_vec(&target_manifest)
                 .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
@@ -5302,6 +5306,8 @@ pub fn restore_pitr(
         checkpoint_seq: state.seq,
         checkpoint_file: Some(restored_ckpt_name),
         wal_file: "wal.log".to_string(),
+        checkpoint_generation: 0,
+        checkpoint_chunked: false,
     };
     let tm_payload = serde_json::to_vec(&target_manifest)
         .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
