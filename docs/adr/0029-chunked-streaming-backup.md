@@ -1,6 +1,6 @@
 # ADR-0029 — Chunked Streaming Backup Format (`VDBK` v2)
 
-- **Status:** Isolated prototype/candidate on `p3/wave62-streaming-backup` (Draft PR #24, `DO_NOT_MERGE`; **excluded from Alpha 2 RC3**)
+- **Status:** Isolated prototype/candidate on `p3/wave62-streaming-backup` (Draft PR #23, `DO_NOT_MERGE`; **excluded from Alpha 2 RC3**)
 - **Wave:** Wave 62 (Workstream 5 — Scalable Backup)
 
 ## Context

@@ -200,6 +200,7 @@ pub fn read_backup_manifest_v2(
 }
 
 /// Streaming writer that partitions bytes into bounded AEAD-encrypted `VDBK` v2 chunk files.
+#[derive(Debug)]
 pub struct ChunkedBackupWriter<'a> {
     dest_dir: PathBuf,
     chunk_size_bytes: usize,
@@ -315,6 +316,7 @@ impl Write for ChunkedBackupWriter<'_> {
 
 /// Streaming reader that verifies chunk order, length, CRC32, AEAD tag, SHA-256,
 /// chain digest, and absence of unexpected extra chunk files (`ADR-0029`).
+#[derive(Debug)]
 pub struct ChunkedBackupReader<'a> {
     backup_dir: PathBuf,
     manifest: &'a BackupManifestV2,
