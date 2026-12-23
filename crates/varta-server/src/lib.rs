@@ -24,8 +24,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, warn};
 use uuid::Uuid;
 use varta_core::{
-    parse_vql_contract_def, parse_vql_guarded_mutation, CdcOp, ContractAccess, Engine,
-    RegisteredContractInfo,
+    parse_vql_contract_def, parse_vql_guarded_mutation, AdmissionPermit, CancelToken, CdcOp,
+    ContractAccess, Engine, LivenessConfig, LivenessState, MemoryReservation, PressureLevel,
+    RegisteredContractInfo, WorkloadClass,
 };
 use varta_protocol::{
     decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
@@ -82,6 +83,7 @@ struct AppState {
     databases: Arc<RwLock<BTreeMap<String, Engine>>>,
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
 }
 
 impl AppState {
@@ -145,6 +147,7 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
         databases: Arc::new(RwLock::new(map)),
         limits,
         backup_root_dir,
+        active_queries: Arc::new(varta_core::ActiveQueryRegistry::default()),
     }
 }
 
@@ -167,6 +170,7 @@ pub fn build_router_with_backup_root(
 fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/health/liveness", get(health_liveness))
         .route("/v1/ready", get(ready))
         .route("/v1/capabilities", get(capabilities_endpoint))
         .route("/v1/databases", get(databases_list).post(databases_create))
@@ -177,6 +181,8 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .route("/v1/auth/oidc", post(oidc_login))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/query", post(query))
+        .route("/v1/queries", get(list_active_queries))
+        .route("/v1/query/{id}/cancel", post(cancel_query))
         .route("/v1/transactions", post(begin_txn))
         .route("/v1/transactions/{id}/query", post(txn_query))
         .route("/v1/transactions/{id}/commit", post(txn_commit))
@@ -186,6 +192,19 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .route(
             "/v1/admin/users",
             get(admin_list_users).post(admin_create_user),
+        )
+        .route(
+            "/v1/admin/users/{username}/disable",
+            post(admin_disable_user),
+        )
+        .route("/v1/admin/users/{username}/enable", post(admin_enable_user))
+        .route(
+            "/v1/admin/users/{username}/password",
+            post(admin_rotate_user_password),
+        )
+        .route(
+            "/v1/admin/users/{username}/grants",
+            axum::routing::put(admin_update_user_grants),
         )
         .route("/v1/admin/audit", get(admin_audit))
         .route("/v1/admin/backup", post(admin_backup))
@@ -288,12 +307,14 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
-                    if let Ok(guard) = shutdown_registry.read() {
-                        for db in guard.values() {
-                            db.shutdown();
-                        }
+                    let dbs: Vec<Engine> = shutdown_registry
+                        .read()
+                        .map(|guard| guard.values().cloned().collect())
+                        .unwrap_or_default();
+                    for db in dbs {
+                        db.shutdown_and_wait().await;
                     }
-                    engine.shutdown();
+                    engine.shutdown_and_wait().await;
                     break;
                 }
                 accept_res = listener.accept() => {
@@ -454,16 +475,17 @@ impl IntoResponse for ApiError {
             _ => self.err.message,
         };
 
-        (
-            status,
-            Json(ErrorResponse {
-                code: self.err.code,
-                sqlstate: Some(self.err.code.sqlstate().to_string()),
-                message,
-                request_id: self.request_id,
-            }),
-        )
-            .into_response()
+        let body = Json(ErrorResponse {
+            code: self.err.code,
+            sqlstate: Some(self.err.code.sqlstate().to_string()),
+            message,
+            request_id: self.request_id,
+        });
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            (status, [(axum::http::header::RETRY_AFTER, "1")], body).into_response()
+        } else {
+            (status, body).into_response()
+        }
     }
 }
 
@@ -472,6 +494,89 @@ fn api_err(err: VartaError) -> ApiError {
         err,
         request_id: Uuid::new_v4().to_string(),
     }
+}
+
+struct CancelOnDrop {
+    token: CancelToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(token: CancelToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}
+
+fn resolve_workload_class(
+    headers: &HeaderMap,
+    session: &varta_core::Session,
+    default: WorkloadClass,
+) -> WorkloadClass {
+    let Some(raw) = headers
+        .get("x-varta-workload")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return default;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "admin" => {
+            if session.principal().require(Permission::Admin, "*").is_ok() {
+                WorkloadClass::Admin
+            } else {
+                default
+            }
+        }
+        "batch" => WorkloadClass::Batch,
+        "maintenance" => WorkloadClass::Maintenance,
+        "interactive" => WorkloadClass::Interactive,
+        _ => default,
+    }
+}
+
+fn parse_timeout_ms(
+    headers: &HeaderMap,
+) -> std::result::Result<Option<std::time::Duration>, ApiError> {
+    let Some(raw) = headers
+        .get("x-varta-timeout-ms")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    let ms = raw.trim().parse::<u64>().map_err(|_| {
+        api_err(VartaError::invalid_query(
+            "invalid X-Varta-Timeout-Ms header",
+        ))
+    })?;
+    Ok(Some(std::time::Duration::from_millis(ms)))
+}
+
+fn estimate_query_memory_bytes(sql: &str, param_count: usize) -> u64 {
+    ((sql.len() as u64).saturating_add((param_count as u64).saturating_mul(64))).max(1024)
+}
+
+async fn admit_and_reserve(
+    engine: &Engine,
+    class: WorkloadClass,
+    mem_bytes: u64,
+) -> std::result::Result<(AdmissionPermit, MemoryReservation), ApiError> {
+    let permit = engine.governor().admit(class).await.map_err(api_err)?;
+    let mem = engine
+        .governor()
+        .try_reserve_memory(mem_bytes)
+        .map_err(api_err)?;
+    Ok((permit, mem))
 }
 
 fn extract_bearer(headers: &HeaderMap) -> std::result::Result<AuthToken, ApiError> {
@@ -489,6 +594,92 @@ async fn health() -> Json<StatusResponse> {
     Json(StatusResponse {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+fn liveness_state_str(state: LivenessState) -> &'static str {
+    match state {
+        LivenessState::HealthyIdle => "HealthyIdle",
+        LivenessState::BusyProgressing => "BusyProgressing",
+        LivenessState::MaintenancePause => "MaintenancePause",
+        LivenessState::ProgressStalled => "ProgressStalled",
+        LivenessState::MaintenanceStalled => "MaintenanceStalled",
+    }
+}
+
+fn pressure_level_str(level: PressureLevel) -> &'static str {
+    match level {
+        PressureLevel::Normal => "Normal",
+        PressureLevel::Elevated => "Elevated",
+        PressureLevel::High => "High",
+        PressureLevel::Critical => "Critical",
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LivenessTelemetryDto {
+    state: &'static str,
+    now_epoch_ms: u64,
+    last_commit_epoch_ms: u64,
+    last_checkpoint_epoch_ms: u64,
+    last_maintenance_heartbeat_ms: u64,
+    active_txns: u64,
+    pending_gate_waiters: u64,
+    checkpoint_in_flight: bool,
+    gate_wait_max_us: u64,
+    gate_hold_max_us: u64,
+    last_gate_hold_us: u64,
+    maintenance_errors: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct GovernorTelemetryDto {
+    active_admissions: usize,
+    total_admissions: u64,
+    rejected_admissions: u64,
+    memory_used_bytes: u64,
+    memory_budget_bytes: u64,
+    memory_peak_bytes: u64,
+    memory_rejections: u64,
+    pressure_level: &'static str,
+    pressure_level_code: u8,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct HealthLivenessResponse {
+    liveness: LivenessTelemetryDto,
+    governor: GovernorTelemetryDto,
+}
+
+async fn health_liveness(State(state): State<AppState>) -> Json<HealthLivenessResponse> {
+    let snap = state.engine.liveness_snapshot(LivenessConfig::default());
+    let gm = state.engine.governor().metrics();
+    Json(HealthLivenessResponse {
+        liveness: LivenessTelemetryDto {
+            state: liveness_state_str(snap.state),
+            now_epoch_ms: snap.now_epoch_ms,
+            last_commit_epoch_ms: snap.last_commit_epoch_ms,
+            last_checkpoint_epoch_ms: snap.last_checkpoint_epoch_ms,
+            last_maintenance_heartbeat_ms: snap.last_maintenance_heartbeat_ms,
+            active_txns: snap.active_txns,
+            pending_gate_waiters: snap.pending_gate_waiters,
+            checkpoint_in_flight: snap.checkpoint_in_flight,
+            gate_wait_max_us: snap.gate_wait_max_us,
+            gate_hold_max_us: snap.gate_hold_max_us,
+            last_gate_hold_us: snap.last_gate_hold_us,
+            maintenance_errors: snap.maintenance_errors,
+        },
+        governor: GovernorTelemetryDto {
+            active_admissions: gm.active_admissions,
+            total_admissions: gm.total_admissions,
+            rejected_admissions: gm.rejected_admissions,
+            memory_used_bytes: gm.memory_used_bytes,
+            memory_budget_bytes: gm.memory_budget_bytes,
+            memory_peak_bytes: gm.memory_peak_bytes,
+            memory_rejections: gm.memory_rejections,
+            pressure_level: pressure_level_str(gm.pressure_level),
+            pressure_level_code: gm.pressure_level as u8,
+        },
     })
 }
 
@@ -515,6 +706,7 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         ],
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
         serializable_isolation: true,
+        query_cancel: true,
     })
 }
 
@@ -652,7 +844,7 @@ async fn databases_delete(
     };
 
     if let Some(db) = removed {
-        db.shutdown();
+        db.shutdown_and_wait().await;
     }
     if let Some(root) = state.engine.data_dir().cloned() {
         let db_dir = root.join("databases").join(&db_name);
@@ -753,6 +945,7 @@ async fn catalog_endpoint(
 
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
     let m = state.engine.metrics();
+    let gm = state.engine.governor().metrics();
     let ready_val = u8::from(state.engine.is_ready());
     let body = format!(
         "# HELP vartadb_active_snapshots Current active MVCC reader snapshots\n\
@@ -769,12 +962,40 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
          vartadb_shutting_down {}\n\
          # HELP vartadb_ready Engine readiness (1=ready)\n\
          # TYPE vartadb_ready gauge\n\
-         vartadb_ready {}\n",
+         vartadb_ready {}\n\
+         # HELP vartadb_governor_active_admissions Current active governor admissions\n\
+         # TYPE vartadb_governor_active_admissions gauge\n\
+         vartadb_governor_active_admissions {}\n\
+         # HELP vartadb_governor_total_admissions Total governor admissions\n\
+         # TYPE vartadb_governor_total_admissions counter\n\
+         vartadb_governor_total_admissions {}\n\
+         # HELP vartadb_governor_rejected_admissions Total rejected governor admissions\n\
+         # TYPE vartadb_governor_rejected_admissions counter\n\
+         vartadb_governor_rejected_admissions {}\n\
+         # HELP vartadb_governor_memory_used_bytes Current reserved governor memory bytes\n\
+         # TYPE vartadb_governor_memory_used_bytes gauge\n\
+         vartadb_governor_memory_used_bytes {}\n\
+         # HELP vartadb_governor_memory_budget_bytes Configured governor memory budget bytes\n\
+         # TYPE vartadb_governor_memory_budget_bytes gauge\n\
+         vartadb_governor_memory_budget_bytes {}\n\
+         # HELP vartadb_governor_memory_rejections Total rejected governor memory allocations\n\
+         # TYPE vartadb_governor_memory_rejections counter\n\
+         vartadb_governor_memory_rejections {}\n\
+         # HELP vartadb_governor_pressure_level Current resource pressure level (0=Normal..3=Critical)\n\
+         # TYPE vartadb_governor_pressure_level gauge\n\
+         vartadb_governor_pressure_level {}\n",
         m.active_snapshots,
         m.latest_commit_seq,
         u8::from(m.write_disabled),
         u8::from(m.shutting_down),
         ready_val,
+        gm.active_admissions,
+        gm.total_admissions,
+        gm.rejected_admissions,
+        gm.memory_used_bytes,
+        gm.memory_budget_bytes,
+        gm.memory_rejections,
+        gm.pressure_level as u8,
     );
     (
         StatusCode::OK,
@@ -866,21 +1087,139 @@ async fn query(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
-) -> std::result::Result<Json<QueryResponse>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+) -> std::result::Result<(HeaderMap, Json<QueryResponse>), ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let out = session
-        .query_with_language_version(
-            &req.vql,
-            params,
-            map_proto_lang(req.language),
-            req.language_version.as_deref(),
+    let timeout_opt = parse_timeout_ms(&headers)?;
+    let workload = resolve_workload_class(&headers, &session, WorkloadClass::Interactive);
+    let mem_bytes = estimate_query_memory_bytes(&req.vql, params.len());
+    let (_permit, _mem_res) = admit_and_reserve(&db_engine, workload, mem_bytes).await?;
+
+    let cancel_token = CancelToken::new();
+    let requested_qid = headers
+        .get("x-varta-query-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, session.principal())?;
+    let (query_id, _reg_guard) = state
+        .active_queries
+        .register(
+            requested_qid,
+            db_name,
+            actor_tenant,
+            session.principal().username.clone(),
+            match req.language {
+                QueryLanguage::VartaQl => "vartaql",
+                QueryLanguage::Sql => "sql",
+            },
+            cancel_token.clone(),
         )
-        .await
         .map_err(api_err)?;
-    Ok(Json(encode_query_output(out)))
+    if timeout_opt == Some(std::time::Duration::ZERO) {
+        cancel_token.cancel();
+        return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
+    }
+    let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
+    let fut = session.query_with_language_version_cancel(
+        &req.vql,
+        params,
+        map_proto_lang(req.language),
+        req.language_version.as_deref(),
+        Some(&cancel_token),
+    );
+    let out = match timeout_opt {
+        Some(dur) => match tokio::time::timeout(dur, fut).await {
+            Ok(res) => res.map_err(api_err)?,
+            Err(_) => {
+                cancel_token.cancel();
+                return Err(api_err(VartaError::cancelled("request timeout exceeded")));
+            }
+        },
+        None => fut.await.map_err(api_err)?,
+    };
+    cancel_guard.disarm();
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&query_id) {
+        resp_headers.insert("x-varta-query-id", val);
+    }
+    Ok((resp_headers, Json(encode_query_output(out))))
+}
+
+async fn list_active_queries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
+    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let list = state
+        .active_queries
+        .list_for_actor(&actor_tenant, &principal.username, is_admin)
+        .map_err(api_err)?;
+    let items: Vec<serde_json::Value> = list
+        .into_iter()
+        .map(|q| {
+            serde_json::json!({
+                "query_id": q.query_id,
+                "database": q.database,
+                "tenant_id": q.tenant_id,
+                "username": q.username,
+                "language": q.language,
+                "state": format!("{:?}", q.state),
+                "started_at_unix_ms": q.started_at_unix_ms,
+                "elapsed_ms": q.elapsed_ms,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "queries": items })))
+}
+
+async fn cancel_query(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(query_id): Path<String>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
+    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let outcome = state
+        .active_queries
+        .cancel_query(&query_id, &actor_tenant, &principal.username, is_admin)
+        .map_err(api_err)?;
+    Ok(Json(serde_json::json!({
+        "query_id": query_id,
+        "status": format!("{outcome:?}"),
+    })))
+}
+
+/// Validates optional `X-Varta-Tenant` against authenticated principal authorization.
+/// Unprivileged callers cannot spoof another tenant identity via request header.
+fn resolve_verified_tenant(
+    headers: &HeaderMap,
+    db_name: &str,
+    principal: &varta_security::Principal,
+) -> std::result::Result<String, ApiError> {
+    let requested = headers
+        .get("x-varta-tenant")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match requested {
+        None => Ok(db_name.to_string()),
+        Some(t) if t == db_name => Ok(t.to_string()),
+        Some(t) if principal.has_permission(Permission::Admin, "*") => Ok(t.to_string()),
+        Some(_) => Err(api_err(VartaError::forbidden(
+            "X-Varta-Tenant does not match authorized database scope",
+        ))),
+    }
 }
 
 async fn begin_txn(
@@ -931,16 +1270,36 @@ async fn txn_query(
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
         .map_err(|_| api_err(VartaError::invalid_query("invalid transaction_id")))?;
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
-    let out = session
-        .query_managed_with_language_version(
-            txn_id,
-            &req.vql,
-            params,
-            map_proto_lang(req.language),
-            req.language_version.as_deref(),
-        )
-        .await
-        .map_err(api_err)?;
+    let timeout_opt = parse_timeout_ms(&headers)?;
+    let workload = resolve_workload_class(&headers, &session, WorkloadClass::Interactive);
+    let mem_bytes = estimate_query_memory_bytes(&req.vql, params.len());
+    let (_permit, _mem_res) = admit_and_reserve(&db_engine, workload, mem_bytes).await?;
+
+    let cancel_token = CancelToken::new();
+    if timeout_opt == Some(std::time::Duration::ZERO) {
+        cancel_token.cancel();
+        return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
+    }
+    let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
+    let fut = session.query_managed_with_language_version_cancel(
+        txn_id,
+        &req.vql,
+        params,
+        map_proto_lang(req.language),
+        req.language_version.as_deref(),
+        Some(&cancel_token),
+    );
+    let out = match timeout_opt {
+        Some(dur) => match tokio::time::timeout(dur, fut).await {
+            Ok(res) => res.map_err(api_err)?,
+            Err(_) => {
+                cancel_token.cancel();
+                return Err(api_err(VartaError::cancelled("request timeout exceeded")));
+            }
+        },
+        None => fut.await.map_err(api_err)?,
+    };
+    cancel_guard.disarm();
     Ok(Json(encode_query_output(out)))
 }
 
@@ -1044,6 +1403,7 @@ async fn admin_create_user(
 ) -> std::result::Result<StatusCode, ApiError> {
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
     let mut grants: BTreeMap<String, BTreeSet<Permission>> = BTreeMap::new();
     for (coll, perms) in req.grants {
         let mut set = BTreeSet::new();
@@ -1070,6 +1430,97 @@ async fn admin_create_user(
     Ok(StatusCode::CREATED)
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct RotatePasswordRequest {
+    password: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UpdateGrantsRequest {
+    grants: BTreeMap<String, Vec<String>>,
+}
+
+fn parse_grant_map(
+    raw: BTreeMap<String, Vec<String>>,
+) -> std::result::Result<BTreeMap<String, BTreeSet<Permission>>, ApiError> {
+    let mut grants: BTreeMap<String, BTreeSet<Permission>> = BTreeMap::new();
+    for (coll, perms) in raw {
+        let mut set = BTreeSet::new();
+        for p in perms {
+            let perm = match p.as_str() {
+                "read" => Permission::Read,
+                "write" => Permission::Write,
+                "ddl" => Permission::Ddl,
+                "backup" => Permission::Backup,
+                "admin" => Permission::Admin,
+                other => {
+                    return Err(api_err(VartaError::invalid_query(format!(
+                        "unknown permission '{other}'"
+                    ))));
+                }
+            };
+            set.insert(perm);
+        }
+        grants.insert(coll, set);
+    }
+    Ok(grants)
+}
+
+async fn admin_disable_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session.disable_user(&username).map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_enable_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session.enable_user(&username).map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_rotate_user_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<RotatePasswordRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    session
+        .rotate_password(&username, &SecretString::new(req.password))
+        .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_update_user_grants(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(username): Path<String>,
+    Json(req): Json<UpdateGrantsRequest>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
+    let grants = parse_grant_map(req.grants)?;
+    session
+        .update_user_grants(&username, grants)
+        .map_err(api_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn admin_checkpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1077,6 +1528,7 @@ async fn admin_checkpoint(
     let (_db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&db_engine, WorkloadClass::Admin, 1024).await?;
     let seq = session.checkpoint().await.map_err(api_err)?;
     Ok(Json(CommitResponse { commit_seq: seq }))
 }
@@ -1087,6 +1539,7 @@ async fn admin_list_users(
 ) -> std::result::Result<Json<AdminUsersResponse>, ApiError> {
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
     let principals = session.list_users().map_err(api_err)?;
     let users = principals
         .into_iter()
@@ -1127,6 +1580,7 @@ async fn admin_audit(
 ) -> std::result::Result<Json<AdminAuditResponse>, ApiError> {
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 1024).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let (entries, chain_valid) = session.audit_chain_snapshot(limit).map_err(api_err)?;
     let dto_entries = entries
@@ -1192,6 +1646,7 @@ async fn admin_backup(
     let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&db_engine, WorkloadClass::Admin, 4096).await?;
     session
         .principal()
         .require(Permission::Admin, "*")
@@ -1226,6 +1681,7 @@ async fn admin_restore(
 ) -> std::result::Result<Json<RestoreResponse>, ApiError> {
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 4096).await?;
     let principal = session.principal();
     principal.require(Permission::Admin, "*").map_err(api_err)?;
     principal
@@ -1332,6 +1788,13 @@ async fn contracts_execute(
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let workload = resolve_workload_class(&headers, &session, WorkloadClass::Interactive);
+    let (_permit, _mem_res) = admit_and_reserve(
+        &db_engine,
+        workload,
+        estimate_query_memory_bytes(&name, params.len()),
+    )
+    .await?;
     let engine = db_engine;
     let res = tokio::task::spawn_blocking(move || {
         engine.execute_query_contract(&principal, &name, version, &params)
@@ -1397,6 +1860,13 @@ async fn mutations_preview(
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let workload = resolve_workload_class(&headers, &session, WorkloadClass::Interactive);
+    let (_permit, _mem_res) = admit_and_reserve(
+        &db_engine,
+        workload,
+        estimate_query_memory_bytes(&name, params.len()),
+    )
+    .await?;
     let engine = db_engine;
     let res = tokio::task::spawn_blocking(move || {
         engine.preview_guarded_mutation(&principal, &name, version, &params, now_unix_ms())
@@ -1455,6 +1925,13 @@ async fn mutations_execute(
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let principal = session.principal().clone();
     let params = decode_params(&req.params, &state.limits).map_err(api_err)?;
+    let workload = resolve_workload_class(&headers, &session, WorkloadClass::Interactive);
+    let (_permit, _mem_res) = admit_and_reserve(
+        &db_engine,
+        workload,
+        estimate_query_memory_bytes(&preview_id, params.len()),
+    )
+    .await?;
     let engine = db_engine;
     let outcome = tokio::task::spawn_blocking(move || {
         engine.execute_guarded_mutation(

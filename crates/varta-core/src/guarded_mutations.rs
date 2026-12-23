@@ -853,6 +853,7 @@ impl Engine {
             QueryOutput::Mutated { affected } => affected,
             _ => 0,
         };
+        let _gate = self.checkpoint_write_read_guard()?;
         self.enforce_rules_before_commit(principal, &mut tx)?;
         let commit_seq = tx.commit()?;
 
