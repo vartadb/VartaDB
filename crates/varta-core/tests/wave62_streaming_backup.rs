@@ -115,7 +115,7 @@ async fn chunked_backup_positive_negative_tamper_and_legacy_v1_restore() {
             .backup_chunked(&bak_dir, Some(bak_key.clone()), false, 4096)
             .await
             .unwrap();
-        assert!(seq >= 41);
+        assert_eq!(seq, 40, "expected exact commit seq for 40 inserts");
         drop(sess);
         engine.shutdown_and_wait().await;
     }
