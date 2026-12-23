@@ -66,7 +66,6 @@ pub use varta_sql::SqlDialect;
 use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
 use varta_storage::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
-    MAGIC_WAL,
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
