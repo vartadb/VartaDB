@@ -721,8 +721,8 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&Value::Int(42)));
-        eng.shutdown_and_wait().await;
         drop(sess);
+        eng.shutdown_and_wait().await;
         drop(eng);
     }
 

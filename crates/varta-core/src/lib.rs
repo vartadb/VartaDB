@@ -641,6 +641,14 @@ impl Drop for BgOpGuard {
     }
 }
 
+/// Drops `engine` (releasing `DirectoryLock` when it is the last `Arc`) strictly BEFORE `_bg`
+/// decrements `bg_inflight` so `shutdown_and_wait()` cannot return while a blocking thread holds
+/// the directory lock. Rust drops struct fields in declaration order.
+struct EngineBgGuard {
+    engine: Engine,
+    _bg: BgOpGuard,
+}
+
 impl Drop for EngineInner {
     fn drop(&mut self) {
         self.shutting_down
@@ -719,8 +727,11 @@ impl Engine {
                     let e_gc = engine.clone();
                     let bg_guard = BgOpGuard::enter(&engine.inner.bg_inflight);
                     match tokio::task::spawn_blocking(move || {
-                        let _g = bg_guard;
-                        e_gc.gc_versions()
+                        let holder = EngineBgGuard {
+                            engine: e_gc,
+                            _bg: bg_guard,
+                        };
+                        holder.engine.gc_versions()
                     })
                     .await
                     {
@@ -1923,7 +1934,13 @@ impl Engine {
 
     async fn run_checkpoint_blocking(&self) -> Result<u64> {
         let engine = self.clone();
+        let bg_guard = BgOpGuard::enter(&self.inner.bg_inflight);
         let ckpt_seq = tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
+            let engine = &holder.engine;
             struct InFlightGuard<'a>(&'a liveness::LivenessTracker);
             impl Drop for InFlightGuard<'_> {
                 fn drop(&mut self) {
