@@ -1,9 +1,14 @@
-name: Wave 64 Live Synthetic App Qualification (PG16 vs VartaDB)
+name: Wave 64 Live Synthetic App Qualification (PG16 vs VartaDB Track I+J)
 
 on:
   workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: "Engine commit SHA to test against byte-identical tests/live_apps_w64 harness"
+        required: false
+        default: ""
   push:
-    branches: [p3/wave64-live-app-qual]
+    branches: [p3/wave64-live-app-qual-w64ij]
 
 concurrency:
   group: w64-live-apps-${{ github.ref }}
@@ -37,8 +42,15 @@ jobs:
           --health-retries 10
 
     steps:
-      - name: Checkout VartaDB
+      - name: Checkout frozen W64 Go test harness (byte-identical to 703d68a1d8)
         uses: actions/checkout@v4
+
+      - name: Checkout target VartaDB Engine (Track I+J PR #31)
+        uses: actions/checkout@v4
+        with:
+          repository: vartadb/VartaDB
+          ref: ${{ github.event.inputs.engine_sha || '3195dae3af1df69eb48309f4d856dcfbb778e18d' }}
+          path: engine
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -47,20 +59,23 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
 
       - name: Setup Go 1.23
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
 
-      - name: Build frozen vartadb release binary
+      - name: Build target vartadb release binary
         run: |
           set -euo pipefail
           mkdir -p artifacts/w64-live-apps
-          cargo build --locked --release -p varta-cli
-          sha256sum target/release/vartadb | tee artifacts/w64-live-apps/BINARY_SHA256.txt
+          cargo build --locked --release --manifest-path engine/Cargo.toml -p varta-cli
+          sha256sum engine/target/release/vartadb | tee artifacts/w64-live-apps/BINARY_SHA256.txt
           {
-            echo "engine_sha=$(git rev-parse HEAD)"
+            echo "test_harness_sha=$(git rev-parse HEAD)"
+            echo "engine_sha=$(git -C engine rev-parse HEAD)"
             echo "workflow_ref=${GITHUB_REF}"
             go version
             rustc --version
@@ -115,7 +130,7 @@ jobs:
           chmod 600 "$LAB/owner.pass"
 
           # Negative control: non-loopback --pgwire-bind MUST fail closed
-          if target/release/vartadb serve \
+          if engine/target/release/vartadb serve \
             --data-dir "$LAB/bad_data" \
             --key-file "$LAB/enc.key" \
             --bind 127.0.0.1:17444 \
@@ -132,7 +147,7 @@ jobs:
 
           start_vartadb() {
             local log_file="$1"
-            target/release/vartadb serve \
+            engine/target/release/vartadb serve \
               --data-dir "$LAB/data" \
               --key-file "$LAB/enc.key" \
               --bind 127.0.0.1:17443 \
