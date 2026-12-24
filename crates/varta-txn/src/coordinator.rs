@@ -1853,9 +1853,10 @@ impl Transaction {
             )));
         }
         if self.isolation == IsolationLevel::Serializable {
+            let scope = self.ssi_scope_coll(collection);
             guard
                 .ssi
-                .record_read_composite_point(self.id, collection, index_name, keys);
+                .record_read_composite_point(self.id, &scope, index_name, keys);
         }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {

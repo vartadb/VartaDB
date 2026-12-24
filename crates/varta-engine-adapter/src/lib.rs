@@ -419,6 +419,11 @@ impl ExperimentalEngineAdapter {
             tenant_id,
             budgets: self.budgets,
             active_txn: None,
+            active_txn_isolation: None,
+            active_txn_read_only: false,
+            active_txn_has_query: false,
+            default_isolation: None,
+            default_read_only: false,
             tx_state: TxState::Idle,
             prepared: BTreeMap::new(),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -466,6 +471,11 @@ impl ExperimentalEngineAdapter {
             tenant_id,
             budgets: self.budgets,
             active_txn: None,
+            active_txn_isolation: None,
+            active_txn_read_only: false,
+            active_txn_has_query: false,
+            default_isolation: None,
+            default_read_only: false,
             tx_state: TxState::Idle,
             prepared: BTreeMap::new(),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -530,6 +540,11 @@ pub struct AdapterSession {
     tenant_id: Option<String>,
     budgets: AdapterBudgets,
     active_txn: Option<TxnId>,
+    active_txn_isolation: Option<IsolationLevel>,
+    active_txn_read_only: bool,
+    active_txn_has_query: bool,
+    default_isolation: Option<IsolationLevel>,
+    default_read_only: bool,
     tx_state: TxState,
     prepared: BTreeMap<String, PreparedStatement>,
     active_sessions: Arc<AtomicUsize>,
@@ -585,16 +600,136 @@ impl AdapterSession {
         Ok(self.session.create_user(username, password, grants)?)
     }
 
+    /// Returns the isolation level of the currently active transaction, if any.
+    pub fn active_txn_isolation(&self) -> Option<IsolationLevel> {
+        self.active_txn_isolation
+    }
+
+    /// Returns whether the currently active transaction is read-only.
+    pub fn active_txn_read_only(&self) -> bool {
+        self.active_txn_read_only
+    }
+
+    /// Returns whether at least one data query has executed inside the active transaction.
+    pub fn active_txn_has_query(&self) -> bool {
+        self.active_txn_has_query
+    }
+
+    /// Returns the effective session default isolation level.
+    pub fn default_isolation(&self) -> IsolationLevel {
+        self.default_isolation
+            .unwrap_or_else(|| self.engine.default_isolation())
+    }
+
+    /// Returns the effective isolation level (active transaction if open, else session default).
+    pub fn effective_isolation(&self) -> IsolationLevel {
+        self.active_txn_isolation
+            .unwrap_or_else(|| self.default_isolation())
+    }
+
+    /// Sets (or resets when `None`) the session default isolation level.
+    pub fn set_default_isolation(&mut self, isolation: Option<IsolationLevel>) {
+        self.default_isolation = isolation;
+    }
+
+    /// Returns whether new transactions in this session default to read-only.
+    pub fn default_read_only(&self) -> bool {
+        self.default_read_only
+    }
+
+    /// Sets whether new transactions in this session default to read-only.
+    pub fn set_default_read_only(&mut self, read_only: bool) {
+        self.default_read_only = read_only;
+    }
+
+    /// Updates the read-only flag on the currently active transaction.
+    pub fn set_active_txn_read_only(&mut self, read_only: bool) -> Result<(), AdapterError> {
+        match self.tx_state {
+            TxState::Idle => Err(AdapterError::NoActiveTransaction),
+            TxState::Aborted => Err(AdapterError::TransactionAborted),
+            TxState::InTransaction => {
+                if self.active_txn.is_none() {
+                    return Err(AdapterError::NoActiveTransaction);
+                }
+                if self.active_txn_has_query && self.active_txn_read_only != read_only {
+                    return Err(AdapterError::Engine {
+                        code: ErrorCode::InvalidQuery,
+                        sqlstate: "25001",
+                        message: "SET TRANSACTION READ ONLY/WRITE must be called before any query"
+                            .to_string(),
+                    });
+                }
+                self.active_txn_read_only = read_only;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets the isolation level of the active transaction before its first query.
+    pub fn set_active_txn_isolation(
+        &mut self,
+        isolation: IsolationLevel,
+    ) -> Result<(), AdapterError> {
+        match self.tx_state {
+            TxState::Idle => Err(AdapterError::NoActiveTransaction),
+            TxState::Aborted => Err(AdapterError::TransactionAborted),
+            TxState::InTransaction => {
+                if self.active_txn.is_none() {
+                    return Err(AdapterError::NoActiveTransaction);
+                }
+                if self.active_txn_has_query {
+                    return Err(AdapterError::Engine {
+                        code: ErrorCode::InvalidQuery,
+                        sqlstate: "25001",
+                        message: "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+                            .to_string(),
+                    });
+                }
+                if self.active_txn_isolation == Some(isolation) {
+                    return Ok(());
+                }
+                if let Some(old_id) = self.active_txn.take() {
+                    let _ = self.session.rollback_managed(old_id);
+                }
+                match self.session.begin_managed_with_isolation(isolation) {
+                    Ok(new_id) => {
+                        self.active_txn = Some(new_id);
+                        self.active_txn_isolation = Some(isolation);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.active_txn_isolation = None;
+                        self.active_txn_read_only = false;
+                        self.active_txn_has_query = false;
+                        self.tx_state = TxState::Idle;
+                        Err(err.into())
+                    }
+                }
+            }
+        }
+    }
+
     /// Begins an explicit transaction managed by `varta-core`.
     pub fn begin(&mut self, isolation: Option<IsolationLevel>) -> Result<TxnId, AdapterError> {
+        self.begin_with_options(isolation, None)
+    }
+
+    /// Begins an explicit transaction with explicit optional isolation and read-only overrides.
+    pub fn begin_with_options(
+        &mut self,
+        isolation: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    ) -> Result<TxnId, AdapterError> {
         if self.active_txn.is_some() || self.tx_state != TxState::Idle {
             return Err(AdapterError::TransactionAlreadyActive);
         }
-        let txn_id = match isolation {
-            Some(iso) => self.session.begin_managed_with_isolation(iso)?,
-            None => self.session.begin_managed()?,
-        };
+        let eff_iso = isolation.unwrap_or_else(|| self.default_isolation());
+        let eff_ro = read_only.unwrap_or(self.default_read_only);
+        let txn_id = self.session.begin_managed_with_isolation(eff_iso)?;
         self.active_txn = Some(txn_id);
+        self.active_txn_isolation = Some(eff_iso);
+        self.active_txn_read_only = eff_ro;
+        self.active_txn_has_query = false;
         self.tx_state = TxState::InTransaction;
         Ok(txn_id)
     }
@@ -607,6 +742,9 @@ impl AdapterSession {
                 if let Some(txn_id) = self.active_txn.take() {
                     let _ = self.session.rollback_managed(txn_id);
                 }
+                self.active_txn_isolation = None;
+                self.active_txn_read_only = false;
+                self.active_txn_has_query = false;
                 self.tx_state = TxState::Idle;
                 Ok(0)
             }
@@ -615,8 +753,14 @@ impl AdapterSession {
                     .active_txn
                     .take()
                     .ok_or(AdapterError::NoActiveTransaction)?;
-                let seq = self.session.commit_managed(txn_id).await?;
+                self.active_txn_isolation = None;
+                self.active_txn_read_only = false;
+                self.active_txn_has_query = false;
+                // `commit_managed` always removes and finishes the managed transaction on both
+                // `Ok` and `Err` (e.g. SQLSTATE 40001), so the session must return to `Idle`.
+                let res = self.session.commit_managed(txn_id).await;
                 self.tx_state = TxState::Idle;
+                let seq = res?;
                 Ok(seq)
             }
         }
@@ -628,6 +772,9 @@ impl AdapterSession {
             .active_txn
             .take()
             .ok_or(AdapterError::NoActiveTransaction)?;
+        self.active_txn_isolation = None;
+        self.active_txn_read_only = false;
+        self.active_txn_has_query = false;
         let res = self.session.rollback_managed(txn_id);
         self.tx_state = TxState::Idle;
         Ok(res?)
@@ -708,6 +855,9 @@ impl AdapterSession {
     ) -> Result<AdapterQueryResult, AdapterError> {
         if self.tx_state == TxState::Aborted {
             return Err(AdapterError::TransactionAborted);
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
         }
         let fut = async {
             match self.active_txn {
@@ -819,6 +969,9 @@ impl AdapterSession {
             if c.is_cancelled() {
                 return Err(AdapterError::Cancelled);
             }
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
         }
 
         let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
@@ -986,6 +1139,9 @@ impl AdapterSession {
         if let Some(txn_id) = self.active_txn.take() {
             let _ = self.session.rollback_managed(txn_id);
         }
+        self.active_txn_isolation = None;
+        self.active_txn_read_only = false;
+        self.active_txn_has_query = false;
         self.tx_state = TxState::Idle;
         if !self.closed {
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);

@@ -1782,6 +1782,11 @@ impl Engine {
         self.inner.txn_mgr.ssi_stats()
     }
 
+    /// Returns the engine's configured default transaction [`IsolationLevel`].
+    pub fn default_isolation(&self) -> IsolationLevel {
+        self.inner.config.txn_config.default_isolation
+    }
+
     /// Verifies the cryptographic SHA-256 hash chain across retained in-memory audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
