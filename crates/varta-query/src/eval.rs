@@ -629,6 +629,12 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                 BinaryOp::Rem => a.checked_rem(b).ok_or_else(|| {
                     VartaError::numeric_overflow("integer remainder by zero or overflow")
                 }),
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => Err(VartaError::internal(
+                    "JSON operator unreachable in int math",
+                )),
             }?;
             Ok(Value::Int(res))
         }
@@ -651,6 +657,14 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                     }
                     af % bf
                 }
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => {
+                    return Err(VartaError::internal(
+                        "JSON operator unreachable in float math",
+                    ));
+                }
             };
             FiniteF64::new(raw)
                 .map(Value::Float)
@@ -664,6 +678,14 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                 BinaryOp::Div | BinaryOp::Rem => {
                     return Err(VartaError::type_error(
                         "decimal division requires explicit scale/rounding mode",
+                    ));
+                }
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => {
+                    return Err(VartaError::internal(
+                        "JSON operator unreachable in decimal math",
                     ));
                 }
             };
