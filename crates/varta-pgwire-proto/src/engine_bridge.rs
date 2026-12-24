@@ -15,7 +15,10 @@ use varta_engine_adapter::{
     AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
     ExperimentalEngineAdapter, Params, QueryLanguage, SecretString, TxState, Value,
 };
-use varta_types::{Decimal, ErrorCode, FieldType, FiniteF64, Timestamp, VartaError};
+use varta_types::{
+    from_canonical_json_str, to_canonical_json_string, Decimal, ErrorCode, FieldType, FiniteF64,
+    Limits, Timestamp, VartaError,
+};
 
 use crate::codec::{
     read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
@@ -32,6 +35,7 @@ fn map_field_type_to_pg_oid(ft: FieldType) -> i32 {
         FieldType::Timestamp => 1184,
         FieldType::Bytes => 17,
         FieldType::String => 25,
+        FieldType::Object => 3802,
         _ => 0,
     }
 }
@@ -40,9 +44,11 @@ fn pg_oid_to_enum(oid: i32) -> PgTypeOid {
     match oid {
         16 => PgTypeOid::Bool,
         20 | 21 | 23 => PgTypeOid::Int8,
+        114 => PgTypeOid::Json,
         700 | 701 => PgTypeOid::Float8,
         1700 => PgTypeOid::Numeric,
         1082 | 1114 | 1184 => PgTypeOid::Timestamp,
+        3802 => PgTypeOid::Jsonb,
         _ => PgTypeOid::Text,
     }
 }
@@ -189,6 +195,15 @@ fn tokenize_pg_sql_light(sql: &str) -> Vec<String> {
                 i += 1;
             }
             out.push(sql[start..i].to_string());
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'>') && bytes.get(i + 2) == Some(&b'>') {
+            out.push("->>".to_string());
+            i += 3;
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            out.push("->".to_string());
+            i += 2;
+        } else if b == b'@' && bytes.get(i + 1) == Some(&b'>') {
+            out.push("@>".to_string());
+            i += 2;
         } else if (b == b'!' || b == b'<' || b == b'>')
             && i + 1 < bytes.len()
             && (bytes[i + 1] == b'=' || (b == b'<' && bytes[i + 1] == b'>'))
@@ -352,6 +367,14 @@ fn infer_pg_param_oids(sql: &str, session: &AdapterSession, client_oids: &[i32])
                 oids[slot - 1] = 20;
                 continue;
             }
+            if i >= 1 && upper[i - 1] == "@>" {
+                oids[slot - 1] = 3802;
+                continue;
+            }
+            if i >= 1 && upper[i - 1] == "?" {
+                oids[slot - 1] = 25;
+                continue;
+            }
             if let Some(tbl) = target_table.as_deref() {
                 if i >= 2
                     && matches!(
@@ -454,6 +477,21 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
             (25 | 1043 | 2950, _) => String::from_utf8(bytes)
                 .map(Value::String)
                 .map_err(|_| "invalid UTF-8 in binary text parameter"),
+            (114, _) => {
+                let s = std::str::from_utf8(&bytes)
+                    .map_err(|_| "invalid UTF-8 in binary json parameter")?;
+                from_canonical_json_str(s, &Limits::default())
+                    .map_err(|_| "invalid input syntax for type json")
+            }
+            (3802, _) => {
+                if bytes.first() != Some(&1) {
+                    return Err("unsupported binary jsonb format version");
+                }
+                let s = std::str::from_utf8(&bytes[1..])
+                    .map_err(|_| "invalid UTF-8 in binary jsonb parameter")?;
+                from_canonical_json_str(s, &Limits::default())
+                    .map_err(|_| "invalid input syntax for type jsonb")
+            }
             _ => Ok(Value::Bytes(bytes)),
         };
     }
@@ -485,6 +523,10 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
         17 => parse_pg_bytea_hex(s)
             .map(Value::Bytes)
             .ok_or("invalid input syntax for type bytea"),
+        114 => from_canonical_json_str(s, &Limits::default())
+            .map_err(|_| "invalid input syntax for type json"),
+        3802 => from_canonical_json_str(s, &Limits::default())
+            .map_err(|_| "invalid input syntax for type jsonb"),
         _ => Ok(Value::String(s.to_string())),
     }
 }
@@ -632,6 +674,7 @@ fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
         AdapterType::Float64 => PgTypeOid::Float8,
         AdapterType::Decimal => PgTypeOid::Numeric,
         AdapterType::Timestamp | AdapterType::Date => PgTypeOid::Timestamp,
+        AdapterType::Json => PgTypeOid::Jsonb,
         _ => PgTypeOid::Text,
     }
 }
@@ -706,7 +749,9 @@ fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
         Value::Timestamp(t) => Some(format_pg_timestamp(*t).into_bytes()),
         Value::String(s) => Some(s.as_bytes().to_vec()),
         Value::Bytes(b) => Some(format!("\\x{}", hex_encode(b)).into_bytes()),
-        Value::Array(_) | Value::Object(_) => Some(format!("{val:?}").into_bytes()),
+        Value::Array(_) | Value::Object(_) => {
+            to_canonical_json_string(val).ok().map(String::into_bytes)
+        }
     }
 }
 
@@ -2871,5 +2916,80 @@ mod tests {
             "INSERT INTO t (a) VALUES ($1) RETURNING id"
         ));
         assert!(!has_dml_returning("SELECT a FROM t WHERE b = 'RETURNING'"));
+    }
+
+    #[test]
+    fn wave64_pg_jsonb_oid_decode_and_canonical_text_encode() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(PgTypeOid::from_type_name("json"), PgTypeOid::Json);
+        assert_eq!(PgTypeOid::from_type_name("jsonb"), PgTypeOid::Jsonb);
+        assert_eq!(PgTypeOid::Json as i32, 114);
+        assert_eq!(PgTypeOid::Jsonb as i32, 3802);
+        assert_eq!(PgTypeOid::Json.type_size(), -1);
+        assert_eq!(PgTypeOid::Jsonb.type_size(), -1);
+        assert_eq!(map_field_type_to_pg_oid(FieldType::Object), 3802);
+        assert_eq!(pg_oid_to_enum(114), PgTypeOid::Json);
+        assert_eq!(pg_oid_to_enum(3802), PgTypeOid::Jsonb);
+        assert_eq!(
+            map_adapter_type_to_pg_oid(AdapterType::Json),
+            PgTypeOid::Jsonb
+        );
+
+        // Text format decode for OID 3802 and OID 114 normalizes key order.
+        let decoded = decode_pg_param(Some(br#"{"b":2,"a":1}"#.to_vec()), 0, 3802)
+            .expect("valid jsonb text param");
+        let mut expected = BTreeMap::new();
+        expected.insert("a".to_string(), Value::Int(1));
+        expected.insert("b".to_string(), Value::Int(2));
+        assert_eq!(decoded, Value::Object(expected.clone()));
+        assert_eq!(
+            decode_pg_param(Some(br#"{"b":2,"a":1}"#.to_vec()), 0, 114),
+            Ok(Value::Object(expected.clone()))
+        );
+        // Malformed JSON and duplicate keys rejected fail-closed.
+        assert!(decode_pg_param(Some(b"{bad".to_vec()), 0, 3802).is_err());
+        assert!(decode_pg_param(Some(br#"{"a":1,"a":2}"#.to_vec()), 0, 3802).is_err());
+        assert!(decode_pg_param(Some(b"{bad".to_vec()), 0, 114).is_err());
+
+        // Binary jsonb (OID 3802) requires leading format version byte 0x01.
+        let mut bin_jsonb = vec![1u8];
+        bin_jsonb.extend_from_slice(br#"{"b":2,"a":1}"#);
+        assert_eq!(
+            decode_pg_param(Some(bin_jsonb), 1, 3802),
+            Ok(Value::Object(expected.clone()))
+        );
+        assert!(decode_pg_param(Some(br#"{"a":1}"#.to_vec()), 1, 3802).is_err());
+        let mut bad_ver = vec![2u8];
+        bad_ver.extend_from_slice(br#"{"a":1}"#);
+        assert!(decode_pg_param(Some(bad_ver), 1, 3802).is_err());
+
+        // Binary json (OID 114) has no version byte prefix.
+        assert_eq!(
+            decode_pg_param(Some(br#"{"a":1,"b":2}"#.to_vec()), 1, 114),
+            Ok(Value::Object(expected.clone()))
+        );
+
+        // Text result encoding emits canonical JSON (never Rust Debug format).
+        assert_eq!(
+            value_to_pg_text(&Value::Object(expected)),
+            Some(br#"{"a":1,"b":2}"#.to_vec())
+        );
+        assert_eq!(
+            value_to_pg_text(&Value::Array(vec![
+                Value::String("x".to_string()),
+                Value::Int(1)
+            ])),
+            Some(br#"["x",1]"#.to_vec())
+        );
+
+        // Lightweight tokenizer splits JSONB operators cleanly for param OID inference.
+        let toks = tokenize_pg_sql_light(
+            "SELECT payload -> 'meta' ->> 'tier' FROM docs WHERE payload @> $1 AND payload ? $2",
+        );
+        assert!(toks.iter().any(|t| t == "->"));
+        assert!(toks.iter().any(|t| t == "->>"));
+        assert!(toks.iter().any(|t| t == "@>"));
+        assert!(toks.iter().any(|t| t == "?"));
     }
 }

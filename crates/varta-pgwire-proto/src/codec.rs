@@ -32,9 +32,11 @@ pub enum PgTypeOid {
     Int8 = 20,
     Int4 = 23,
     Text = 25,
+    Json = 114,
     Float8 = 701,
     Timestamp = 1114,
     Numeric = 1700,
+    Jsonb = 3802,
 }
 
 impl PgTypeOid {
@@ -43,6 +45,8 @@ impl PgTypeOid {
             "bool" | "boolean" => Self::Bool,
             "int8" | "bigint" => Self::Int8,
             "int4" | "int" | "integer" => Self::Int4,
+            "json" => Self::Json,
+            "jsonb" => Self::Jsonb,
             "float8" | "double" => Self::Float8,
             "timestamp" => Self::Timestamp,
             "numeric" | "decimal" => Self::Numeric,
@@ -55,7 +59,7 @@ impl PgTypeOid {
             Self::Bool => 1,
             Self::Int4 => 4,
             Self::Int8 | Self::Float8 | Self::Timestamp => 8,
-            Self::Text | Self::Numeric => -1,
+            Self::Text | Self::Numeric | Self::Json | Self::Jsonb => -1,
         }
     }
 }

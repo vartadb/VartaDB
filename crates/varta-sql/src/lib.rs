@@ -43,6 +43,10 @@ enum SqlTokenKind {
     LtEq,
     Gt,
     GtEq,
+    Arrow,
+    ArrowText,
+    AtGt,
+    Question,
 }
 
 #[derive(Debug, Clone)]
@@ -193,8 +197,26 @@ fn tokenize_sql(input: &str, limits: &VqlLimits) -> Result<Vec<SqlToken>> {
                 SqlTokenKind::Plus
             }
             b'-' => {
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    if bytes.get(pos + 2) == Some(&b'>') {
+                        pos += 3;
+                        SqlTokenKind::ArrowText
+                    } else {
+                        pos += 2;
+                        SqlTokenKind::Arrow
+                    }
+                } else {
+                    pos += 1;
+                    SqlTokenKind::Minus
+                }
+            }
+            b'@' if bytes.get(pos + 1) == Some(&b'>') => {
+                pos += 2;
+                SqlTokenKind::AtGt
+            }
+            b'?' => {
                 pos += 1;
-                SqlTokenKind::Minus
+                SqlTokenKind::Question
             }
             b'/' => {
                 pos += 1;
@@ -985,6 +1007,7 @@ impl<'a> SqlParser<'a> {
                 } else {
                     let col = self.expect_ident("column name")?;
                     let ty_kw = self.expect_ident("column type")?;
+                    let mut is_jsonb = false;
                     let field_type = match ty_kw.to_ascii_uppercase().as_str() {
                         "TEXT" => FieldType::String,
                         "VARCHAR" => {
@@ -1072,6 +1095,10 @@ impl<'a> SqlParser<'a> {
                             FieldType::Timestamp
                         }
                         "JSON" => FieldType::Object,
+                        "JSONB" => {
+                            is_jsonb = true;
+                            FieldType::Object
+                        }
                         other => {
                             return Err(VartaError::unsupported_feature(format!(
                                 "unsupported SQL column type '{other}' in CREATE TABLE"
@@ -1174,6 +1201,9 @@ impl<'a> SqlParser<'a> {
                             )));
                         }
                         let mut fd = FieldDef::scalar(field_type, !nullable, nullable);
+                        if is_jsonb {
+                            fd = fd.with_jsonb();
+                        }
                         if let Some(id_spec) = col_identity {
                             fd = fd.with_identity(id_spec);
                         }
@@ -2872,6 +2902,10 @@ impl<'a> SqlParser<'a> {
                                 | SqlTokenKind::Star
                                 | SqlTokenKind::Slash
                                 | SqlTokenKind::Percent
+                                | SqlTokenKind::Arrow
+                                | SqlTokenKind::ArrowText
+                                | SqlTokenKind::AtGt
+                                | SqlTokenKind::Question
                         )
                     ) && !self.peek_any_kw(&["IS", "LIKE", "ILIKE", "BETWEEN", "IN", "NOT"])
                     {
@@ -3020,6 +3054,19 @@ impl<'a> SqlParser<'a> {
                         value: ValueExpr::Literal(Value::Bool(true)),
                     });
                 }
+                if matches!(
+                    lhs,
+                    ValueExpr::Binary {
+                        op: BinaryOp::JsonContains | BinaryOp::JsonKeyExists,
+                        ..
+                    }
+                ) {
+                    return Ok(Expr::CompareExpr {
+                        lhs,
+                        op: Comparator::Eq,
+                        rhs: ValueExpr::Literal(Value::Bool(true)),
+                    });
+                }
             }
         }
 
@@ -3090,6 +3137,26 @@ impl<'a> SqlParser<'a> {
 
     fn parse_sql_value_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
         self.check_depth(depth)?;
+        let mut expr = self.parse_sql_add_expr(depth + 1, allow_fields)?;
+        loop {
+            let op = match self.peek_kind() {
+                Some(SqlTokenKind::AtGt) => BinaryOp::JsonContains,
+                Some(SqlTokenKind::Question) => BinaryOp::JsonKeyExists,
+                _ => break,
+            };
+            self.next();
+            let rhs = self.parse_sql_add_expr(depth + 1, allow_fields)?;
+            expr = ValueExpr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_sql_add_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
         let mut expr = self.parse_sql_mul_expr(depth + 1, allow_fields)?;
         loop {
             let op = match self.peek_kind() {
@@ -3140,7 +3207,41 @@ impl<'a> SqlParser<'a> {
             self.next();
             return self.parse_sql_unary_expr(depth + 1, allow_fields);
         }
-        self.parse_sql_primary_expr(depth + 1, allow_fields)
+        self.parse_sql_json_access_expr(depth + 1, allow_fields)
+    }
+
+    fn parse_sql_json_access_expr(
+        &mut self,
+        depth: usize,
+        allow_fields: bool,
+    ) -> Result<ValueExpr> {
+        self.check_depth(depth)?;
+        let mut expr = self.parse_sql_primary_expr(depth + 1, allow_fields)?;
+        loop {
+            let op = match self.peek_kind() {
+                Some(SqlTokenKind::Arrow) => BinaryOp::JsonGet,
+                Some(SqlTokenKind::ArrowText) => BinaryOp::JsonGetText,
+                _ => break,
+            };
+            self.next();
+            let rhs = if self.peek_kind() == Some(&SqlTokenKind::Minus) {
+                self.next();
+                ValueExpr::UnaryNeg(Box::new(
+                    self.parse_sql_primary_expr(depth + 1, allow_fields)?,
+                ))
+            } else if self.peek_kind() == Some(&SqlTokenKind::Plus) {
+                self.next();
+                self.parse_sql_primary_expr(depth + 1, allow_fields)?
+            } else {
+                self.parse_sql_primary_expr(depth + 1, allow_fields)?
+            };
+            expr = ValueExpr::Binary {
+                op,
+                lhs: Box::new(expr),
+                rhs: Box::new(rhs),
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_sql_primary_expr(&mut self, depth: usize, allow_fields: bool) -> Result<ValueExpr> {
@@ -3311,6 +3412,7 @@ impl<'a> SqlParser<'a> {
                             "DATE" => CastType::Date,
                             "TIMESTAMP" => CastType::Timestamp,
                             "BYTEA" => CastType::Bytes,
+                            "JSONB" => CastType::Jsonb,
                             other => {
                                 return Err(VartaError::unsupported_feature(format!(
                                     "unsupported SQL CAST target '{other}'"
