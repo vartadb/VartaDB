@@ -63,6 +63,18 @@ enum Commands {
         /// Optional isolated root directory enabling `/v1/admin/backup` and `/v1/admin/restore`.
         #[arg(long)]
         backup_root_dir: Option<PathBuf>,
+        /// Optional loopback-only bind address for the experimental PostgreSQL v3 wire listener.
+        /// Disabled by default. Shares the single authoritative Engine instance and requires
+        /// `--owner-user` + `--owner-password-file`.
+        #[arg(long)]
+        pgwire_bind: Option<SocketAddr>,
+        /// Enable the encrypted durable SecurityCatalog (`VDBSECC1`, `ADR-0027`).
+        /// Default is false for legacy migration safety; auto-enforced if catalog files exist on disk.
+        #[arg(long, default_value_t = false)]
+        durable_security_catalog: bool,
+        /// Bounded graceful shutdown drain timeout in seconds (1..=300) for HTTP and PGWire.
+        #[arg(long, default_value_t = 10)]
+        shutdown_timeout_secs: u64,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     /// Execute a single VartaQL/SQL query or script file against a running VartaDB server.
@@ -315,8 +327,17 @@ async fn main() -> std::process::ExitCode {
             owner_user,
             owner_password_file,
             backup_root_dir,
+            pgwire_bind,
+            durable_security_catalog,
+            shutdown_timeout_secs,
         } => {
             async {
+                if !(1..=300).contains(&shutdown_timeout_secs) {
+                    return Err(CliExit::from(format!(
+                        "--shutdown-timeout-secs must be between 1 and 300, got {shutdown_timeout_secs}"
+                    )));
+                }
+                let drain_timeout = std::time::Duration::from_secs(shutdown_timeout_secs);
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
                 let engine = Engine::open(EngineConfig {
                     durability: DurabilityMode::Disk {
@@ -326,17 +347,66 @@ async fn main() -> std::process::ExitCode {
                             ..DiskConfig::default()
                         },
                     },
+                    durable_security_catalog,
                     ..EngineConfig::default()
                 })
                 .await
                 .map_err(|e| e.to_string())?;
 
+                let mut bootstrapped_creds: Option<varta_security::Credentials> = None;
                 if let Some(user) = owner_user {
                     let pw = read_secret_from_file_or_stdin(owner_password_file.as_ref())?;
-                    engine
-                        .bootstrap_owner(user, &pw)
-                        .map_err(|e| e.to_string())?;
+                    match engine.bootstrap_owner(&user, &pw) {
+                        Ok(_) => {}
+                        Err(err) if err.code == varta_types::ErrorCode::AlreadyExists => {
+                            // Verify supplied owner credentials against the persisted security catalog.
+                            let _ = engine
+                                .authenticate(varta_security::Credentials {
+                                    username: user.clone(),
+                                    password: pw.clone(),
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        Err(err) => return Err(CliExit::from(err.to_string())),
+                    }
+                    bootstrapped_creds = Some(varta_security::Credentials {
+                        username: user,
+                        password: pw,
+                    });
                 }
+
+                let mut pgwire_handle = if let Some(pg_bind) = pgwire_bind {
+                    if !pg_bind.ip().is_loopback() {
+                        return Err(CliExit::from(format!(
+                            "experimental --pgwire-bind must be a loopback address, got {pg_bind}"
+                        )));
+                    }
+                    let creds = bootstrapped_creds.ok_or_else(|| {
+                        "--pgwire-bind requires --owner-user and --owner-password-file".to_string()
+                    })?;
+                    let adapter = varta_engine_adapter::ExperimentalEngineAdapter::from_engine(
+                        engine.clone(),
+                        varta_engine_adapter::AdapterBudgets::default(),
+                    );
+                    let pg_cfg = varta_pgwire_proto::PgServerConfig {
+                        require_password: Some(creds.password.expose().to_string()),
+                        ..varta_pgwire_proto::PgServerConfig::default()
+                    };
+                    let pg_srv =
+                        varta_pgwire_proto::engine_bridge::spawn_bound_loopback_server_with_adapter_graceful(
+                            pg_bind, pg_cfg, adapter, creds,
+                        )
+                        .await
+                        .map_err(|e| format!("failed to start PGWire listener: {e}"))?;
+                    println!(
+                        "VartaDB PGWire (experimental, loopback) listening on {}",
+                        pg_srv.local_addr
+                    );
+                    Some(pg_srv)
+                } else {
+                    None
+                };
 
                 let tls_cert_pem = tls_cert
                     .as_ref()
@@ -362,8 +432,58 @@ async fn main() -> std::process::ExitCode {
                 .map_err(|e| e.to_string())?;
 
                 println!("VartaDB listening on {}", handle.local_addr);
-                let _ = tokio::signal::ctrl_c().await;
-                handle.shutdown();
+                let mut signals = ShutdownSignals::install()?;
+                let sig = signals.recv().await;
+                println!(
+                    "VartaDB received {sig}; initiating graceful shutdown (timeout={shutdown_timeout_secs}s)"
+                );
+
+                // Stop accepting new connections on BOTH listeners immediately.
+                handle.begin_shutdown();
+                if let Some(pg) = pgwire_handle.as_mut() {
+                    pg.begin_shutdown();
+                }
+
+                // Repeated signal immediately cancels active queries and accelerates drain,
+                // while still running engine.shutdown_and_wait() for durable lock release.
+                let http_force = handle.force_cancel_trigger();
+                let pg_force = pgwire_handle.as_ref().map(|pg| pg.force_cancel_trigger());
+                let second_sig_watcher = tokio::spawn(async move {
+                    let sig2 = signals.recv().await;
+                    println!(
+                        "VartaDB received repeated {sig2}; cancelling active work and forcing listener drain"
+                    );
+                    let cancelled_http = http_force.trigger();
+                    if let Some(pf) = pg_force {
+                        pf.trigger();
+                    }
+                    cancelled_http
+                });
+
+                // Drain PGWire and HTTP concurrently while the shared Engine stays alive.
+                let (pg_report, http_report) = match pgwire_handle.as_mut() {
+                    Some(pg) => {
+                        let (pr, hr) = tokio::join!(
+                            pg.shutdown_and_wait(drain_timeout),
+                            handle.drain_listeners_and_wait(drain_timeout),
+                        );
+                        (Some(pr), hr)
+                    }
+                    None => (None, handle.drain_listeners_and_wait(drain_timeout).await),
+                };
+                second_sig_watcher.abort();
+
+                // Shut down secondary databases and primary engine once listeners are closed.
+                let engines_shutdown = handle.shutdown_engines().await;
+                println!(
+                    "VartaDB shutdown complete: http_drained={} http_forced={} http_clean={} pg_drained={} pg_forced={} engines={}",
+                    http_report.drained_connections,
+                    http_report.forced_connections,
+                    http_report.drained_cleanly,
+                    pg_report.map_or(0, |r| r.drained_connections),
+                    pg_report.map_or(0, |r| r.forced_connections),
+                    engines_shutdown,
+                );
                 Ok(())
             }
             .await
@@ -1444,6 +1564,47 @@ fn run_cli_format(
         out.push(formatted);
     }
     Ok(out)
+}
+
+/// Race-free reusable OS signal listener handling `SIGINT` and (on Unix) `SIGTERM`.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let sigint = signal(SignalKind::interrupt())
+                .map_err(|e| format!("failed to install SIGINT handler: {e}"))?;
+            let sigterm = signal(SignalKind::terminate())
+                .map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+            Ok(Self { sigint, sigterm })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = self.sigint.recv() => "SIGINT",
+                _ = self.sigterm.recv() => "SIGTERM",
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        }
+    }
 }
 
 #[cfg(test)]
