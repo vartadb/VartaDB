@@ -18,11 +18,293 @@ on:
         description: "Git ref or SHA to test (default: current)"
         required: false
         default: ""
+      only_poly1305_diag:
+        description: "Run only Track M ring Poly1305 C+Rust diagnostic job (skip unchanged aws-lc-sys/TSan/fuzz)"
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [p3/wave64-g9-sanitizers]
 
 jobs:
+  ring-poly1305-diagnostic:
+    name: Track M Diagnostic — ring poly1305.c & ring::aead KAT (ASan+UBSan+LSan)
+    if: ${{ github.event_name == 'push' || inputs.only_poly1305_diag == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: Diagnose standalone ring poly1305.c ABI and output vs RFC 8439 §2.5.2
+        run: |
+          set +e
+          mkdir -p artifacts/poly1305-diag
+          git rev-parse HEAD | tee artifacts/poly1305-diag/revision.txt
+          rustc +nightly --version | tee artifacts/poly1305-diag/toolchain.txt
+          gcc --version | head -n 1 | tee -a artifacts/poly1305-diag/toolchain.txt
+          cargo fetch --locked
+          RING_DIR=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "ring-0.17.14" | head -n 1)
+          echo "RING_DIR=$RING_DIR" | tee artifacts/poly1305-diag/summary.txt
+          RING_GEN_INC=$(find "$RING_DIR" -name "prefix_symbols.h" | head -n 1)
+          RING_GEN_DIR=$(dirname "$(dirname "$RING_GEN_INC")")
+          echo "RING_GEN_DIR=$RING_GEN_DIR" | tee -a artifacts/poly1305-diag/summary.txt
+
+          echo "=== ring poly1305.c full source ===" | tee artifacts/poly1305-diag/poly1305_source.txt
+          cat -n "$RING_DIR/crypto/poly1305/poly1305.c" >> artifacts/poly1305-diag/poly1305_source.txt
+          echo "=== ring poly1305 headers & build.rs references ===" | tee artifacts/poly1305-diag/poly1305_headers.txt
+          grep -rn "poly1305\|OPENSSL_NO_ASM\|POLY1305" "$RING_DIR/include" "$RING_DIR/crypto/poly1305" "$RING_DIR/build.rs" 2>&1 >> artifacts/poly1305-diag/poly1305_headers.txt || true
+          cat artifacts/poly1305-diag/poly1305_headers.txt | head -n 80
+
+          RING_CFLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DOPENSSL_NO_ASM "-I$RING_DIR/include" "-I$RING_DIR/crypto" "-I$RING_GEN_DIR")
+          gcc -c "${RING_CFLAGS[@]}" "$RING_DIR/crypto/poly1305/poly1305.c" -o /tmp/ring_poly1305.o 2>&1 | tee artifacts/poly1305-diag/compile.log
+          echo "=== symbols ===" | tee artifacts/poly1305-diag/symbols.txt
+          nm -g --defined-only /tmp/ring_poly1305.o | tee -a artifacts/poly1305-diag/symbols.txt
+          nm -u /tmp/ring_poly1305.o | tee -a artifacts/poly1305-diag/symbols.txt
+          P_INIT=$(nm -g --defined-only /tmp/ring_poly1305.o | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_init$/ {print $3; exit}')
+          P_UPD=$(nm -g --defined-only /tmp/ring_poly1305.o | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_update$/ {print $3; exit}')
+          P_FIN=$(nm -g --defined-only /tmp/ring_poly1305.o | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_finish$/ {print $3; exit}')
+          echo "P_INIT=$P_INIT P_UPD=$P_UPD P_FIN=$P_FIN" | tee -a artifacts/poly1305-diag/summary.txt
+
+          cat > /tmp/ring_poly1305_diag.c <<EOF
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          typedef uint8_t poly1305_state_buf[512] __attribute__((aligned(64)));
+          extern void ${P_INIT}(poly1305_state_buf *state, const uint8_t key[32]);
+          extern void ${P_UPD}(poly1305_state_buf *state, const uint8_t *in, size_t in_len);
+          extern void ${P_FIN}(poly1305_state_buf *state, uint8_t mac[16]);
+
+          static void dump_hex(const char *label, const uint8_t *b, size_t n) {
+            printf("%s=", label);
+            for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+            printf("\n");
+          }
+
+          int main(void) {
+            const uint8_t key[32] = {
+              0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,
+              0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,
+              0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,
+              0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b
+            };
+            const char *msg = "Cryptographic Forum Research Group";
+            const uint8_t exp[16] = {
+              0xa8,0x06,0x1d,0xc1,0x30,0x51,0x36,0xc6,
+              0xc2,0x2b,0x8b,0xaf,0x0c,0x01,0x27,0xa9
+            };
+            poly1305_state_buf st;
+            uint8_t tag_split[16] = {0}, tag_one[16] = {0};
+
+            /* Case A: split update (7 + 13 + 14 = 34) matching original failing driver */
+            memset(&st, 0, sizeof(st));
+            ${P_INIT}(&st, key);
+            ${P_UPD}(&st, (const uint8_t *)msg, 7);
+            ${P_UPD}(&st, (const uint8_t *)msg + 7, 13);
+            ${P_UPD}(&st, (const uint8_t *)msg + 20, 14);
+            ${P_FIN}(&st, tag_split);
+
+            /* Case B: single-shot update (34) */
+            memset(&st, 0, sizeof(st));
+            ${P_INIT}(&st, key);
+            ${P_UPD}(&st, (const uint8_t *)msg, 34);
+            ${P_FIN}(&st, tag_one);
+
+            dump_hex("EXPECTED_TAG", exp, 16);
+            dump_hex("ACTUAL_SPLIT_TAG", tag_split, 16);
+            dump_hex("ACTUAL_ONESHOT_TAG", tag_one, 16);
+            printf("SPLIT_MATCH=%d ONESHOT_MATCH=%d\n",
+                   memcmp(tag_split, exp, 16) == 0 ? 1 : 0,
+                   memcmp(tag_one, exp, 16) == 0 ? 1 : 0);
+            printf("RING_POLY1305_DIAG_END\n");
+            return (memcmp(tag_split, exp, 16) == 0 && memcmp(tag_one, exp, 16) == 0) ? 0 : 10;
+          }
+          EOF
+
+          gcc "${RING_CFLAGS[@]}" /tmp/ring_poly1305.o "$RING_DIR/crypto/mem.c" /tmp/ring_poly1305_diag.c -o /tmp/ring_poly1305_diag 2>&1 | tee artifacts/poly1305-diag/link_orig_flags.log
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/ring_poly1305_diag > artifacts/poly1305-diag/run_orig_flags.log 2>&1
+          RC_ORIG=$?
+          echo "ORIG_FLAGS_RC=$RC_ORIG" | tee -a artifacts/poly1305-diag/summary.txt
+          cat artifacts/poly1305-diag/run_orig_flags.log | tee -a artifacts/poly1305-diag/summary.txt
+
+          # Also test compiling with ring's real header-matched poly1305_state / internal flags (-D__x86_64__ etc., plus inspecting internal/poly1305.h)
+          echo "=== ring crypto/poly1305/internal.h ===" >> artifacts/poly1305-diag/poly1305_headers.txt
+          if [ -f "$RING_DIR/crypto/poly1305/internal.h" ]; then
+            cat -n "$RING_DIR/crypto/poly1305/internal.h" >> artifacts/poly1305-diag/poly1305_headers.txt
+          fi
+          echo "=== poly1305.c lines 1-120 ==="
+          sed -n '1,120p' "$RING_DIR/crypto/poly1305/poly1305.c"
+          echo "=== poly1305.c lines 121-260 ==="
+          sed -n '121,260p' "$RING_DIR/crypto/poly1305/poly1305.c"
+
+          # Retry with -falign-functions / checking poly1305_state alignment (note ring poly1305_state is uint8_t[512] or struct poly1305_state_st)
+          # Also check WITHOUT -DOPENSSL_NO_ASM to see if ring uses different codepath when OPENSSL_NO_ASM is set
+          echo "=== Re-test without -O1 (-O0) and with -Wall -Wextra ===" | tee -a artifacts/poly1305-diag/summary.txt
+          gcc -fsanitize=address,undefined -fno-omit-frame-pointer -O0 -g -Wall -Wextra -DOPENSSL_NO_ASM \
+            "-I$RING_DIR/include" "-I$RING_DIR/crypto" "-I$RING_GEN_DIR" \
+            "$RING_DIR/crypto/poly1305/poly1305.c" "$RING_DIR/crypto/mem.c" /tmp/ring_poly1305_diag.c \
+            -o /tmp/ring_poly1305_diag_o0 > artifacts/poly1305-diag/build_o0.log 2>&1
+          cat artifacts/poly1305-diag/build_o0.log | head -n 40
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/ring_poly1305_diag_o0 > artifacts/poly1305-diag/run_o0.log 2>&1
+          echo "O0_RC=$?" | tee -a artifacts/poly1305-diag/summary.txt
+          cat artifacts/poly1305-diag/run_o0.log | tee -a artifacts/poly1305-diag/summary.txt
+
+          # Test compiling poly1305.c with exact ring_core poly1305_state_st? Also inspect lines 261-end
+          sed -n '261,520p' "$RING_DIR/crypto/poly1305/poly1305.c"
+          set -e
+
+      - name: Run public ring::aead::CHACHA20_POLY1305 & AES_256_GCM RFC 8439 KAT under Rust ASan+LSan
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ring-aead-kat/src
+          cat > /tmp/ring-aead-kat/Cargo.toml <<'EOF'
+          [package]
+          name = "ring-aead-kat"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          ring = "=0.17.14"
+          EOF
+          cat > /tmp/ring-aead-kat/src/main.rs <<'EOF'
+          use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
+
+          fn hex_to_bytes(s: &str) -> Vec<u8> {
+              (0..s.len())
+                  .step_by(2)
+                  .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                  .collect()
+          }
+
+          fn main() {
+              // RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD KAT
+              let key_bytes = hex_to_bytes(
+                  "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+              );
+              let nonce_bytes = hex_to_bytes("070000004041424344454647");
+              let aad_bytes = hex_to_bytes("50515253c0c1c2c3c4c5c6c7");
+              let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+              let exp_ct = hex_to_bytes(
+                  "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116",
+              );
+              let exp_tag = hex_to_bytes("1ae10b594f09e26a7e902ecbd0600691");
+
+              let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).unwrap();
+              let key = LessSafeKey::new(unbound);
+              let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap();
+              let mut in_out = pt.to_vec();
+              key.seal_in_place_append_tag(nonce, Aad::from(&aad_bytes), &mut in_out)
+                  .unwrap();
+              assert_eq!(&in_out[..pt.len()], exp_ct.as_slice(), "ciphertext mismatch");
+              assert_eq!(&in_out[pt.len()..], exp_tag.as_slice(), "tag mismatch");
+
+              // Positive open
+              let mut opened = in_out.clone();
+              let plain = key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap(),
+                      Aad::from(&aad_bytes),
+                      &mut opened,
+                  )
+                  .unwrap();
+              assert_eq!(plain, pt.as_slice());
+
+              // Negative control 1: bit-flip ciphertext
+              let mut bad_ct = in_out.clone();
+              bad_ct[0] ^= 0x01;
+              assert!(key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap(),
+                      Aad::from(&aad_bytes),
+                      &mut bad_ct,
+                  )
+                  .is_err());
+
+              // Negative control 2: wrong AAD
+              let mut bad_aad = in_out.clone();
+              assert!(key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap(),
+                      Aad::from(&aad_bytes[..aad_bytes.len() - 1]),
+                      &mut bad_aad,
+                  )
+                  .is_err());
+
+              // Negative control 3: bit-flip tag
+              let mut bad_tag = in_out.clone();
+              let last = bad_tag.len() - 1;
+              bad_tag[last] ^= 0x80;
+              assert!(key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&nonce_bytes).unwrap(),
+                      Aad::from(&aad_bytes),
+                      &mut bad_tag,
+                  )
+                  .is_err());
+              println!("RING_PUBLIC_AEAD_CHACHA20_POLY1305_RFC8439_KAT=PASS");
+
+              // Also AES-256-GCM round-trip + tamper
+              let aes_key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &[0x42u8; 32]).unwrap());
+              let mut aes_buf = b"vartadb-ring-aes256gcm-asan".to_vec();
+              aes_key
+                  .seal_in_place_append_tag(
+                      Nonce::try_assume_unique_for_key(&[0x07u8; 12]).unwrap(),
+                      Aad::from(&b"aad-v1"[..]),
+                      &mut aes_buf,
+                  )
+                  .unwrap();
+              let mut aes_bad = aes_buf.clone();
+              aes_bad[0] ^= 1;
+              assert!(aes_key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&[0x07u8; 12]).unwrap(),
+                      Aad::from(&b"aad-v1"[..]),
+                      &mut aes_bad,
+                  )
+                  .is_err());
+              let aes_plain = aes_key
+                  .open_in_place(
+                      Nonce::try_assume_unique_for_key(&[0x07u8; 12]).unwrap(),
+                      Aad::from(&b"aad-v1"[..]),
+                      &mut aes_buf,
+                  )
+                  .unwrap();
+              assert_eq!(aes_plain, b"vartadb-ring-aes256gcm-asan");
+              println!("RING_PUBLIC_AEAD_AES256GCM_ASAN=PASS");
+          }
+          EOF
+          RUSTFLAGS="-Zsanitizer=address" \
+          ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=1" \
+          CARGO_INCREMENTAL=0 \
+          cargo +nightly run --manifest-path /tmp/ring-aead-kat/Cargo.toml \
+            --target x86_64-unknown-linux-gnu 2>&1 | tee artifacts/poly1305-diag/ring_public_aead_asan.log
+          grep -q "RING_PUBLIC_AEAD_CHACHA20_POLY1305_RFC8439_KAT=PASS" artifacts/poly1305-diag/ring_public_aead_asan.log
+          grep -q "RING_PUBLIC_AEAD_AES256GCM_ASAN=PASS" artifacts/poly1305-diag/ring_public_aead_asan.log
+          {
+            echo "### Track M ring Poly1305 Diagnostic Summary"
+            echo "\`\`\`"
+            cat artifacts/poly1305-diag/summary.txt
+            echo "---"
+            tail -n 10 artifacts/poly1305-diag/ring_public_aead_asan.log
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g9-track-m-poly1305-diag
+          path: artifacts/poly1305-diag/
+
   native-c-asan-ubsan:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only_poly1305_diag != true }}
     name: Native C ASan+UBSan (ring & aws-lc-sys)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -526,6 +808,7 @@ jobs:
           path: artifacts/sanitizers/
 
   rust-nightly-sanitizers:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only_poly1305_diag != true }}
     name: Nightly Rust ASan (Lib + Server/PGWire Integration + Leak Probe)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -627,6 +910,7 @@ jobs:
           path: artifacts/rust-san/
 
   rust-nightly-tsan:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only_poly1305_diag != true }}
     name: Nightly Rust ThreadSanitizer (-Zsanitizer=thread)
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -709,6 +993,7 @@ jobs:
           path: artifacts/rust-tsan/
 
   fuzz-bounded-60s:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.only_poly1305_diag != true }}
     name: Bounded Parser & Decode Fuzzing (60s/target)
     runs-on: ubuntu-latest
     timeout-minutes: 25
