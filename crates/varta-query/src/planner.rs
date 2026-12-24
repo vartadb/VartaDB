@@ -169,6 +169,7 @@ pub enum PhysicalPlan {
     CreateIndex {
         collection: String,
         field: String,
+        unique: bool,
     },
     Insert {
         collection: String,
@@ -342,8 +343,12 @@ impl PhysicalPlan {
             PhysicalPlan::CreateTable { collection, .. } => {
                 format!("CreateTable(collection={collection})")
             }
-            PhysicalPlan::CreateIndex { collection, field } => {
-                format!("CreateIndex(collection={collection}, field={field})")
+            PhysicalPlan::CreateIndex {
+                collection,
+                field,
+                unique,
+            } => {
+                format!("CreateIndex(collection={collection}, field={field}, unique={unique})")
             }
             PhysicalPlan::Insert {
                 collection, doc, ..
@@ -667,7 +672,11 @@ pub fn plan_ir_statement_with_options(
                 unique_indexes: unique_indexes.clone(),
             })
         }
-        IrStatement::CreateIndex { collection, field } => {
+        IrStatement::CreateIndex {
+            collection,
+            field,
+            unique,
+        } => {
             Catalog::validate_identifier(collection, limits)?;
             Catalog::validate_identifier(field, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
@@ -675,6 +684,7 @@ pub fn plan_ir_statement_with_options(
             Ok(PhysicalPlan::CreateIndex {
                 collection: collection.clone(),
                 field: field.clone(),
+                unique: *unique,
             })
         }
         IrStatement::Insert {
@@ -1014,7 +1024,14 @@ pub fn plan_ir_statement_with_options(
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
             for s in stmts {
-                planned.push(plan_ir_statement(s, catalog, params, limits, auth)?);
+                planned.push(plan_ir_statement_with_options(
+                    s,
+                    catalog,
+                    params,
+                    limits,
+                    auth,
+                    pg_quoted_literal_coercion,
+                )?);
             }
             Ok(PhysicalPlan::TransactionBlock(planned))
         }

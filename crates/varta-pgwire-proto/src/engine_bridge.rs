@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
-    AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
-    ExperimentalEngineAdapter, IsolationLevel, Params, QueryLanguage, SecretString, TxState, Value,
+    AdapterError, AdapterPositionalResult, AdapterSession, AdapterType, CancelHandle, Credentials,
+    ExperimentalEngineAdapter, IsolationLevel, Params, SecretString, TxState, Value,
 };
 use varta_types::{Decimal, ErrorCode, FieldType, FiniteF64, Timestamp, VartaError};
 
@@ -1274,7 +1274,7 @@ fn pg_varta_sqlstate(err: &VartaError) -> &'static str {
     match err.code {
         ErrorCode::ResourceLimit => "53300",
         ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => "57014",
-        _ => err.sqlstate(),
+        _ => err.pg_sqlstate(),
     }
 }
 
@@ -1721,17 +1721,15 @@ async fn handle_pg_engine_conn(
                                             secret: cancel_ctx.secret,
                                         };
                                         match session
-                                            .execute_with_dialect_and_cancel(
+                                            .execute_positional_with_dialect_and_cancel(
                                                 &query,
                                                 bound.clone(),
-                                                QueryLanguage::Sql,
-                                                None,
                                                 varta_core::SqlDialect::Postgres,
                                                 Some(&cancel_handle),
                                             )
                                             .await
                                         {
-                                            Ok(AdapterQueryResult::Rows {
+                                            Ok(AdapterPositionalResult::Rows {
                                                 columns,
                                                 rows,
                                                 total_rows,
@@ -2235,17 +2233,15 @@ async fn execute_sql_statement(
     };
 
     match session
-        .execute_with_dialect_and_cancel(
+        .execute_positional_with_dialect_and_cancel(
             raw_sql,
             params,
-            QueryLanguage::Sql,
-            None,
             varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
     {
-        Ok(AdapterQueryResult::Rows {
+        Ok(AdapterPositionalResult::Rows {
             columns,
             rows,
             total_rows,
@@ -2263,20 +2259,17 @@ async fn execute_sql_statement(
                 .collect();
             write_backend_message(stream, &BackendMessage::RowDescription(descs)).await?;
             for row in rows {
-                let vals = columns
-                    .iter()
-                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
-                    .collect();
+                let vals = row.iter().map(value_to_pg_text).collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
             let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
             write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
-        Ok(AdapterQueryResult::Mutated { affected }) => {
+        Ok(AdapterPositionalResult::Mutated { affected }) => {
             let tag = pg_command_tag(&upper, affected);
             write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
-        Ok(AdapterQueryResult::Explain { plan }) => {
+        Ok(AdapterPositionalResult::Explain { plan }) => {
             let descs = vec![ColumnDesc {
                 name: "QUERY PLAN".to_string(),
                 table_oid: 0,
@@ -2354,7 +2347,7 @@ fn pg_command_tag(upper: &str, affected: usize) -> String {
         format!("DELETE {affected}")
     } else if upper.starts_with("CREATE TABLE") {
         "CREATE TABLE".to_string()
-    } else if upper.starts_with("CREATE INDEX") {
+    } else if upper.starts_with("CREATE INDEX") || upper.starts_with("CREATE UNIQUE INDEX") {
         "CREATE INDEX".to_string()
     } else if upper.starts_with("DROP TABLE") {
         "DROP TABLE".to_string()
@@ -2439,26 +2432,21 @@ async fn execute_sql_rows_only(
     };
 
     match session
-        .execute_with_dialect_and_cancel(
+        .execute_positional_with_dialect_and_cancel(
             raw_sql,
             params,
-            QueryLanguage::Sql,
-            None,
             varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
     {
-        Ok(AdapterQueryResult::Rows {
-            columns,
+        Ok(AdapterPositionalResult::Rows {
+            columns: _,
             rows,
             total_rows,
         }) => {
             for row in rows {
-                let vals = columns
-                    .iter()
-                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
-                    .collect();
+                let vals = row.iter().map(value_to_pg_text).collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
             let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
@@ -3971,6 +3959,172 @@ mod tests {
             .iter()
             .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains('1')));
         run_simple_query_collect(&mut c2, "COMMIT;").await;
+
+        handle.abort();
+    }
+
+    fn decode_row_desc_names(payload: &[u8]) -> Vec<(String, i16)> {
+        let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut off = 2;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let end = payload[off..]
+                .iter()
+                .position(|&b| b == 0)
+                .expect("nul-terminated col name")
+                + off;
+            let name = String::from_utf8(payload[off..end].to_vec()).expect("utf8 col name");
+            off = end + 1;
+            let _table_oid = &payload[off..off + 4];
+            off += 4;
+            let attr_num = i16::from_be_bytes([payload[off], payload[off + 1]]);
+            off += 2;
+            // type_oid (4) + type_size (2) + type_mod (4) + format_code (2)
+            off += 12;
+            out.push((name, attr_num));
+        }
+        out
+    }
+
+    fn decode_data_row_texts(payload: &[u8]) -> Vec<Option<String>> {
+        let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut off = 2;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = i32::from_be_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]);
+            off += 4;
+            if len < 0 {
+                out.push(None);
+            } else {
+                let n = len as usize;
+                out.push(Some(
+                    String::from_utf8(payload[off..off + n].to_vec()).expect("utf8 cell"),
+                ));
+                off += n;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn wave64_pgwire_app_compat_dup_cols_fk_23503_multirow_uniq_serial() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x6a; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-w64j-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut c, _, _) = connect_and_startup(addr, "owner", "default").await;
+
+        run_simple_query_collect(
+            &mut c,
+            "CREATE TABLE authors (id SERIAL PRIMARY KEY, title TEXT NOT NULL);",
+        )
+        .await;
+        run_simple_query_collect(
+            &mut c,
+            "CREATE TABLE books (id BIGSERIAL PRIMARY KEY, author_id BIGINT NOT NULL REFERENCES authors(id), title TEXT NOT NULL, isbn TEXT);",
+        )
+        .await;
+
+        // CREATE UNIQUE INDEX command tag + enforcement (23505).
+        let uniq_tag = run_simple_query_collect(
+            &mut c,
+            "CREATE UNIQUE INDEX idx_books_isbn ON books (isbn);",
+        )
+        .await;
+        assert!(uniq_tag
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("CREATE INDEX")));
+
+        // Multi-row INSERT with SERIAL/BIGSERIAL.
+        let ins_a = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO authors (title) VALUES ('Dr'), ('Prof');",
+        )
+        .await;
+        assert!(ins_a
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("INSERT 0 2")));
+
+        let ins_b = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (1, 'Alpha', 'i1'), (2, 'Beta', 'i2');",
+        )
+        .await;
+        assert!(ins_b
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("INSERT 0 2")));
+
+        // Duplicate unaliased SELECT output column names preserve positional headers and values.
+        let dup_res = run_simple_query_collect(
+            &mut c,
+            "SELECT a.title, b.title FROM authors a JOIN books b ON a.id = b.author_id ORDER BY b.id ASC;",
+        )
+        .await;
+        let row_desc = dup_res
+            .iter()
+            .find(|(t, _)| *t == b'T')
+            .expect("RowDescription");
+        assert_eq!(
+            decode_row_desc_names(&row_desc.1),
+            vec![("title".to_string(), 1), ("title".to_string(), 2)]
+        );
+        let data_rows: Vec<Vec<Option<String>>> = dup_res
+            .iter()
+            .filter(|(t, _)| *t == b'D')
+            .map(|(_, p)| decode_data_row_texts(p))
+            .collect();
+        assert_eq!(
+            data_rows,
+            vec![
+                vec![Some("Dr".to_string()), Some("Alpha".to_string())],
+                vec![Some("Prof".to_string()), Some("Beta".to_string())],
+            ]
+        );
+
+        // Outbound and inbound FK violations return wire SQLSTATE 23503.
+        let fk_ins = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (999, 'Ghost', 'i9');",
+        )
+        .await;
+        assert!(fk_ins
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23503")));
+
+        let fk_del = run_simple_query_collect(&mut c, "DELETE FROM authors WHERE id = 1;").await;
+        assert!(fk_del
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23503")));
+
+        // Unique index violation returns wire SQLSTATE 23505.
+        let uniq_err = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (1, 'Dup', 'i1');",
+        )
+        .await;
+        assert!(uniq_err
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23505")));
 
         handle.abort();
     }

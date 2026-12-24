@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use varta_catalog::{CollectionSchema, SchemaMigration};
-use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
+use varta_types::{Document, ErrorCode, IndexKey, Limits, RecordId, Result, Value, VartaError};
 
 use crate::mvcc::{index_key_for_doc, index_key_tuple_for_doc, CommitSeq, MvccStore};
 use crate::ssi::{IsolationLevel, SsiStats, SsiTracker, SsiWriteSet};
@@ -844,9 +844,12 @@ impl TransactionManager {
                             })?;
                     let empty_excl = BTreeSet::new();
                     if !target_coll.has_fields_tuple_at(&target_fields, &fk_vals, &empty_excl, 0) {
-                        return Err(VartaError::invalid_query(format!(
-                            "foreign key violation during checkpoint recovery on '{collection}'"
-                        )));
+                        return Err(VartaError::foreign_key_violation(
+                            ErrorCode::InvalidQuery,
+                            format!(
+                                "foreign key violation during checkpoint recovery on '{collection}'"
+                            ),
+                        ));
                     }
                 }
             }
@@ -916,9 +919,12 @@ impl TransactionManager {
                     if !any_null
                         && !coll.has_fields_tuple_at(target_fields, &fk_vals, &empty_excl, 0)
                     {
-                        return Err(VartaError::invalid_query(format!(
-                            "self-referencing foreign key violation during checkpoint recovery on '{collection}'"
-                        )));
+                        return Err(VartaError::foreign_key_violation(
+                            ErrorCode::InvalidQuery,
+                            format!(
+                                "self-referencing foreign key violation during checkpoint recovery on '{collection}'"
+                            ),
+                        ));
                     }
                 }
             }
@@ -2071,11 +2077,14 @@ impl Transaction {
                                 &excluded,
                                 guard.latest_seq,
                             ) {
-                                return Err(VartaError::invalid_query(format!(
-                                    "foreign key violation on '{coll_name}.({})' -> '{target_coll_name}.({})'",
-                                    fk_fields.join(","),
-                                    target_fields.join(",")
-                                )));
+                                return Err(VartaError::foreign_key_violation(
+                                    ErrorCode::InvalidQuery,
+                                    format!(
+                                        "foreign key violation on '{coll_name}.({})' -> '{target_coll_name}.({})'",
+                                        fk_fields.join(","),
+                                        target_fields.join(",")
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -2154,9 +2163,12 @@ impl Transaction {
                                 })
                         });
                         if staged_child_ref {
-                            return Err(VartaError::constraint_violation(format!(
-                                "referential integrity violation: '{coll_name}' record is referenced by staged '{child_name}'"
-                            )));
+                            return Err(VartaError::foreign_key_violation(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "referential integrity violation: '{coll_name}' record is referenced by staged '{child_name}'"
+                                ),
+                            ));
                         }
                         let child_coll =
                             guard.store.collections.get(&child_name).ok_or_else(|| {
@@ -2172,9 +2184,12 @@ impl Transaction {
                             &child_excluded,
                             guard.latest_seq,
                         ) {
-                            return Err(VartaError::constraint_violation(format!(
-                                "referential integrity violation: '{coll_name}' record is referenced by '{child_name}'"
-                            )));
+                            return Err(VartaError::foreign_key_violation(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "referential integrity violation: '{coll_name}' record is referenced by '{child_name}'"
+                                ),
+                            ));
                         }
                     }
                 }

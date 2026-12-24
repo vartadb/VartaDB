@@ -24,8 +24,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use varta_core::{
-    resolve_language_version, DurabilityMode, Engine, EngineConfig, QueryLanguage, Session,
-    SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
+    resolve_language_version, DurabilityMode, Engine, EngineConfig, PositionalRows, QueryLanguage,
+    Session, SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION,
+    SQL_COMPATIBILITY_PROFILE,
 };
 pub use varta_query::{Params, QueryOutput};
 pub use varta_security::{
@@ -96,7 +97,7 @@ impl From<VartaError> for AdapterError {
     fn from(err: VartaError) -> Self {
         Self::Engine {
             code: err.code,
-            sqlstate: err.code.sqlstate(),
+            sqlstate: err.pg_sqlstate(),
             message: err.message,
         }
     }
@@ -168,6 +169,22 @@ pub enum AdapterQueryResult {
     Rows {
         columns: Vec<ColumnMeta>,
         rows: Vec<BTreeMap<String, Value>>,
+        total_rows: usize,
+    },
+    Mutated {
+        affected: usize,
+    },
+    Explain {
+        plan: String,
+    },
+}
+
+/// Normalized positional query result preserving duplicate column names and exact order (`W64_03`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdapterPositionalResult {
+    Rows {
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<Value>>,
         total_rows: usize,
     },
     Mutated {
@@ -1096,6 +1113,160 @@ impl AdapterSession {
         }
     }
 
+    /// Executes a SQL statement with explicit [`SqlDialect`], parameters, and cancellation,
+    /// returning positional rows that preserve duplicate `SELECT` output column names (`W64_03`).
+    pub async fn execute_positional_with_dialect_and_cancel(
+        &mut self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<AdapterPositionalResult, AdapterError> {
+        if self.tx_state == TxState::Aborted {
+            return Err(AdapterError::TransactionAborted);
+        }
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                return Err(AdapterError::Cancelled);
+            }
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
+        }
+
+        let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
+        let fut = async {
+            match self.active_txn {
+                Some(txn_id) => {
+                    self.session
+                        .query_managed_positional_with_sql_dialect_cancel(
+                            txn_id,
+                            input,
+                            params,
+                            sql_dialect,
+                            Some(&cancel_token),
+                        )
+                        .await
+                }
+                None => {
+                    self.session
+                        .query_positional_with_sql_dialect_cancel(
+                            input,
+                            params,
+                            sql_dialect,
+                            Some(&cancel_token),
+                        )
+                        .await
+                }
+            }
+        };
+
+        let raw_result = match cancel {
+            Some(c) => {
+                let mut rx = c.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::Cancelled);
+                    }
+                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "query timeout {:?} exceeded",
+                            self.budgets.query_timeout
+                        )));
+                    }
+                    res = fut => res,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "query timeout {:?} exceeded",
+                            self.budgets.query_timeout
+                        )));
+                    }
+                    res = fut => res,
+                }
+            }
+        };
+
+        let preferred_cols = varta_core::sql_select_column_order(input, sql_dialect);
+        match raw_result {
+            Ok((out, pos_opt)) => {
+                let fallback_schema = if matches!(&out, QueryOutput::Rows { total_rows: 0, .. }) {
+                    self.session
+                        .sql_select_column_schema(input, sql_dialect)
+                        .into_iter()
+                        .map(|(name, ft, nullable)| ColumnMeta {
+                            name,
+                            data_type: adapter_type_from_field_type(ft),
+                            nullable,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let (QueryOutput::Rows { total_rows, .. }, Some(pos)) = (&out, pos_opt) {
+                    if *total_rows > self.budgets.max_rows {
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "result row count {total_rows} exceeds max_rows {}",
+                            self.budgets.max_rows
+                        )));
+                    }
+                    let columns = if pos.rows.is_empty() && !fallback_schema.is_empty() {
+                        fallback_schema
+                    } else {
+                        infer_positional_columns(&pos.columns, &pos.rows)
+                    };
+                    return Ok(AdapterPositionalResult::Rows {
+                        columns,
+                        rows: pos.rows,
+                        total_rows: *total_rows,
+                    });
+                }
+                match self.normalize_output_with_order(out, &preferred_cols, &fallback_schema)? {
+                    AdapterQueryResult::Rows {
+                        columns,
+                        rows,
+                        total_rows,
+                    } => {
+                        let pos_rows = rows
+                            .into_iter()
+                            .map(|row| {
+                                columns
+                                    .iter()
+                                    .map(|c| row.get(&c.name).cloned().unwrap_or(Value::Null))
+                                    .collect()
+                            })
+                            .collect();
+                        Ok(AdapterPositionalResult::Rows {
+                            columns,
+                            rows: pos_rows,
+                            total_rows,
+                        })
+                    }
+                    AdapterQueryResult::Mutated { affected } => {
+                        Ok(AdapterPositionalResult::Mutated { affected })
+                    }
+                    AdapterQueryResult::Explain { plan } => {
+                        Ok(AdapterPositionalResult::Explain { plan })
+                    }
+                }
+            }
+            Err(err) => {
+                if self.active_txn.is_some() {
+                    self.tx_state = TxState::Aborted;
+                }
+                Err(err.into())
+            }
+        }
+    }
+
     fn normalize_output(&self, out: QueryOutput) -> Result<AdapterQueryResult, AdapterError> {
         self.normalize_output_with_order(out, &[], &[])
     }
@@ -1211,6 +1382,33 @@ fn infer_columns_with_order(
     for (name, (data_type, nullable)) in col_types {
         out.push(ColumnMeta {
             name,
+            data_type,
+            nullable,
+        });
+    }
+    out
+}
+
+fn infer_positional_columns(col_names: &[String], rows: &[Vec<Value>]) -> Vec<ColumnMeta> {
+    let mut out = Vec::with_capacity(col_names.len());
+    for (idx, name) in col_names.iter().enumerate() {
+        let mut data_type = AdapterType::Null;
+        let mut nullable = rows.is_empty();
+        for row in rows {
+            if let Some(v) = row.get(idx) {
+                let ty = AdapterType::from_value(v);
+                if data_type == AdapterType::Null && ty != AdapterType::Null {
+                    data_type = ty;
+                }
+                if matches!(v, Value::Null) {
+                    nullable = true;
+                }
+            } else {
+                nullable = true;
+            }
+        }
+        out.push(ColumnMeta {
+            name: name.clone(),
             data_type,
             nullable,
         });

@@ -283,6 +283,7 @@ pub enum IrStatement {
     CreateIndex {
         collection: String,
         field: String,
+        unique: bool,
     },
     CreateBranch {
         name: String,
@@ -379,6 +380,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
         Statement::CreateIndex { collection, field } => IrStatement::CreateIndex {
             collection: collection.clone(),
             field: field.clone(),
+            unique: false,
         },
         Statement::Insert { collection, object } => IrStatement::Insert {
             collection: collection.clone(),
@@ -642,7 +644,9 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                             check_field_in_scope(&item.path, scope)?;
                         }
                     }
-                    if !next_scope.insert(item.output_name.clone()) {
+                    if !next_scope.insert(item.output_name.clone())
+                        && q.mode == SemanticMode::VartaQl
+                    {
                         return Err(VartaError::invalid_query(format!(
                             "duplicate projection output name '{}'",
                             item.output_name
