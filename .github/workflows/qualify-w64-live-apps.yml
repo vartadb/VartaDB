@@ -2,6 +2,12 @@ name: Wave 64 Live Synthetic App Qualification (PG16 vs VartaDB)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [p3/wave64-live-app-qual]
+
+concurrency:
+  group: w64-live-apps-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
