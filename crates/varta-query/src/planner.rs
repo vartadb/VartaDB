@@ -2555,8 +2555,28 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?,
         )),
         ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params)?)),
+        ValueExpr::UnaryNeg(inner) => match bind_value_expr(inner, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::Int(i) => i
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or_else(|| VartaError::numeric_overflow("integer negation overflow")),
+            Value::Float(f) => FiniteF64::new(-f.get())
+                .map(Value::Float)
+                .map_err(|_| VartaError::numeric_overflow("float negation overflow")),
+            Value::Decimal(d) => {
+                let neg_m = d
+                    .mantissa()
+                    .checked_neg()
+                    .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?;
+                Ok(Value::Decimal(Decimal::new(neg_m, d.scale())?))
+            }
+            other => Err(VartaError::type_error(format!(
+                "unary '-' not supported for {:?}",
+                other.field_type()
+            ))),
+        },
         ValueExpr::Field(_)
-        | ValueExpr::UnaryNeg(_)
         | ValueExpr::Binary { .. }
         | ValueExpr::Cast { .. }
         | ValueExpr::If { .. }

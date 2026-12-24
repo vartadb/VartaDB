@@ -286,6 +286,44 @@ async fn w64_03_typed_foreign_key_violation_maps_to_pg_sqlstate_23503() {
     );
     assert_ne!(chk_err.pg_sqlstate(), "23503");
     assert_eq!(chk_err.pg_sqlstate(), chk_err.sqlstate());
+
+    // Negative literal type safety: unary '-' on string must fail with TypeError.
+    let neg_str = sess
+        .query_with_sql_dialect(
+            "INSERT INTO children (id, parent_id, amt) VALUES (13, 1, -'abc');",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(neg_str.code, ErrorCode::TypeError);
+
+    // Negative numeric literal in non-CHECK column must persist accurately.
+    sess.query_with_sql_dialect(
+        "CREATE TABLE signed_nums (id BIGINT PRIMARY KEY, delta BIGINT NOT NULL);",
+        Params::new(),
+        SqlDialect::Postgres,
+    )
+    .await
+    .unwrap();
+    sess.query_with_sql_dialect(
+        "INSERT INTO signed_nums (id, delta) VALUES (1, -42);",
+        Params::new(),
+        SqlDialect::Postgres,
+    )
+    .await
+    .unwrap();
+    let sn = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT id, delta FROM signed_nums WHERE delta = -42;",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(sn.len(), 1);
+    assert_eq!(sn[0].get("delta"), Some(&Value::Int(-42)));
 }
 
 #[tokio::test]
