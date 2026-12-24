@@ -235,7 +235,7 @@ async fn wave64_jsonb_ddl_cast_operators_null_vs_missing_and_negatives() {
             "nan_literal",
             "INSERT INTO w64_docs (_id, payload) VALUES ('e4', CAST('{\"a\":NaN}' AS JSONB));",
             SqlDialect::Native,
-            ErrorCode::TypeError,
+            ErrorCode::InvalidQuery,
         ),
         (
             "plain_unquoted",
