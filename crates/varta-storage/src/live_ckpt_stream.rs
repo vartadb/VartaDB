@@ -535,8 +535,8 @@ pub fn write_chunked_live_checkpoint(
     generation: u64,
     chunk_size_bytes: usize,
 ) -> Result<(String, LiveCheckpointIndex)> {
-    let effective_chunk =
-        chunk_size_bytes.min((max_frame_bytes / 2).max(MIN_LIVE_CKPT_CHUNK_BYTES));
+    let validated = validate_chunk_size(chunk_size_bytes)?;
+    let effective_chunk = validated.min((max_frame_bytes / 2).max(MIN_LIVE_CKPT_CHUNK_BYTES));
     let mut writer = LiveCheckpointChunkWriter::new(
         dir,
         state.seq,

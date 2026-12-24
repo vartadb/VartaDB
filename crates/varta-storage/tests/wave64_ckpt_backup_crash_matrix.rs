@@ -24,7 +24,7 @@ use varta_storage::{
     ChunkedBackupReader, ChunkedBackupWriter, DiskConfig, DiskJournal, Failpoint,
     LiveCheckpointIndex, Manifest, StorageOp, WalEntry, BACKUP_FORMAT_CHUNKED_V2,
     MAGIC_LIVE_CKPT_INDEX, MAX_BACKUP_CHUNK_BYTES, MAX_LIVE_CKPT_CHUNK_BYTES,
-    MIN_BACKUP_CHUNK_BYTES, MIN_LIVE_CKPT_CHUNK_BYTES,
+    MIN_BACKUP_CHUNK_BYTES,
 };
 use varta_types::ErrorCode;
 
