@@ -1886,20 +1886,21 @@ fn execute_plan_rows_ctx_pos(
                         }
                     }
                     PhysicalStage::Distinct => {
-                        let mut seen = BTreeSet::new();
                         let mut deduped = Vec::with_capacity(items.len());
                         if let Some(prev_pos) = pos_rows.take() {
+                            let mut seen_pos = BTreeSet::new();
                             let mut deduped_pos = Vec::with_capacity(prev_pos.len());
                             for ((tie, row), pr) in items.into_iter().zip(prev_pos) {
-                                if seen.insert(row_values_dedup_key(&pr)?) {
+                                if seen_pos.insert(row_values_dedup_key(&pr)?) {
                                     deduped.push((tie, row));
                                     deduped_pos.push(pr);
                                 }
                             }
                             pos_rows = Some(deduped_pos);
                         } else {
+                            let mut seen_named = BTreeSet::new();
                             for (tie, row) in items {
-                                if seen.insert(row_dedup_key(&row)?) {
+                                if seen_named.insert(row_dedup_key(&row)?) {
                                     deduped.push((tie, row));
                                 }
                             }
