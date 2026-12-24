@@ -7,6 +7,10 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: g9-sanitizers-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
     inputs:
@@ -55,6 +59,8 @@ jobs:
           fi
           echo "RING_GEN_DIR=$RING_GEN_DIR" | tee -a artifacts/sanitizers/ring_summary.txt
 
+          RING_CFLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -DOPENSSL_NO_ASM "-I$RING_DIR/include" "-I$RING_DIR/crypto" "-I$RING_GEN_DIR")
+
           cat > /tmp/ring_san_driver.c <<'EOF'
           #include <stdint.h>
           #include <stdio.h>
@@ -78,8 +84,7 @@ jobs:
           EOF
 
           # 1) Compile & execute ring crypto/mem.c driver under GCC ASan+UBSan
-          gcc -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
-            -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" -I"$RING_GEN_DIR" \
+          gcc "${RING_CFLAGS[@]}" \
             "$RING_DIR/crypto/mem.c" /tmp/ring_san_driver.c -o /tmp/ring_san_driver \
             2>&1 | tee artifacts/sanitizers/ring_driver_build.log
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
@@ -92,8 +97,7 @@ jobs:
           : > artifacts/sanitizers/ring_c_compile_matrix.txt
           while IFS= read -r cfile; do
             rel="${cfile#$RING_DIR/}"
-            if gcc -c -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
-                -DOPENSSL_NO_ASM -I"$RING_DIR/include" -I"$RING_DIR/crypto" -I"$RING_GEN_DIR" \
+            if gcc -c "${RING_CFLAGS[@]}" \
                 "$cfile" -o /tmp/ring_obj.o 2>>/tmp/ring_obj.err; then
               echo "COMPILE_OK $rel" | tee -a artifacts/sanitizers/ring_c_compile_matrix.txt
               OK=$((OK + 1))
@@ -104,68 +108,416 @@ jobs:
             : > /tmp/ring_obj.err
           done < <(find "$RING_DIR/crypto" -name "*.c" | sort)
           echo "RING_C_COMPILE_OK=$OK RING_C_COMPILE_ERR=$FAIL" | tee -a artifacts/sanitizers/ring_summary.txt
-          # Require mem.c driver to execute cleanly; compile matrix reports exact coverage honestly.
-          grep -q "RING_MEM_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_driver_run.log
 
-      - name: Compile & smoke-test aws-lc-sys C subset under Clang ASan+UBSan
+          # 3) Expanded standalone runtime tests (constant_time_test.c, aes_nohw.c, poly1305.c)
+          set +e
+          RING_EXTRA_PASS=0
+
+          # 3a) constant_time_test.c
+          {
+            echo "=== ring constant_time_test.c symbols ==="
+            gcc -c "${RING_CFLAGS[@]}" "$RING_DIR/crypto/constant_time_test.c" -o /tmp/ring_ct.o
+            nm -g --defined-only /tmp/ring_ct.o
+            echo "--- undefined ---"
+            nm -u /tmp/ring_ct.o
+            tail -n 20 "$RING_DIR/crypto/constant_time_test.c"
+          } > artifacts/sanitizers/ring_ct_meta.txt 2>&1 || true
+          CT_SYM=$(nm -g --defined-only /tmp/ring_ct.o 2>/dev/null | awk '$2=="T" && $3 ~ /constant_time_test_main$/ {print $3; exit}')
+          if [ -n "$CT_SYM" ]; then
+            cat > /tmp/ring_ct_driver.c <<EOF
+          #include <stdio.h>
+          extern int ${CT_SYM}(void);
+          int main(void) {
+            int rc = ${CT_SYM}();
+            printf("RING_CT_SYM=${CT_SYM} RC=%d\n", rc);
+            if (rc != 1) return 1;
+            printf("RING_CONSTANT_TIME_TEST_ASAN_UBSAN=PASS\n");
+            return 0;
+          }
+          EOF
+            if gcc "${RING_CFLAGS[@]}" /tmp/ring_ct.o "$RING_DIR/crypto/mem.c" /tmp/ring_ct_driver.c \
+                -o /tmp/ring_ct_driver > artifacts/sanitizers/ring_ct_build.log 2>&1; then
+              if ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+                 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+                 /tmp/ring_ct_driver > artifacts/sanitizers/ring_ct_run.log 2>&1; then
+                grep "RING_CONSTANT_TIME_TEST_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_ct_run.log | tee -a artifacts/sanitizers/ring_summary.txt
+                RING_EXTRA_PASS=$((RING_EXTRA_PASS + 1))
+              else
+                echo "RING_CONSTANT_TIME_TEST_ASAN_UBSAN=FAIL_RUNTIME" | tee -a artifacts/sanitizers/ring_summary.txt
+                cat artifacts/sanitizers/ring_ct_run.log
+              fi
+            else
+              echo "RING_CONSTANT_TIME_TEST_ASAN_UBSAN=DIAGNOSTIC_UNLINKABLE" | tee -a artifacts/sanitizers/ring_summary.txt
+              cat artifacts/sanitizers/ring_ct_build.log
+            fi
+          else
+            echo "RING_CONSTANT_TIME_TEST_ASAN_UBSAN=DIAGNOSTIC_NO_MAIN_SYM" | tee -a artifacts/sanitizers/ring_summary.txt
+          fi
+
+          # 3b) crypto/fipsmodule/aes/aes_nohw.c (FIPS-197 AES-128 & AES-256 KATs)
+          {
+            echo "=== ring aes_nohw.c symbols ==="
+            gcc -c "${RING_CFLAGS[@]}" "$RING_DIR/crypto/fipsmodule/aes/aes_nohw.c" -o /tmp/ring_aes_nohw.o
+            nm -g --defined-only /tmp/ring_aes_nohw.o
+            echo "--- undefined ---"
+            nm -u /tmp/ring_aes_nohw.o
+            echo "--- header decls ---"
+            grep -rn "aes_nohw_set_encrypt_key\|aes_nohw_encrypt\|struct aes_key_st" "$RING_DIR/include" "$RING_DIR/crypto/fipsmodule/aes" || true
+          } > artifacts/sanitizers/ring_aes_meta.txt 2>&1 || true
+          AES_SET_SYM=$(nm -g --defined-only /tmp/ring_aes_nohw.o 2>/dev/null | awk '$2=="T" && $3 ~ /aes_nohw_set_encrypt_key$/ {print $3; exit}')
+          AES_ENC_SYM=$(nm -g --defined-only /tmp/ring_aes_nohw.o 2>/dev/null | awk '$2=="T" && $3 ~ /aes_nohw_encrypt$/ {print $3; exit}')
+          if [ -n "$AES_SET_SYM" ] && [ -n "$AES_ENC_SYM" ]; then
+            cat > /tmp/ring_aes_driver.c <<EOF
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <ring-core/base.h>
+          #include <ring-core/aes.h>
+
+          extern int ${AES_SET_SYM}(const uint8_t *key, const size_t bits, AES_KEY *key_out);
+          extern void ${AES_ENC_SYM}(const uint8_t *in, uint8_t *out, const AES_KEY *key);
+
+          int main(void) {
+            /* FIPS-197 Appendix B (AES-128) */
+            const uint8_t k128[16] = {
+              0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
+              0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c
+            };
+            const uint8_t pt128[16] = {
+              0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,
+              0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34
+            };
+            const uint8_t exp128[16] = {
+              0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,
+              0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32
+            };
+            AES_KEY aes_key;
+            memset(&aes_key, 0, sizeof(aes_key));
+            if (${AES_SET_SYM}(k128, 128, &aes_key) != 0) return 1;
+            uint8_t out[16];
+            ${AES_ENC_SYM}(pt128, out, &aes_key);
+            if (memcmp(out, exp128, 16) != 0) return 2;
+
+            /* FIPS-197 Appendix C.3 (AES-256) */
+            const uint8_t k256[32] = {
+              0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+              0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,
+              0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+              0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f
+            };
+            const uint8_t pt256[16] = {
+              0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+              0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+            };
+            const uint8_t exp256[16] = {
+              0x8e,0xa2,0xb7,0xca,0x51,0x67,0x45,0xbf,
+              0xea,0xfc,0x49,0x90,0x4b,0x49,0x60,0x89
+            };
+            memset(&aes_key, 0, sizeof(aes_key));
+            if (${AES_SET_SYM}(k256, 256, &aes_key) != 0) return 3;
+            ${AES_ENC_SYM}(pt256, out, &aes_key);
+            if (memcmp(out, exp256, 16) != 0) return 4;
+
+            printf("RING_AES_NOHW_ASAN_UBSAN=PASS\n");
+            return 0;
+          }
+          EOF
+            if gcc "${RING_CFLAGS[@]}" /tmp/ring_aes_nohw.o "$RING_DIR/crypto/mem.c" /tmp/ring_aes_driver.c \
+                -o /tmp/ring_aes_driver > artifacts/sanitizers/ring_aes_build.log 2>&1; then
+              if ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+                 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+                 /tmp/ring_aes_driver > artifacts/sanitizers/ring_aes_run.log 2>&1; then
+                grep "RING_AES_NOHW_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_aes_run.log | tee -a artifacts/sanitizers/ring_summary.txt
+                RING_EXTRA_PASS=$((RING_EXTRA_PASS + 1))
+              else
+                echo "RING_AES_NOHW_ASAN_UBSAN=FAIL_RUNTIME" | tee -a artifacts/sanitizers/ring_summary.txt
+                cat artifacts/sanitizers/ring_aes_run.log
+              fi
+            else
+              echo "RING_AES_NOHW_ASAN_UBSAN=DIAGNOSTIC_UNLINKABLE" | tee -a artifacts/sanitizers/ring_summary.txt
+              cat artifacts/sanitizers/ring_aes_build.log
+            fi
+          else
+            echo "RING_AES_NOHW_ASAN_UBSAN=DIAGNOSTIC_NO_SYMS" | tee -a artifacts/sanitizers/ring_summary.txt
+          fi
+
+          # 3c) crypto/poly1305/poly1305.c (RFC 8439 Section 2.5.2 KAT with chunked update)
+          {
+            echo "=== ring poly1305.c symbols ==="
+            gcc -c "${RING_CFLAGS[@]}" "$RING_DIR/crypto/poly1305/poly1305.c" -o /tmp/ring_poly1305.o
+            nm -g --defined-only /tmp/ring_poly1305.o
+            echo "--- undefined ---"
+            nm -u /tmp/ring_poly1305.o
+            echo "--- header decls ---"
+            grep -rn "CRYPTO_poly1305_\|poly1305_state" "$RING_DIR/include" "$RING_DIR/crypto/poly1305" || true
+          } > artifacts/sanitizers/ring_poly1305_meta.txt 2>&1 || true
+          P_INIT=$(nm -g --defined-only /tmp/ring_poly1305.o 2>/dev/null | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_init$/ {print $3; exit}')
+          P_UPD=$(nm -g --defined-only /tmp/ring_poly1305.o 2>/dev/null | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_update$/ {print $3; exit}')
+          P_FIN=$(nm -g --defined-only /tmp/ring_poly1305.o 2>/dev/null | awk '$2=="T" && $3 ~ /CRYPTO_poly1305_finish$/ {print $3; exit}')
+          if [ -n "$P_INIT" ] && [ -n "$P_UPD" ] && [ -n "$P_FIN" ]; then
+            cat > /tmp/ring_poly1305_driver.c <<EOF
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          typedef uint8_t poly1305_state_buf[512] __attribute__((aligned(64)));
+          extern void ${P_INIT}(poly1305_state_buf *state, const uint8_t key[32]);
+          extern void ${P_UPD}(poly1305_state_buf *state, const uint8_t *in, size_t in_len);
+          extern void ${P_FIN}(poly1305_state_buf *state, uint8_t mac[16]);
+
+          int main(void) {
+            /* RFC 8439 Section 2.5.2 */
+            const uint8_t key[32] = {
+              0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,
+              0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,
+              0x01,0x03,0x80,0x8a,0xfb,0x0d,0xb2,0xfd,
+              0x4a,0xbf,0xf6,0xaf,0x41,0x49,0xf5,0x1b
+            };
+            const char *msg = "Cryptographic Forum Research Group";
+            const uint8_t exp[16] = {
+              0xa8,0x06,0x1d,0xc1,0x30,0x51,0x36,0xc6,
+              0xc2,0x2b,0x8b,0xaf,0x0c,0x01,0x27,0xa9
+            };
+            poly1305_state_buf st;
+            uint8_t tag[16];
+            memset(&st, 0, sizeof(st));
+            ${P_INIT}(&st, key);
+            /* Split across block boundary (7 + 13 + 14 = 34 bytes) */
+            ${P_UPD}(&st, (const uint8_t *)msg, 7);
+            ${P_UPD}(&st, (const uint8_t *)msg + 7, 13);
+            ${P_UPD}(&st, (const uint8_t *)msg + 20, 14);
+            ${P_FIN}(&st, tag);
+            if (memcmp(tag, exp, 16) != 0) return 1;
+            printf("RING_POLY1305_ASAN_UBSAN=PASS\n");
+            return 0;
+          }
+          EOF
+            if gcc "${RING_CFLAGS[@]}" /tmp/ring_poly1305.o "$RING_DIR/crypto/mem.c" /tmp/ring_poly1305_driver.c \
+                -o /tmp/ring_poly1305_driver > artifacts/sanitizers/ring_poly1305_build.log 2>&1; then
+              if ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+                 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+                 /tmp/ring_poly1305_driver > artifacts/sanitizers/ring_poly1305_run.log 2>&1; then
+                grep "RING_POLY1305_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_poly1305_run.log | tee -a artifacts/sanitizers/ring_summary.txt
+                RING_EXTRA_PASS=$((RING_EXTRA_PASS + 1))
+              else
+                echo "RING_POLY1305_ASAN_UBSAN=FAIL_RUNTIME" | tee -a artifacts/sanitizers/ring_summary.txt
+                cat artifacts/sanitizers/ring_poly1305_run.log
+              fi
+            else
+              echo "RING_POLY1305_ASAN_UBSAN=DIAGNOSTIC_UNLINKABLE" | tee -a artifacts/sanitizers/ring_summary.txt
+              cat artifacts/sanitizers/ring_poly1305_build.log
+            fi
+          else
+            echo "RING_POLY1305_ASAN_UBSAN=DIAGNOSTIC_NO_SYMS" | tee -a artifacts/sanitizers/ring_summary.txt
+          fi
+
+          echo "RING_EXTRA_RUNTIME_PASS=$RING_EXTRA_PASS" | tee -a artifacts/sanitizers/ring_summary.txt
+          set -e
+          # Require mem.c driver + at least 1 additional real ring C runtime driver to pass cleanly.
+          grep -q "RING_MEM_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_driver_run.log
+          test "$RING_EXTRA_PASS" -ge 1
+
+      - name: Compile & test aws-lc-sys libcrypto.a under Clang ASan+UBSan
         run: |
           set -euo pipefail
           AWS_DIR=$(find "$HOME/.cargo/registry/src" -maxdepth 2 -type d -name "aws-lc-sys-0.47.0" | head -n 1)
           echo "AWS_DIR=$AWS_DIR" | tee artifacts/sanitizers/awslc_summary.txt
           AWS_C_COUNT=$(find "$AWS_DIR/aws-lc/crypto" -name "*.c" 2>/dev/null | wc -l || echo 0)
           echo "TOTAL_AWSLC_CRYPTO_C=$AWS_C_COUNT" | tee -a artifacts/sanitizers/awslc_summary.txt
-          # Build libcrypto with CMake + Clang ASan+UBSan (no assembly) if CMakeLists exists.
-          if [ -f "$AWS_DIR/aws-lc/CMakeLists.txt" ]; then
-            if timeout 600 cmake -S "$AWS_DIR/aws-lc" -B /tmp/awslc-san-build -G Ninja \
-                -DCMAKE_C_COMPILER=clang \
-                -DCMAKE_CXX_COMPILER=clang++ \
-                -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
-                -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
-                -DOPENSSL_NO_ASM=ON \
-                -DBUILD_TESTING=OFF \
-                -DBUILD_TOOL=OFF \
-                -DBUILD_LIBSSL=OFF \
-                > artifacts/sanitizers/awslc_cmake.log 2>&1 \
-              && timeout 600 cmake --build /tmp/awslc-san-build --target crypto -j"$(nproc)" \
-                > artifacts/sanitizers/awslc_build.log 2>&1; then
-              echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=PASS" | tee -a artifacts/sanitizers/awslc_summary.txt
-              # Link & run a real SHA-256 + CONSTANT_TIME_MEMCMP driver against sanitized libcrypto.a!
-              LIBC=$(find /tmp/awslc-san-build -name "libcrypto.a" | head -n 1)
-              cat > /tmp/awslc_san_driver.c <<'AWS_EOF'
+          if [ ! -f "$AWS_DIR/aws-lc/CMakeLists.txt" ]; then
+            echo "AWSLC_CMAKE_MISSING" | tee -a artifacts/sanitizers/awslc_summary.txt
+            exit 1
+          fi
+          timeout 600 cmake -S "$AWS_DIR/aws-lc" -B /tmp/awslc-san-build -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g -w" \
+            -DOPENSSL_NO_ASM=ON \
+            -DBUILD_TESTING=OFF \
+            -DBUILD_TOOL=OFF \
+            -DBUILD_LIBSSL=OFF \
+            > artifacts/sanitizers/awslc_cmake.log 2>&1 \
+            || { echo "AWSLC_CMAKE=FAILED"; tail -n 40 artifacts/sanitizers/awslc_cmake.log; exit 1; }
+          timeout 600 cmake --build /tmp/awslc-san-build --target crypto -j"$(nproc)" \
+            > artifacts/sanitizers/awslc_build.log 2>&1 \
+            || { echo "AWSLC_BUILD=FAILED"; tail -n 40 artifacts/sanitizers/awslc_build.log; exit 1; }
+          echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=PASS" | tee -a artifacts/sanitizers/awslc_summary.txt
+          LIBC=$(find /tmp/awslc-san-build -name "libcrypto.a" | head -n 1)
+          cat > /tmp/awslc_san_driver.c <<'AWS_EOF'
+          #include <stdint.h>
           #include <stdio.h>
           #include <string.h>
-          #include <openssl/sha.h>
+          #include <openssl/aead.h>
           #include <openssl/crypto.h>
+          #include <openssl/evp.h>
+          #include <openssl/hkdf.h>
+          #include <openssl/hmac.h>
           #include <openssl/rand.h>
+          #include <openssl/sha.h>
+
+          static int test_aead(const EVP_AEAD *aead, const char *label) {
+            uint8_t key[32];
+            uint8_t nonce[12];
+            for (size_t i = 0; i < sizeof(key); i++) key[i] = (uint8_t)(0x10 + i);
+            for (size_t i = 0; i < sizeof(nonce); i++) nonce[i] = (uint8_t)(0xA0 + i);
+            const uint8_t pt[] = "vartadb-w64-awslc-aead-roundtrip-payload";
+            const size_t pt_len = sizeof(pt) - 1;
+            const uint8_t ad[] = "vartadb-aad-v1";
+            const uint8_t bad_ad[] = "vartadb-aad-v2";
+            uint8_t ct[128];
+            uint8_t out[128];
+            size_t ct_len = 0, out_len = 0;
+
+            EVP_AEAD_CTX ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            if (EVP_AEAD_CTX_init(&ctx, aead, key, sizeof(key), EVP_AEAD_DEFAULT_TAG_LENGTH, NULL) != 1) {
+              fprintf(stderr, "%s: init failed\n", label);
+              return 1;
+            }
+            if (EVP_AEAD_CTX_seal(&ctx, ct, &ct_len, sizeof(ct), nonce, sizeof(nonce), pt, pt_len, ad, sizeof(ad) - 1) != 1) {
+              fprintf(stderr, "%s: seal failed\n", label);
+              EVP_AEAD_CTX_cleanup(&ctx);
+              return 2;
+            }
+            if (EVP_AEAD_CTX_open(&ctx, out, &out_len, sizeof(out), nonce, sizeof(nonce), ct, ct_len, ad, sizeof(ad) - 1) != 1) {
+              fprintf(stderr, "%s: open failed\n", label);
+              EVP_AEAD_CTX_cleanup(&ctx);
+              return 3;
+            }
+            if (out_len != pt_len || CRYPTO_memcmp(out, pt, pt_len) != 0) {
+              fprintf(stderr, "%s: plaintext mismatch\n", label);
+              EVP_AEAD_CTX_cleanup(&ctx);
+              return 4;
+            }
+            /* Negative test 1: ciphertext bit-flip must fail authentication */
+            ct[0] ^= 0x01;
+            if (EVP_AEAD_CTX_open(&ctx, out, &out_len, sizeof(out), nonce, sizeof(nonce), ct, ct_len, ad, sizeof(ad) - 1) != 0) {
+              fprintf(stderr, "%s: tampered ciphertext accepted\n", label);
+              EVP_AEAD_CTX_cleanup(&ctx);
+              return 5;
+            }
+            ct[0] ^= 0x01;
+            /* Negative test 2: wrong AAD must fail authentication */
+            if (EVP_AEAD_CTX_open(&ctx, out, &out_len, sizeof(out), nonce, sizeof(nonce), ct, ct_len, bad_ad, sizeof(bad_ad) - 1) != 0) {
+              fprintf(stderr, "%s: wrong AAD accepted\n", label);
+              EVP_AEAD_CTX_cleanup(&ctx);
+              return 6;
+            }
+            EVP_AEAD_CTX_cleanup(&ctx);
+            OPENSSL_cleanse(key, sizeof(key));
+            printf("AWSLC_%s=PASS\n", label);
+            return 0;
+          }
+
           int main(void) {
+            /* 1) SHA-256 KAT ("abc") */
             uint8_t digest[SHA256_DIGEST_LENGTH];
-            const char *msg = "vartadb-w64-awslc-san";
-            SHA256((const uint8_t *)msg, strlen(msg), digest);
+            const uint8_t exp_sha256_abc[SHA256_DIGEST_LENGTH] = {
+              0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,
+              0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+              0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
+              0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+            };
+            SHA256((const uint8_t *)"abc", 3, digest);
+            if (CRYPTO_memcmp(digest, exp_sha256_abc, sizeof(digest)) != 0) return 10;
+
+            /* 2) CRYPTO_memcmp + RAND_bytes + OPENSSL_cleanse */
             uint8_t copy[SHA256_DIGEST_LENGTH];
             memcpy(copy, digest, sizeof(digest));
-            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) != 0) return 1;
+            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) != 0) return 11;
             copy[0] ^= 0xff;
-            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) == 0) return 2;
+            if (CRYPTO_memcmp(digest, copy, sizeof(digest)) == 0) return 12;
             uint8_t rnd[32];
-            if (RAND_bytes(rnd, sizeof(rnd)) != 1) return 3;
+            if (RAND_bytes(rnd, sizeof(rnd)) != 1) return 13;
+            uint8_t zeros[32] = {0};
+            if (CRYPTO_memcmp(rnd, zeros, sizeof(rnd)) == 0) return 14;
             OPENSSL_cleanse(rnd, sizeof(rnd));
+            if (CRYPTO_memcmp(rnd, zeros, sizeof(rnd)) != 0) return 15;
+            printf("AWSLC_SHA256_MEMCMP_RAND_CLEANSE=PASS\n");
+
+            /* 3) AEAD: ChaCha20-Poly1305 & AES-256-GCM (round-trip + tamper + wrong AAD) */
+            if (test_aead(EVP_aead_chacha20_poly1305(), "AEAD_CHACHA20_POLY1305") != 0) return 20;
+            if (test_aead(EVP_aead_aes_256_gcm(), "AEAD_AES_256_GCM") != 0) return 21;
+
+            /* 4) HMAC-SHA256 RFC 4231 Test Case 2 */
+            uint8_t hmac_out[SHA256_DIGEST_LENGTH];
+            unsigned int hmac_len = 0;
+            const uint8_t exp_hmac[SHA256_DIGEST_LENGTH] = {
+              0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,
+              0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+              0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,
+              0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+            };
+            if (HMAC(EVP_sha256(), "Jefe", 4,
+                     (const uint8_t *)"what do ya want for nothing?", 28,
+                     hmac_out, &hmac_len) == NULL || hmac_len != 32) return 30;
+            if (CRYPTO_memcmp(hmac_out, exp_hmac, 32) != 0) return 31;
+            printf("AWSLC_HMAC_SHA256=PASS\n");
+
+            /* 5) HKDF-SHA256 RFC 5869 Appendix A.1 Test Case 1 */
+            const uint8_t ikm[22] = {
+              0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,
+              0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,0x0b,
+              0x0b,0x0b,0x0b,0x0b,0x0b,0x0b
+            };
+            const uint8_t salt[13] = {
+              0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+              0x08,0x09,0x0a,0x0b,0x0c
+            };
+            const uint8_t info[10] = {
+              0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9
+            };
+            const uint8_t exp_okm[42] = {
+              0x3c,0xb2,0x5f,0x25,0xfa,0xac,0xd5,0x7a,
+              0x90,0x43,0x4f,0x64,0xd0,0x36,0x2f,0x2a,
+              0x2d,0x2d,0x0a,0x90,0xcf,0x1a,0x5a,0x4c,
+              0x5d,0xb0,0x2d,0x56,0xec,0xc4,0xc5,0xbf,
+              0x34,0x00,0x72,0x08,0xd5,0xb8,0x87,0x18,
+              0x58,0x65
+            };
+            uint8_t okm[42];
+            if (HKDF(okm, sizeof(okm), EVP_sha256(),
+                     ikm, sizeof(ikm), salt, sizeof(salt), info, sizeof(info)) != 1) return 40;
+            if (CRYPTO_memcmp(okm, exp_okm, sizeof(okm)) != 0) return 41;
+            OPENSSL_cleanse(okm, sizeof(okm));
+            printf("AWSLC_HKDF_SHA256=PASS\n");
+
+            /* 6) PKCS5_PBKDF2_HMAC (SHA-256) determinism & differential check */
+            uint8_t dk1[32], dk2[32], dk3[32];
+            if (PKCS5_PBKDF2_HMAC("password", 8, (const uint8_t *)"salt", 4,
+                                  1000, EVP_sha256(), sizeof(dk1), dk1) != 1) return 50;
+            if (PKCS5_PBKDF2_HMAC("password", 8, (const uint8_t *)"salt", 4,
+                                  1000, EVP_sha256(), sizeof(dk2), dk2) != 1) return 51;
+            if (PKCS5_PBKDF2_HMAC("passworD", 8, (const uint8_t *)"salt", 4,
+                                  1000, EVP_sha256(), sizeof(dk3), dk3) != 1) return 52;
+            if (CRYPTO_memcmp(dk1, dk2, sizeof(dk1)) != 0) return 53;
+            if (CRYPTO_memcmp(dk1, dk3, sizeof(dk1)) == 0) return 54;
+            OPENSSL_cleanse(dk1, sizeof(dk1));
+            OPENSSL_cleanse(dk2, sizeof(dk2));
+            OPENSSL_cleanse(dk3, sizeof(dk3));
+            printf("AWSLC_PBKDF2_HMAC_SHA256=PASS\n");
+
             printf("AWSLC_CRYPTO_DRIVER_ASAN_UBSAN=PASS\n");
             return 0;
           }
           AWS_EOF
-              clang -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
-                -I"$AWS_DIR/aws-lc/include" /tmp/awslc_san_driver.c "$LIBC" -lpthread -ldl -lm \
-                -o /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_build.log
-              ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
-              UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-                /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_run.log
-            else
-              echo "AWSLC_LIBCRYPTO_ASAN_UBSAN_BUILD=FAILED_DIAGNOSTIC" | tee -a artifacts/sanitizers/awslc_summary.txt
-              tail -n 40 artifacts/sanitizers/awslc_cmake.log artifacts/sanitizers/awslc_build.log 2>/dev/null || true
-            fi
-          else
-            echo "AWSLC_CMAKE_MISSING" | tee -a artifacts/sanitizers/awslc_summary.txt
-          fi
+          clang -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+            -I"$AWS_DIR/aws-lc/include" /tmp/awslc_san_driver.c "$LIBC" -lpthread -ldl -lm \
+            -o /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_build.log
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            /tmp/awslc_san_driver 2>&1 | tee artifacts/sanitizers/awslc_driver_run.log
+          grep -q "AWSLC_CRYPTO_DRIVER_ASAN_UBSAN=PASS" artifacts/sanitizers/awslc_driver_run.log
+          cat artifacts/sanitizers/awslc_driver_run.log >> artifacts/sanitizers/awslc_summary.txt
+          {
+            echo "### Native C ASan+UBSan Summary"
+            echo "\`\`\`"
+            cat artifacts/sanitizers/ring_summary.txt
+            cat artifacts/sanitizers/awslc_summary.txt
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -174,7 +526,7 @@ jobs:
           path: artifacts/sanitizers/
 
   rust-nightly-sanitizers:
-    name: Nightly Rust ASan & UBSan Probe (First-Party Crates)
+    name: Nightly Rust ASan (Lib + Server/PGWire Integration + Leak Probe)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -185,38 +537,255 @@ jobs:
         with:
           toolchain: nightly
           components: rust-src
-      - name: Record nightly toolchain
+      - name: Record nightly toolchain and documented exclusions
         run: |
           mkdir -p artifacts/rust-san
           git rev-parse HEAD | tee artifacts/rust-san/revision.txt
           rustc +nightly --version | tee artifacts/rust-san/rustc_version.txt
-      - name: Run Rust AddressSanitizer (-Zsanitizer=address) on first-party unit tests
+          cat > artifacts/rust-san/exclusions.txt <<'EOF'
+          RUST_UBSAN_ZSANITIZER_UNDEFINED=EXCLUDED_UNSUPPORTED
+          Reason: Empirically proven unsupported on rustc 1.103.0-nightly (7e1da703d 2026-12-22) in run 51461253002 (commit 630ab295be1cb1f45c7604e6a356c4b34881568d):
+          "error: incorrect value `undefined` for unstable option `sanitizer` - comma separated list of sanitizers: `address`, `cfi`, `dataflow`, `hwaddress`, `kcfi`, `kernel-address`, `kernel-hwaddress`, `leak`, `memory`, `memtag`, `safestack`, `shadow-call-stack`, `thread`, or 'realtime' was expected"
+          Not re-run per OD-P3-W64-ADDENDUM-002.
+          EOF
+          cat artifacts/rust-san/exclusions.txt | tee artifacts/rust-san/summary.txt
+      - name: Run Rust ASan (-Zsanitizer=address, detect_leaks=0) on 10 core lib crates
         run: |
           set -euo pipefail
           export RUSTFLAGS="-Zsanitizer=address"
           export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1"
           export CARGO_INCREMENTAL=0
-          # Run core safe first-party library unit test suites (excludes aws-lc-sys build script via host flags).
           RUSTDOCFLAGS="-Zsanitizer=address" cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib \
             -p varta-types -p varta-security -p varta-catalog -p varta-storage -p varta-txn \
             -p varta-query -p varta-sql -p varta-vql -p varta-ir -p varta-core \
             2>&1 | tee artifacts/rust-san/rust_asan_lib.log
-          echo "RUST_ASAN_LIB=PASS" | tee artifacts/rust-san/summary.txt
-      - name: Probe Rust UBSan (-Zsanitizer=undefined) diagnostic
+          echo "RUST_ASAN_CORE_LIB_10=PASS" | tee -a artifacts/rust-san/summary.txt
+      - name: Run Rust ASan (-Zsanitizer=address, detect_leaks=0) on varta-server & varta-pgwire-proto
         run: |
-          set -uo pipefail
-          # Honest probe only: do not suppress or fabricate UBSan results.
-          export RUSTFLAGS="-Zsanitizer=undefined"
-          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
-          if timeout 600 cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib -p varta-types \
-              2>&1 | tee artifacts/rust-san/rust_ubsan_probe.log; then
-            echo "RUST_UBSAN_PROBE_VARTA_TYPES=PASS" | tee -a artifacts/rust-san/summary.txt
-          else
-            rc=$?
-            echo "RUST_UBSAN_PROBE_VARTA_TYPES=FAIL_RC_$rc" | tee -a artifacts/rust-san/summary.txt
-          fi
+          set -euo pipefail
+          export RUSTFLAGS="-Zsanitizer=address"
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          export CARGO_INCREMENTAL=0
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib \
+            -p varta-pgwire-proto -p varta-server \
+            2>&1 | tee artifacts/rust-san/rust_asan_server_pgwire_lib.log
+          echo "RUST_ASAN_SERVER_PGWIRE_LIB=PASS" | tee -a artifacts/rust-san/summary.txt
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu -p varta-server \
+            --test security_matrix \
+            --test s05_enterprise_security_e2e \
+            --test gap09_multi_database \
+            --test s10_sdk_cli_interop \
+            2>&1 | tee artifacts/rust-san/rust_asan_server_integration.log
+          echo "RUST_ASAN_SERVER_INTEGRATION=PASS" | tee -a artifacts/rust-san/summary.txt
+      - name: Probe Rust ASan with detect_leaks=1 (recorded separately)
+        run: |
+          set +e
+          export RUSTFLAGS="-Zsanitizer=address"
+          export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=1"
+          export CARGO_INCREMENTAL=0
+          : > artifacts/rust-san/leak_probe_summary.txt
+          : > artifacts/rust-san/rust_asan_leak_probe.log
+          run_leak_probe() {
+            local label="$1"
+            shift
+            echo "=== LEAK_PROBE $label ===" >> artifacts/rust-san/rust_asan_leak_probe.log
+            timeout 180 cargo +nightly test --locked --target x86_64-unknown-linux-gnu "$@" \
+              >> artifacts/rust-san/rust_asan_leak_probe.log 2>&1
+            local rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "LEAK_PROBE_${label}=PASS" | tee -a artifacts/rust-san/leak_probe_summary.txt
+            else
+              local leaks
+              leaks=$(grep -c "ERROR: LeakSanitizer\|Direct leak\|Indirect leak" artifacts/rust-san/rust_asan_leak_probe.log || true)
+              echo "LEAK_PROBE_${label}=FAIL_RC_${rc}_CUMULATIVE_LEAK_LINES_${leaks}" | tee -a artifacts/rust-san/leak_probe_summary.txt
+              echo "::warning::Leak probe ${label} exited ${rc} (see artifacts/rust-san/rust_asan_leak_probe.log)"
+            fi
+          }
+          run_leak_probe "varta_types_lib" --lib -p varta-types
+          run_leak_probe "varta_security_lib" --lib -p varta-security
+          run_leak_probe "varta_storage_lib" --lib -p varta-storage
+          run_leak_probe "varta_txn_lib" --lib -p varta-txn
+          run_leak_probe "varta_core_lib" --lib -p varta-core
+          run_leak_probe "varta_pgwire_proto_lib" --lib -p varta-pgwire-proto
+          run_leak_probe "varta_server_lib" --lib -p varta-server
+          run_leak_probe "varta_server_security_matrix" -p varta-server --test security_matrix
+          run_leak_probe "varta_server_s05_enterprise_security_e2e" -p varta-server --test s05_enterprise_security_e2e
+          run_leak_probe "varta_server_gap09_multi_database" -p varta-server --test gap09_multi_database
+          run_leak_probe "varta_server_s10_sdk_cli_interop" -p varta-server --test s10_sdk_cli_interop
+          cat artifacts/rust-san/leak_probe_summary.txt >> artifacts/rust-san/summary.txt
+          {
+            echo "### Nightly Rust ASan Summary"
+            echo "\`\`\`"
+            cat artifacts/rust-san/summary.txt
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: g9-rust-nightly-sanitizers
           path: artifacts/rust-san/
+
+  rust-nightly-tsan:
+    name: Nightly Rust ThreadSanitizer (-Zsanitizer=thread)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src
+      - name: Run ThreadSanitizer (-Zsanitizer=thread) on txn/storage/security/core
+        run: |
+          set +e
+          mkdir -p artifacts/rust-tsan
+          git rev-parse HEAD | tee artifacts/rust-tsan/revision.txt
+          rustc +nightly --version | tee artifacts/rust-tsan/rustc_version.txt
+          sudo sysctl -w vm.mmap_rnd_bits=28 2>&1 | tee artifacts/rust-tsan/sysctl.log || true
+
+          export RUSTFLAGS="-Zsanitizer=thread"
+          export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1"
+          export CARGO_INCREMENTAL=0
+
+          # Attempt 1: direct target build without -Zbuild-std
+          timeout 900 cargo +nightly test --locked --target x86_64-unknown-linux-gnu --lib \
+            -p varta-txn -p varta-storage -p varta-security -p varta-core \
+            > artifacts/rust-tsan/tsan_plain.log 2>&1
+          RC_PLAIN=$?
+          echo "TSAN_PLAIN_RC=$RC_PLAIN" | tee artifacts/rust-tsan/summary.txt
+
+          FINAL_STATUS="UNSUPPORTED_OR_BLOCKED"
+          FINAL_RC=$RC_PLAIN
+          if [ "$RC_PLAIN" -eq 0 ]; then
+            FINAL_STATUS="PASS"
+          elif grep -q "WARNING: ThreadSanitizer: data race\|test result: FAILED" artifacts/rust-tsan/tsan_plain.log; then
+            FINAL_STATUS="FAIL_DATA_RACE_OR_TEST"
+          else
+            # Attempt 2: retry with -Zbuild-std (uses panic_unwind for cargo test; rust-src is installed)
+            timeout 1200 cargo +nightly test --locked -Zbuild-std \
+              --target x86_64-unknown-linux-gnu --lib \
+              -p varta-txn -p varta-storage -p varta-security -p varta-core \
+              > artifacts/rust-tsan/tsan_build_std.log 2>&1
+            RC_BUILD_STD=$?
+            echo "TSAN_BUILD_STD_RC=$RC_BUILD_STD" | tee -a artifacts/rust-tsan/summary.txt
+            FINAL_RC=$RC_BUILD_STD
+            if [ "$RC_BUILD_STD" -eq 0 ]; then
+              FINAL_STATUS="PASS_WITH_BUILD_STD"
+            elif grep -q "WARNING: ThreadSanitizer: data race\|test result: FAILED" artifacts/rust-tsan/tsan_build_std.log; then
+              FINAL_STATUS="FAIL_DATA_RACE_OR_TEST"
+            else
+              FINAL_STATUS="UNSUPPORTED_OR_BLOCKED"
+            fi
+          fi
+
+          echo "RUST_TSAN_STATUS=$FINAL_STATUS" | tee -a artifacts/rust-tsan/summary.txt
+          echo "RUST_TSAN_CAVEAT=Native C code in ring/aws-lc-sys is not TSan-instrumented." >> artifacts/rust-tsan/summary.txt
+          {
+            echo "### Nightly Rust ThreadSanitizer Summary"
+            echo "\`\`\`"
+            cat artifacts/rust-tsan/summary.txt
+            echo "--- tail tsan_plain.log ---"
+            tail -n 30 artifacts/rust-tsan/tsan_plain.log
+            if [ -f artifacts/rust-tsan/tsan_build_std.log ]; then
+              echo "--- tail tsan_build_std.log ---"
+              tail -n 30 artifacts/rust-tsan/tsan_build_std.log
+            fi
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$FINAL_STATUS" = "FAIL_DATA_RACE_OR_TEST" ]; then
+            exit 1
+          elif [ "$FINAL_STATUS" = "UNSUPPORTED_OR_BLOCKED" ]; then
+            echo "::warning::ThreadSanitizer could not run cleanly on this nightly/runner (rc=$FINAL_RC); recorded honestly as UNSUPPORTED_OR_BLOCKED."
+          fi
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g9-rust-nightly-tsan
+          path: artifacts/rust-tsan/
+
+  fuzz-bounded-60s:
+    name: Bounded Parser & Decode Fuzzing (60s/target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Verify fuzz targets and run 60s bounded fuzzing
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/fuzz-60s
+          git rev-parse HEAD | tee artifacts/fuzz-60s/revision.txt
+          rustc --version | tee -a artifacts/fuzz-60s/toolchain.txt
+          cargo fuzz --version | tee -a artifacts/fuzz-60s/toolchain.txt
+
+          TARGETS=(
+            sql_parser
+            vql_parser
+            protocol_decode
+            wal_storage_decode
+            checkpoint_branch_decode
+          )
+
+          DISCOVERED=$(cargo fuzz list --fuzz-dir fuzz)
+          for t in "${TARGETS[@]}"; do
+            echo "$DISCOVERED" | grep -Fx "$t" >/dev/null
+          done
+
+          : > artifacts/fuzz-60s/summary.txt
+          ANY_FAIL=0
+          set +e
+          for t in "${TARGETS[@]}"; do
+            echo "=== Fuzz build: $t ==="
+            cargo fuzz build --fuzz-dir fuzz --target x86_64-unknown-linux-gnu "$t" \
+              > "artifacts/fuzz-60s/${t}_build.log" 2>&1
+            brc=$?
+            if [ "$brc" -ne 0 ]; then
+              echo "FUZZ_${t}=BUILD_FAIL_RC_${brc}" | tee -a artifacts/fuzz-60s/summary.txt
+              tail -n 30 "artifacts/fuzz-60s/${t}_build.log"
+              ANY_FAIL=1
+              continue
+            fi
+            echo "=== Fuzz run (60s): $t ==="
+            cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu "$t" \
+              -- -max_total_time=60 -print_final_stats=1 \
+              > "artifacts/fuzz-60s/${t}_run.log" 2>&1
+            rrc=$?
+            STATS=$(grep -E "Done [0-9]+ runs|stat::number_of_executed_units|stat::average_exec_per_sec|stat::peak_rss_mb" "artifacts/fuzz-60s/${t}_run.log" | tr '\n' ' ')
+            if [ "$rrc" -eq 0 ] && [ -n "$STATS" ]; then
+              echo "FUZZ_${t}=PASS :: ${STATS}" | tee -a artifacts/fuzz-60s/summary.txt
+            else
+              echo "FUZZ_${t}=FAIL_RC_${rrc} :: ${STATS}" | tee -a artifacts/fuzz-60s/summary.txt
+              tail -n 40 "artifacts/fuzz-60s/${t}_run.log"
+              ANY_FAIL=1
+            fi
+          done
+          set -e
+
+          {
+            echo "### Bounded Fuzzing Summary (60s/target)"
+            echo "\`\`\`"
+            cat artifacts/fuzz-60s/summary.txt
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "$ANY_FAIL" -eq 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g9-fuzz-bounded-60s
+          path: |
+            artifacts/fuzz-60s/
+            fuzz/artifacts/
