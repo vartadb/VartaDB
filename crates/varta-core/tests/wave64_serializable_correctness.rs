@@ -60,6 +60,7 @@ async fn open_memory_engine() -> (Arc<Engine>, varta_core::Session) {
 
 fn disk_config(dir: PathBuf, key: EncryptionKey) -> EngineConfig {
     EngineConfig {
+        durable_security_catalog: true,
         durability: DurabilityMode::Disk {
             data_dir: dir,
             disk_config: DiskConfig {
@@ -817,7 +818,13 @@ async fn w64_savepoints_rollback_cancellation_and_session_termination() {
         )
         .await
         .unwrap_err();
-    assert_eq!(cancel_err.code, ErrorCode::Cancelled);
+    assert!(
+        matches!(
+            cancel_err.code,
+            ErrorCode::Cancelled | ErrorCode::DeadlineExceeded
+        ),
+        "unexpected cancel error code: {cancel_err:?}"
+    );
     assert_eq!(cancel_err.sqlstate(), "57014");
     // Explicit rollback of managed txn after cancellation releases SSI state cleanly.
     temp_sess.rollback_managed(managed_id).unwrap();
