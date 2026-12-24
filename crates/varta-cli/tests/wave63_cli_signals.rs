@@ -26,10 +26,19 @@ mod unix_signals {
     fn wait_ready(addr: &str, child: &mut Child) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "vartadb exited early before becoming ready"
-            );
+            if let Some(status) = child.try_wait().unwrap() {
+                let mut out_s = String::new();
+                let mut err_s = String::new();
+                if let Some(mut so) = child.stdout.take() {
+                    let _ = so.read_to_string(&mut out_s);
+                }
+                if let Some(mut se) = child.stderr.take() {
+                    let _ = se.read_to_string(&mut err_s);
+                }
+                panic!(
+                    "vartadb exited early ({status}) before becoming ready; stdout={out_s}; stderr={err_s}"
+                );
+            }
             if let Ok(mut s) = TcpStream::connect(addr) {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 if s.write_all(
