@@ -962,9 +962,10 @@ fn parse_pg_set_or_reset(tokens: &[String]) -> Result<Option<PgSetAction>, (&'st
     Ok(Some(PgSetAction::NoOp("SET")))
 }
 
-fn parse_startup_tx_defaults(
-    params: &HashMap<String, String>,
-) -> Result<(Option<IsolationLevel>, Option<bool>), (&'static str, String)> {
+type StartupTxDefaultsResult =
+    Result<(Option<IsolationLevel>, Option<bool>), (&'static str, String)>;
+
+fn parse_startup_tx_defaults(params: &HashMap<String, String>) -> StartupTxDefaultsResult {
     let mut default_iso = None;
     let mut default_ro = None;
 
@@ -1338,7 +1339,7 @@ async fn handle_pg_engine_conn(
 ) -> Result<(), PgWireError> {
     let mut database = None;
     let mut username = None;
-    let mut startup_tx_defaults = Ok((None, None));
+    let startup_tx_defaults;
 
     loop {
         match read_startup_packet(&mut stream, config.max_packet_bytes).await? {
