@@ -388,6 +388,13 @@ impl<'a> ChunkedBackupReader<'a> {
                 meta.index
             )));
         }
+        let expected_name = format!("backup_chunk_{expected_idx:06}.vdb");
+        if meta.file_name != expected_name {
+            return Err(VartaError::corruption(format!(
+                "backup chunk filename mismatch: expected '{expected_name}', got '{}'",
+                meta.file_name
+            )));
+        }
         let chunk_path = self.backup_dir.join(&meta.file_name);
         let f = File::open(&chunk_path).map_err(|e| {
             VartaError::corruption(format!("missing backup chunk '{}': {e}", meta.file_name))

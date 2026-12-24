@@ -2096,6 +2096,9 @@ impl Engine {
                     .export_retained_versions_for_checkpoint(coll_name)?;
                 let mut version_history = Vec::with_capacity(ver_entries.len());
                 for (rid, vseq, doc_opt) in ver_entries {
+                    if vseq > seq {
+                        continue;
+                    }
                     let doc_canonical_json = match doc_opt {
                         Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
                             d.to_object(),
@@ -4823,6 +4826,9 @@ impl Session {
                     .export_retained_versions_for_checkpoint(coll_name)?;
                 let mut version_history = Vec::with_capacity(ver_entries.len());
                 for (rid, vseq, doc_opt) in ver_entries {
+                    if vseq > seq {
+                        continue;
+                    }
                     let doc_canonical_json = match doc_opt {
                         Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
                             d.to_object(),
@@ -4849,6 +4855,13 @@ impl Session {
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
             let (idempotency_markers, idempotency_fingerprints) = {
+                // Synchronize with `commit_managed_with_request_id` so every commit with
+                // `commit_seq <= seq` has finished inserting its marker into `idempotency`
+                // before we snapshot (no other lock is held here, preserving lock order).
+                let _idem_guard =
+                    engine.inner.idempotency_commit_gate.lock().map_err(|_| {
+                        VartaError::internal("idempotency_commit_gate lock poisoned")
+                    })?;
                 let guard = engine
                     .inner
                     .idempotency
@@ -5273,6 +5286,29 @@ pub fn restore_pitr(
     };
     let _ = ckpt_seq;
 
+    let wal_archive = backup_dir.join(wal_archive_name);
+    let use_wal_pitr = target_seq.is_some() && wal_archive.exists();
+    let restored_sec_cat = if !use_wal_pitr {
+        let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
+        if backup_sec_cat.exists() {
+            let (Some(bk), Some(tk)) = (backup_key, target_key) else {
+                return Err(VartaError::forbidden(
+                    "backup and target encryption keys are required to restore encrypted security catalog",
+                ));
+            };
+            let (mgr, gen) = SecurityManager::load_encrypted_catalog(
+                SecurityConfig::default(),
+                &backup_sec_cat,
+                bk,
+            )?;
+            Some((mgr, tk, gen))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     fs::create_dir_all(target_dir).map_err(|e| {
         VartaError::storage_error(format!(
             "failed to create restore directory '{}': {e}",
@@ -5280,7 +5316,6 @@ pub fn restore_pitr(
         ))
     })?;
 
-    let wal_archive = backup_dir.join(wal_archive_name);
     if let Some(target) = target_seq {
         if wal_archive.exists() {
             let last_seq = stream_pitr_wal_restore(
@@ -5329,6 +5364,15 @@ pub fn restore_pitr(
         varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
     )?;
 
+    if let Some((mgr, tk, gen)) = restored_sec_cat {
+        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
+        atomic_write_and_replace(
+            &target_dir.join("security_catalog.init.tmp"),
+            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+            b"VDBSECC1_INITIALIZED\n",
+        )?;
+    }
+
     let target_manifest = Manifest {
         format_version: FORMAT_VERSION_V2,
         encrypted: target_cipher.is_some(),
@@ -5353,26 +5397,6 @@ pub fn restore_pitr(
         &target_dir.join("manifest.vdb"),
         &tm_frame,
     )?;
-
-    let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
-    if backup_sec_cat.exists() {
-        let (Some(bk), Some(tk)) = (backup_key, target_key) else {
-            return Err(VartaError::forbidden(
-                "backup and target encryption keys are required to restore encrypted security catalog",
-            ));
-        };
-        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
-            SecurityConfig::default(),
-            &backup_sec_cat,
-            bk,
-        )?;
-        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
-        atomic_write_and_replace(
-            &target_dir.join("security_catalog.init.tmp"),
-            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-            b"VDBSECC1_INITIALIZED\n",
-        )?;
-    }
 
     Ok(state.seq)
 }
