@@ -38,6 +38,7 @@ fn disk_cfg(dir: PathBuf, key: EncryptionKey) -> EngineConfig {
                 ..DiskConfig::default()
             },
         },
+        durable_security_catalog: true,
         ..EngineConfig::default()
     }
 }
@@ -267,7 +268,8 @@ async fn w64_03_typed_foreign_key_violation_maps_to_pg_sqlstate_23503() {
     assert_eq!(fk_del.sqlstate(), "23000");
     assert_eq!(fk_del.pg_sqlstate(), "23503");
 
-    // Non-FK ConstraintViolation (CHECK) must NOT map to 23503.
+    // Non-FK CHECK (compiled to catalog FieldConstraint::IntRange -> InvalidQuery)
+    // must NOT map to 23503 (`foreign_key_violation`).
     let chk_err = sess
         .query_with_sql_dialect(
             "INSERT INTO children (id, parent_id, amt) VALUES (12, 1, -5);",
@@ -276,8 +278,14 @@ async fn w64_03_typed_foreign_key_violation_maps_to_pg_sqlstate_23503() {
         )
         .await
         .unwrap_err();
-    assert_eq!(chk_err.code, ErrorCode::ConstraintViolation);
-    assert_eq!(chk_err.pg_sqlstate(), "23000");
+    assert_eq!(chk_err.code, ErrorCode::InvalidQuery);
+    assert!(
+        chk_err.message.contains("out of allowed range"),
+        "unexpected CHECK error message: {}",
+        chk_err.message
+    );
+    assert_ne!(chk_err.pg_sqlstate(), "23503");
+    assert_eq!(chk_err.pg_sqlstate(), chk_err.sqlstate());
 }
 
 #[tokio::test]
@@ -355,7 +363,13 @@ async fn w64_04_atomic_multi_row_insert_returning_on_conflict_and_rollback() {
         )
         .await
         .unwrap_err();
-    assert_eq!(bad_chk.code, ErrorCode::ConstraintViolation);
+    assert_eq!(bad_chk.code, ErrorCode::InvalidQuery);
+    assert!(
+        bad_chk.message.contains("out of allowed range"),
+        "unexpected CHECK error message: {}",
+        bad_chk.message
+    );
+    assert_ne!(bad_chk.pg_sqlstate(), "23503");
 
     let bad_fk = sess
         .query_with_sql_dialect(
