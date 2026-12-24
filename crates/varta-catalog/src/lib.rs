@@ -34,6 +34,31 @@ pub enum FieldConstraint {
     },
 }
 
+/// Dialect origin for native identity / auto-increment column metadata (Wave 42 Track D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityDialect {
+    /// PostgreSQL `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY` / `SERIAL`.
+    Postgres,
+    /// MySQL `AUTO_INCREMENT`.
+    MySql,
+    /// Oracle 19c `GENERATED { ALWAYS | BY DEFAULT [ON NULL] } AS IDENTITY`.
+    Oracle19c,
+    /// SQL Server `IDENTITY(seed, increment)`.
+    SqlServer,
+    /// Db2 LUW `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
+    Db2Luw,
+}
+
+/// Durable identity / auto-increment column specification bound to a backing native sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySpec {
+    pub dialect: IdentityDialect,
+    /// When `true`, explicit user-supplied values for this column are rejected unless overridden.
+    pub always: bool,
+    /// Qualified or unqualified backing native sequence name within the table namespace.
+    pub sequence_name: String,
+}
+
 /// Definition of a single field in an optional collection schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldDef {
@@ -43,17 +68,39 @@ pub struct FieldDef {
     /// Optional nested schema when `field_type == FieldType::Object` (`LS05`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fields: Option<BTreeMap<String, FieldDef>>,
+    /// Optional durable identity / auto-increment metadata backed by a native sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentitySpec>,
+    /// When `true` alongside `field_type == FieldType::Object`, marks a PostgreSQL `JSONB` column
+    /// that accepts any valid JSON value (object, array, string, number, bool, or null).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_jsonb: bool,
 }
 
 impl FieldDef {
-    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`.
+    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`, `identity: None`,
+    /// and `is_jsonb: false`.
     pub fn scalar(field_type: FieldType, required: bool, nullable: bool) -> Self {
         Self {
             field_type,
             required,
             nullable,
             nested_fields: None,
+            identity: None,
+            is_jsonb: false,
         }
+    }
+
+    /// Attaches an [`IdentitySpec`] to this [`FieldDef`].
+    pub fn with_identity(mut self, spec: IdentitySpec) -> Self {
+        self.identity = Some(spec);
+        self
+    }
+
+    /// Marks this [`FieldDef`] as a PostgreSQL `JSONB` column accepting any valid JSON value.
+    pub fn with_jsonb(mut self) -> Self {
+        self.is_jsonb = true;
+        self
     }
 }
 
@@ -236,6 +283,22 @@ impl CollectionSchema {
     }
 }
 
+fn matches_field_def(val: &Value, def: &FieldDef) -> bool {
+    if def.is_jsonb && def.field_type == FieldType::Object {
+        matches!(
+            val,
+            Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Array(_)
+                | Value::Object(_)
+        )
+    } else {
+        val.field_type() == def.field_type
+    }
+}
+
 fn validate_object_fields(
     schema_fields: &BTreeMap<String, FieldDef>,
     obj: &BTreeMap<String, Value>,
@@ -264,10 +327,14 @@ fn validate_object_fields(
                 }
             }
             Some(val) => {
-                if val.field_type() != def.field_type {
+                if !matches_field_def(val, def) {
                     return Err(VartaError::type_error(format!(
-                        "field '{qualified}' expects {:?}, got {:?}",
-                        def.field_type,
+                        "field '{qualified}' expects {}, got {:?}",
+                        if def.is_jsonb && def.field_type == FieldType::Object {
+                            "Jsonb".to_string()
+                        } else {
+                            format!("{:?}", def.field_type)
+                        },
                         val.field_type()
                     )));
                 }
@@ -316,7 +383,7 @@ impl SchemaMigration {
         for (field, (def, default_val)) in &self.add_fields {
             if !doc.fields.contains_key(field) {
                 if let Some(val) = default_val {
-                    if !matches!(val, Value::Null) && val.field_type() != def.field_type {
+                    if !matches!(val, Value::Null) && !matches_field_def(val, def) {
                         return Err(VartaError::type_error(format!(
                             "migration default for '{field}' does not match {:?}",
                             def.field_type
@@ -408,12 +475,102 @@ pub struct RuleDef {
     pub created_at_ns: u64,
 }
 
+/// Native durable sequence metadata stored in the engine [`Catalog`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceDef {
+    /// Stable monotonic sequence identifier (unique across DROP + recreate).
+    pub id: u64,
+    /// Tenant/database/schema namespace (normalized ASCII lowercase).
+    pub namespace: String,
+    /// Sequence identifier name (normalized ASCII lowercase).
+    pub name: String,
+    /// Owning principal username.
+    pub owner: String,
+    /// Starting value.
+    pub start: i64,
+    /// Step increment (non-zero; positive or negative).
+    pub increment: i64,
+    /// Inclusive lower bound.
+    pub min_value: i64,
+    /// Inclusive upper bound.
+    pub max_value: i64,
+    /// Whether the sequence wraps around on exhaustion.
+    pub cycle: bool,
+    /// Most recently allocated durable value (`None` before first allocation).
+    pub current: Option<i64>,
+    /// True once a `NO CYCLE` sequence has returned its terminal bound.
+    pub exhausted: bool,
+    /// Generation counter incremented on every recreate to fence stale session state.
+    pub generation: u64,
+    /// Metadata schema version (`1`).
+    pub metadata_version: u32,
+}
+
+/// Parameters for creating a native [`SequenceDef`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceSpec {
+    pub namespace: String,
+    pub name: String,
+    pub owner: String,
+    pub start: Option<i64>,
+    pub increment: i64,
+    pub min_value: Option<i64>,
+    pub max_value: Option<i64>,
+    pub cycle: bool,
+}
+
+/// Session-owned `CURRVAL` tracking keyed by stable `(sequence_id, generation)` so
+/// `DROP` + recreate and pooled session reuse never leak stale sequence values.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSequenceState {
+    last_values: BTreeMap<(u64, u64), i64>,
+}
+
+impl SessionSequenceState {
+    /// Records the most recent value allocated by this session for `(seq_id, generation)`.
+    pub fn record_nextval(&mut self, seq_id: u64, generation: u64, value: i64) {
+        self.last_values.insert((seq_id, generation), value);
+    }
+
+    /// Reads `CURRVAL` for `(seq_id, generation)`. Fails closed if `NEXTVAL` has not yet
+    /// been invoked in this session for that exact sequence generation.
+    pub fn currval(&self, seq_id: u64, generation: u64, name: &str) -> Result<i64> {
+        self.last_values
+            .get(&(seq_id, generation))
+            .copied()
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!(
+                    "sequence '{name}' CURRVAL is not yet defined in this session"
+                ))
+            })
+    }
+
+    /// Clears all session-local state on session close or reset.
+    pub fn clear(&mut self) {
+        self.last_values.clear();
+    }
+}
+
+fn normalize_seq_key(namespace: &str, name: &str) -> String {
+    format!(
+        "{}.{}",
+        namespace.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    )
+}
+
 /// In-memory catalog state for a single database (`"default"` in P1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     collections: BTreeMap<String, CollectionDef>,
     #[serde(default)]
     rules: BTreeMap<String, RuleDef>,
+    #[serde(default)]
+    sequences: BTreeMap<String, SequenceDef>,
+    #[serde(default)]
+    next_sequence_id: u64,
+    #[serde(default)]
+    sequence_generations: BTreeMap<String, u64>,
     #[serde(default)]
     version: u64,
 }
@@ -489,6 +646,206 @@ impl Catalog {
         self.collections
             .get(&name)
             .ok_or_else(|| VartaError::internal("inserted collection missing"))
+    }
+
+    /// Creates a native durable sequence definition in `spec.namespace`.
+    /// Returns `Ok(true)` if created, `Ok(false)` if `if_not_exists` and already present.
+    pub fn create_sequence(
+        &mut self,
+        spec: SequenceSpec,
+        if_not_exists: bool,
+        limits: &Limits,
+    ) -> Result<bool> {
+        Self::validate_identifier(&spec.namespace, limits)?;
+        Self::validate_identifier(&spec.name, limits)?;
+        if spec.increment == 0 {
+            return Err(VartaError::invalid_query(
+                "sequence INCREMENT BY must not be zero",
+            ));
+        }
+        let min_value = spec
+            .min_value
+            .unwrap_or(if spec.increment > 0 { 1 } else { i64::MIN });
+        let max_value = spec
+            .max_value
+            .unwrap_or(if spec.increment > 0 { i64::MAX } else { -1 });
+        if min_value > max_value {
+            return Err(VartaError::invalid_query(
+                "sequence MINVALUE must not exceed MAXVALUE",
+            ));
+        }
+        let start = spec.start.unwrap_or(if spec.increment > 0 {
+            min_value
+        } else {
+            max_value
+        });
+        if start < min_value || start > max_value {
+            return Err(VartaError::invalid_query(
+                "sequence START value must be within [MINVALUE, MAXVALUE]",
+            ));
+        }
+        let key = normalize_seq_key(&spec.namespace, &spec.name);
+        if self.sequences.contains_key(&key) {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(VartaError::already_exists(format!(
+                "sequence '{}.{}' already exists",
+                spec.namespace, spec.name
+            )));
+        }
+        self.next_sequence_id = self.next_sequence_id.saturating_add(1);
+        let id = self.next_sequence_id;
+        let gen_entry = self.sequence_generations.entry(key.clone()).or_insert(0);
+        *gen_entry = gen_entry.saturating_add(1);
+        let generation = *gen_entry;
+        self.sequences.insert(
+            key,
+            SequenceDef {
+                id,
+                namespace: spec.namespace.to_ascii_lowercase(),
+                name: spec.name.to_ascii_lowercase(),
+                owner: spec.owner,
+                start,
+                increment: spec.increment,
+                min_value,
+                max_value,
+                cycle: spec.cycle,
+                current: None,
+                exhausted: false,
+                generation,
+                metadata_version: 1,
+            },
+        );
+        self.version = self.version.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Drops a native sequence. Returns `Ok(Some(seq_id))` when removed, `Ok(None)` when
+    /// `if_exists` is true and missing, or `NotFound` otherwise.
+    pub fn drop_sequence(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        if_exists: bool,
+    ) -> Result<Option<u64>> {
+        let key = normalize_seq_key(namespace, name);
+        match self.sequences.remove(&key) {
+            Some(def) => {
+                self.version = self.version.saturating_add(1);
+                Ok(Some(def.id))
+            }
+            None if if_exists => Ok(None),
+            None => Err(VartaError::not_found(format!(
+                "sequence '{namespace}.{name}' not found"
+            ))),
+        }
+    }
+
+    /// Returns a reference to a sequence definition in `namespace`.
+    pub fn get_sequence(&self, namespace: &str, name: &str) -> Result<&SequenceDef> {
+        let key = normalize_seq_key(namespace, name);
+        self.sequences.get(&key).ok_or_else(|| {
+            VartaError::not_found(format!("sequence '{namespace}.{name}' not found"))
+        })
+    }
+
+    /// Advances a sequence atomically in the catalog and returns `(seq_id, generation, value)`.
+    pub fn advance_sequence(&mut self, namespace: &str, name: &str) -> Result<(u64, u64, i64)> {
+        let key = normalize_seq_key(namespace, name);
+        let def = self.sequences.get_mut(&key).ok_or_else(|| {
+            VartaError::not_found(format!("sequence '{namespace}.{name}' not found"))
+        })?;
+        let next = match def.current {
+            None => def.start,
+            Some(cur) => {
+                if def.exhausted {
+                    return Err(VartaError::resource_limit(format!(
+                        "sequence '{namespace}.{name}' exhausted (NO CYCLE)"
+                    )));
+                }
+                match cur.checked_add(def.increment) {
+                    Some(v) if v >= def.min_value && v <= def.max_value => v,
+                    _ if def.cycle => {
+                        if def.increment > 0 {
+                            def.min_value
+                        } else {
+                            def.max_value
+                        }
+                    }
+                    _ => {
+                        def.exhausted = true;
+                        return Err(VartaError::resource_limit(format!(
+                            "sequence '{namespace}.{name}' exhausted (NO CYCLE)"
+                        )));
+                    }
+                }
+            }
+        };
+        def.current = Some(next);
+        let id = def.id;
+        let generation = def.generation;
+        self.version = self.version.saturating_add(1);
+        Ok((id, generation, next))
+    }
+
+    /// Lists sequence definitions, optionally filtered by namespace.
+    pub fn list_sequences(&self, namespace: Option<&str>) -> Vec<&SequenceDef> {
+        self.sequences
+            .values()
+            .filter(|s| namespace.is_none_or(|ns| s.namespace.eq_ignore_ascii_case(ns)))
+            .collect()
+    }
+
+    /// Returns an owned snapshot of all sequence definitions for checkpoint serialization.
+    pub fn all_sequences(&self) -> Vec<SequenceDef> {
+        self.sequences.values().cloned().collect()
+    }
+
+    /// Restores a sequence definition from a checkpoint or WAL `CreateSequence` entry,
+    /// advancing monotonic ID/generation watermarks so subsequent recreates never collide.
+    pub fn restore_sequence(&mut self, def: SequenceDef) {
+        let key = normalize_seq_key(&def.namespace, &def.name);
+        if def.id > self.next_sequence_id {
+            self.next_sequence_id = def.id;
+        }
+        let gen_entry = self.sequence_generations.entry(key.clone()).or_insert(0);
+        if def.generation > *gen_entry {
+            *gen_entry = def.generation;
+        }
+        self.sequences.insert(key, def);
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Applies a replayed WAL `AdvanceSequence` op if `(seq_id, generation)` matches the active definition.
+    /// For `NO CYCLE` sequences, enforces a strict monotonic watermark so out-of-order WAL frames
+    /// can never regress `current` and cause duplicate allocation on recovery.
+    pub fn apply_sequence_advance(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        seq_id: u64,
+        generation: u64,
+        value: i64,
+    ) {
+        let key = normalize_seq_key(namespace, name);
+        if let Some(def) = self.sequences.get_mut(&key) {
+            if def.id == seq_id && def.generation == generation {
+                let should_update = if def.cycle {
+                    true
+                } else {
+                    match def.current {
+                        None => true,
+                        Some(cur) if def.increment > 0 => value > cur,
+                        Some(cur) => value < cur,
+                    }
+                };
+                if should_update {
+                    def.current = Some(value);
+                    self.version = self.version.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Drops a collection (and all its index definitions). Returns `Ok(true)` if removed,
@@ -817,6 +1174,8 @@ mod tests {
                     required: false,
                     nullable: false,
                     nested_fields: Some(nested_address),
+                    identity: None,
+                    is_jsonb: false,
                 },
             ),
         ]);
@@ -902,5 +1261,195 @@ mod tests {
             schema.validate_field_path("address.zip").unwrap_err().code,
             ErrorCode::UnknownField
         );
+    }
+
+    #[test]
+    fn wave29_native_sequence_bounds_cycle_namespace_drop_recreate_and_concurrency() {
+        let limits = Limits::default();
+        let mut cat = Catalog::new();
+
+        // Namespace isolation: identical name in tenant_a and tenant_b
+        assert!(cat
+            .create_sequence(
+                SequenceSpec {
+                    namespace: "tenant_a".to_string(),
+                    name: "order_seq".to_string(),
+                    owner: "owner".to_string(),
+                    start: Some(1),
+                    increment: 1,
+                    min_value: Some(1),
+                    max_value: Some(3),
+                    cycle: false,
+                },
+                false,
+                &limits,
+            )
+            .unwrap());
+        assert!(cat
+            .create_sequence(
+                SequenceSpec {
+                    namespace: "tenant_b".to_string(),
+                    name: "order_seq".to_string(),
+                    owner: "owner".to_string(),
+                    start: Some(100),
+                    increment: -10,
+                    min_value: Some(80),
+                    max_value: Some(100),
+                    cycle: true,
+                },
+                false,
+                &limits,
+            )
+            .unwrap());
+
+        // NO CYCLE exhaustion on tenant_a
+        let (id_a1, gen_a1, v1) = cat.advance_sequence("tenant_a", "order_seq").unwrap();
+        let (_, _, v2) = cat.advance_sequence("tenant_a", "order_seq").unwrap();
+        let (_, _, v3) = cat.advance_sequence("tenant_a", "order_seq").unwrap();
+        assert_eq!((v1, v2, v3), (1, 2, 3));
+        assert_eq!(
+            cat.advance_sequence("tenant_a", "order_seq")
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // Session-local CURRVAL checks (before NEXTVAL, after NEXTVAL, after DROP+recreate)
+        let mut sess1 = SessionSequenceState::default();
+        let sess2 = SessionSequenceState::default();
+        assert_eq!(
+            sess1.currval(id_a1, gen_a1, "order_seq").unwrap_err().code,
+            ErrorCode::InvalidQuery
+        );
+        sess1.record_nextval(id_a1, gen_a1, v3);
+        assert_eq!(sess1.currval(id_a1, gen_a1, "order_seq").unwrap(), 3);
+        assert!(sess2.currval(id_a1, gen_a1, "order_seq").is_err());
+
+        // Negative increment + CYCLE wrap on tenant_b
+        assert_eq!(
+            cat.advance_sequence("tenant_b", "order_seq").unwrap().2,
+            100
+        );
+        assert_eq!(cat.advance_sequence("tenant_b", "order_seq").unwrap().2, 90);
+        assert_eq!(cat.advance_sequence("tenant_b", "order_seq").unwrap().2, 80);
+        assert_eq!(
+            cat.advance_sequence("tenant_b", "order_seq").unwrap().2,
+            100
+        );
+
+        // DROP + recreate bumps id and generation, fencing stale CURRVAL
+        assert_eq!(
+            cat.drop_sequence("tenant_a", "order_seq", false).unwrap(),
+            Some(id_a1)
+        );
+        assert!(cat
+            .create_sequence(
+                SequenceSpec {
+                    namespace: "tenant_a".to_string(),
+                    name: "order_seq".to_string(),
+                    owner: "owner".to_string(),
+                    start: Some(10),
+                    increment: 1,
+                    min_value: Some(1),
+                    max_value: Some(50),
+                    cycle: false,
+                },
+                false,
+                &limits,
+            )
+            .unwrap());
+        let (id_a2, gen_a2, v_new) = cat.advance_sequence("tenant_a", "order_seq").unwrap();
+        assert_ne!(id_a1, id_a2);
+        assert!(gen_a2 > gen_a1);
+        assert_eq!(v_new, 10);
+        assert!(sess1.currval(id_a2, gen_a2, "order_seq").is_err());
+
+        // Clone / equality roundtrip & default legacy catalog empty-sequence compat
+        let restored = cat.clone();
+        assert_eq!(
+            restored
+                .get_sequence("tenant_a", "order_seq")
+                .unwrap()
+                .current,
+            Some(10)
+        );
+        let legacy = Catalog::default();
+        assert!(legacy.list_sequences(None).is_empty());
+
+        // Concurrent 32-thread 10,000+ allocations with zero duplicates
+        let mut conc_cat = Catalog::new();
+        conc_cat
+            .create_sequence(
+                SequenceSpec {
+                    namespace: "public".to_string(),
+                    name: "big_seq".to_string(),
+                    owner: "owner".to_string(),
+                    start: Some(1),
+                    increment: 1,
+                    min_value: Some(1),
+                    max_value: Some(i64::MAX),
+                    cycle: false,
+                },
+                false,
+                &limits,
+            )
+            .unwrap();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(conc_cat));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let s = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut local = Vec::with_capacity(320);
+                for _ in 0..320 {
+                    let v = s
+                        .lock()
+                        .unwrap()
+                        .advance_sequence("public", "big_seq")
+                        .unwrap()
+                        .2;
+                    local.push(v);
+                }
+                local
+            }));
+        }
+        let mut all = std::collections::BTreeSet::new();
+        for h in handles {
+            for v in h.join().unwrap() {
+                assert!(all.insert(v), "duplicate sequence value {v}");
+            }
+        }
+        assert_eq!(all.len(), 32 * 320);
+        assert_eq!(*all.iter().next().unwrap(), 1);
+        assert_eq!(*all.iter().next_back().unwrap(), (32 * 320) as i64);
+    }
+
+    #[test]
+    fn identity_spec_serde_roundtrip_and_legacy_field_def_compat() {
+        let legacy_json = r#"{"field_type":"int","required":true,"nullable":false}"#;
+        let legacy: FieldDef = serde_json::from_str(legacy_json).expect("legacy FieldDef decode");
+        assert!(legacy.identity.is_none());
+        let reencoded = serde_json::to_string(&legacy).expect("legacy FieldDef encode");
+        assert!(!reencoded.contains("identity"));
+
+        for dialect in [
+            IdentityDialect::Postgres,
+            IdentityDialect::MySql,
+            IdentityDialect::Oracle19c,
+            IdentityDialect::SqlServer,
+            IdentityDialect::Db2Luw,
+        ] {
+            let spec = IdentitySpec {
+                dialect,
+                always: matches!(
+                    dialect,
+                    IdentityDialect::Postgres | IdentityDialect::Oracle19c
+                ),
+                sequence_name: "orders_id_seq".to_string(),
+            };
+            let fd = FieldDef::scalar(FieldType::Int, true, false).with_identity(spec.clone());
+            let json = serde_json::to_string(&fd).expect("identity FieldDef encode");
+            let decoded: FieldDef = serde_json::from_str(&json).expect("identity FieldDef decode");
+            assert_eq!(decoded.identity, Some(spec));
+        }
     }
 }

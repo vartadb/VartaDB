@@ -193,6 +193,7 @@ pub fn format_query(query: &QueryStmt) -> String {
                 left_field,
                 right_field,
                 join_type,
+                ..
             }) => {
                 out.push_str("join(");
                 out.push_str(&format_ident(right_collection));
@@ -409,6 +410,10 @@ fn format_cmp(op: Comparator) -> &'static str {
 fn value_expr_prec(val: &ValueExpr) -> u8 {
     match val {
         ValueExpr::Binary {
+            op: BinaryOp::JsonContains | BinaryOp::JsonKeyExists,
+            ..
+        } => 0,
+        ValueExpr::Binary {
             op: BinaryOp::Add | BinaryOp::Sub,
             ..
         } => 1,
@@ -417,7 +422,11 @@ fn value_expr_prec(val: &ValueExpr) -> u8 {
             ..
         }
         | ValueExpr::UnaryNeg(_) => 2,
-        _ => 3,
+        ValueExpr::Binary {
+            op: BinaryOp::JsonGet | BinaryOp::JsonGetText,
+            ..
+        } => 3,
+        _ => 4,
     }
 }
 
@@ -447,7 +456,16 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
             };
             let need_rhs_parens = value_expr_prec(rhs) < parent_prec
                 || (value_expr_prec(rhs) == parent_prec
-                    && matches!(op, BinaryOp::Sub | BinaryOp::Div | BinaryOp::Rem));
+                    && matches!(
+                        op,
+                        BinaryOp::Sub
+                            | BinaryOp::Div
+                            | BinaryOp::Rem
+                            | BinaryOp::JsonGet
+                            | BinaryOp::JsonGetText
+                            | BinaryOp::JsonContains
+                            | BinaryOp::JsonKeyExists
+                    ));
             let rhs_s = if need_rhs_parens {
                 format!("({})", format_value_expr(rhs))
             } else {
@@ -459,6 +477,10 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
                 BinaryOp::Rem => "%",
+                BinaryOp::JsonGet => "->",
+                BinaryOp::JsonGetText => "->>",
+                BinaryOp::JsonContains => "@>",
+                BinaryOp::JsonKeyExists => "?",
             };
             format!("{lhs_s} {op_s} {rhs_s}")
         }
@@ -472,6 +494,7 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 CastType::Date => "date",
                 CastType::Timestamp => "timestamp",
                 CastType::Bytes => "bytes",
+                CastType::Jsonb => "jsonb",
             };
             format!("cast({} as {t})", format_value_expr(expr))
         }
@@ -497,6 +520,7 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 ScalarFunc::NullIf => "nullif",
                 ScalarFunc::Date => "date",
                 ScalarFunc::Timestamp => "timestamp",
+                ScalarFunc::FormatType => "format_type",
             };
             let rendered: Vec<String> = args.iter().map(format_value_expr).collect();
             format!("{fname}({})", rendered.join(", "))

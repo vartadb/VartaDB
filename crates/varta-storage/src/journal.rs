@@ -101,6 +101,12 @@ pub enum StorageOp {
     IdempotencyMarker {
         request_id: String,
         commit_seq: u64,
+        /// Optional canonical write-set SHA-256 hex digest recorded atomically in the same WAL
+        /// frame as the transaction's mutations (`ADR-0028`, Wave 62 G4 closure).
+        /// `#[serde(default)]` preserves backward-compatible recovery of legacy WAL entries
+        /// (which replay fail-closed with `ErrorCode::Conflict` on subsequent retry).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload_sha256: Option<String>,
     },
     CreateBranch {
         name: String,
@@ -131,6 +137,20 @@ pub enum StorageOp {
     },
     DropRule {
         name: String,
+    },
+    CreateSequence {
+        sequence: varta_catalog::SequenceDef,
+    },
+    DropSequence {
+        namespace: String,
+        name: String,
+    },
+    AdvanceSequence {
+        namespace: String,
+        name: String,
+        seq_id: u64,
+        generation: u64,
+        value: i64,
     },
 }
 
@@ -215,6 +235,16 @@ pub struct CheckpointState {
     pub min_retained_seq: u64,
     #[serde(default)]
     pub rules: Vec<varta_catalog::RuleDef>,
+    #[serde(default)]
+    pub sequences: Vec<varta_catalog::SequenceDef>,
+    /// Committed client idempotency markers (`request_id -> commit_seq`) covered by this checkpoint
+    /// (`W22-A2-FINDING-01`). `#[serde(default)]` preserves backward compatibility with older checkpoints.
+    #[serde(default)]
+    pub idempotency_markers: Vec<(String, u64)>,
+    /// Optional SHA-256 payload fingerprints paired with `idempotency_markers`
+    /// (`OD-P3-W24-001` A2). `#[serde(default)]` preserves backward compatibility.
+    #[serde(default)]
+    pub idempotency_fingerprints: Vec<(String, String)>,
 }
 
 /// State recovered on [`DiskJournal::open`].
@@ -564,6 +594,109 @@ impl DiskJournal {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    /// Returns the configured maximum frame size in bytes.
+    pub fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
+    }
+
+    /// Atomically publishes a pre-written checkpoint artifact in `manifest.vdb` and performs
+    /// sequence-bounded WAL reclamation, preserving all committed WAL entries with `seq > ckpt_seq`.
+    pub fn publish_checkpoint_and_reclaim_wal(
+        &mut self,
+        ckpt_seq: u64,
+        ckpt_name: String,
+    ) -> Result<()> {
+        if self.current_failpoint() == Failpoint::BeforeManifestReplace {
+            return Err(VartaError::storage_error(
+                "injected failpoint: BeforeManifestReplace",
+            ));
+        }
+
+        let new_manifest = Manifest {
+            format_version: FORMAT_VERSION,
+            encrypted: self.cipher.is_some(),
+            checkpoint_seq: ckpt_seq,
+            checkpoint_file: Some(ckpt_name),
+            wal_file: WAL_FILE.to_string(),
+        };
+        write_manifest_file(
+            &self.dir,
+            &new_manifest,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+        )?;
+        self.manifest = new_manifest;
+        self.last_seq = self.last_seq.max(ckpt_seq);
+
+        // Sequence-bounded WAL reclamation: preserve any committed WAL entries with seq > ckpt_seq
+        // that landed concurrently while the checkpoint artifact was written outside the gate.
+        self.wal_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| VartaError::storage_error(format!("WAL seek error: {e}")))?;
+        let mut retained_bytes = Vec::new();
+        while let FrameRead::Ok { seq, payload } = decode_frame(
+            &mut self.wal_file,
+            MAGIC_WAL,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+        )? {
+            if seq > ckpt_seq {
+                let frame = encode_frame(
+                    MAGIC_WAL,
+                    seq,
+                    &payload,
+                    self.max_frame_bytes,
+                    self.cipher.as_ref(),
+                )?;
+                retained_bytes.extend_from_slice(&frame);
+            }
+        }
+
+        let wal_path = self.dir.join(WAL_FILE);
+        let wal_tmp = self.dir.join(format!("{WAL_FILE}.reclaim.tmp"));
+        atomic_write_and_replace(&wal_tmp, &wal_path, &retained_bytes)?;
+        let mut reopened = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&wal_path)
+            .map_err(|e| {
+                VartaError::storage_error(format!("failed to reopen reclaimed WAL: {e}"))
+            })?;
+        reopened
+            .seek(SeekFrom::End(0))
+            .map_err(|e| VartaError::storage_error(format!("WAL seek error: {e}")))?;
+        self.wal_file = reopened;
+        sync_dir(&self.dir)?;
+        Ok(())
+    }
+}
+
+/// Encodes, encrypts, fsyncs, and atomically writes a checkpoint artifact file (`ckpt_<seq>.vdb`)
+/// without requiring mutable access to [`DiskJournal`].
+pub fn write_checkpoint_artifact(
+    dir: &Path,
+    max_frame_bytes: usize,
+    cipher: Option<&AeadCipher>,
+    state: &CheckpointState,
+) -> Result<String> {
+    let ckpt_name = format!("ckpt_{}.vdb", state.seq);
+    let ckpt_tmp = dir.join(format!("ckpt_{}.tmp", state.seq));
+    let ckpt_path = dir.join(&ckpt_name);
+
+    let payload = serde_json::to_vec(state)
+        .map_err(|e| VartaError::internal(format!("failed to encode checkpoint: {e}")))?;
+    let frame = encode_frame(
+        MAGIC_CHECKPOINT,
+        state.seq,
+        &payload,
+        max_frame_bytes,
+        cipher,
+    )?;
+    atomic_write_and_replace(&ckpt_tmp, &ckpt_path, &frame)?;
+    Ok(ckpt_name)
 }
 
 fn write_manifest_file(

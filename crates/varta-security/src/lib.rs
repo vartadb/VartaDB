@@ -3,12 +3,17 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod catalog;
 pub mod crypto;
 pub mod enterprise;
 
 pub use auth::{
     AuditEvent, AuthToken, Credentials, Permission, Principal, SecretString, SecurityConfig,
     SecurityManager,
+};
+pub use catalog::{
+    CatalogUserEntry, SecurityCatalogSnapshot, SECURITY_CATALOG_AAD,
+    SECURITY_CATALOG_FORMAT_VERSION, SECURITY_CATALOG_MAGIC,
 };
 pub use crypto::{AeadCipher, EncryptionKey, KEY_LEN, NONCE_LEN};
 pub use enterprise::{
@@ -183,5 +188,178 @@ mod tests {
         let serialized = format!("{events:?}");
         assert!(!serialized.contains("StrongPass"));
         assert!(!serialized.contains("ReaderPass"));
+    }
+
+    #[test]
+    fn encrypted_security_catalog_roundtrip_rotation_disable_and_tamper() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let dir = std::env::temp_dir().join(format!("varta_sec_cat_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cat_path = dir.join("security_catalog.vdb");
+        let key = EncryptionKey::generate();
+        let wrong_key = EncryptionKey::generate();
+
+        let sec = SecurityManager::new(SecurityConfig::default());
+        let owner_pw = SecretString::new("OwnerPass!2026");
+        let owner = sec.bootstrap_owner("owner", &owner_pw).expect("owner");
+        let (_p, owner_tok) = sec
+            .authenticate(
+                &Credentials {
+                    username: "owner".to_string(),
+                    password: owner_pw.clone(),
+                },
+                "login-1",
+            )
+            .expect("owner login");
+
+        let mut grants = BTreeMap::new();
+        let mut perms = BTreeSet::new();
+        perms.insert(Permission::Read);
+        grants.insert("devices".to_string(), perms);
+        let alice_pw = SecretString::new("AliceOld!1234");
+        let alice_new_pw = SecretString::new("AliceNew!5678");
+        sec.create_user(&owner, "alice", &alice_pw, grants, "create-alice")
+            .expect("create alice");
+
+        // Disable alice and verify login fails closed immediately
+        let (_ap, alice_tok) = sec
+            .authenticate(
+                &Credentials {
+                    username: "alice".to_string(),
+                    password: alice_pw.clone(),
+                },
+                "alice-login",
+            )
+            .expect("alice login");
+        sec.disable_user(&owner, "alice", "disable-alice")
+            .expect("disable");
+        assert!(sec.validate_token(&alice_tok).is_err());
+        assert!(sec
+            .authenticate(
+                &Credentials {
+                    username: "alice".to_string(),
+                    password: alice_pw.clone(),
+                },
+                "alice-denied"
+            )
+            .is_err());
+
+        // Rotate owner password; old token revoked immediately
+        let owner_pw2 = SecretString::new("OwnerPassV2!26");
+        sec.rotate_password(&owner, "owner", &owner_pw2, "rotate-owner")
+            .expect("rotate owner");
+        assert!(sec.validate_token(&owner_tok).is_err());
+
+        // Save encrypted catalog and verify plaintext passwords never appear on disk
+        sec.save_encrypted_catalog(&cat_path, &key, 7)
+            .expect("save catalog");
+        let raw_bytes = fs::read(&cat_path).expect("read raw");
+        let raw_lossy = String::from_utf8_lossy(&raw_bytes);
+        assert!(!raw_lossy.contains("OwnerPass"));
+        assert!(!raw_lossy.contains("AliceOld"));
+        assert!(!raw_lossy.contains("argon2"));
+
+        // Wrong key fails closed
+        assert_eq!(
+            SecurityManager::load_encrypted_catalog(
+                SecurityConfig::default(),
+                &cat_path,
+                &wrong_key
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::Corruption
+        );
+
+        // Symlink fails closed
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("sec_link.vdb");
+            std::os::unix::fs::symlink(&cat_path, &link_path).expect("symlink");
+            assert_eq!(
+                SecurityManager::load_encrypted_catalog(
+                    SecurityConfig::default(),
+                    &link_path,
+                    &key
+                )
+                .unwrap_err()
+                .code,
+                ErrorCode::Forbidden
+            );
+        }
+
+        // Reload into fresh authoritative manager; generation & disabled state preserved
+        let (reloaded, gen) =
+            SecurityManager::load_encrypted_catalog(SecurityConfig::default(), &cat_path, &key)
+                .expect("reload");
+        assert_eq!(gen, 7);
+        // Second bootstrap refused after restore
+        assert_eq!(
+            reloaded
+                .bootstrap_owner("rogue", &owner_pw2)
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+        // Old owner password rejected, new password accepted
+        assert!(reloaded
+            .authenticate(
+                &Credentials {
+                    username: "owner".to_string(),
+                    password: owner_pw,
+                },
+                "old-owner"
+            )
+            .is_err());
+        let (reloaded_owner, _) = reloaded
+            .authenticate(
+                &Credentials {
+                    username: "owner".to_string(),
+                    password: owner_pw2,
+                },
+                "new-owner",
+            )
+            .expect("new owner login");
+        // Disabled user remains disabled across reload; re-enable + rotate works
+        assert!(reloaded
+            .authenticate(
+                &Credentials {
+                    username: "alice".to_string(),
+                    password: alice_pw,
+                },
+                "alice-still-disabled"
+            )
+            .is_err());
+        reloaded
+            .enable_user(&reloaded_owner, "alice", "enable-alice")
+            .expect("enable");
+        reloaded
+            .rotate_password(&reloaded_owner, "alice", &alice_new_pw, "rotate-alice")
+            .expect("rotate alice");
+        assert!(reloaded
+            .authenticate(
+                &Credentials {
+                    username: "alice".to_string(),
+                    password: alice_new_pw,
+                },
+                "alice-new-ok"
+            )
+            .is_ok());
+
+        // Single-byte tamper fails closed
+        let mut tampered = raw_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let bad_path = dir.join("tampered.vdb");
+        fs::write(&bad_path, &tampered).expect("write tampered");
+        assert_eq!(
+            SecurityManager::load_encrypted_catalog(SecurityConfig::default(), &bad_path, &key)
+                .unwrap_err()
+                .code,
+            ErrorCode::Corruption
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
