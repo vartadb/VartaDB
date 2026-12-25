@@ -1,20 +1,41 @@
 #![forbid(unsafe_code)]
-//! Track I isolated prototype: VartaMigrate PostgreSQL-first migration & reconciliation MVP.
+//! Track I/G VartaMigrate: PostgreSQL-first schema discovery, compatibility assessment,
+//! constraint/index/sequence mapping, resumable batch import, SHA-256 reconciliation,
+//! and cutover/rollback tooling.
 
 pub mod engine_bridge;
 pub mod pipeline;
+pub mod report;
 pub mod schema;
 
-pub use engine_bridge::migrate_source_to_engine;
+pub use engine_bridge::{
+    build_varta_create_table_sql_with_metadata, migrate_source_to_engine,
+    migrate_source_to_engine_full, migrate_source_to_engine_resumable,
+    reconcile_source_against_engine,
+};
 
 pub use pipeline::{
-    logical_rows_checksum, reconcile_migration, run_batch_migration, MigrationCheckpoint,
-    ReconciliationReport, SyntheticPgSource, TableReconciliation, VartaTargetSink,
+    atomic_write_json_fsync, canonical_row_encoding, compute_resume_sequence_start,
+    diff_row_digests, logical_rows_checksum, reconcile_migration, row_sha256, run_batch_migration,
+    table_sha256, validate_target_constraints, MigrationCheckpoint, MigrationPhase,
+    ReconciliationReport, SequenceProgress, SequenceReconciliation, SyntheticMySqlSource,
+    SyntheticPgSource, TableProgress, TableReconciliation, VartaTargetSink,
 };
+
+pub use report::{
+    execute_cutover, execute_rollback, prepare_cutover, CutoverManifest, CutoverState,
+    FullMigrationReport, TableDigestSnapshot,
+};
+
 pub use schema::{
-    assess_compatibility, dry_run_convert, map_pg_type_to_varta, CellValue, CompatibilityReport,
-    CompatibilityStatus, LogicalRow, MigrateError, PgColumn, PgTable, SourceCatalogReader,
-    TypeMappingOutcome,
+    assess_compatibility, dry_run_convert, format_create_sequence_sql, map_mysql_type_to_varta,
+    map_pg_type_to_varta, map_source_type_to_varta, quote_pg_ident, quote_pg_literal,
+    schema_fingerprint_sha256, strip_outer_check_parens, topological_table_order,
+    validate_safe_ident, CellValue, CompatibilityReport, CompatibilityStatus, LogicalRow,
+    MigrateError, MigrationDdlPlan, MySqlColumn, MySqlTable, PgCheckConstraint, PgColumn,
+    PgFkAction, PgForeignKey, PgIdentitySpec, PgIndex, PgSequence, PgTable, PgTableMetadata,
+    PgUniqueConstraint, PlannedSequenceDdl, PlannedTableDdl, SourceCatalogReader, SourceDialect,
+    TableCompatibility, TypeMappingOutcome,
 };
 
 #[cfg(test)]
@@ -110,9 +131,8 @@ mod tests {
     fn resumable_batch_migration_and_reconciliation_pass() {
         let src = build_fixture_pg();
         let mut target = VartaTargetSink::new();
-        let dir = std::env::temp_dir().join(format!("varta_migrate_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let ckpt_path = dir.join("ckpt.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt_path = dir.path().join("ckpt.json");
 
         // Inject fault on batch 1 (after batch 0 of size 2 succeeds)
         let err = run_batch_migration(&src, &mut target, &ckpt_path, 2, Some(("users", 1)))
@@ -129,18 +149,16 @@ mod tests {
         assert!(rec.passed);
         assert_eq!(rec.tables[0].source_rows, 5);
         assert_eq!(rec.tables[0].target_rows, 5);
+        assert_eq!(rec.tables[0].source_sha256, rec.tables[0].target_sha256);
         assert!(rec.tables[0].constraint_violations.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn reconciliation_catches_tampered_row_and_duplicate_pk() {
         let src = build_fixture_pg();
         let mut target = VartaTargetSink::new();
-        let dir = std::env::temp_dir().join(format!("varta_migrate_neg_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let ckpt_path = dir.join("ckpt.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt_path = dir.path().join("ckpt.json");
 
         run_batch_migration(&src, &mut target, &ckpt_path, 10, None).expect("migrate");
         // Tamper: duplicate primary key on row 1
@@ -151,9 +169,8 @@ mod tests {
         let rec = reconcile_migration(&src, &target).expect("reconcile");
         assert!(!rec.passed);
         assert!(!rec.tables[0].matched);
+        assert_ne!(rec.tables[0].source_sha256, rec.tables[0].target_sha256);
         assert!(!rec.tables[0].constraint_violations.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -229,18 +246,16 @@ mod tests {
 
         let src = build_fixture_pg();
         let mut target = VartaTargetSink::new();
-        let dir = std::env::temp_dir().join(format!("varta_migrate_rep_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let ckpt_path = dir.join("ckpt.json");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ckpt_path = dir.path().join("ckpt.json");
 
         run_batch_migration(&src, &mut target, &ckpt_path, 2, None).expect("migrate");
         let rec = reconcile_migration(&src, &target).expect("reconcile");
         assert!(rec.passed);
         assert_eq!(rec.tables.len(), 1);
         assert_eq!(rec.tables[0].source_checksum, rec.tables[0].target_checksum);
+        assert_eq!(rec.tables[0].source_sha256, rec.tables[0].target_sha256);
         let json = serde_json::to_string_pretty(&rec).expect("serialize report");
         assert!(json.contains("\"passed\": true"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
