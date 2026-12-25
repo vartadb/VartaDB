@@ -659,6 +659,13 @@ impl Drop for EngineInner {
                 handle.abort();
             }
         }
+        // Flush and sync buffered audit/CDC segment writers strictly before struct fields drop
+        // (`txn_mgr` / `journal` release `DirectoryLock`). Otherwise a background thread dropping
+        // the last `Arc<EngineInner>` can release the lock while buffered `SyncWritesAndSecurity`
+        // entries are still pending inside `BufWriter::drop`, causing an immediate reopen to miss
+        // trailing audit/CDC records.
+        let _ = self.chained_audit.flush();
+        let _ = self.cdc_store.flush();
     }
 }
 
