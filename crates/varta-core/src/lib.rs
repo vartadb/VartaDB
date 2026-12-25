@@ -5072,6 +5072,24 @@ impl Session {
                 }
             };
 
+            // Fail closed before creating dest or writing chunks if the database has an
+            // initialized security catalog that would be missing or stripped from an
+            // unencrypted backup.
+            if let Some(ref src_dir) = engine.inner.data_dir {
+                let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
+                let src_marker = src_dir.join(SECURITY_CATALOG_INIT_MARKER);
+                if src_marker.exists() && !src_cat.exists() {
+                    return Err(VartaError::corruption(
+                        "security catalog missing after initialization; refusing incomplete backup",
+                    ));
+                }
+                if src_cat.exists() && backup_key.is_none() {
+                    return Err(VartaError::forbidden(
+                        "backup encryption key is required to back up initialized security catalog",
+                    ));
+                }
+            }
+
             fs::create_dir_all(&dest).map_err(|e| {
                 VartaError::storage_error(format!(
                     "failed to create backup directory '{}': {e}",
@@ -5187,19 +5205,28 @@ impl Session {
             let mut has_security_catalog = false;
             if let Some(ref src_dir) = engine.inner.data_dir {
                 let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
-                if src_cat.exists() {
-                    if let Some(ref bk) = backup_key {
-                        let gen = engine
-                            .inner
-                            .security_catalog_gen
-                            .load(std::sync::atomic::Ordering::SeqCst);
-                        engine.inner.security.save_encrypted_catalog(
-                            &dest.join(SECURITY_CATALOG_FILE),
-                            bk,
-                            gen,
-                        )?;
-                        has_security_catalog = true;
+                let src_marker = src_dir.join(SECURITY_CATALOG_INIT_MARKER);
+                if src_cat.exists() || src_marker.exists() {
+                    if !src_cat.exists() {
+                        return Err(VartaError::corruption(
+                            "security catalog missing after initialization; refusing incomplete backup",
+                        ));
                     }
+                    let Some(ref bk) = backup_key else {
+                        return Err(VartaError::forbidden(
+                            "backup encryption key is required to back up initialized security catalog",
+                        ));
+                    };
+                    let gen = engine
+                        .inner
+                        .security_catalog_gen
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    engine.inner.security.save_encrypted_catalog(
+                        &dest.join(SECURITY_CATALOG_FILE),
+                        bk,
+                        gen,
+                    )?;
+                    has_security_catalog = true;
                 }
             }
 
@@ -5431,11 +5458,80 @@ pub fn restore_backup(
     )
 }
 
-/// Restores an encrypted backup with optional Point-in-Time Recovery (`target_seq`) (`M11-02`).
+fn validate_wal_archive_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return Err(VartaError::corruption(format!(
+            "invalid WAL archive filename '{name}' in backup manifest"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(VartaError::corruption(format!(
+            "invalid WAL archive filename '{name}' in backup manifest"
+        ))),
+    }
+}
+
+struct RestoreStagingGuard {
+    target_dir: PathBuf,
+    created_dir: bool,
+    committed: bool,
+}
+
+impl RestoreStagingGuard {
+    fn new(target_dir: PathBuf, created_dir: bool) -> Self {
+        Self {
+            target_dir,
+            created_dir,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RestoreStagingGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.created_dir {
+            let _ = fs::remove_dir_all(&self.target_dir);
+        } else if let Ok(entries) = fs::read_dir(&self.target_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Restores an encrypted backup with optional Point-in-Time Recovery (`target_seq`) (`M11-02`,
+/// `ADR-0033`).
 ///
-/// When `target_seq` is `Some(seq)` and `wal_archive.log` exists in `backup_dir`,
-/// replays WAL entries up to `seq` on top of an empty/checkpoint state and writes the
-/// resulting database at `target_dir`.
+/// Security-preserving fail-closed contract:
+/// - Restores and AEAD-validates `security_catalog.vdb` (and writes
+///   `security_catalog.initialized`) **before** publishing `manifest.vdb` on both full
+///   restores (`target_seq = None`) and targeted WAL PITR (`target_seq = Some(seq)`), so
+///   disabled accounts, revoked grants, rotated passwords, and owner bootstrap fencing are
+///   always preserved (never silently dropped or downgraded to an empty security state).
+/// - Fails closed before creating `target_dir` if the manifest declares
+///   `has_security_catalog` without `security_catalog.vdb`, if
+///   `security_catalog.initialized` exists without `security_catalog.vdb`, if a v2 backup
+///   contains an undeclared `security_catalog.vdb`, or if the catalog is corrupt/wrong-key.
+/// - For targeted PITR (`target_seq = Some(seq)`), requires either a contiguous WAL archive
+///   covering `1..=seq` (rejecting gaps, duplicates, missing segments, torn trailing frames,
+///   and unreachable `target_seq`), or `wal_archive_file == None` with `seq == state.seq`.
+/// - Emits canonical v1 `manifest.vdb` (`checkpoint_file: None`, `checkpoint_chunked: false`,
+///   `checkpoint_generation: 0`) for WAL-only PITR and v2 chunked `manifest.vdb` for
+///   checkpoint restores. Cleans up staged files on failure so no partial directory remains.
 pub fn restore_pitr(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -5488,9 +5584,16 @@ pub fn restore_pitr(
     };
 
     let max_frame = 64 * 1024 * 1024;
+    let live_max_frame = DiskConfig::default().max_frame_bytes;
     let manifest_path = backup_dir.join("manifest.vdb");
     let manifest_ver = peek_manifest_version(&manifest_path)?;
-    let (ckpt_seq, state, wal_archive_name): (u64, CheckpointState, String) = match manifest_ver {
+    let (ckpt_seq, state, wal_archive_declared, manifest_has_sec_cat, is_v2_manifest): (
+        u64,
+        CheckpointState,
+        Option<String>,
+        bool,
+        bool,
+    ) = match manifest_ver {
         FORMAT_VERSION => {
             let m_file = fs::File::open(&manifest_path)
                 .map_err(|e| VartaError::not_found(format!("backup manifest not found: {e}")))?;
@@ -5531,7 +5634,7 @@ pub fn restore_pitr(
                     return Err(VartaError::corruption("backup checkpoint is truncated"));
                 }
             };
-            (manifest.checkpoint_seq, st, "wal_archive.log".to_string())
+            (manifest.checkpoint_seq, st, None, false, false)
         }
         BACKUP_FORMAT_CHUNKED_V2 => {
             let manifest = read_backup_manifest_v2(backup_dir, backup_cipher.as_ref())?;
@@ -5546,10 +5649,16 @@ pub fn restore_pitr(
                     "chunked backup checkpoint sequence mismatch",
                 ));
             }
-            let wal_name = manifest
-                .wal_archive_file
-                .unwrap_or_else(|| "wal_archive.log".to_string());
-            (manifest.checkpoint_seq, st, wal_name)
+            if let Some(ref name) = manifest.wal_archive_file {
+                let _ = validate_wal_archive_name(name)?;
+            }
+            (
+                manifest.checkpoint_seq,
+                st,
+                manifest.wal_archive_file,
+                manifest.has_security_catalog,
+                true,
+            )
         }
         other => {
             return Err(VartaError::unsupported(format!(
@@ -5559,46 +5668,102 @@ pub fn restore_pitr(
     };
     let _ = ckpt_seq;
 
-    let wal_archive = backup_dir.join(wal_archive_name);
-    let use_wal_pitr = target_seq.is_some() && wal_archive.exists();
-    let restored_sec_cat = if !use_wal_pitr {
-        let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
-        if backup_sec_cat.exists() {
-            let (Some(bk), Some(tk)) = (backup_key, target_key) else {
-                return Err(VartaError::forbidden(
-                    "backup and target encryption keys are required to restore encrypted security catalog",
-                ));
-            };
-            let (mgr, gen) = SecurityManager::load_encrypted_catalog(
-                SecurityConfig::default(),
-                &backup_sec_cat,
-                bk,
-            )?;
-            Some((mgr, tk, gen))
-        } else {
-            None
+    let wal_archive: Option<PathBuf> = match wal_archive_declared {
+        Some(ref name) => {
+            let path = backup_dir.join(name);
+            if !path.exists() {
+                return Err(VartaError::corruption(format!(
+                    "backup manifest declares WAL archive '{name}', but file is missing"
+                )));
+            }
+            Some(path)
         }
+        None if !is_v2_manifest => {
+            let legacy_wal = backup_dir.join("wal_archive.log");
+            legacy_wal.exists().then_some(legacy_wal)
+        }
+        None => None,
+    };
+
+    // Validate and load security metadata BEFORE creating target_dir or writing any file.
+    let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
+    let backup_sec_marker = backup_dir.join(SECURITY_CATALOG_INIT_MARKER);
+    if manifest_has_sec_cat && !backup_sec_cat.exists() {
+        return Err(VartaError::corruption(
+            "backup manifest declares security catalog, but security_catalog.vdb is missing",
+        ));
+    }
+    if backup_sec_marker.exists() && !backup_sec_cat.exists() {
+        return Err(VartaError::corruption(
+            "security catalog initialization marker present without security_catalog.vdb",
+        ));
+    }
+    if is_v2_manifest && !manifest_has_sec_cat && backup_sec_cat.exists() {
+        return Err(VartaError::corruption(
+            "unexpected undeclared security_catalog.vdb in v2 backup directory",
+        ));
+    }
+    let restored_sec_cat = if backup_sec_cat.exists() {
+        let (Some(bk), Some(tk)) = (backup_key, target_key) else {
+            return Err(VartaError::forbidden(
+                "backup and target encryption keys are required to restore encrypted security catalog",
+            ));
+        };
+        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
+            SecurityConfig::default(),
+            &backup_sec_cat,
+            bk,
+        )?;
+        Some((mgr, tk, gen))
     } else {
         None
     };
 
+    // Decide targeted WAL PITR vs checkpoint restore BEFORE creating target_dir.
+    let use_wal_pitr = match (target_seq, &wal_archive) {
+        (Some(_), Some(_)) => true,
+        (Some(target), None) => {
+            if target != state.seq {
+                return Err(VartaError::not_found(format!(
+                    "target_seq {target} cannot be reconstructed: backup has no WAL archive covering 1..={target} (checkpoint_seq={})",
+                    state.seq
+                )));
+            }
+            false
+        }
+        (None, _) => false,
+    };
+
+    let created_dir = !target_dir.exists();
     fs::create_dir_all(target_dir).map_err(|e| {
         VartaError::storage_error(format!(
             "failed to create restore directory '{}': {e}",
             target_dir.display()
         ))
     })?;
+    let mut staging_guard = RestoreStagingGuard::new(target_dir.to_path_buf(), created_dir);
 
-    if let Some(target) = target_seq {
-        if wal_archive.exists() {
+    if use_wal_pitr {
+        if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
             let last_seq = stream_pitr_wal_restore(
-                &wal_archive,
+                wal_path,
                 &target_dir.join("wal.log"),
                 target,
                 backup_cipher.as_ref(),
                 target_cipher.as_ref(),
                 max_frame,
             )?;
+            // Restore & persist security catalog and marker BEFORE publishing manifest.vdb.
+            if let Some((mgr, tk, gen)) = restored_sec_cat {
+                mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
+                atomic_write_and_replace(
+                    &target_dir.join("security_catalog.init.tmp"),
+                    &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+                    b"VDBSECC1_INITIALIZED\n",
+                )?;
+            }
+            // Canonical WAL-only manifest uses v1 (DiskJournal::open requires v2 manifests to
+            // reference a chunked VDLI checkpoint with generation >= 1).
             let target_manifest = Manifest {
                 format_version: FORMAT_VERSION,
                 encrypted: target_cipher.is_some(),
@@ -5614,7 +5779,7 @@ pub fn restore_pitr(
                 MAGIC_MANIFEST,
                 0,
                 &tm_payload,
-                max_frame,
+                live_max_frame,
                 target_cipher.as_ref(),
             )?;
             atomic_write_and_replace(
@@ -5622,11 +5787,11 @@ pub fn restore_pitr(
                 &target_dir.join("manifest.vdb"),
                 &tm_frame,
             )?;
+            staging_guard.commit();
             return Ok(last_seq);
         }
     }
 
-    let live_max_frame = DiskConfig::default().max_frame_bytes;
     let restored_gen = 1u64;
     let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
         target_dir,
@@ -5670,6 +5835,7 @@ pub fn restore_pitr(
         &target_dir.join("manifest.vdb"),
         &tm_frame,
     )?;
+    staging_guard.commit();
 
     Ok(state.seq)
 }

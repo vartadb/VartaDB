@@ -347,6 +347,13 @@ impl DiskJournal {
                             "v2 manifest requires checkpoint_chunked=true and generation >= 1",
                         ));
                     }
+                    if m.format_version == FORMAT_VERSION
+                        && (m.checkpoint_chunked || m.checkpoint_generation != 0)
+                    {
+                        return Err(VartaError::corruption(
+                            "v1 manifest must have checkpoint_chunked=false and generation=0",
+                        ));
+                    }
                     if m.encrypted != encrypted {
                         return Err(VartaError::corruption(
                             "manifest encryption setting does not match engine configuration",

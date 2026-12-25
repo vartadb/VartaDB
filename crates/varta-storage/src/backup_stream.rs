@@ -487,8 +487,34 @@ impl Read for ChunkedBackupReader<'_> {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Streams WAL frames from `src_wal` to `dest_wal` one frame at a time without buffering
 /// the entire WAL archive in RAM. Returns the number of frames copied.
+///
+/// Fails closed on truncated/torn trailing frames so corrupt WAL tails are never silently
+/// archived, and fsyncs the parent directory after atomic publication.
 pub fn stream_wal_archive(
     src_wal: &Path,
     dest_wal: &Path,
@@ -500,25 +526,34 @@ pub fn stream_wal_archive(
         .map_err(|e| VartaError::storage_error(format!("failed opening WAL for archive: {e}")))?;
     let mut reader = BufReader::new(in_file);
     let tmp_path = dest_wal.with_extension("tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let out_file = File::create(&tmp_path).map_err(|e| {
         VartaError::storage_error(format!("failed creating WAL archive temp file: {e}"))
     })?;
     let mut writer = BufWriter::new(out_file);
     let mut copied = 0u64;
 
-    while let FrameRead::Ok { seq, payload } =
-        decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, src_cipher)?
-    {
-        let re_framed = encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, dest_cipher)?;
-        writer
-            .write_all(&re_framed)
-            .map_err(|e| VartaError::storage_error(format!("failed writing WAL archive: {e}")))?;
-        copied = copied.saturating_add(1);
+    loop {
+        match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, src_cipher)? {
+            FrameRead::Ok { seq, payload } => {
+                let re_framed =
+                    encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, dest_cipher)?;
+                writer.write_all(&re_framed).map_err(|e| {
+                    VartaError::storage_error(format!("failed writing WAL archive: {e}"))
+                })?;
+                copied = copied.saturating_add(1);
+            }
+            FrameRead::Eof => break,
+            FrameRead::TornTrailingWrite => {
+                return Err(VartaError::corruption(
+                    "WAL contains truncated or torn trailing frame; refusing incomplete archive",
+                ));
+            }
+        }
     }
 
     if copied == 0 {
         drop(writer);
-        let _ = fs::remove_file(&tmp_path);
         return Ok(0);
     }
     writer
@@ -533,11 +568,24 @@ pub fn stream_wal_archive(
     drop(inner);
     fs::rename(&tmp_path, dest_wal)
         .map_err(|e| VartaError::storage_error(format!("failed publishing WAL archive: {e}")))?;
+    tmp_guard.disarm();
+    if let Some(parent) = dest_wal.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::platform::sync_dir(parent)?;
+        }
+    }
     Ok(copied)
 }
 
-/// Streams PITR WAL frames `<= target_seq` directly to `dest_wal` without buffering in RAM.
-/// Returns the last sequence replayed.
+/// Streams PITR WAL frames `1..=target_seq` directly to `dest_wal` without buffering in RAM.
+///
+/// Fails closed if:
+/// - the archive contains any sequence gap, duplicate, out-of-order frame, or missing initial
+///   segment (must start at sequence `1` for base-0 WAL replay),
+/// - the archive contains a truncated/torn trailing frame or corrupt frame, or
+/// - `target_seq` is unreachable (the archive ends before `target_seq`).
+///
+/// Returns `target_seq` on success after fsyncing both the WAL file and its parent directory.
 pub fn stream_pitr_wal_restore(
     wal_archive: &Path,
     dest_wal: &Path,
@@ -550,22 +598,47 @@ pub fn stream_pitr_wal_restore(
         .map_err(|e| VartaError::storage_error(format!("failed opening WAL archive: {e}")))?;
     let mut reader = BufReader::new(in_file);
     let tmp_path = dest_wal.with_extension("tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let out_file = File::create(&tmp_path).map_err(|e| {
         VartaError::storage_error(format!("failed creating restored WAL temp file: {e}"))
     })?;
     let mut writer = BufWriter::new(out_file);
+    let mut expected_seq = 1u64;
     let mut last_seq = 0u64;
 
-    while let FrameRead::Ok { seq, payload } =
-        decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)?
-    {
-        if seq <= target_seq {
-            let frame = encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, target_cipher)?;
-            writer.write_all(&frame).map_err(|e| {
-                VartaError::storage_error(format!("failed writing restored WAL: {e}"))
-            })?;
-            last_seq = seq;
+    loop {
+        match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)? {
+            FrameRead::Ok { seq, payload } => {
+                if seq != expected_seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL archive sequence gap, duplicate, or missing segment: expected {expected_seq}, got {seq}"
+                    )));
+                }
+                if seq <= target_seq {
+                    let frame =
+                        encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, target_cipher)?;
+                    writer.write_all(&frame).map_err(|e| {
+                        VartaError::storage_error(format!("failed writing restored WAL: {e}"))
+                    })?;
+                    last_seq = seq;
+                }
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| VartaError::corruption("WAL archive sequence overflow"))?;
+            }
+            FrameRead::Eof => break,
+            FrameRead::TornTrailingWrite => {
+                return Err(VartaError::corruption(
+                    "WAL archive contains truncated or torn trailing frame",
+                ));
+            }
         }
+    }
+
+    if last_seq != target_seq {
+        return Err(VartaError::not_found(format!(
+            "target_seq {target_seq} is unreachable in WAL archive (highest contiguous sequence is {last_seq})"
+        )));
     }
 
     writer
@@ -580,5 +653,11 @@ pub fn stream_pitr_wal_restore(
     drop(inner);
     fs::rename(&tmp_path, dest_wal)
         .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
+    tmp_guard.disarm();
+    if let Some(parent) = dest_wal.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::platform::sync_dir(parent)?;
+        }
+    }
     Ok(last_seq)
 }
