@@ -523,7 +523,8 @@ jobs:
             echo "RING_AES_NOHW_ASAN_UBSAN=DIAGNOSTIC_NO_SYMS" | tee -a artifacts/sanitizers/ring_summary.txt
           fi
 
-          # 3c) crypto/poly1305/poly1305.c (RFC 8439 Section 2.5.2 KAT with chunked update)
+          # 3c) crypto/poly1305/poly1305.c (RFC 8439 Section 2.5.2 KAT per supported contract:
+          #     non-final CRYPTO_poly1305_update chunks must be exact 16-byte block multiples)
           {
             echo "=== ring poly1305.c symbols ==="
             gcc -c "${RING_CFLAGS[@]}" "$RING_DIR/crypto/poly1305/poly1305.c" -o /tmp/ring_poly1305.o
@@ -548,8 +549,15 @@ jobs:
           extern void ${P_UPD}(poly1305_state_buf *state, const uint8_t *in, size_t in_len);
           extern void ${P_FIN}(poly1305_state_buf *state, uint8_t mac[16]);
 
+          static void dump_hex(const char *label, const uint8_t *b, size_t n) {
+            printf("%s=", label);
+            for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+            printf("\n");
+          }
+
           int main(void) {
-            /* RFC 8439 Section 2.5.2 */
+            /* RFC 8439 Section 2.5.2 (supported ring poly1305.c contract: non-final
+             * CRYPTO_poly1305_update calls must be exact 16-byte block multiples). */
             const uint8_t key[32] = {
               0x85,0xd6,0xbe,0x78,0x57,0x55,0x6d,0x33,
               0x7f,0x44,0x52,0xfe,0x42,0xd5,0x06,0xa8,
@@ -563,14 +571,43 @@ jobs:
             };
             poly1305_state_buf st;
             uint8_t tag[16];
+
+            /* Case A: RFC 8439 Section 2.5.2 one-shot (34 bytes) */
             memset(&st, 0, sizeof(st));
             ${P_INIT}(&st, key);
-            /* Split across block boundary (7 + 13 + 14 = 34 bytes) */
-            ${P_UPD}(&st, (const uint8_t *)msg, 7);
-            ${P_UPD}(&st, (const uint8_t *)msg + 7, 13);
-            ${P_UPD}(&st, (const uint8_t *)msg + 20, 14);
+            ${P_UPD}(&st, (const uint8_t *)msg, 34);
             ${P_FIN}(&st, tag);
-            if (memcmp(tag, exp, 16) != 0) return 1;
+            if (memcmp(tag, exp, 16) != 0) {
+              dump_hex("CASE_A_ONESHOT_EXPECTED", exp, 16);
+              dump_hex("CASE_A_ONESHOT_ACTUAL", tag, 16);
+              return 1;
+            }
+
+            /* Case B: Valid 16-byte-multiple streaming split (16 + 16 + 2 = 34 bytes) */
+            memset(&st, 0, sizeof(st));
+            ${P_INIT}(&st, key);
+            ${P_UPD}(&st, (const uint8_t *)msg, 16);
+            ${P_UPD}(&st, (const uint8_t *)msg + 16, 16);
+            ${P_UPD}(&st, (const uint8_t *)msg + 32, 2);
+            ${P_FIN}(&st, tag);
+            if (memcmp(tag, exp, 16) != 0) {
+              dump_hex("CASE_B_SPLIT_16_16_2_EXPECTED", exp, 16);
+              dump_hex("CASE_B_SPLIT_16_16_2_ACTUAL", tag, 16);
+              return 2;
+            }
+
+            /* Case C: Empty message (0-byte final call; RFC 8439 tag = s = key[16..32]) */
+            memset(&st, 0, sizeof(st));
+            ${P_INIT}(&st, key);
+            ${P_UPD}(&st, (const uint8_t *)msg, 0);
+            ${P_FIN}(&st, tag);
+            if (memcmp(tag, key + 16, 16) != 0) {
+              dump_hex("CASE_C_EMPTY_EXPECTED", key + 16, 16);
+              dump_hex("CASE_C_EMPTY_ACTUAL", tag, 16);
+              return 3;
+            }
+
+            printf("RING_POLY1305_CASES=oneshot_34,split_16_16_2,empty_0\n");
             printf("RING_POLY1305_ASAN_UBSAN=PASS\n");
             return 0;
           }
@@ -580,7 +617,7 @@ jobs:
               if ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
                  UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
                  /tmp/ring_poly1305_driver > artifacts/sanitizers/ring_poly1305_run.log 2>&1; then
-                grep "RING_POLY1305_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_poly1305_run.log | tee -a artifacts/sanitizers/ring_summary.txt
+                grep -E "^RING_POLY1305_(CASES=|ASAN_UBSAN=PASS$)" artifacts/sanitizers/ring_poly1305_run.log | tee -a artifacts/sanitizers/ring_summary.txt
                 RING_EXTRA_PASS=$((RING_EXTRA_PASS + 1))
               else
                 echo "RING_POLY1305_ASAN_UBSAN=FAIL_RUNTIME" | tee -a artifacts/sanitizers/ring_summary.txt
@@ -596,9 +633,10 @@ jobs:
 
           echo "RING_EXTRA_RUNTIME_PASS=$RING_EXTRA_PASS" | tee -a artifacts/sanitizers/ring_summary.txt
           set -e
-          # Require mem.c driver + at least 1 additional real ring C runtime driver to pass cleanly.
+          # Require mem.c driver + poly1305.c explicitly + at least 2 additional real ring C runtime drivers (e.g., aes_nohw.c & poly1305.c) to pass cleanly.
           grep -q "RING_MEM_ASAN_UBSAN=PASS" artifacts/sanitizers/ring_driver_run.log
-          test "$RING_EXTRA_PASS" -ge 1
+          grep -q "^RING_POLY1305_ASAN_UBSAN=PASS$" artifacts/sanitizers/ring_poly1305_run.log
+          test "$RING_EXTRA_PASS" -ge 2
 
       - name: Compile & test aws-lc-sys libcrypto.a under Clang ASan+UBSan
         run: |
