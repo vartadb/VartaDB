@@ -559,6 +559,11 @@ pub fn read_live_checkpoint_index(
     max_frame_bytes: usize,
     cipher: Option<&AeadCipher>,
 ) -> Result<LiveCheckpointIndex> {
+    if expected_generation == 0 {
+        return Err(VartaError::corruption(
+            "live checkpoint generation must be >= 1",
+        ));
+    }
     let expected_name = live_ckpt_index_name(expected_seq, expected_generation);
     if index_file != expected_name {
         return Err(VartaError::corruption(format!(
@@ -644,13 +649,39 @@ pub fn read_chunked_live_checkpoint(
     Ok(state)
 }
 
-/// Safely removes orphaned `ckpt_*.tmp` files and superseded live checkpoint generations strictly
-/// older than `active_generation`. Must ONLY be invoked after `manifest.vdb` is atomically synced.
+fn parse_ckpt_seq_gen(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("ckpt_")?;
+    let (seq_str, after_g) = rest.split_once("_g")?;
+    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq = seq_str.parse::<u64>().ok()?;
+    let gen_len = after_g.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if gen_len == 0 {
+        return None;
+    }
+    let gen = after_g[..gen_len].parse::<u64>().ok()?;
+    let tail = &after_g.as_bytes()[gen_len..];
+    if !tail.starts_with(b".") && !tail.starts_with(b"_") {
+        return None;
+    }
+    Some((seq, gen))
+}
+
+/// Safely removes orphaned `ckpt_*.tmp` files, superseded live checkpoint generations strictly
+/// older than `active_generation`, and same-generation files from a different `seq` when
+/// `active_checkpoint_file` matches `active_generation`. Legacy v1 `ckpt_<seq>.vdb` files (no `_g`
+/// token) and future generations (`gen > active_generation`) are intentionally preserved.
+/// Must ONLY be invoked after `manifest.vdb` is atomically synced.
 pub fn cleanup_orphan_live_checkpoints(
     dir: &Path,
     active_generation: u64,
     active_checkpoint_file: Option<&str>,
 ) -> usize {
+    let active_seq_for_gen = active_checkpoint_file
+        .and_then(parse_ckpt_seq_gen)
+        .filter(|(_, g)| *g == active_generation)
+        .map(|(s, _)| s);
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
     };
@@ -673,13 +704,15 @@ pub fn cleanup_orphan_live_checkpoints(
             }
             continue;
         }
-        // Parse generation token `ckpt_<seq>_g<gen>...` and prune strictly older generations.
-        if let Some(after_g) = name_str.split("_g").nth(1) {
-            let gen_digits: String = after_g.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(gen_num) = gen_digits.parse::<u64>() {
-                if gen_num < active_generation && fs::remove_file(entry.path()).is_ok() {
-                    removed += 1;
-                }
+        // Parse `ckpt_<seq>_g<gen>(.|_)*`: prune strictly older generations, or stale
+        // mismatched-seq files from an aborted attempt at the same generation.
+        if let Some((seq_num, gen_num)) = parse_ckpt_seq_gen(name_str) {
+            let stale_older_gen = gen_num < active_generation;
+            let stale_same_gen_diff_seq = gen_num == active_generation
+                && active_seq_for_gen.is_some_and(|active_seq| seq_num != active_seq);
+            if (stale_older_gen || stale_same_gen_diff_seq) && fs::remove_file(entry.path()).is_ok()
+            {
+                removed += 1;
             }
         }
     }

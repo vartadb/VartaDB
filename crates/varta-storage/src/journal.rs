@@ -19,8 +19,8 @@ use crate::format::{
 };
 use crate::group_commit::GroupCommitConfig;
 use crate::live_ckpt_stream::{
-    cleanup_orphan_live_checkpoints, peek_live_manifest_version, read_chunked_live_checkpoint,
-    write_chunked_live_checkpoint, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+    cleanup_orphan_live_checkpoints, live_ckpt_index_name, peek_live_manifest_version,
+    read_chunked_live_checkpoint, write_chunked_live_checkpoint, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
 };
 use crate::platform::{atomic_write_and_replace, sync_dir, sync_file, DirectoryLock};
 
@@ -340,19 +340,34 @@ impl DiskJournal {
                             "manifest inner version mismatch against frame header",
                         ));
                     }
-                    if m.format_version == FORMAT_VERSION_V2
-                        && (!m.checkpoint_chunked || m.checkpoint_generation == 0)
-                    {
-                        return Err(VartaError::corruption(
-                            "v2 manifest requires checkpoint_chunked=true and generation >= 1",
-                        ));
-                    }
                     if m.format_version == FORMAT_VERSION
                         && (m.checkpoint_chunked || m.checkpoint_generation != 0)
                     {
                         return Err(VartaError::corruption(
-                            "v1 manifest must have checkpoint_chunked=false and generation=0",
+                            "v1 manifest cannot set checkpoint_chunked=true or checkpoint_generation > 0",
                         ));
+                    }
+                    if m.format_version == FORMAT_VERSION_V2 {
+                        if !m.checkpoint_chunked || m.checkpoint_generation == 0 {
+                            return Err(VartaError::corruption(
+                                "v2 manifest requires checkpoint_chunked=true and generation >= 1",
+                            ));
+                        }
+                        let expected_idx =
+                            live_ckpt_index_name(m.checkpoint_seq, m.checkpoint_generation);
+                        match m.checkpoint_file.as_deref() {
+                            Some(name) if name == expected_idx => {}
+                            Some("") | None => {
+                                return Err(VartaError::corruption(
+                                    "v2 manifest requires a non-empty checkpoint_file index",
+                                ));
+                            }
+                            Some(name) => {
+                                return Err(VartaError::corruption(format!(
+                                    "v2 manifest checkpoint_file mismatch: got='{name}' expected='{expected_idx}'"
+                                )));
+                            }
+                        }
                     }
                     if m.encrypted != encrypted {
                         return Err(VartaError::corruption(
@@ -587,8 +602,26 @@ impl DiskJournal {
         Ok(())
     }
 
-    /// Writes an immutable checkpoint, atomically updates the manifest, and retires old WAL.
+    fn ensure_v1_checkpoint_allowed(&self) -> Result<()> {
+        if self.manifest.format_version >= FORMAT_VERSION_V2
+            || self.manifest.checkpoint_chunked
+            || self.manifest.checkpoint_generation > 0
+        {
+            return Err(VartaError::unsupported(format!(
+                "refusing downgrade from format v{} (chunked={}, generation={}) to legacy v{} checkpoint",
+                self.manifest.format_version,
+                self.manifest.checkpoint_chunked,
+                self.manifest.checkpoint_generation,
+                FORMAT_VERSION
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes an immutable legacy v1 checkpoint, atomically updates the manifest, and retires old WAL.
+    /// Fails closed with `UnsupportedVersion` once the journal has been promoted to format v2.
     pub fn checkpoint(&mut self, state: &CheckpointState) -> Result<()> {
+        self.ensure_v1_checkpoint_allowed()?;
         let ckpt_name = format!("ckpt_{}.vdb", state.seq);
         let ckpt_tmp = self.dir.join(format!("ckpt_{}.tmp", state.seq));
         let ckpt_path = self.dir.join(&ckpt_name);
@@ -722,13 +755,15 @@ impl DiskJournal {
         Ok(())
     }
 
-    /// Atomically publishes a pre-written checkpoint artifact in `manifest.vdb` and performs
-    /// sequence-bounded WAL reclamation, preserving all committed WAL entries with `seq > ckpt_seq`.
+    /// Atomically publishes a pre-written legacy v1 checkpoint artifact in `manifest.vdb` and
+    /// performs sequence-bounded WAL reclamation, preserving all committed WAL entries with
+    /// `seq > ckpt_seq`. Fails closed with `UnsupportedVersion` once promoted to format v2.
     pub fn publish_checkpoint_and_reclaim_wal(
         &mut self,
         ckpt_seq: u64,
         ckpt_name: String,
     ) -> Result<()> {
+        self.ensure_v1_checkpoint_allowed()?;
         if self.current_failpoint() == Failpoint::BeforeManifestReplace {
             return Err(VartaError::storage_error(
                 "injected failpoint: BeforeManifestReplace",

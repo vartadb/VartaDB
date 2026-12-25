@@ -1,6 +1,6 @@
 # ADR-0031 — Chunked, Generation-Fenced, Streaming Live Checkpoints (`VDLC` / `VDLI` v2)
 
-- **Status:** Prototype implemented on isolated branch `p3/wave64-chunked-live-checkpoint` (pending Owner review; **not** in frozen RC4 `77581faabe`)
+- **Status:** Integrated in RC5 (`9e0d268418`, pending final release review; **not** in frozen RC4 `77581faabe`). Hardened by Wave 65 Addendum-002 monotonicity enforcement (`DiskJournal::checkpoint` / `publish_checkpoint_and_reclaim_wal` fail closed on v2 → v1 downgrade; strict v1/v2 manifest validation in `DiskJournal::open`).
 - **Wave:** Wave 64 (`OD-P3-W64-001`, Track A)
 - **Related:** `ADR-0028` (atomic WAL payload fingerprints), `ADR-0029` (chunked streaming backup `VDBK` v2), Wave 63 1M-doc backup finding (`frame payload length 103238892 exceeds bound 16777280`)
 
@@ -31,11 +31,13 @@ In RC3 (`050dd05bc0`) and frozen RC4 (`77581faabe`):
 - `chain = H(prev_chain || gen_be || seq_be || index_be || plain_len_be || chunk_sha256)` is verified both incrementally during streaming read and against `LiveCheckpointIndex.chunk_chain_sha256`.
 - `manifest.checkpoint_generation` is strictly monotonic; `DiskJournal::open` fails closed on `generation == 0` for v2, `encrypted` mismatch, `seq` mismatch, missing/truncated/corrupted/reordered/duplicated chunks, or wrong AEAD key.
 
-### D. Backward-Compatible Recovery & Automatic Promotion
+### D. Backward-Compatible Recovery, Unconditional v2 Promotion & Format Monotonicity
 - `DiskJournal::open` peeks the 2-byte frame version of `manifest.vdb`:
-  - Version `1`: exact legacy `VDBC` v1 single-frame recovery path (unchanged).
-  - Version `2`: authenticated chunked streaming recovery path (`VDLI` + `VDLC`).
-- `write_checkpoint_artifact_auto()` streams via `LiveCheckpointChunkWriter` whenever serialized JSON exceeds `min(chunk_size, max_frame_bytes / 2)` (default `4 MiB`), keeping tiny legacy checkpoints compatible with v1 tests while **transparently protecting all datasets `>4 MiB` (including `>16 MiB`, `>64 MiB`, and 1M+ docs) under default `max_frame_bytes = 16 MiB`**.
+  - Version `1`: exact legacy `VDBC` v1 single-frame recovery path (unchanged for valid RC4 v1 manifests). Malformed v1 manifests setting `checkpoint_chunked = true` or `checkpoint_generation != 0` fail closed with `Corruption`.
+  - Version `2`: authenticated chunked streaming recovery path (`VDLI` + `VDLC`). Malformed v2 manifests with `checkpoint_chunked = false`, `checkpoint_generation == 0`, missing/empty `checkpoint_file`, or a `checkpoint_file` not matching `ckpt_<seq>_g<gen>.idx.vdb` fail closed with `Corruption`.
+- `varta-core` **unconditionally promotes** every live checkpoint (`Session::checkpoint()`, background maintenance, and full `restore_backup` / `restore_pitr` with `target_seq = None`) directly to `VDLI`/`VDLC` v2 chunked format (`checkpoint_generation >= 1`, `checkpoint_chunked = true`) via `write_chunked_live_checkpoint` / `DiskJournal::checkpoint_chunked`. There is **no** `write_checkpoint_artifact_auto()` helper and **no** `4 MiB` promotion size threshold — **all** datasets (regardless of serialized checkpoint size) are promoted on the first RC5 live checkpoint under default `max_frame_bytes = 16 MiB`.
+- **One-way storage format monotonicity:** Once a directory has been promoted to format v2 (`format_version >= 2`, `checkpoint_chunked == true`, or `checkpoint_generation > 0`), low-level legacy APIs `DiskJournal::checkpoint()` and `DiskJournal::publish_checkpoint_and_reclaim_wal()` fail closed with `UnsupportedVersion` and refuse to downgrade the manifest back to v1.
+- **Downgrade incompatibility:** Frozen RC4 (`77581faabe`) binaries cannot reopen a v2-promoted directory (`decode_frame` requires `FORMAT_VERSION = 1` and fails closed with `UnsupportedVersion`). Rollback to RC4 requires restoring a pre-upgrade RC4 v1 backup (or cold v1 directory copy) with the RC4 binary.
 
 ### E. Sequence-Bounded WAL Reclamation & Crash Consistency
 - Write order:
@@ -44,7 +46,7 @@ In RC3 (`050dd05bc0`) and frozen RC4 (`77581faabe`):
   3. Honor `Failpoint::BeforeManifestReplace` (proving crash before step 4 leaves previous generation authoritative).
   4. Write & `fsync` `manifest.tmp` → atomic rename to `manifest.vdb` + `sync_dir`.
   5. Reclaim WAL entries strictly `<= ckpt_seq` (preserving all concurrent commits `seq > ckpt_seq`).
-  6. Safely remove orphaned `ckpt_*.tmp` and strictly older generation files (`gen < active_gen`) **only after** step 4 completes.
+  6. Safely remove orphaned `ckpt_*.tmp`, strictly older generation files (`gen < active_gen`), and stale mismatched-`seq` files from aborted attempts at `active_gen` **only after** step 4 completes. Legacy v1 `ckpt_<seq>.vdb` files (no `_g` token) and future generations (`gen > active_gen`) are intentionally left untouched; same-`(seq, gen)` trailing chunks from an aborted attempt (if larger than the committed index) remain ignored until `gen + 1` publishes.
 - Crash recovery ignores unreferenced temp/orphan files from aborted future generations and never deletes active-generation files or `wal.log`.
 
 ## 3. Incremental Checkpoint Feasibility Analysis (Future ADR)
