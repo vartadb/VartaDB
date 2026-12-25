@@ -165,11 +165,13 @@ pub struct ErrorResponse {
     pub request_id: String,
 }
 
-/// `GET /v1/capabilities` server capability advertisement (`GAP-02`, `GAP-06`).
+/// `GET /v1/capabilities` server capability advertisement (`GAP-02`, `GAP-06`, `Wave 65`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilitiesResponse {
     pub api_version: String,
     pub engine_version: String,
+    #[serde(default)]
+    pub engine_commit: String,
     pub languages: Vec<QueryLanguage>,
     pub catalog_discovery: bool,
     pub metrics: bool,
@@ -199,6 +201,22 @@ pub struct CapabilitiesResponse {
     pub serializable_isolation: bool,
     #[serde(default)]
     pub query_cancel: bool,
+    #[serde(default)]
+    pub active_queries: bool,
+    #[serde(default)]
+    pub liveness_telemetry: bool,
+    #[serde(default)]
+    pub sessions_management: bool,
+    #[serde(default)]
+    pub query_execution_stats: bool,
+    #[serde(default)]
+    pub sequence_management: bool,
+    #[serde(default)]
+    pub wal_gc_monitoring: bool,
+    #[serde(default)]
+    pub host_resource_metrics: bool,
+    #[serde(default)]
+    pub capabilities: BTreeMap<String, String>,
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).
@@ -433,4 +451,83 @@ pub struct DatabasesListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateDatabaseRequest {
     pub name: String,
+}
+
+/// Read-only sequence & identity catalog entry returned by `GET /v1/sequences` (`Wave 65`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceInfoDto {
+    pub sequence_id: u64,
+    pub generation: u64,
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+    pub owner: String,
+    pub owner_table: Option<String>,
+    pub owner_column: Option<String>,
+    pub is_identity: bool,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub cycle: bool,
+    pub last_persisted_value: Option<i64>,
+    pub is_called: bool,
+    pub exhausted: bool,
+}
+
+/// Paginated `GET /v1/sequences` response payload (`Wave 65`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencesListResponse {
+    pub sequences: Vec<SequenceInfoDto>,
+    pub next_cursor: Option<String>,
+}
+
+/// Bounded redacted query fingerprint stats entry returned by `GET /v1/stats/queries` (`Wave 65`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryStatEntryDto {
+    pub fingerprint_sha256: String,
+    pub normalized_sql_redacted: String,
+    pub language: String,
+    pub calls: u64,
+    pub errors: u64,
+    pub cancellations: u64,
+    pub total_time_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub rows_returned_total: u64,
+}
+
+/// `GET /v1/stats/queries` response payload (`Wave 65`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueryStatsResponse {
+    pub window_started_at_ms: u64,
+    pub overflow_evicted_count: u64,
+    pub entries: Vec<QueryStatEntryDto>,
+}
+
+/// Read-only storage, WAL, checkpoint, and MVCC GC metadata returned by `GET /v1/admin/wal-gc` (`Wave 65`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WalGcResponse {
+    pub database: String,
+    pub durability_mode: String,
+    pub encryption_enabled: bool,
+    pub checkpoint_format_version: u16,
+    pub checkpoint_generation: u64,
+    pub checkpoint_chunked: bool,
+    pub current_commit_seq: u64,
+    pub last_checkpoint_seq: u64,
+    pub last_checkpoint_epoch_ms: u64,
+    pub last_checkpoint_duration_ms: Option<f64>,
+    pub checkpoints_completed: u64,
+    pub checkpoint_in_flight: bool,
+    pub wal_logical_bytes: u64,
+    pub wal_retained_min_seq: u64,
+    pub wal_reclaim_lag_seqs: u64,
+    pub wal_segments_count: u64,
+    pub mvcc_oldest_active_snapshot_seq: Option<u64>,
+    pub mvcc_min_retained_seq: u64,
+    pub mvcc_reclaimable_versions_est: Option<u64>,
+    pub gc_runs_completed: u64,
+    pub gc_versions_reclaimed: u64,
 }

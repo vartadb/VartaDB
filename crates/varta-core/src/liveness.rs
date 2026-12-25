@@ -60,6 +60,7 @@ pub(crate) struct LivenessTracker {
     gate_wait_max_us: AtomicU64,
     gate_hold_max_us: AtomicU64,
     last_gate_hold_us: AtomicU64,
+    last_checkpoint_duration_us: AtomicU64,
 }
 
 pub(crate) fn now_epoch_ms() -> u64 {
@@ -92,6 +93,22 @@ impl LivenessTracker {
             gate_wait_max_us: AtomicU64::new(0),
             gate_hold_max_us: AtomicU64::new(0),
             last_gate_hold_us: AtomicU64::new(0),
+            last_checkpoint_duration_us: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub(crate) fn record_checkpoint_duration_us(&self, us: u64) {
+        let clamped = us.min(u64::MAX - 1);
+        self.last_checkpoint_duration_us
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    pub(crate) fn last_checkpoint_duration_us(&self) -> Option<u64> {
+        let v = self.last_checkpoint_duration_us.load(Ordering::Relaxed);
+        if v == u64::MAX {
+            None
+        } else {
+            Some(v)
         }
     }
 

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod query_stats;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -40,9 +42,9 @@ use varta_protocol::{
     DatabasesListResponse, ErrorResponse, ExecuteContractRequest, ExecuteGuardedMutationRequest,
     ExecuteGuardedResponse, IdempotencyLookupResponse, LoginRequest, LoginResponse,
     OidcLoginRequest, PreviewDiffItemDto, PreviewGuardedMutationRequest, PreviewGuardedResponse,
-    QueryLanguage, QueryRequest, QueryResponse, RegisterContractRequest,
-    RegisterGuardedMutationRequest, RestoreRequest, RestoreResponse, SetCollectionGuardRequest,
-    StatusResponse,
+    QueryLanguage, QueryRequest, QueryResponse, QueryStatsResponse, RegisterContractRequest,
+    RegisterGuardedMutationRequest, RestoreRequest, RestoreResponse, SequenceInfoDto,
+    SequencesListResponse, SetCollectionGuardRequest, StatusResponse, WalGcResponse,
 };
 use varta_query::QueryOutput;
 use varta_security::{AuthToken, Credentials, EncryptionKey, Permission, SecretString};
@@ -87,6 +89,8 @@ struct AppState {
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    query_stats: Arc<query_stats::QueryStatsRegistry>,
+    telemetry_sem: Arc<tokio::sync::Semaphore>,
     draining: Arc<AtomicBool>,
 }
 
@@ -95,17 +99,45 @@ impl AppState {
         &self,
         headers: &HeaderMap,
     ) -> std::result::Result<(String, Engine), ApiError> {
-        let Some(raw) = headers
+        self.resolve_database_with_opt(headers, None)
+    }
+
+    fn resolve_database_with_opt(
+        &self,
+        headers: &HeaderMap,
+        query_db: Option<&str>,
+    ) -> std::result::Result<(String, Engine), ApiError> {
+        let header_db = match headers
             .get("x-vartadb-database")
             .or_else(|| headers.get("x-varta-database"))
-        else {
-            return Ok(("default".to_string(), self.engine.clone()));
+        {
+            Some(raw) => {
+                let s = raw
+                    .to_str()
+                    .map_err(|_| {
+                        api_err(VartaError::invalid_query("invalid X-Varta-Database header"))
+                    })?
+                    .trim();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            }
+            None => None,
         };
-        let db_name = raw
-            .to_str()
-            .map_err(|_| api_err(VartaError::invalid_query("invalid X-Varta-Database header")))?
-            .trim();
-        if db_name.is_empty() || db_name == "default" {
+        let q_db = query_db.map(str::trim).filter(|s| !s.is_empty());
+        let db_name = match (header_db, q_db) {
+            (Some(h), Some(q)) if h != q => {
+                return Err(api_err(VartaError::invalid_query(
+                    "conflicting X-Varta-Database header and database query parameter",
+                )));
+            }
+            (Some(h), _) => h,
+            (None, Some(q)) => q,
+            (None, None) => return Ok(("default".to_string(), self.engine.clone())),
+        };
+        if db_name == "default" {
             return Ok(("default".to_string(), self.engine.clone()));
         }
         Engine::validate_database_name(db_name).map_err(api_err)?;
@@ -152,6 +184,8 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
         limits,
         backup_root_dir,
         active_queries: Arc::new(varta_core::ActiveQueryRegistry::default()),
+        query_stats: Arc::new(query_stats::QueryStatsRegistry::default()),
+        telemetry_sem: Arc::new(tokio::sync::Semaphore::new(16)),
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -181,7 +215,14 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .route("/v1/databases", get(databases_list).post(databases_create))
         .route("/v1/databases/{name}", delete(databases_delete))
         .route("/v1/catalog", get(catalog_endpoint))
+        .route("/v1/sequences", get(sequences_list))
+        .route(
+            "/v1/sequences/{name}/reset",
+            post(sequences_reset_unsupported),
+        )
+        .route("/v1/stats/queries", get(stats_queries))
         .route("/v1/metrics", get(prometheus_metrics))
+        .route("/v1/telemetry/host", get(telemetry_host_unsupported))
         .route("/v1/auth/login", post(login))
         .route("/v1/auth/oidc", post(oidc_login))
         .route("/v1/auth/logout", post(logout))
@@ -194,6 +235,13 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
         .route("/v1/transactions/{id}/rollback", post(txn_rollback))
         .route("/v1/idempotency/{request_id}", get(idempotency_lookup))
         .route("/v1/cdc", get(cdc_stream))
+        .route("/v1/admin/sessions", get(admin_sessions_unsupported))
+        .route(
+            "/v1/admin/sessions/{id}/terminate",
+            post(admin_session_terminate_unsupported),
+        )
+        .route("/v1/admin/wal-gc", get(admin_wal_gc))
+        .route("/v1/admin/gc", post(admin_gc_unsupported))
         .route(
             "/v1/admin/users",
             get(admin_list_users).post(admin_create_user),
@@ -914,9 +962,24 @@ async fn health_liveness(State(state): State<AppState>) -> Json<HealthLivenessRe
 }
 
 async fn capabilities_endpoint(State(state): State<AppState>) -> Json<CapabilitiesResponse> {
+    let engine_commit = env!("VARTA_ENGINE_COMMIT").to_string();
+    let mut capabilities = BTreeMap::new();
+    capabilities.insert("active_queries".to_string(), "VERIFIED".to_string());
+    capabilities.insert("liveness_telemetry".to_string(), "VERIFIED".to_string());
+    capabilities.insert("query_execution_stats".to_string(), "VERIFIED".to_string());
+    capabilities.insert("sequence_management".to_string(), "VERIFIED".to_string());
+    capabilities.insert("wal_gc_monitoring".to_string(), "VERIFIED".to_string());
+    capabilities.insert("sessions_management".to_string(), "UNSUPPORTED".to_string());
+    capabilities.insert(
+        "host_resource_metrics".to_string(),
+        "UNSUPPORTED".to_string(),
+    );
+    capabilities.insert("sequence_reset".to_string(), "UNSUPPORTED".to_string());
+    capabilities.insert("wal_gc_trigger".to_string(), "UNSUPPORTED".to_string());
     Json(CapabilitiesResponse {
         api_version: "/v1".to_string(),
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
+        engine_commit,
         languages: vec![QueryLanguage::VartaQl, QueryLanguage::Sql],
         catalog_discovery: true,
         metrics: true,
@@ -937,6 +1000,14 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
         serializable_isolation: true,
         query_cancel: true,
+        active_queries: true,
+        liveness_telemetry: true,
+        sessions_management: false,
+        query_execution_stats: true,
+        sequence_management: true,
+        wal_gc_monitoring: true,
+        host_resource_metrics: false,
+        capabilities,
     })
 }
 
@@ -1099,6 +1170,7 @@ async fn databases_delete(
         .map_err(api_err)?;
     }
 
+    state.query_stats.remove_database(&db_name);
     state.engine.record_admin_audit(
         &principal.username,
         "drop_database",
@@ -1323,6 +1395,42 @@ fn map_proto_lang(lang: varta_protocol::QueryLanguage) -> varta_core::QueryLangu
     }
 }
 
+fn record_query_outcome(
+    stats: &query_stats::QueryStatsRegistry,
+    db_name: &str,
+    raw_query: &str,
+    lang: QueryLanguage,
+    elapsed: Duration,
+    res: &std::result::Result<QueryOutput, VartaError>,
+) {
+    match res {
+        Ok(out) => {
+            let rows = match out {
+                QueryOutput::Rows { total_rows, .. } => *total_rows as u64,
+                QueryOutput::Mutated { affected } => *affected as u64,
+                QueryOutput::Explain { .. } => 0,
+            };
+            stats.record(
+                db_name,
+                raw_query,
+                lang,
+                elapsed,
+                query_stats::QueryOutcome::Ok,
+                rows,
+            );
+        }
+        Err(err) => {
+            let outcome = if matches!(err.code, ErrorCode::Cancelled | ErrorCode::DeadlineExceeded)
+            {
+                query_stats::QueryOutcome::Cancelled
+            } else {
+                query_stats::QueryOutcome::Error
+            };
+            stats.record(db_name, raw_query, lang, elapsed, outcome, 0);
+        }
+    }
+}
+
 async fn query(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1350,7 +1458,7 @@ async fn query(
         .active_queries
         .register(
             requested_qid,
-            db_name,
+            db_name.clone(),
             actor_tenant,
             session.principal().username.clone(),
             match req.language {
@@ -1360,8 +1468,17 @@ async fn query(
             cancel_token.clone(),
         )
         .map_err(api_err)?;
+    let started = std::time::Instant::now();
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
+        state.query_stats.record(
+            &db_name,
+            &req.vql,
+            req.language,
+            started.elapsed(),
+            query_stats::QueryOutcome::Cancelled,
+            0,
+        );
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
     }
     let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
@@ -1372,16 +1489,25 @@ async fn query(
         req.language_version.as_deref(),
         Some(&cancel_token),
     );
-    let out = match timeout_opt {
+    let res = match timeout_opt {
         Some(dur) => match tokio::time::timeout(dur, fut).await {
-            Ok(res) => res.map_err(api_err)?,
+            Ok(inner) => inner,
             Err(_) => {
                 cancel_token.cancel();
-                return Err(api_err(VartaError::cancelled("request timeout exceeded")));
+                Err(VartaError::cancelled("request timeout exceeded"))
             }
         },
-        None => fut.await.map_err(api_err)?,
+        None => fut.await,
     };
+    record_query_outcome(
+        &state.query_stats,
+        &db_name,
+        &req.vql,
+        req.language,
+        started.elapsed(),
+        &res,
+    );
+    let out = res.map_err(api_err)?;
     cancel_guard.disarm();
     let mut resp_headers = HeaderMap::new();
     if let Ok(val) = axum::http::HeaderValue::from_str(&query_id) {
@@ -1510,7 +1636,7 @@ async fn txn_query(
     Path(id): Path<String>,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<Json<QueryResponse>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
@@ -1522,8 +1648,17 @@ async fn txn_query(
     let (_permit, _mem_res) = admit_and_reserve(&db_engine, workload, mem_bytes).await?;
 
     let cancel_token = CancelToken::new();
+    let started = std::time::Instant::now();
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
+        state.query_stats.record(
+            &db_name,
+            &req.vql,
+            req.language,
+            started.elapsed(),
+            query_stats::QueryOutcome::Cancelled,
+            0,
+        );
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
     }
     let mut cancel_guard = CancelOnDrop::new(cancel_token.clone());
@@ -1535,16 +1670,25 @@ async fn txn_query(
         req.language_version.as_deref(),
         Some(&cancel_token),
     );
-    let out = match timeout_opt {
+    let res = match timeout_opt {
         Some(dur) => match tokio::time::timeout(dur, fut).await {
-            Ok(res) => res.map_err(api_err)?,
+            Ok(inner) => inner,
             Err(_) => {
                 cancel_token.cancel();
-                return Err(api_err(VartaError::cancelled("request timeout exceeded")));
+                Err(VartaError::cancelled("request timeout exceeded"))
             }
         },
-        None => fut.await.map_err(api_err)?,
+        None => fut.await,
     };
+    record_query_outcome(
+        &state.query_stats,
+        &db_name,
+        &req.vql,
+        req.language,
+        started.elapsed(),
+        &res,
+    );
+    let out = res.map_err(api_err)?;
     cancel_guard.disarm();
     Ok(Json(encode_query_output(out)))
 }
@@ -2200,6 +2344,308 @@ async fn mutations_execute(
         replayed_idempotency: outcome.replayed_idempotency,
         audit_fingerprint: outcome.audit_fingerprint,
     }))
+}
+
+fn acquire_telemetry_permit(
+    state: &AppState,
+) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    Arc::clone(&state.telemetry_sem)
+        .try_acquire_owned()
+        .map_err(|_| {
+            api_err(VartaError::resource_limit(
+                "too many concurrent telemetry requests; retry shortly",
+            ))
+        })
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SequencesQuery {
+    database: Option<String>,
+    schema: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+async fn sequences_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SequencesQuery>,
+) -> std::result::Result<Json<SequencesListResponse>, ApiError> {
+    let _tel_permit = acquire_telemetry_permit(&state)?;
+    let (db_name, db_engine) =
+        state.resolve_database_with_opt(&headers, query.database.as_deref())?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let principal = session.principal();
+    let is_global_reader = principal.has_permission(Permission::Admin, "*")
+        || principal.has_permission(Permission::Read, "*")
+        || principal.has_permission(Permission::Ddl, "*");
+    let has_any_grant = is_global_reader
+        || principal.grants.values().any(|perms| {
+            perms.contains(&Permission::Read)
+                || perms.contains(&Permission::Ddl)
+                || perms.contains(&Permission::Admin)
+        });
+    if !has_any_grant {
+        return Err(api_err(VartaError::forbidden(
+            "caller lacks catalog read permission to inspect sequences",
+        )));
+    }
+
+    let after_seq_id: Option<u64> = match query.cursor.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(raw) => {
+            let parsed = raw.parse::<u64>().map_err(|_| {
+                api_err(VartaError::new(
+                    ErrorCode::InvalidCursor,
+                    "invalid sequence pagination cursor",
+                ))
+            })?;
+            Some(parsed)
+        }
+    };
+    let limit = query.limit.unwrap_or(100).clamp(1, 200);
+    let schema_filter = query
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cat = db_engine.catalog_snapshot().map_err(api_err)?;
+    let mut owners_by_seq: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for coll_name in cat.list_collections() {
+        if let Ok(coll) = cat.get_collection(coll_name) {
+            if let Some(schema) = &coll.schema {
+                for (fname, fdef) in &schema.fields {
+                    if let Some(id_spec) = &fdef.identity {
+                        owners_by_seq.insert(
+                            id_spec.sequence_name.to_ascii_lowercase(),
+                            (coll.name.clone(), fname.clone()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_visible: Vec<SequenceInfoDto> = Vec::new();
+    for seq in cat.list_sequences(schema_filter) {
+        let owner_meta = owners_by_seq.get(&seq.name.to_ascii_lowercase()).cloned();
+        let can_view = is_global_reader
+            || seq.owner == principal.username
+            || owner_meta.as_ref().is_some_and(|(table, _)| {
+                principal.has_permission(Permission::Read, table)
+                    || principal.has_permission(Permission::Ddl, table)
+            });
+        if !can_view {
+            continue;
+        }
+        let (owner_table, owner_column, is_identity) = match owner_meta {
+            Some((t, c)) => (Some(t), Some(c), true),
+            None => (None, None, false),
+        };
+        all_visible.push(SequenceInfoDto {
+            sequence_id: seq.id,
+            generation: seq.generation,
+            database: db_name.clone(),
+            schema: seq.namespace.clone(),
+            name: seq.name.clone(),
+            owner: seq.owner.clone(),
+            owner_table,
+            owner_column,
+            is_identity,
+            start: seq.start,
+            increment: seq.increment,
+            min_value: seq.min_value,
+            max_value: seq.max_value,
+            cycle: seq.cycle,
+            last_persisted_value: seq.current,
+            is_called: seq.current.is_some(),
+            exhausted: seq.exhausted,
+        });
+    }
+    all_visible.sort_by_key(|s| s.sequence_id);
+    let filtered: Vec<SequenceInfoDto> = match after_seq_id {
+        Some(cursor_id) => all_visible
+            .into_iter()
+            .filter(|s| s.sequence_id > cursor_id)
+            .collect(),
+        None => all_visible,
+    };
+    let has_more = filtered.len() > limit;
+    let page: Vec<SequenceInfoDto> = filtered.into_iter().take(limit).collect();
+    let next_cursor = if has_more {
+        page.last().map(|s| s.sequence_id.to_string())
+    } else {
+        None
+    };
+
+    Ok(Json(SequencesListResponse {
+        sequences: page,
+        next_cursor,
+    }))
+}
+
+async fn sequences_reset_unsupported(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(_name): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let _session = state.engine.authenticate_token(token).map_err(api_err)?;
+    Err(api_err(VartaError::new(
+        ErrorCode::UnsupportedFeature,
+        "sequence reset is intentionally unsupported pending generation-fencing ADR",
+    )))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct QueryStatsQuery {
+    database: Option<String>,
+    limit: Option<usize>,
+    sort: Option<String>,
+}
+
+async fn stats_queries(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<QueryStatsQuery>,
+) -> std::result::Result<Json<QueryStatsResponse>, ApiError> {
+    let _tel_permit = acquire_telemetry_permit(&state)?;
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    let (db_name, _db_engine) =
+        state.resolve_database_with_opt(&headers, query.database.as_deref())?;
+    let sort = query_stats::StatsSort::parse(query.sort.as_deref()).map_err(api_err)?;
+    let limit = query
+        .limit
+        .unwrap_or(50)
+        .clamp(1, query_stats::MAX_STATS_PAGE_LIMIT);
+    let snap = state
+        .query_stats
+        .snapshot(&db_name, limit, sort)
+        .map_err(api_err)?;
+    Ok(Json(snap))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct WalGcQuery {
+    database: Option<String>,
+}
+
+async fn admin_wal_gc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WalGcQuery>,
+) -> std::result::Result<Json<WalGcResponse>, ApiError> {
+    let _tel_permit = acquire_telemetry_permit(&state)?;
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    let (db_name, db_engine) =
+        state.resolve_database_with_opt(&headers, query.database.as_deref())?;
+    let meta = tokio::task::spawn_blocking(move || db_engine.storage_wal_metadata())
+        .await
+        .map_err(|e| {
+            api_err(VartaError::internal(format!(
+                "wal-gc metadata task panicked: {e}"
+            )))
+        })?;
+    Ok(Json(WalGcResponse {
+        database: db_name,
+        durability_mode: meta.durability_mode.to_string(),
+        encryption_enabled: meta.encryption_enabled,
+        checkpoint_format_version: meta.checkpoint_format_version,
+        checkpoint_generation: meta.checkpoint_generation,
+        checkpoint_chunked: meta.checkpoint_chunked,
+        current_commit_seq: meta.current_commit_seq,
+        last_checkpoint_seq: meta.last_checkpoint_seq,
+        last_checkpoint_epoch_ms: meta.last_checkpoint_epoch_ms,
+        last_checkpoint_duration_ms: meta.last_checkpoint_duration_ms,
+        checkpoints_completed: meta.checkpoints_completed,
+        checkpoint_in_flight: meta.checkpoint_in_flight,
+        wal_logical_bytes: meta.wal_logical_bytes,
+        wal_retained_min_seq: meta.wal_retained_min_seq,
+        wal_reclaim_lag_seqs: meta.wal_reclaim_lag_seqs,
+        wal_segments_count: meta.wal_segments_count,
+        mvcc_oldest_active_snapshot_seq: meta.mvcc_oldest_active_snapshot_seq,
+        mvcc_min_retained_seq: meta.mvcc_min_retained_seq,
+        mvcc_reclaimable_versions_est: meta.mvcc_reclaimable_versions_est,
+        gc_runs_completed: meta.gc_runs_completed,
+        gc_versions_reclaimed: meta.gc_versions_reclaimed,
+    }))
+}
+
+async fn admin_gc_unsupported(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    Err(api_err(VartaError::new(
+        ErrorCode::UnsupportedFeature,
+        "explicit GC trigger endpoint is not implemented yet",
+    )))
+}
+
+async fn admin_sessions_unsupported(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    Err(api_err(VartaError::new(
+        ErrorCode::UnsupportedFeature,
+        "active session enumeration is not yet supported: SecurityManager lacks unified HTTP/PGWire/MySQLWire SessionRegistry metadata",
+    )))
+}
+
+async fn admin_session_terminate_unsupported(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(_id): Path<String>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    Err(api_err(VartaError::new(
+        ErrorCode::UnsupportedFeature,
+        "session termination is not yet supported: unified cross-protocol SessionRegistry is not implemented",
+    )))
+}
+
+async fn telemetry_host_unsupported(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> std::result::Result<StatusCode, ApiError> {
+    let token = extract_bearer(&headers)?;
+    let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    session
+        .principal()
+        .require(Permission::Admin, "*")
+        .map_err(api_err)?;
+    Err(api_err(VartaError::new(
+        ErrorCode::UnsupportedFeature,
+        "host OS resource telemetry is not yet implemented",
+    )))
 }
 
 fn encode_query_output(out: QueryOutput) -> QueryResponse {

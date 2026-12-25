@@ -234,6 +234,12 @@ impl TransactionManager {
         Ok(guard.active_snapshots.len())
     }
 
+    /// Returns the oldest currently active MVCC snapshot commit sequence, if any.
+    pub fn oldest_active_snapshot_seq(&self) -> Result<Option<CommitSeq>> {
+        let guard = self.lock_inner()?;
+        Ok(guard.active_snapshots.values().copied().min())
+    }
+
     /// Returns `true` if storage transitioned to write-disabled state after an uncertain sync.
     pub fn is_write_disabled(&self) -> Result<bool> {
         let guard = self.lock_inner()?;

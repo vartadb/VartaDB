@@ -1938,6 +1938,7 @@ impl Engine {
     }
 
     async fn run_checkpoint_blocking(&self) -> Result<u64> {
+        let ckpt_t0 = std::time::Instant::now();
         let engine = self.clone();
         let bg_guard = BgOpGuard::enter(&self.inner.bg_inflight);
         let ckpt_seq = tokio::task::spawn_blocking(move || {
@@ -2214,6 +2215,9 @@ impl Engine {
             .checkpoints_completed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.liveness.record_checkpoint();
+        self.inner
+            .liveness
+            .record_checkpoint_duration_us(ckpt_t0.elapsed().as_micros() as u64);
         self.inner
             .metric_registry
             .inc_counter("varta_checkpoints_completed", BTreeMap::new(), 1);
@@ -3077,6 +3081,101 @@ impl Engine {
         }
     }
 
+    /// Returns read-only storage, WAL, checkpoint, and MVCC GC metadata (`Wave 65`).
+    /// Never exposes raw WAL records, keys, or host filesystem paths.
+    pub fn storage_wal_metadata(&self) -> WalGcMetadata {
+        let (durability_mode, encryption_enabled) = match &self.inner.config.durability {
+            DurabilityMode::Memory => ("memory", false),
+            DurabilityMode::Disk { disk_config, .. } => {
+                if disk_config.encryption_key.is_some() {
+                    ("disk_encrypted", true)
+                } else {
+                    ("disk_unencrypted", false)
+                }
+            }
+        };
+        let (
+            checkpoint_format_version,
+            checkpoint_generation,
+            checkpoint_chunked,
+            last_checkpoint_seq,
+        ) = self
+            .inner
+            .journal
+            .as_ref()
+            .and_then(|j| {
+                j.lock().ok().map(|guard| {
+                    let m = guard.manifest();
+                    (
+                        m.format_version,
+                        m.checkpoint_generation,
+                        m.checkpoint_chunked,
+                        m.checkpoint_seq,
+                    )
+                })
+            })
+            .unwrap_or((0, 0, false, 0));
+
+        let current_commit_seq = self.inner.txn_mgr.latest_seq().unwrap_or(0);
+        let mvcc_oldest_active_snapshot_seq = self
+            .inner
+            .txn_mgr
+            .oldest_active_snapshot_seq()
+            .ok()
+            .flatten();
+        let mvcc_min_retained_seq = self.inner.txn_mgr.min_retained_seq().unwrap_or(0);
+        let (wal_logical_bytes, wal_segments_count) = match &self.inner.data_dir {
+            Some(dir) => match std::fs::metadata(dir.join("wal.log")) {
+                Ok(meta) => (meta.len(), 1u64),
+                Err(_) => (0u64, 0u64),
+            },
+            None => (0u64, 0u64),
+        };
+        let wal_retained_min_seq = if self.inner.journal.is_some() {
+            last_checkpoint_seq.saturating_add(1)
+        } else {
+            0
+        };
+        let liveness = self.liveness_snapshot(LivenessConfig::default());
+        let last_checkpoint_duration_ms = self
+            .inner
+            .liveness
+            .last_checkpoint_duration_us()
+            .map(|us| (us as f64) / 1000.0);
+
+        WalGcMetadata {
+            durability_mode,
+            encryption_enabled,
+            checkpoint_format_version,
+            checkpoint_generation,
+            checkpoint_chunked,
+            current_commit_seq,
+            last_checkpoint_seq,
+            last_checkpoint_epoch_ms: liveness.last_checkpoint_epoch_ms,
+            last_checkpoint_duration_ms,
+            checkpoints_completed: self
+                .inner
+                .checkpoints_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            checkpoint_in_flight: liveness.checkpoint_in_flight,
+            wal_logical_bytes,
+            wal_retained_min_seq,
+            wal_reclaim_lag_seqs: current_commit_seq.saturating_sub(last_checkpoint_seq),
+            wal_segments_count,
+            mvcc_oldest_active_snapshot_seq,
+            mvcc_min_retained_seq,
+            mvcc_reclaimable_versions_est: None,
+            gc_runs_completed: self
+                .inner
+                .gc_runs_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            gc_versions_reclaimed: self
+                .inner
+                .gc_versions_reclaimed
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
     /// Returns a snapshot of the current catalog (collections, schemas, and indexes).
     pub fn catalog_snapshot(&self) -> Result<Catalog> {
         let guard = self
@@ -3130,6 +3229,31 @@ pub struct EngineMetrics {
     pub gc_versions_reclaimed: u64,
     pub maintenance_errors: u64,
     pub wal_bytes: u64,
+}
+
+/// Read-only storage, WAL, checkpoint, and MVCC GC metadata (`Wave 65`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalGcMetadata {
+    pub durability_mode: &'static str,
+    pub encryption_enabled: bool,
+    pub checkpoint_format_version: u16,
+    pub checkpoint_generation: u64,
+    pub checkpoint_chunked: bool,
+    pub current_commit_seq: CommitSeq,
+    pub last_checkpoint_seq: CommitSeq,
+    pub last_checkpoint_epoch_ms: u64,
+    pub last_checkpoint_duration_ms: Option<f64>,
+    pub checkpoints_completed: u64,
+    pub checkpoint_in_flight: bool,
+    pub wal_logical_bytes: u64,
+    pub wal_retained_min_seq: CommitSeq,
+    pub wal_reclaim_lag_seqs: u64,
+    pub wal_segments_count: u64,
+    pub mvcc_oldest_active_snapshot_seq: Option<CommitSeq>,
+    pub mvcc_min_retained_seq: CommitSeq,
+    pub mvcc_reclaimable_versions_est: Option<u64>,
+    pub gc_runs_completed: u64,
+    pub gc_versions_reclaimed: u64,
 }
 
 /// Authenticated user session bound to a [`Principal`] and [`AuthToken`].
