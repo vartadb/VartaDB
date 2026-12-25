@@ -10,10 +10,12 @@ use varta_ir::{
     MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
 use varta_types::{
-    from_canonical_json_str, Decimal, Document, FieldType, FiniteF64, IndexKey, Limits, RecordId,
-    Result, Timestamp, Value, VartaError,
+    from_canonical_json_str, generate_uuid_v4, Decimal, Document, FieldType, FiniteF64, IndexKey,
+    Limits, RecordId, Result, Timestamp, Value, VartaError,
 };
-use varta_vql::{AggSpec, BinaryOp, CastType, Comparator, Expr, SortSpec, Statement, ValueExpr};
+use varta_vql::{
+    AggSpec, BinaryOp, CastType, Comparator, Expr, ScalarFunc, SortSpec, Statement, ValueExpr,
+};
 
 use crate::eval::{BoundExpr, BoundValueExpr};
 
@@ -703,13 +705,17 @@ pub fn plan_ir_statement_with_options(
                 pg_quoted_literal_coercion,
             )?;
             let doc = Document::from_object(bound_map, limits)?;
-            // Defer requiredness of identity columns until sequence allocation runs
-            // in `varta-core`; `varta-txn` still enforces full schema at commit time.
+            // Defer requiredness of identity and DEFAULT gen_random_uuid() columns until allocation
+            // runs in `varta-core`; `varta-txn` still enforces full schema at commit time.
             if let Some(schema) = &coll_def.schema {
-                if schema.fields.values().any(|f| f.identity.is_some()) {
+                if schema
+                    .fields
+                    .values()
+                    .any(|f| f.identity.is_some() || f.default_gen_uuid)
+                {
                     let mut pre_schema = schema.clone();
                     for f in pre_schema.fields.values_mut() {
-                        if f.identity.is_some() {
+                        if f.identity.is_some() || f.default_gen_uuid {
                             f.required = false;
                         }
                     }
@@ -2538,35 +2544,7 @@ fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
             ))),
         },
         FieldType::Timestamp => {
-            // Accept RFC-3339 or PostgreSQL space-separated ISO timestamp (e.g. "2026-12-21 12:30:00Z").
-            let mut normalized = if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ')
-            {
-                let mut s = String::with_capacity(trimmed.len() + 1);
-                s.push_str(&trimmed[..10]);
-                s.push('T');
-                s.push_str(&trimmed[11..]);
-                s
-            } else {
-                trimmed.to_string()
-            };
-            // Naive timestamp without offset (e.g. "2026-12-21 12:30:00" or ".123") normalizes to UTC.
-            let has_tz = normalized.ends_with('Z')
-                || normalized.ends_with('z')
-                || (normalized.len() >= 25
-                    && matches!(
-                        normalized.as_bytes().get(normalized.len() - 6),
-                        Some(b'+' | b'-')
-                    ));
-            if !has_tz
-                && normalized.len() >= 19
-                && normalized.as_bytes().get(10) == Some(&b'T')
-                && normalized[19..]
-                    .bytes()
-                    .all(|b| b == b'.' || b.is_ascii_digit())
-            {
-                normalized.push('Z');
-            }
-            let ts = Timestamp::parse_rfc3339(&normalized)?;
+            let ts = Timestamp::parse_pg_timestamp(trimmed)?;
             Ok(Value::Timestamp(ts))
         }
         FieldType::Bytes | FieldType::Array | FieldType::Object | FieldType::Null => {
@@ -2611,14 +2589,59 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params, limits: &Limits) -> Result
         },
         ValueExpr::Cast {
             expr,
-            target: CastType::Jsonb,
+            target: target @ (CastType::Jsonb | CastType::Uuid | CastType::Timestamp),
         } => {
             let inner = bind_value_expr(expr, params, limits)?;
             if matches!(inner, Value::Null) {
                 Ok(Value::Null)
             } else {
-                crate::eval::eval_cast_with_limits(inner, CastType::Jsonb, limits)
+                crate::eval::eval_cast_with_limits(inner, *target, limits)
             }
+        }
+        ValueExpr::Call {
+            func: ScalarFunc::GenRandomUuid,
+            args,
+        } => {
+            if !args.is_empty() {
+                return Err(VartaError::invalid_query(
+                    "gen_random_uuid() expects 0 arguments",
+                ));
+            }
+            Ok(Value::String(generate_uuid_v4()))
+        }
+        ValueExpr::Call {
+            func: ScalarFunc::JsonbSet,
+            args,
+        } => {
+            if args.len() != 3 && args.len() != 4 {
+                return Err(VartaError::invalid_query(
+                    "jsonb_set() expects 3 or 4 arguments",
+                ));
+            }
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(bind_value_expr(a, params, limits)?);
+            }
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let create_if_missing = match vals.get(3) {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "jsonb_set() create_if_missing argument must be boolean, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            crate::eval::eval_jsonb_set_with_limits(
+                vals[0].clone(),
+                vals[1].clone(),
+                vals[2].clone(),
+                create_if_missing,
+                limits,
+            )
         }
         ValueExpr::Field(_)
         | ValueExpr::Binary { .. }

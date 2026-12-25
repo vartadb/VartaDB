@@ -35,7 +35,9 @@ pub enum PgTypeOid {
     Json = 114,
     Float8 = 701,
     Timestamp = 1114,
+    Timestamptz = 1184,
     Numeric = 1700,
+    Uuid = 2950,
     Jsonb = 3802,
 }
 
@@ -48,8 +50,10 @@ impl PgTypeOid {
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             "float8" | "double" => Self::Float8,
-            "timestamp" => Self::Timestamp,
+            "timestamp" | "timestamp without time zone" => Self::Timestamp,
+            "timestamptz" | "timestamp with time zone" => Self::Timestamptz,
             "numeric" | "decimal" => Self::Numeric,
+            "uuid" => Self::Uuid,
             _ => Self::Text,
         }
     }
@@ -58,7 +62,8 @@ impl PgTypeOid {
         match self {
             Self::Bool => 1,
             Self::Int4 => 4,
-            Self::Int8 | Self::Float8 | Self::Timestamp => 8,
+            Self::Int8 | Self::Float8 | Self::Timestamp | Self::Timestamptz => 8,
+            Self::Uuid => 16,
             Self::Text | Self::Numeric | Self::Json | Self::Jsonb => -1,
         }
     }

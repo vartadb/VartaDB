@@ -285,7 +285,8 @@ async fn w64_03_typed_foreign_key_violation_maps_to_pg_sqlstate_23503() {
         chk_err.message
     );
     assert_ne!(chk_err.pg_sqlstate(), "23503");
-    assert_eq!(chk_err.pg_sqlstate(), chk_err.sqlstate());
+    assert_eq!(chk_err.sqlstate(), "42000");
+    assert_eq!(chk_err.pg_sqlstate(), "23514");
 
     // Negative literal type safety: unary '-' on string must fail with TypeError.
     let neg_str = sess

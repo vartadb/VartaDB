@@ -566,6 +566,8 @@ fn vql04_l22_and_vl26_011_strict_schema_vartaql_and_nested_paths() {
                     nested_fields: Some(nested_address),
                     identity: None,
                     is_jsonb: false,
+                    is_uuid: false,
+                    default_gen_uuid: false,
                 },
             ),
         ]),
