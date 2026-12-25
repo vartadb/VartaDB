@@ -1016,10 +1016,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((v1, v2), (1000, 1010));
-        // Crash immediately after ack.
+        // Crash immediately after ack (deterministic shutdown completion; zero arbitrary sleep).
         drop(sess1);
+        adapter1.shutdown_and_wait().await;
         drop(adapter1);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter2 =
             ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())
@@ -1036,10 +1036,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v3, 1020);
-        // Second crash immediately after ack.
+        // Second crash immediately after ack (deterministic shutdown completion; zero arbitrary sleep).
         drop(sess2);
+        adapter2.shutdown_and_wait().await;
         drop(adapter2);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter3 = ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key)
             .await
