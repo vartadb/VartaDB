@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Track I isolated prototype: VartaMigrate PostgreSQL-first schema discovery, compatibility assessment, resumable batch import, and reconciliation"
+description = "Track I/G VartaMigrate: PostgreSQL-first schema discovery, compatibility assessment, constraint/index/sequence mapping, resumable batch import, SHA-256 reconciliation, and cutover/rollback tooling"
 
 [lints]
 workspace = true
@@ -17,6 +17,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 varta-engine-adapter = { path = "../varta-engine-adapter" }
+varta-security = { path = "../varta-security" }
+varta-types = { path = "../varta-types" }
 
 [dev-dependencies]
 tempfile = "3.27"

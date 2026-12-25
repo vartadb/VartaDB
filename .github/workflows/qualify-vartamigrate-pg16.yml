@@ -1,0 +1,118 @@
+name: Qualify VartaMigrate Live PostgreSQL 16 Vertical Slice (Wave 65 Track G)
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "p3/wave65-vartamigrate-pg-live"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  vartamigrate-pg16-live:
+    name: Synthetic PG16 -> VartaDB Migration, Resume & Compatibility E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: staging_src
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d staging_src"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run unit & integration tests (varta-migrate)
+        run: |
+          cargo fmt -p varta-migrate -- --check
+          cargo clippy -p varta-migrate --all-targets -- -D warnings
+          cargo test -p varta-migrate
+
+      - name: Load synthetic staging schema into PG16 & run report-only compatibility check
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/vartamigrate-pg16
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_staging.sql
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/report-only \
+            --report-only | tee artifacts/vartamigrate-pg16/report_only.log
+
+      - name: Run interrupted live migration -> resume against persisted encrypted VartaDB target
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
+        run: |
+          set -euo pipefail
+          TARGET_DIR="/tmp/varta-mig-ci-target"
+          CKPT="/tmp/varta-mig-ci-ckpt.json"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          set +e
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/interrupted \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 2 \
+            --fail-on-batch orders:1 > artifacts/vartamigrate-pg16/interrupted.log 2>&1
+          FAIL_RC=$?
+          set -e
+          test "$FAIL_RC" -ne 0
+          grep -q "SimulatedFault" artifacts/vartamigrate-pg16/interrupted.log
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/resumed \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 2 | tee artifacts/vartamigrate-pg16/resumed.log
+          grep -q "VARTAMIGRATE_LIVE_PASS" artifacts/vartamigrate-pg16/resumed.log
+
+      - name: Negative test — unsupported PG16 schema fails closed
+        env:
+          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_bad"
+        run: |
+          set -euo pipefail
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE staging_bad;"
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_unsupported.sql
+          set +e
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/negative \
+            --report-only | tee artifacts/vartamigrate-pg16/negative.log
+          NEG_RC=$?
+          set -e
+          test "$NEG_RC" -eq 2
+          grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
+
+      - name: Upload VartaMigrate PG16 qualification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-pg16-evidence
+          path: artifacts/vartamigrate-pg16/

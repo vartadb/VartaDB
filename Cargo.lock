@@ -2351,6 +2351,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "varta-engine-adapter",
+ "varta-security",
+ "varta-types",
 ]
 
 [[package]]
