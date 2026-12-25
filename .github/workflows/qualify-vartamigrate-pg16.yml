@@ -4,6 +4,9 @@ permissions:
   contents: read
 
 on:
+  push:
+    branches:
+      - p3/wave65-vartamigrate-pg-live
   workflow_dispatch:
     inputs:
       ref:
