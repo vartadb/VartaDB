@@ -8,7 +8,7 @@ on:
         required: false
         default: ""
   push:
-    branches: [p3/wave64-live-app-qual-w64ij]
+    branches: [p3/wave65-rc5-live-apps]
 
 concurrency:
   group: w64-live-apps-${{ github.ref }}
@@ -45,11 +45,11 @@ jobs:
       - name: Checkout frozen W64 Go test harness (byte-identical to 703d68a1d8)
         uses: actions/checkout@v4
 
-      - name: Checkout target VartaDB Engine (Track I+J PR #31)
+      - name: Checkout target VartaDB Engine (RC5 9e0d268418)
         uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB
-          ref: ${{ github.event.inputs.engine_sha || '3195dae3af1df69eb48309f4d856dcfbb778e18d' }}
+          ref: ${{ github.event.inputs.engine_sha || '9e0d26841849961071562740aaf33c8d57d161a4' }}
           path: engine
 
       - name: Install Rust toolchain
