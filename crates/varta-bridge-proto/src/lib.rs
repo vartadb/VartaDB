@@ -951,9 +951,11 @@ mod tests {
         handle.abort();
         let _ = handle.await;
 
-        // Abruptly drop the engine without graceful shutdown and reopen from encrypted storage.
+        // Deterministically wait for any aborted in-flight blocking worker to release
+        // its `Arc<EngineInner>` (and directory lock) before dropping the adapter and
+        // immediately reopening from encrypted storage (zero sleep).
+        adapter.shutdown_and_wait().await;
         drop(adapter);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let adapter2 =
             ExperimentalEngineAdapter::open_on_disk(dir.path().to_path_buf(), key.clone())

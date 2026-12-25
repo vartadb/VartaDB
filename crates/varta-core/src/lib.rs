@@ -688,6 +688,22 @@ impl Engine {
         Self::open_blocking_shared(config, None, None)
     }
 
+    fn try_enter_bg_op(&self) -> Result<BgOpGuard> {
+        // Increment inside the watch write lock BEFORE reading `shutting_down` so this
+        // operation is strictly serialized against `shutdown_and_wait()`, which stores
+        // `shutting_down = true` and synchronizes via `bg_inflight.send_if_modified`
+        // before awaiting `bg_inflight == 0`.
+        let guard = BgOpGuard::enter(&self.inner.bg_inflight);
+        if self
+            .inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(VartaError::storage_error("engine is shutting down"));
+        }
+        Ok(guard)
+    }
+
     fn spawn_maintenance_task(inner: &Arc<EngineInner>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -732,7 +748,9 @@ impl Engine {
                         break;
                     }
                     let e_gc = engine.clone();
-                    let bg_guard = BgOpGuard::enter(&engine.inner.bg_inflight);
+                    let Ok(bg_guard) = engine.try_enter_bg_op() else {
+                        break;
+                    };
                     match tokio::task::spawn_blocking(move || {
                         let holder = EngineBgGuard {
                             engine: e_gc,
@@ -758,9 +776,17 @@ impl Engine {
                     {
                         break;
                     }
-                    let _bg_guard = BgOpGuard::enter(&engine.inner.bg_inflight);
+                    let Ok(_bg_guard) = engine.try_enter_bg_op() else {
+                        break;
+                    };
                     if let Err(err) = engine.checkpoint_internal_try().await {
-                        engine.record_maintenance_error("checkpoint", err.to_string());
+                        if !engine
+                            .inner
+                            .shutting_down
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            engine.record_maintenance_error("checkpoint", err.to_string());
+                        }
                     }
                 }
             }
@@ -862,10 +888,17 @@ impl Engine {
 
     /// Async wrapper for [`Engine::open_secondary`].
     pub async fn open_secondary_async(&self, db_name: String) -> Result<Engine> {
+        let bg_guard = self.try_enter_bg_op()?;
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.open_secondary(&db_name))
-            .await
-            .map_err(|e| VartaError::internal(format!("open_secondary panicked: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine: this,
+                _bg: bg_guard,
+            };
+            holder.engine.open_secondary(&db_name)
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("open_secondary panicked: {e}")))?
     }
 
     fn open_blocking_shared(
@@ -1945,8 +1978,8 @@ impl Engine {
     }
 
     async fn run_checkpoint_blocking(&self) -> Result<u64> {
+        let bg_guard = self.try_enter_bg_op()?;
         let engine = self.clone();
-        let bg_guard = BgOpGuard::enter(&self.inner.bg_inflight);
         let ckpt_seq = tokio::task::spawn_blocking(move || {
             let holder = EngineBgGuard {
                 engine,
@@ -3045,6 +3078,9 @@ impl Engine {
                 m.txn.rollback();
             }
         }
+        // Synchronize with `try_enter_bg_op()` via the `watch` channel write lock so no
+        // caller can pass `try_enter_bg_op()` without being observed by `wait_for` below.
+        self.inner.bg_inflight.send_if_modified(|_| false);
         let mut rx = self.inner.bg_inflight.subscribe();
         let _ = rx.wait_for(|&n| n == 0).await;
     }
@@ -3441,13 +3477,18 @@ impl Session {
         cancel: Option<&CancelToken>,
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let seq_state = self.seq_state.clone();
         let input = input.to_string();
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
             Self::execute_single_blocking_with_sql_dialect(
-                &engine,
+                &holder.engine,
                 &principal,
                 &seq_state,
                 &input,
@@ -3485,13 +3526,18 @@ impl Session {
         cancel: Option<&CancelToken>,
     ) -> Result<(QueryOutput, Option<PositionalRows>)> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let seq_state = self.seq_state.clone();
         let input = input.to_string();
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
             Self::execute_single_blocking_with_sql_dialect_inner(
-                &engine,
+                &holder.engine,
                 &principal,
                 &seq_state,
                 &input,
@@ -3530,14 +3576,19 @@ impl Session {
         cancel: Option<&CancelToken>,
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let seq_state = self.seq_state.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
             Self::execute_single_blocking(
-                &engine,
+                &holder.engine,
                 &principal,
                 &seq_state,
                 &input,
@@ -3561,13 +3612,18 @@ impl Session {
         language: QueryLanguage,
     ) -> Result<QueryOutput> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let seq_state = self.seq_state.clone();
         let branch = branch.to_string();
         let input = input.to_string();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
             Self::execute_single_blocking(
-                &engine,
+                &holder.engine,
                 &principal,
                 &seq_state,
                 &input,
@@ -4677,11 +4733,17 @@ impl Session {
         collect_positional: bool,
     ) -> Result<(QueryOutput, Option<PositionalRows>)> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let input = input.to_string();
         let ver = language_version.map(ToString::to_string);
         let cancel_token = cancel.cloned().unwrap_or_default();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
+            let engine = &holder.engine;
             cancel_token.check()?;
             let req_id = Uuid::new_v4().to_string();
             let ir = parse_to_ir_versioned_with_sql_dialect(
@@ -4756,7 +4818,7 @@ impl Session {
                 }
                 if collect_positional {
                     let info_map = if info_schema::plan_uses_info_schema(&plan) {
-                        info_schema::build_info_schema_map(&engine, &principal)?
+                        info_schema::build_info_schema_map(engine, &principal)?
                     } else {
                         BTreeMap::new()
                     };
@@ -4769,7 +4831,7 @@ impl Session {
                     )?;
                     (o, p)
                 } else if info_schema::plan_uses_info_schema(&plan) {
-                    let info_map = info_schema::build_info_schema_map(&engine, &principal)?;
+                    let info_map = info_schema::build_info_schema_map(engine, &principal)?;
                     let (o, _) = execute_in_txn_with_info_schema(
                         &mut managed.txn,
                         &plan,
@@ -4822,8 +4884,14 @@ impl Session {
         request_id: Option<String>,
     ) -> Result<CommitSeq> {
         let principal = self.ensure_valid()?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
+            let engine = &holder.engine;
             let mut managed = {
                 let mut guard = engine
                     .inner
@@ -5058,10 +5126,16 @@ impl Session {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
         let dest = dest_dir.as_ref().to_path_buf();
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let req_id = Uuid::new_v4().to_string();
 
         let res = tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
+            let engine = &holder.engine;
             validate_safe_path(&dest)?;
             if dest.join("manifest.vdb").exists() || dest.join("backup.vdb").exists() {
                 return Err(VartaError::already_exists(format!(
@@ -5428,8 +5502,14 @@ impl SessionTransaction {
             .txn
             .take()
             .ok_or_else(|| VartaError::invalid_query("transaction already finished"))?;
+        let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine,
+                _bg: bg_guard,
+            };
+            let engine = &holder.engine;
             let _gate = engine.checkpoint_write_read_guard()?;
             engine.enforce_rules_before_commit(&principal, &mut tx)?;
             tx.commit()
@@ -6190,5 +6270,73 @@ mod wave24_retention_tests {
             "{{\"kind\":\"a3_retention_bench\",\"inserted\":105001,\"retained\":{},\"bytes\":{},\"evictions\":{},\"single_evict_us\":{},\"total_ms\":{total_ms:.2}}}",
             m.utilization_count, m.utilization_bytes, m.evictions, evict_us
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn shutdown_and_wait_blocks_on_engine_bg_guard_and_rejects_late_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "varta_bg_guard_{}",
+            varta_types::RecordId::generate().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let key = varta_security::EncryptionKey::from_bytes([0x66u8; 32]);
+        let make_cfg = || EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: dir.clone(),
+                disk_config: varta_storage::DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    ..varta_storage::DiskConfig::default()
+                },
+            },
+            ..EngineConfig::default()
+        };
+
+        let eng = Engine::open(make_cfg()).await.expect("open engine");
+        let bg_guard = eng.try_enter_bg_op().expect("enter bg op before shutdown");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let holder_eng = eng.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let holder = EngineBgGuard {
+                engine: holder_eng,
+                _bg: bg_guard,
+            };
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            drop(holder);
+        });
+        entered_rx.await.expect("worker entered");
+
+        let shutdown_eng = eng.clone();
+        let mut shutdown_task = tokio::spawn(async move {
+            shutdown_eng.shutdown_and_wait().await;
+        });
+
+        // `shutdown_and_wait()` must remain pending while `EngineBgGuard` is held.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut shutdown_task)
+                .await
+                .is_err(),
+            "shutdown_and_wait must wait for in-flight EngineBgGuard"
+        );
+        // Late `try_enter_bg_op()` must fail closed once shutting down.
+        assert!(eng.metrics().shutting_down);
+        let late_err = eng.try_enter_bg_op().err().expect("late entry must fail");
+        assert_eq!(late_err.code, varta_types::ErrorCode::StorageError);
+
+        // Release the blocking worker; shutdown completes deterministically and immediate reopen succeeds.
+        release_tx.send(()).expect("release worker");
+        shutdown_task.await.expect("shutdown join");
+        worker.await.expect("worker join");
+        drop(eng);
+
+        let reopened = Engine::open(make_cfg())
+            .await
+            .expect("immediate reopen after shutdown_and_wait must succeed with zero sleep");
+        reopened.shutdown_and_wait().await;
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

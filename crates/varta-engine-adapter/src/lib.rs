@@ -520,15 +520,49 @@ impl ExperimentalEngineAdapter {
             .primary_engine
             .open_secondary_async(db_name.to_string())
             .await?;
-        let mut guard = self.databases.lock().map_err(|_| AdapterError::Engine {
-            code: ErrorCode::Internal,
-            sqlstate: "XX000",
-            message: "database registry lock poisoned".to_string(),
-        })?;
-        Ok(guard
-            .entry(db_name.to_string())
-            .or_insert_with(|| sec)
-            .clone())
+        let mut shut_down_late = false;
+        let engine = {
+            let mut guard = self.databases.lock().map_err(|_| AdapterError::Engine {
+                code: ErrorCode::Internal,
+                sqlstate: "XX000",
+                message: "database registry lock poisoned".to_string(),
+            })?;
+            if self.primary_engine.metrics().shutting_down {
+                shut_down_late = true;
+                sec.clone()
+            } else {
+                guard
+                    .entry(db_name.to_string())
+                    .or_insert_with(|| sec)
+                    .clone()
+            }
+        };
+        if shut_down_late {
+            engine.shutdown_and_wait().await;
+            return Err(VartaError::storage_error("engine is shutting down").into());
+        }
+        Ok(engine)
+    }
+
+    /// Deterministically shuts down the primary engine and all opened secondary databases
+    /// via `Engine::shutdown_and_wait().await`, draining the database registry without
+    /// holding its mutex across `.await` so no detached blocking worker retains an
+    /// `Arc<EngineInner>` holding a storage directory lock after `drop(self)`. Idempotent.
+    pub async fn shutdown_and_wait(&self) {
+        self.primary_engine.shutdown_and_wait().await;
+        let dbs: Vec<Engine> = self
+            .databases
+            .lock()
+            .map(|mut guard| {
+                std::mem::take(&mut *guard)
+                    .into_iter()
+                    .filter_map(|(name, db)| (name != "default").then_some(db))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for db in dbs {
+            db.shutdown_and_wait().await;
+        }
     }
 
     /// Returns the number of currently active adapter sessions.
@@ -1645,5 +1679,89 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(row_budget_err.sqlstate(), "57014");
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_wait_drains_aborted_blocking_query_and_secondary_locks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let key = EncryptionKey::from_bytes([0x66; 32]);
+        let pass = SecretString::new("owner-shutdown-pass".to_string());
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        };
+
+        let adapter =
+            ExperimentalEngineAdapter::open_on_disk(tmp.path().to_path_buf(), key.clone())
+                .await
+                .expect("open primary");
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let mut primary_sess = adapter
+            .open_session(creds.clone(), None, None)
+            .await
+            .expect("primary session");
+        let mut sec_sess = adapter
+            .open_session(creds.clone(), Some("sec_db"), None)
+            .await
+            .expect("secondary session");
+
+        primary_sess
+            .execute_sql(
+                "CREATE TABLE seq_t (_id TEXT PRIMARY KEY, val BIGINT);",
+                Params::new(),
+            )
+            .await
+            .expect("create primary table");
+        sec_sess
+            .execute_sql(
+                "CREATE TABLE sec_t (_id TEXT PRIMARY KEY, val BIGINT);",
+                Params::new(),
+            )
+            .await
+            .expect("create secondary table");
+        drop(sec_sess);
+
+        // Abort an in-flight blocking write on the primary session, then immediately
+        // call shutdown_and_wait() + drop(adapter) + reopen with zero sleep.
+        let handle = tokio::spawn(async move {
+            for i in 0..50 {
+                let _ = primary_sess
+                    .execute_sql(
+                        &format!("INSERT INTO seq_t (_id, val) VALUES ('k{i}', {i});"),
+                        Params::new(),
+                    )
+                    .await;
+            }
+        });
+        tokio::task::yield_now().await;
+        handle.abort();
+        let _ = handle.await;
+
+        adapter.shutdown_and_wait().await;
+        // Post-shutdown session opening must fail closed, and double shutdown is idempotent.
+        let err = adapter
+            .open_session(creds.clone(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::StorageError);
+        adapter.shutdown_and_wait().await;
+        drop(adapter);
+
+        // Immediate reopen of both primary and secondary DB dirs must succeed with zero sleep.
+        let reopened =
+            ExperimentalEngineAdapter::open_on_disk(tmp.path().to_path_buf(), key.clone())
+                .await
+                .expect("immediate primary reopen must succeed");
+        reopened
+            .bootstrap_owner("owner", &pass)
+            .expect("re-bootstrap");
+        let _sec_reopen = reopened
+            .open_session(creds, Some("sec_db"), None)
+            .await
+            .expect("immediate secondary reopen must succeed");
+        drop(_sec_reopen);
+        reopened.shutdown_and_wait().await;
+        drop(reopened);
     }
 }
