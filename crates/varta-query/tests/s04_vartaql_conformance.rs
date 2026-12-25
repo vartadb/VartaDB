@@ -564,6 +564,10 @@ fn vql04_l22_and_vl26_011_strict_schema_vartaql_and_nested_paths() {
                     required: true,
                     nullable: false,
                     nested_fields: Some(nested_address),
+                    identity: None,
+                    is_jsonb: false,
+                    is_uuid: false,
+                    default_gen_uuid: false,
                 },
             ),
         ]),
@@ -1111,6 +1115,7 @@ fn vql07_vl26_017_left_join_missing_vartaql_vs_null_sql_and_null_keys() {
             left_field: "o.cust_id".to_string(),
             right_field: "c._id".to_string(),
             join_type: JoinType::Left,
+            extra_on: None,
         })],
         subqueries: Vec::new(),
     });

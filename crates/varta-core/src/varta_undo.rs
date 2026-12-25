@@ -536,10 +536,13 @@ impl Engine {
                                 )?;
                                 if !eval_row_check(&before_doc.fields, &bound)? {
                                     tx.rollback();
-                                    return Err(VartaError::constraint_violation(format!(
-                                        "CHECK constraint violated during undo on '{}'",
-                                        rec.collection
-                                    )));
+                                    return Err(VartaError::check_violation(
+                                        varta_types::ErrorCode::ConstraintViolation,
+                                        format!(
+                                            "CHECK constraint violated during undo on '{}'",
+                                            rec.collection
+                                        ),
+                                    ));
                                 }
                             }
                         }
@@ -561,6 +564,7 @@ impl Engine {
                 }
             }
 
+            let _gate = self.checkpoint_write_read_guard()?;
             // Enforce TD02 VartaRules atomically before commit (never bypass!).
             if let Err(e) = self.enforce_rules_before_commit(principal, &mut tx) {
                 tx.rollback();

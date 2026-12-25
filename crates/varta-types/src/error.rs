@@ -100,6 +100,9 @@ pub struct VartaError {
     pub code: ErrorCode,
     /// Human-readable error message (must never contain secrets).
     pub message: String,
+    /// Optional PostgreSQL-specific SQLSTATE refinement (e.g. `"23503"` for typed foreign key
+    /// violations) preserved without changing canonical [`ErrorCode::sqlstate`] mappings.
+    pub pg_sqlstate: Option<&'static str>,
 }
 
 impl VartaError {
@@ -108,12 +111,39 @@ impl VartaError {
         Self {
             code,
             message: message.into(),
+            pg_sqlstate: None,
+        }
+    }
+
+    /// Creates a typed foreign key violation mapped to PostgreSQL SQLSTATE `23503` while
+    /// preserving the caller's canonical [`ErrorCode`] for backward compatibility.
+    pub fn foreign_key_violation(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            pg_sqlstate: Some("23503"),
+        }
+    }
+
+    /// Creates a typed CHECK constraint violation mapped to PostgreSQL SQLSTATE `23514` while
+    /// preserving the caller's canonical [`ErrorCode`] for backward compatibility.
+    pub fn check_violation(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            pg_sqlstate: Some("23514"),
         }
     }
 
     /// Returns the standard 5-character SQLSTATE code for this error (`SQLC05`).
     pub const fn sqlstate(&self) -> &'static str {
         self.code.sqlstate()
+    }
+
+    /// Returns the PostgreSQL-specific 5-character SQLSTATE code for this error, honoring
+    /// typed refinements such as `23503` (`foreign_key_violation`).
+    pub fn pg_sqlstate(&self) -> &'static str {
+        self.pg_sqlstate.unwrap_or_else(|| self.code.sqlstate())
     }
 
     pub fn invalid_query(msg: impl Into<String>) -> Self {

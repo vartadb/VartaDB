@@ -5,11 +5,17 @@ use std::ops::Bound;
 
 use varta_catalog::{Catalog, CollectionSchema};
 use varta_ir::{
-    lower_vql, validate_ir_scope, EnsureTarget, IrOrderKey, IrQuery, IrStage, IrStatement,
-    JoinType, LimitSpec, SemanticMode, SetOpKind,
+    is_virtual_catalog_name, lower_vql, validate_ir_scope, EnsureTarget, IrMerge, IrOrderKey,
+    IrQuery, IrStage, IrStatement, JoinType, LimitSpec, MergeMatchedAction, MergeNotMatchedAction,
+    MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
-use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
-use varta_vql::{AggSpec, Comparator, Expr, SortSpec, Statement, ValueExpr};
+use varta_types::{
+    from_canonical_json_str, generate_uuid_v4, Decimal, Document, FieldType, FiniteF64, IndexKey,
+    Limits, RecordId, Result, Timestamp, Value, VartaError,
+};
+use varta_vql::{
+    AggSpec, BinaryOp, CastType, Comparator, Expr, ScalarFunc, SortSpec, Statement, ValueExpr,
+};
 
 use crate::eval::{BoundExpr, BoundValueExpr};
 
@@ -91,6 +97,62 @@ impl QueryAuthorizer for AllowAllAuthorizer {
     }
 }
 
+/// Bound conflict-resolution plan for `INSERT ... ON CONFLICT` (`Wave 7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnConflictPlan {
+    DoNothing {
+        target_columns: Vec<String>,
+    },
+    DoUpdate {
+        target_columns: Vec<String>,
+        patch: BTreeMap<String, Value>,
+    },
+}
+
+/// Bound source relation for [`PhysicalPlan::Merge`] (`Wave 22`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundMergeSource {
+    Table {
+        collection: String,
+        alias: Option<String>,
+    },
+    Subquery {
+        plan: Box<PhysicalPlan>,
+        alias: Option<String>,
+    },
+}
+
+/// Bound `WHEN MATCHED` action in [`PhysicalPlan::Merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundMergeMatchedAction {
+    Update {
+        assignments: Vec<(String, BoundValueExpr)>,
+    },
+    Delete,
+}
+
+/// Bound `WHEN NOT MATCHED` action in [`PhysicalPlan::Merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundMergeNotMatchedAction {
+    Insert {
+        columns: Vec<String>,
+        values: Vec<BoundValueExpr>,
+    },
+}
+
+/// Bound conditional branch in [`PhysicalPlan::Merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundMergeWhenClause {
+    Matched {
+        condition: Option<BoundExpr>,
+        action: BoundMergeMatchedAction,
+    },
+    NotMatched {
+        condition: Option<BoundExpr>,
+        action: BoundMergeNotMatchedAction,
+    },
+}
+
 /// Bound and planned physical execution tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhysicalPlan {
@@ -109,10 +171,13 @@ pub enum PhysicalPlan {
     CreateIndex {
         collection: String,
         field: String,
+        unique: bool,
     },
     Insert {
         collection: String,
         doc: Document,
+        on_conflict: Option<OnConflictPlan>,
+        output: Option<Vec<varta_ir::OutputItem>>,
     },
     PrimaryKeyLookup {
         collection: String,
@@ -153,6 +218,7 @@ pub enum PhysicalPlan {
         left_field: String,
         right_field: String,
         join_type: JoinType,
+        extra_on: Option<BoundExpr>,
         mode: SemanticMode,
         right_schema_fields: Vec<String>,
         select: Option<Vec<String>>,
@@ -183,11 +249,21 @@ pub enum PhysicalPlan {
         require_target: bool,
         patch: BTreeMap<String, BoundValueExpr>,
         check_exprs: Vec<BoundExpr>,
+        output: Option<Vec<varta_ir::OutputItem>>,
     },
     Delete {
         collection: String,
         scan_plan: Box<PhysicalPlan>,
         require_target: bool,
+        output: Option<Vec<varta_ir::OutputItem>>,
+    },
+    Merge {
+        target_collection: String,
+        target_alias: Option<String>,
+        source: BoundMergeSource,
+        on_condition: BoundExpr,
+        when_clauses: Vec<BoundMergeWhenClause>,
+        check_exprs: Vec<BoundExpr>,
     },
     Ensure {
         target: BoundEnsureTarget,
@@ -269,10 +345,16 @@ impl PhysicalPlan {
             PhysicalPlan::CreateTable { collection, .. } => {
                 format!("CreateTable(collection={collection})")
             }
-            PhysicalPlan::CreateIndex { collection, field } => {
-                format!("CreateIndex(collection={collection}, field={field})")
+            PhysicalPlan::CreateIndex {
+                collection,
+                field,
+                unique,
+            } => {
+                format!("CreateIndex(collection={collection}, field={field}, unique={unique})")
             }
-            PhysicalPlan::Insert { collection, doc } => {
+            PhysicalPlan::Insert {
+                collection, doc, ..
+            } => {
                 format!("Insert(collection={collection}, id={})", doc.id.as_str())
             }
             PhysicalPlan::PrimaryKeyLookup { collection, id } => {
@@ -377,6 +459,16 @@ impl PhysicalPlan {
                 format!(
                     "Delete(collection={collection}, input={})",
                     scan_plan.explain_string()
+                )
+            }
+            PhysicalPlan::Merge {
+                target_collection,
+                when_clauses,
+                ..
+            } => {
+                format!(
+                    "Merge(target={target_collection}, clauses={})",
+                    when_clauses.len()
                 )
             }
             PhysicalPlan::Ensure { .. } => "Ensure(record_local)".to_string(),
@@ -512,13 +604,34 @@ pub fn plan_ir_statement(
     limits: &Limits,
     auth: &dyn QueryAuthorizer,
 ) -> Result<PhysicalPlan> {
+    plan_ir_statement_with_options(ir, catalog, params, limits, auth, false)
+}
+
+/// Binds and plans an [`IrStatement`] with optional PostgreSQL-dialect contextual coercion of
+/// quoted scalar literals (`INSERT` values and `UPDATE SET` RHS) against the target column's
+/// strict schema type. Native SQL S1/S2 and VartaQL keep `pg_quoted_literal_coercion = false`.
+pub fn plan_ir_statement_with_options(
+    ir: &IrStatement,
+    catalog: &Catalog,
+    params: &Params,
+    limits: &Limits,
+    auth: &dyn QueryAuthorizer,
+    pg_quoted_literal_coercion: bool,
+) -> Result<PhysicalPlan> {
     validate_ir_scope(ir)?;
     match ir {
         IrStatement::Begin => Ok(PhysicalPlan::Begin),
         IrStatement::Commit => Ok(PhysicalPlan::Commit),
         IrStatement::Rollback => Ok(PhysicalPlan::Rollback),
         IrStatement::Explain(inner) => {
-            let inner_plan = plan_ir_statement(inner, catalog, params, limits, auth)?;
+            let inner_plan = plan_ir_statement_with_options(
+                inner,
+                catalog,
+                params,
+                limits,
+                auth,
+                pg_quoted_literal_coercion,
+            )?;
             Ok(PhysicalPlan::Explain(Box::new(inner_plan)))
         }
         IrStatement::CreateCollection { collection } => {
@@ -561,7 +674,11 @@ pub fn plan_ir_statement(
                 unique_indexes: unique_indexes.clone(),
             })
         }
-        IrStatement::CreateIndex { collection, field } => {
+        IrStatement::CreateIndex {
+            collection,
+            field,
+            unique,
+        } => {
             Catalog::validate_identifier(collection, limits)?;
             Catalog::validate_identifier(field, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
@@ -569,23 +686,114 @@ pub fn plan_ir_statement(
             Ok(PhysicalPlan::CreateIndex {
                 collection: collection.clone(),
                 field: field.clone(),
+                unique: *unique,
             })
         }
-        IrStatement::Insert { collection, object } => {
+        IrStatement::Insert {
+            collection,
+            object,
+            on_conflict,
+            output,
+        } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
-            let bound_map = bind_object(object, params)?;
+            let bound_map = bind_insert_object(
+                object,
+                coll_def.schema.as_ref(),
+                params,
+                limits,
+                pg_quoted_literal_coercion,
+            )?;
             let doc = Document::from_object(bound_map, limits)?;
-            coll_def.validate_document(&doc)?;
+            // Defer requiredness of identity and DEFAULT gen_random_uuid() columns until allocation
+            // runs in `varta-core`; `varta-txn` still enforces full schema at commit time.
+            if let Some(schema) = &coll_def.schema {
+                if schema
+                    .fields
+                    .values()
+                    .any(|f| f.identity.is_some() || f.default_gen_uuid)
+                {
+                    let mut pre_schema = schema.clone();
+                    for f in pre_schema.fields.values_mut() {
+                        if f.identity.is_some() || f.default_gen_uuid {
+                            f.required = false;
+                        }
+                    }
+                    pre_schema.validate_document(&doc)?;
+                } else {
+                    schema.validate_document(&doc)?;
+                }
+            }
+            let conflict_plan = match on_conflict {
+                None => None,
+                Some(OnConflictPolicy::DoNothing { target_columns }) => {
+                    Some(OnConflictPlan::DoNothing {
+                        target_columns: target_columns.clone(),
+                    })
+                }
+                Some(OnConflictPolicy::DoUpdate {
+                    target_columns,
+                    assignments,
+                }) => {
+                    let mut patch = BTreeMap::new();
+                    for (col, vexpr) in assignments {
+                        if col == "_id" {
+                            return Err(VartaError::invalid_query("_id is immutable"));
+                        }
+                        let val = if let ValueExpr::Field(path) = vexpr {
+                            if let Some((prefix, field)) = path.split_once('.') {
+                                if prefix.eq_ignore_ascii_case("EXCLUDED") {
+                                    if field == "_id" {
+                                        Value::String(doc.id.as_str().to_string())
+                                    } else {
+                                        doc.fields.get(field).cloned().unwrap_or(Value::Null)
+                                    }
+                                } else {
+                                    bind_value_expr(vexpr, params, limits)?
+                                }
+                            } else {
+                                bind_value_expr(vexpr, params, limits)?
+                            }
+                        } else {
+                            bind_value_expr(vexpr, params, limits)?
+                        };
+                        patch.insert(col.clone(), val);
+                    }
+                    Some(OnConflictPlan::DoUpdate {
+                        target_columns: target_columns.clone(),
+                        patch,
+                    })
+                }
+            };
+            if let Some(items) = output {
+                for item in items {
+                    if item.source == varta_ir::OutputSource::Deleted {
+                        return Err(VartaError::invalid_query(
+                            "INSERT OUTPUT cannot reference DELETED row image",
+                        ));
+                    }
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Insert {
                 collection: collection.clone(),
                 doc,
+                on_conflict: conflict_plan,
+                output: output.clone(),
             })
         }
         IrStatement::Get { collection, id } => {
             auth.authorize(QueryAction::Read, collection)?;
             let _ = catalog.get_collection(collection)?;
-            let val = bind_value_expr(id, params)?;
+            let val = bind_value_expr(id, params, limits)?;
             let id_str = match val {
                 Value::String(s) => s,
                 _ => {
@@ -611,6 +819,7 @@ pub fn plan_ir_statement(
             sort,
             limit,
             patch,
+            output,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
@@ -626,10 +835,18 @@ pub fn plan_ir_statement(
                 }
                 validate_strict_schema_field(k, coll_def, collection, None, &BTreeSet::new())?;
                 validate_strict_value_expr(v, coll_def, collection, None, &BTreeSet::new())?;
-                bound_patch.insert(k.clone(), bind_value_expr_to_bound(v, params, limits)?);
+                let bound_rhs = bind_update_value_expr(
+                    v,
+                    k,
+                    coll_def.schema.as_ref(),
+                    params,
+                    limits,
+                    pg_quoted_literal_coercion,
+                )?;
+                bound_patch.insert(k.clone(), bound_rhs);
             }
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
-                let val = bind_value_expr(id_expr, params)?;
+                let val = bind_value_expr(id_expr, params, limits)?;
                 let id_str = match val {
                     Value::String(s) => s,
                     _ => {
@@ -671,12 +888,26 @@ pub fn plan_ir_statement(
                     false,
                 )
             };
+            if let Some(items) = output {
+                for item in items {
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Update {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
                 require_target,
                 patch: bound_patch,
                 check_exprs: Vec::new(),
+                output: output.clone(),
             })
         }
         IrStatement::Delete {
@@ -685,11 +916,12 @@ pub fn plan_ir_statement(
             filter,
             sort,
             limit,
+            output,
         } => {
             auth.authorize(QueryAction::Write, collection)?;
-            let _ = catalog.get_collection(collection)?;
+            let coll_def = catalog.get_collection(collection)?;
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
-                let val = bind_value_expr(id_expr, params)?;
+                let val = bind_value_expr(id_expr, params, limits)?;
                 let id_str = match val {
                     Value::String(s) => s,
                     _ => {
@@ -731,19 +963,39 @@ pub fn plan_ir_statement(
                     false,
                 )
             };
+            if let Some(items) = output {
+                for item in items {
+                    if item.source == varta_ir::OutputSource::Inserted {
+                        return Err(VartaError::invalid_query(
+                            "DELETE OUTPUT cannot reference INSERTED row image",
+                        ));
+                    }
+                    if let Some(col) = &item.column {
+                        validate_strict_schema_field(
+                            col,
+                            coll_def,
+                            collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+            }
             Ok(PhysicalPlan::Delete {
                 collection: collection.clone(),
                 scan_plan: Box::new(scan_plan),
                 require_target,
+                output: output.clone(),
             })
         }
+        IrStatement::Merge(merge) => plan_ir_merge(merge, catalog, params, limits, auth),
         IrStatement::Ensure { target, predicate } => {
             let bound_target = match target {
                 EnsureTarget::Get { collection, id } => {
                     auth.authorize(QueryAction::Read, collection)?;
                     let coll_def = catalog.get_collection(collection)?;
                     validate_strict_expr(predicate, coll_def, collection, None, &BTreeSet::new())?;
-                    let val = bind_value_expr(id, params)?;
+                    let val = bind_value_expr(id, params, limits)?;
                     let id_str = match val {
                         Value::String(s) => s,
                         _ => {
@@ -771,13 +1023,26 @@ pub fn plan_ir_statement(
         | IrStatement::ListBranches
         | IrStatement::CreateRule { .. }
         | IrStatement::DropRule { .. }
-        | IrStatement::ListRules => Err(VartaError::invalid_query(
-            "branch and rule statements must be executed via Session::query_with_language",
+        | IrStatement::CreateSequence { .. }
+        | IrStatement::DropSequence { .. }
+        | IrStatement::SequenceExpr { .. }
+        | IrStatement::ListRules
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_) => Err(VartaError::invalid_query(
+            "branch, rule, and savepoint statements must be executed via Session",
         )),
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
             for s in stmts {
-                planned.push(plan_ir_statement(s, catalog, params, limits, auth)?);
+                planned.push(plan_ir_statement_with_options(
+                    s,
+                    catalog,
+                    params,
+                    limits,
+                    auth,
+                    pg_quoted_literal_coercion,
+                )?);
             }
             Ok(PhysicalPlan::TransactionBlock(planned))
         }
@@ -791,6 +1056,295 @@ fn strip_self_prefix<'a>(field: &'a str, collection: &str, alias: Option<&str>) 
         }
     }
     field
+}
+
+fn check_merge_unqualified_ambiguity_expr(
+    expr: &Expr,
+    overlap_cols: &BTreeSet<String>,
+) -> Result<()> {
+    match expr {
+        Expr::BoolLiteral(_) | Expr::ExistsSubquery { .. } => Ok(()),
+        Expr::InSubquery { expr, .. } => check_merge_unqualified_ambiguity_val(expr, overlap_cols),
+        Expr::Or(parts) | Expr::And(parts) => {
+            for p in parts {
+                check_merge_unqualified_ambiguity_expr(p, overlap_cols)?;
+            }
+            Ok(())
+        }
+        Expr::Not(inner) => check_merge_unqualified_ambiguity_expr(inner, overlap_cols),
+        Expr::Compare { field, value, .. } => {
+            if !field.contains('.') && overlap_cols.contains(field) {
+                return Err(VartaError::ambiguous_reference(format!(
+                    "ambiguous unqualified column '{field}' in MERGE condition"
+                )));
+            }
+            check_merge_unqualified_ambiguity_val(value, overlap_cols)
+        }
+        Expr::IsNull(field) | Expr::IsMissing(field) => {
+            if !field.contains('.') && overlap_cols.contains(field) {
+                return Err(VartaError::ambiguous_reference(format!(
+                    "ambiguous unqualified column '{field}' in MERGE condition"
+                )));
+            }
+            Ok(())
+        }
+        Expr::CompareExpr { lhs, rhs, .. } | Expr::IsDistinctFrom { lhs, rhs, .. } => {
+            check_merge_unqualified_ambiguity_val(lhs, overlap_cols)?;
+            check_merge_unqualified_ambiguity_val(rhs, overlap_cols)
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            check_merge_unqualified_ambiguity_val(expr, overlap_cols)?;
+            check_merge_unqualified_ambiguity_val(pattern, overlap_cols)?;
+            if let Some(esc) = escape {
+                check_merge_unqualified_ambiguity_val(esc, overlap_cols)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_merge_unqualified_ambiguity_val(
+    val: &ValueExpr,
+    overlap_cols: &BTreeSet<String>,
+) -> Result<()> {
+    match val {
+        ValueExpr::Literal(_) | ValueExpr::Param(_) | ValueExpr::ScalarSubquery(_) => Ok(()),
+        ValueExpr::Field(field) => {
+            if !field.contains('.') && overlap_cols.contains(field) {
+                return Err(VartaError::ambiguous_reference(format!(
+                    "ambiguous unqualified column '{field}' in MERGE expression"
+                )));
+            }
+            Ok(())
+        }
+        ValueExpr::Array(items) | ValueExpr::Call { args: items, .. } => {
+            for it in items {
+                check_merge_unqualified_ambiguity_val(it, overlap_cols)?;
+            }
+            Ok(())
+        }
+        ValueExpr::Object(map) => {
+            for v in map.values() {
+                check_merge_unqualified_ambiguity_val(v, overlap_cols)?;
+            }
+            Ok(())
+        }
+        ValueExpr::UnaryNeg(inner) | ValueExpr::Cast { expr: inner, .. } => {
+            check_merge_unqualified_ambiguity_val(inner, overlap_cols)
+        }
+        ValueExpr::Binary { lhs, rhs, .. } => {
+            check_merge_unqualified_ambiguity_val(lhs, overlap_cols)?;
+            check_merge_unqualified_ambiguity_val(rhs, overlap_cols)
+        }
+        ValueExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            check_merge_unqualified_ambiguity_expr(cond, overlap_cols)?;
+            check_merge_unqualified_ambiguity_val(then_expr, overlap_cols)?;
+            check_merge_unqualified_ambiguity_val(else_expr, overlap_cols)
+        }
+    }
+}
+
+fn plan_ir_merge(
+    merge: &IrMerge,
+    catalog: &Catalog,
+    params: &Params,
+    limits: &Limits,
+    auth: &dyn QueryAuthorizer,
+) -> Result<PhysicalPlan> {
+    auth.authorize(QueryAction::Write, &merge.target_collection)?;
+    let target_def = catalog.get_collection(&merge.target_collection)?;
+
+    let mut overlap_cols = BTreeSet::new();
+    let bound_source = match &merge.source {
+        MergeSource::Table { collection, alias } => {
+            if is_virtual_catalog_name(collection) && catalog.get_collection(collection).is_err() {
+                BoundMergeSource::Subquery {
+                    plan: Box::new(PhysicalPlan::InfoSchemaScan {
+                        view: collection.clone(),
+                        alias: alias.clone(),
+                    }),
+                    alias: alias.clone(),
+                }
+            } else {
+                auth.authorize(QueryAction::Read, collection)?;
+                let src_def = catalog.get_collection(collection)?;
+                if merge.target_alias.is_none()
+                    && alias.is_none()
+                    && collection == &merge.target_collection
+                {
+                    return Err(VartaError::ambiguous_reference(format!(
+                        "self-MERGE on '{}' requires distinct table/source aliases",
+                        merge.target_collection
+                    )));
+                }
+                overlap_cols.insert("_id".to_string());
+                if let (Some(ts), Some(ss)) = (&target_def.schema, &src_def.schema) {
+                    for f in ts.fields.keys() {
+                        if ss.fields.contains_key(f) {
+                            overlap_cols.insert(f.clone());
+                        }
+                    }
+                }
+                BoundMergeSource::Table {
+                    collection: collection.clone(),
+                    alias: alias.clone(),
+                }
+            }
+        }
+        MergeSource::Subquery { query, alias } => {
+            if !is_virtual_catalog_name(&query.collection) {
+                auth.authorize(QueryAction::Read, &query.collection)?;
+            }
+            let sub_plan = plan_ir_query(query, catalog, params, limits, auth)?;
+            BoundMergeSource::Subquery {
+                plan: Box::new(sub_plan),
+                alias: alias.clone(),
+            }
+        }
+    };
+
+    if !overlap_cols.is_empty() {
+        check_merge_unqualified_ambiguity_expr(&merge.on_condition, &overlap_cols)?;
+    }
+    let bound_on = bind_expr(&merge.on_condition, params, limits)?;
+
+    let mut bound_clauses = Vec::with_capacity(merge.when_clauses.len());
+    for clause in &merge.when_clauses {
+        match clause {
+            MergeWhenClause::Matched { condition, action } => {
+                if let Some(cond) = condition {
+                    if !overlap_cols.is_empty() {
+                        check_merge_unqualified_ambiguity_expr(cond, &overlap_cols)?;
+                    }
+                }
+                let bound_cond = condition
+                    .as_ref()
+                    .map(|c| bind_expr(c, params, limits))
+                    .transpose()?;
+                let bound_action = match action {
+                    MergeMatchedAction::Delete => BoundMergeMatchedAction::Delete,
+                    MergeMatchedAction::Update { assignments } => {
+                        let mut bound_assigns = Vec::with_capacity(assignments.len());
+                        let mut seen = BTreeSet::new();
+                        for (raw_col, vexpr) in assignments {
+                            if !overlap_cols.is_empty() {
+                                check_merge_unqualified_ambiguity_val(vexpr, &overlap_cols)?;
+                            }
+                            let norm_col = if let Some((prefix, rest)) = raw_col.split_once('.') {
+                                let valid_prefix =
+                                    merge.target_alias.as_deref().is_some_and(|a| a == prefix)
+                                        || prefix == merge.target_collection;
+                                if !valid_prefix {
+                                    return Err(VartaError::invalid_query(format!(
+                                        "MERGE UPDATE column '{raw_col}' must qualify target table"
+                                    )));
+                                }
+                                rest
+                            } else {
+                                raw_col.as_str()
+                            };
+                            if norm_col == "_id" {
+                                return Err(VartaError::invalid_query("_id is immutable"));
+                            }
+                            if norm_col.starts_with('_') {
+                                return Err(VartaError::invalid_query(format!(
+                                    "field '{norm_col}' uses reserved '_' prefix"
+                                )));
+                            }
+                            if !seen.insert(norm_col.to_string()) {
+                                return Err(VartaError::invalid_query(format!(
+                                    "duplicate column '{norm_col}' in MERGE UPDATE SET"
+                                )));
+                            }
+                            validate_strict_schema_field(
+                                norm_col,
+                                target_def,
+                                &merge.target_collection,
+                                None,
+                                &BTreeSet::new(),
+                            )?;
+                            bound_assigns.push((
+                                norm_col.to_string(),
+                                bind_value_expr_to_bound(vexpr, params, limits)?,
+                            ));
+                        }
+                        BoundMergeMatchedAction::Update {
+                            assignments: bound_assigns,
+                        }
+                    }
+                };
+                bound_clauses.push(BoundMergeWhenClause::Matched {
+                    condition: bound_cond,
+                    action: bound_action,
+                });
+            }
+            MergeWhenClause::NotMatched { condition, action } => {
+                let bound_cond = condition
+                    .as_ref()
+                    .map(|c| bind_expr(c, params, limits))
+                    .transpose()?;
+                let MergeNotMatchedAction::Insert { columns, values } = action;
+                if columns.is_empty() {
+                    return Err(VartaError::invalid_query(
+                        "MERGE INSERT requires an explicit column list",
+                    ));
+                }
+                if columns.len() != values.len() {
+                    return Err(VartaError::invalid_query(format!(
+                        "MERGE INSERT column count ({}) does not match VALUES count ({})",
+                        columns.len(),
+                        values.len()
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                for col in columns {
+                    if !seen.insert(col.clone()) {
+                        return Err(VartaError::invalid_query(format!(
+                            "duplicate column '{col}' in MERGE INSERT"
+                        )));
+                    }
+                    if col != "_id" {
+                        validate_strict_schema_field(
+                            col,
+                            target_def,
+                            &merge.target_collection,
+                            None,
+                            &BTreeSet::new(),
+                        )?;
+                    }
+                }
+                let mut bound_vals = Vec::with_capacity(values.len());
+                for v in values {
+                    bound_vals.push(bind_value_expr_to_bound(v, params, limits)?);
+                }
+                bound_clauses.push(BoundMergeWhenClause::NotMatched {
+                    condition: bound_cond,
+                    action: BoundMergeNotMatchedAction::Insert {
+                        columns: columns.clone(),
+                        values: bound_vals,
+                    },
+                });
+            }
+        }
+    }
+
+    Ok(PhysicalPlan::Merge {
+        target_collection: merge.target_collection.clone(),
+        target_alias: merge.target_alias.clone(),
+        source: bound_source,
+        on_condition: bound_on,
+        when_clauses: bound_clauses,
+        check_exprs: Vec::new(),
+    })
 }
 
 fn validate_strict_schema_field(
@@ -1009,7 +1563,9 @@ fn plan_ir_query_with_ctes(
     }
 
     let is_cte_scan = visible_ctes.contains(&q.collection);
-    let is_info_schema = !is_cte_scan && q.collection.starts_with("information_schema.");
+    let is_info_schema = !is_cte_scan
+        && is_virtual_catalog_name(&q.collection)
+        && catalog.get_collection(&q.collection).is_err();
     let is_derived = q.derived_from.is_some();
     let coll_def_opt = if is_cte_scan || is_info_schema || is_derived {
         None
@@ -1299,10 +1855,14 @@ fn plan_ir_query_with_ctes(
                 }
                 has_joined = true;
                 auth.authorize(QueryAction::Read, &join_spec.right_collection)?;
-                let right_def = catalog.get_collection(&join_spec.right_collection)?;
+                let is_right_virtual = is_virtual_catalog_name(&join_spec.right_collection)
+                    && catalog.get_collection(&join_spec.right_collection).is_err();
                 let mut right_schema_fields = Vec::new();
-                if let Some(ref schema) = right_def.schema {
-                    right_schema_fields.extend(schema.fields.keys().cloned());
+                if !is_right_virtual {
+                    let right_def = catalog.get_collection(&join_spec.right_collection)?;
+                    if let Some(ref schema) = right_def.schema {
+                        right_schema_fields.extend(schema.fields.keys().cloned());
+                    }
                 }
                 if join_spec.join_type != JoinType::Cross {
                     for seg in join_spec.left_field.split('.') {
@@ -1317,13 +1877,25 @@ fn plan_ir_query_with_ctes(
                     .right_alias
                     .clone()
                     .unwrap_or_else(|| join_spec.right_collection.clone());
-                let right_plan = PhysicalPlan::CollectionScan {
-                    collection: join_spec.right_collection.clone(),
-                    filter: None,
-                    select: None,
-                    sort: None,
-                    limit: None,
+                let right_plan = if is_right_virtual {
+                    PhysicalPlan::InfoSchemaScan {
+                        view: join_spec.right_collection.clone(),
+                        alias: join_spec.right_alias.clone(),
+                    }
+                } else {
+                    PhysicalPlan::CollectionScan {
+                        collection: join_spec.right_collection.clone(),
+                        filter: None,
+                        select: None,
+                        sort: None,
+                        limit: None,
+                    }
                 };
+                let bound_extra_on = join_spec
+                    .extra_on
+                    .as_ref()
+                    .map(|e| bind_expr(e, params, limits))
+                    .transpose()?;
                 plan = PhysicalPlan::HashJoin {
                     left: Box::new(plan),
                     right: Box::new(right_plan),
@@ -1332,6 +1904,7 @@ fn plan_ir_query_with_ctes(
                     left_field: join_spec.left_field.clone(),
                     right_field: join_spec.right_field.clone(),
                     join_type: join_spec.join_type,
+                    extra_on: bound_extra_on,
                     mode: q.mode,
                     right_schema_fields,
                     select: None,
@@ -1684,7 +2257,7 @@ pub fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundE
         }
         Expr::Compare { field, op, value } => {
             validate_path_segments(field, limits)?;
-            let bound_val = bind_value_expr(value, params)?;
+            let bound_val = bind_value_expr(value, params, limits)?;
             Ok(BoundExpr::Compare {
                 field: field.clone(),
                 op: *op,
@@ -1802,15 +2375,185 @@ fn bind_value_expr_to_bound(
 fn bind_object(
     obj: &BTreeMap<String, ValueExpr>,
     params: &Params,
+    limits: &Limits,
 ) -> Result<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     for (k, v) in obj {
-        out.insert(k.clone(), bind_value_expr(v, params)?);
+        out.insert(k.clone(), bind_value_expr(v, params, limits)?);
     }
     Ok(out)
 }
 
-fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
+fn bind_insert_object(
+    obj: &BTreeMap<String, ValueExpr>,
+    schema: Option<&CollectionSchema>,
+    params: &Params,
+    limits: &Limits,
+    pg_quoted_literal_coercion: bool,
+) -> Result<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let val = bind_value_expr(v, params, limits)?;
+        let fdef = schema.and_then(|s| s.fields.get(k));
+        let final_val = match (fdef, &val, v) {
+            (Some(fd), Value::String(s), ValueExpr::Literal(Value::String(_))) if fd.is_jsonb => {
+                if pg_quoted_literal_coercion {
+                    from_canonical_json_str(s, limits)?
+                } else {
+                    return Err(VartaError::type_error(
+                        "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
+                    ));
+                }
+            }
+            (Some(fd), Value::String(s), ValueExpr::Literal(Value::String(_)))
+                if pg_quoted_literal_coercion =>
+            {
+                coerce_pg_quoted_literal(s, fd.field_type)?
+            }
+            _ => val,
+        };
+        out.insert(k.clone(), final_val);
+    }
+    Ok(out)
+}
+
+fn bind_update_value_expr(
+    expr: &ValueExpr,
+    target_col: &str,
+    schema: Option<&CollectionSchema>,
+    params: &Params,
+    limits: &Limits,
+    pg_quoted_literal_coercion: bool,
+) -> Result<BoundValueExpr> {
+    let Some(schema) = schema else {
+        return bind_value_expr_to_bound(expr, params, limits);
+    };
+    match expr {
+        ValueExpr::Literal(Value::String(s)) => {
+            if let Some(fdef) = schema.fields.get(target_col) {
+                if fdef.is_jsonb {
+                    return if pg_quoted_literal_coercion {
+                        Ok(BoundValueExpr::Literal(from_canonical_json_str(s, limits)?))
+                    } else {
+                        Err(VartaError::type_error(
+                            "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
+                        ))
+                    };
+                }
+                if pg_quoted_literal_coercion {
+                    return Ok(BoundValueExpr::Literal(coerce_pg_quoted_literal(
+                        s,
+                        fdef.field_type,
+                    )?));
+                }
+            }
+            Ok(BoundValueExpr::Literal(Value::String(s.clone())))
+        }
+        ValueExpr::Binary { op, lhs, rhs }
+            if pg_quoted_literal_coercion
+                && matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+                ) =>
+        {
+            // Only coerce a quoted scalar literal when paired with an explicitly typed column.
+            // Never coerce `'4' + '5'` (ambiguous string vs numeric literal).
+            let bound_lhs = match (lhs.as_ref(), rhs.as_ref()) {
+                (ValueExpr::Literal(Value::String(s)), ValueExpr::Field(rf)) => {
+                    let f_ty = schema.fields.get(rf.as_str()).map(|f| f.field_type);
+                    match f_ty {
+                        Some(ty @ (FieldType::Int | FieldType::Float | FieldType::Decimal)) => {
+                            BoundValueExpr::Literal(coerce_pg_quoted_literal(s, ty)?)
+                        }
+                        _ => bind_value_expr_to_bound(lhs, params, limits)?,
+                    }
+                }
+                _ => bind_value_expr_to_bound(lhs, params, limits)?,
+            };
+            let bound_rhs = match (lhs.as_ref(), rhs.as_ref()) {
+                (ValueExpr::Field(lf), ValueExpr::Literal(Value::String(s))) => {
+                    let f_ty = schema.fields.get(lf.as_str()).map(|f| f.field_type);
+                    match f_ty {
+                        Some(ty @ (FieldType::Int | FieldType::Float | FieldType::Decimal)) => {
+                            BoundValueExpr::Literal(coerce_pg_quoted_literal(s, ty)?)
+                        }
+                        _ => bind_value_expr_to_bound(rhs, params, limits)?,
+                    }
+                }
+                _ => bind_value_expr_to_bound(rhs, params, limits)?,
+            };
+            Ok(BoundValueExpr::Binary {
+                op: *op,
+                lhs: Box::new(bound_lhs),
+                rhs: Box::new(bound_rhs),
+            })
+        }
+        _ => bind_value_expr_to_bound(expr, params, limits),
+    }
+}
+
+/// Strictly coerces a PostgreSQL-dialect quoted scalar literal into `target` (`Track A`).
+///
+/// Rejects malformed values, overflows, NaN/Inf, ambiguous tokens, and invalid calendar dates.
+fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
+    let trimmed = raw.trim_ascii();
+    match target {
+        FieldType::String => Ok(Value::String(raw.to_string())),
+        FieldType::Int => {
+            if trimmed.is_empty() {
+                return Err(VartaError::type_error(
+                    "invalid input syntax for type bigint: \"\"",
+                ));
+            }
+            match trimmed.parse::<i64>() {
+                Ok(n) => Ok(Value::Int(n)),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("too large") || msg.contains("too small") {
+                        Err(VartaError::numeric_overflow(format!(
+                            "value \"{raw}\" is out of range for type bigint"
+                        )))
+                    } else {
+                        Err(VartaError::type_error(format!(
+                            "invalid input syntax for type bigint: \"{raw}\""
+                        )))
+                    }
+                }
+            }
+        }
+        FieldType::Float => {
+            if trimmed.is_empty() {
+                return Err(VartaError::type_error(
+                    "invalid input syntax for type double precision: \"\"",
+                ));
+            }
+            let f = trimmed.parse::<f64>().map_err(|_| {
+                VartaError::type_error(format!(
+                    "invalid input syntax for type double precision: \"{raw}\""
+                ))
+            })?;
+            let ff = FiniteF64::new(f)?;
+            Ok(Value::Float(ff))
+        }
+        FieldType::Decimal => Ok(Value::Decimal(Decimal::parse(trimmed)?)),
+        FieldType::Bool => match trimmed.to_ascii_lowercase().as_str() {
+            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Value::Bool(true)),
+            "false" | "f" | "no" | "n" | "off" | "0" => Ok(Value::Bool(false)),
+            _ => Err(VartaError::type_error(format!(
+                "invalid input syntax for type boolean: \"{raw}\""
+            ))),
+        },
+        FieldType::Timestamp => {
+            let ts = Timestamp::parse_pg_timestamp(trimmed)?;
+            Ok(Value::Timestamp(ts))
+        }
+        FieldType::Bytes | FieldType::Array | FieldType::Object | FieldType::Null => {
+            Ok(Value::String(raw.to_string()))
+        }
+    }
+}
+
+fn bind_value_expr(expr: &ValueExpr, params: &Params, limits: &Limits) -> Result<Value> {
     match expr {
         ValueExpr::Literal(v) => Ok(v.clone()),
         ValueExpr::Param(name) => params.get(name).cloned().ok_or_else(|| {
@@ -1819,12 +2562,88 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
         ValueExpr::Array(items) => Ok(Value::Array(
             items
                 .iter()
-                .map(|i| bind_value_expr(i, params))
+                .map(|i| bind_value_expr(i, params, limits))
                 .collect::<Result<Vec<_>>>()?,
         )),
-        ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params)?)),
+        ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params, limits)?)),
+        ValueExpr::UnaryNeg(inner) => match bind_value_expr(inner, params, limits)? {
+            Value::Null => Ok(Value::Null),
+            Value::Int(i) => i
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or_else(|| VartaError::numeric_overflow("integer negation overflow")),
+            Value::Float(f) => FiniteF64::new(-f.get())
+                .map(Value::Float)
+                .map_err(|_| VartaError::numeric_overflow("float negation overflow")),
+            Value::Decimal(d) => {
+                let neg_m = d
+                    .mantissa()
+                    .checked_neg()
+                    .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?;
+                Ok(Value::Decimal(Decimal::new(neg_m, d.scale())?))
+            }
+            other => Err(VartaError::type_error(format!(
+                "unary '-' not supported for {:?}",
+                other.field_type()
+            ))),
+        },
+        ValueExpr::Cast {
+            expr,
+            target: target @ (CastType::Jsonb | CastType::Uuid | CastType::Timestamp),
+        } => {
+            let inner = bind_value_expr(expr, params, limits)?;
+            if matches!(inner, Value::Null) {
+                Ok(Value::Null)
+            } else {
+                crate::eval::eval_cast_with_limits(inner, *target, limits)
+            }
+        }
+        ValueExpr::Call {
+            func: ScalarFunc::GenRandomUuid,
+            args,
+        } => {
+            if !args.is_empty() {
+                return Err(VartaError::invalid_query(
+                    "gen_random_uuid() expects 0 arguments",
+                ));
+            }
+            Ok(Value::String(generate_uuid_v4()))
+        }
+        ValueExpr::Call {
+            func: ScalarFunc::JsonbSet,
+            args,
+        } => {
+            if args.len() != 3 && args.len() != 4 {
+                return Err(VartaError::invalid_query(
+                    "jsonb_set() expects 3 or 4 arguments",
+                ));
+            }
+            let mut vals = Vec::with_capacity(args.len());
+            for a in args {
+                vals.push(bind_value_expr(a, params, limits)?);
+            }
+            if vals.iter().any(|v| matches!(v, Value::Null)) {
+                return Ok(Value::Null);
+            }
+            let create_if_missing = match vals.get(3) {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "jsonb_set() create_if_missing argument must be boolean, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            crate::eval::eval_jsonb_set_with_limits(
+                vals[0].clone(),
+                vals[1].clone(),
+                vals[2].clone(),
+                create_if_missing,
+                limits,
+            )
+        }
         ValueExpr::Field(_)
-        | ValueExpr::UnaryNeg(_)
         | ValueExpr::Binary { .. }
         | ValueExpr::Cast { .. }
         | ValueExpr::If { .. }
