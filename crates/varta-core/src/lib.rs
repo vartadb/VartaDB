@@ -2337,8 +2337,10 @@ impl Engine {
                 collection, doc, ..
             } => {
                 // Populate PostgreSQL GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY columns
-                // via the existing durable sequence subsystem before CHECK validation.
-                let identity_cols: Vec<(String, varta_catalog::IdentitySpec)> = {
+                // and DEFAULT gen_random_uuid() / UUID canonical normalization before CHECK validation.
+                type IdentityCols = Vec<(String, varta_catalog::IdentitySpec)>;
+                type UuidCols = Vec<(String, bool)>;
+                let (identity_cols, uuid_cols): (IdentityCols, UuidCols) = {
                     let cat = self
                         .inner
                         .catalog
@@ -2348,7 +2350,7 @@ impl Engine {
                         .ok()
                         .and_then(|meta| meta.schema.as_ref())
                         .map(|schema| {
-                            schema
+                            let ids = schema
                                 .fields
                                 .iter()
                                 .filter_map(|(name, fd)| {
@@ -2356,7 +2358,14 @@ impl Engine {
                                         .as_ref()
                                         .map(|spec| (name.clone(), spec.clone()))
                                 })
-                                .collect()
+                                .collect();
+                            let uuids = schema
+                                .fields
+                                .iter()
+                                .filter(|(_, fd)| fd.is_uuid || fd.default_gen_uuid)
+                                .map(|(name, fd)| (name.clone(), fd.default_gen_uuid))
+                                .collect();
+                            (ids, uuids)
                         })
                         .unwrap_or_default()
                 };
@@ -2375,12 +2384,26 @@ impl Engine {
                         )));
                     }
                 }
+                for (col, default_gen_uuid) in uuid_cols {
+                    match doc.fields.get(&col) {
+                        None | Some(Value::Null) if default_gen_uuid => {
+                            doc.fields
+                                .insert(col, Value::String(varta_types::generate_uuid_v4()));
+                        }
+                        Some(Value::String(raw)) => {
+                            let canon = varta_types::normalize_uuid(raw)?;
+                            doc.fields.insert(col, Value::String(canon));
+                        }
+                        _ => {}
+                    }
+                }
                 let checks = self.bind_collection_check_exprs(collection)?;
                 if !checks.is_empty() {
                     let row_obj = doc.to_object();
                     for chk in &checks {
                         if !eval_row_check(&row_obj, chk)? {
-                            return Err(VartaError::constraint_violation(
+                            return Err(VartaError::check_violation(
+                                varta_types::ErrorCode::ConstraintViolation,
                                 "CHECK constraint violated on INSERT",
                             ));
                         }

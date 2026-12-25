@@ -630,6 +630,72 @@ impl Timestamp {
             .ok_or_else(|| VartaError::numeric_overflow("timestamp overflows i64 nanoseconds"))?;
         Ok(Self(nanos))
     }
+
+    /// Parses an RFC-3339 or PostgreSQL ISO timestamp string (accepting `' '` separator,
+    /// short timezone offsets `±HH` / `±HHMM`, and naive timestamps normalized to UTC).
+    pub fn parse_pg_timestamp(input: &str) -> Result<Self> {
+        let trimmed = input.trim();
+        if trimmed.len() == 10 {
+            return Self::parse_rfc3339(&format!("{trimmed}T00:00:00Z"));
+        }
+        let mut normalized = if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
+            let mut s = String::with_capacity(trimmed.len() + 6);
+            s.push_str(&trimmed[..10]);
+            s.push('T');
+            s.push_str(&trimmed[11..]);
+            s
+        } else {
+            trimmed.to_string()
+        };
+        if normalized.len() < 19 || !matches!(normalized.as_bytes().get(10), Some(b'T' | b't')) {
+            return Self::parse_rfc3339(input);
+        }
+        let tail = &normalized[19..];
+        let tz_pos = tail.find(['+', '-']).map(|idx| 19 + idx);
+        if let Some(pos) = tz_pos {
+            let tz = &normalized[pos..];
+            if tz.len() == 3
+                && tz.as_bytes()[1].is_ascii_digit()
+                && tz.as_bytes()[2].is_ascii_digit()
+            {
+                normalized.push_str(":00");
+            } else if tz.len() == 5 && tz.as_bytes()[1..].iter().all(u8::is_ascii_digit) {
+                let mut expanded = String::with_capacity(normalized.len() + 1);
+                expanded.push_str(&normalized[..pos + 3]);
+                expanded.push(':');
+                expanded.push_str(&normalized[pos + 3..]);
+                normalized = expanded;
+            }
+        } else if !tail.ends_with('Z')
+            && !tail.ends_with('z')
+            && tail.bytes().all(|b| b == b'.' || b.is_ascii_digit())
+        {
+            normalized.push('Z');
+        }
+        Self::parse_rfc3339(&normalized)
+    }
+}
+
+/// Validates and normalizes a UUID string into canonical lowercase hyphenated RFC-4122/9562 form.
+pub fn normalize_uuid(input: &str) -> Result<String> {
+    Uuid::parse_str(input.trim())
+        .map(|u| u.hyphenated().to_string())
+        .map_err(|_| {
+            VartaError::type_error(format!("invalid input syntax for type uuid: '{input}'"))
+        })
+}
+
+/// Formats a 16-byte big-endian PostgreSQL binary UUID into canonical lowercase hyphenated form.
+pub fn format_uuid_bytes(bytes: &[u8]) -> Result<String> {
+    let arr: [u8; 16] = bytes
+        .try_into()
+        .map_err(|_| VartaError::type_error("invalid binary uuid length (expected 16 bytes)"))?;
+    Ok(Uuid::from_bytes(arr).hyphenated().to_string())
+}
+
+/// Generates a new random UUID v4 formatted in canonical lowercase hyphenated form.
+pub fn generate_uuid_v4() -> String {
+    Uuid::new_v4().hyphenated().to_string()
 }
 
 /// Proleptic Gregorian calendar date (`YYYY-MM-DD`) stored as days since `1970-01-01`.

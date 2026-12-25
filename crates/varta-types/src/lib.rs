@@ -14,8 +14,9 @@ pub use json::{
 };
 pub use limits::Limits;
 pub use value::{
-    check_type_gate, cmp_i64_f64, cmp_numeric, Date, Decimal, Document, FieldType, FiniteF64,
-    IndexKey, RecordId, RoundingMode, Timestamp, TypeFeatureGates, Value,
+    check_type_gate, cmp_i64_f64, cmp_numeric, format_uuid_bytes, generate_uuid_v4, normalize_uuid,
+    Date, Decimal, Document, FieldType, FiniteF64, IndexKey, RecordId, RoundingMode, Timestamp,
+    TypeFeatureGates, Value,
 };
 
 #[cfg(test)]

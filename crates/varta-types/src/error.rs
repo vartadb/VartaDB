@@ -125,6 +125,16 @@ impl VartaError {
         }
     }
 
+    /// Creates a typed CHECK constraint violation mapped to PostgreSQL SQLSTATE `23514` while
+    /// preserving the caller's canonical [`ErrorCode`] for backward compatibility.
+    pub fn check_violation(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            pg_sqlstate: Some("23514"),
+        }
+    }
+
     /// Returns the standard 5-character SQLSTATE code for this error (`SQLC05`).
     pub const fn sqlstate(&self) -> &'static str {
         self.code.sqlstate()

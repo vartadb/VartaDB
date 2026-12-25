@@ -16,8 +16,8 @@ use varta_engine_adapter::{
     ExperimentalEngineAdapter, IsolationLevel, Params, SecretString, TxState, Value,
 };
 use varta_types::{
-    from_canonical_json_str, to_canonical_json_string, Decimal, ErrorCode, FieldType, FiniteF64,
-    Limits, Timestamp, VartaError,
+    format_uuid_bytes, from_canonical_json_str, normalize_uuid, to_canonical_json_string, Decimal,
+    ErrorCode, FieldType, FiniteF64, Limits, Timestamp, VartaError,
 };
 
 use crate::codec::{
@@ -40,6 +40,16 @@ fn map_field_type_to_pg_oid(ft: FieldType) -> i32 {
     }
 }
 
+fn map_field_def_to_pg_oid(field_type: FieldType, is_uuid: bool, is_jsonb: bool) -> i32 {
+    if is_uuid {
+        2950
+    } else if is_jsonb {
+        3802
+    } else {
+        map_field_type_to_pg_oid(field_type)
+    }
+}
+
 fn pg_oid_to_enum(oid: i32) -> PgTypeOid {
     match oid {
         16 => PgTypeOid::Bool,
@@ -47,7 +57,9 @@ fn pg_oid_to_enum(oid: i32) -> PgTypeOid {
         114 => PgTypeOid::Json,
         700 | 701 => PgTypeOid::Float8,
         1700 => PgTypeOid::Numeric,
-        1082 | 1114 | 1184 => PgTypeOid::Timestamp,
+        1082 | 1114 => PgTypeOid::Timestamp,
+        1184 => PgTypeOid::Timestamptz,
+        2950 => PgTypeOid::Uuid,
         3802 => PgTypeOid::Jsonb,
         _ => PgTypeOid::Text,
     }
@@ -237,13 +249,17 @@ fn lookup_pg_col_oid(session: &AdapterSession, table: &str, raw_col: &str) -> Op
     let meta = cat.get_collection(table).ok()?;
     let schema = meta.schema.as_ref()?;
     if let Some(fd) = schema.fields.get(col) {
-        return Some(map_field_type_to_pg_oid(fd.field_type));
+        return Some(map_field_def_to_pg_oid(
+            fd.field_type,
+            fd.is_uuid,
+            fd.is_jsonb,
+        ));
     }
     schema
         .fields
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(col))
-        .map(|(_, fd)| map_field_type_to_pg_oid(fd.field_type))
+        .map(|(_, fd)| map_field_def_to_pg_oid(fd.field_type, fd.is_uuid, fd.is_jsonb))
 }
 
 fn infer_pg_param_oids(sql: &str, session: &AdapterSession, client_oids: &[i32]) -> Vec<i32> {
@@ -474,9 +490,13 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
                 Ok(Value::Timestamp(Timestamp::from_nanos(unix_nanos)))
             }
             (1082, _) => Err("invalid binary date length"),
-            (25 | 1043 | 2950, _) => String::from_utf8(bytes)
+            (25 | 1043, _) => String::from_utf8(bytes)
                 .map(Value::String)
                 .map_err(|_| "invalid UTF-8 in binary text parameter"),
+            (2950, 16) => format_uuid_bytes(&bytes)
+                .map(Value::String)
+                .map_err(|_| "invalid binary uuid value"),
+            (2950, _) => Err("invalid binary uuid length"),
             (114, _) => {
                 let s = std::str::from_utf8(&bytes)
                     .map_err(|_| "invalid UTF-8 in binary json parameter")?;
@@ -520,6 +540,9 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
         1082 | 1114 | 1184 => parse_pg_temporal(s)
             .map(Value::Timestamp)
             .ok_or("invalid input syntax for type timestamp"),
+        2950 => normalize_uuid(s)
+            .map(Value::String)
+            .map_err(|_| "invalid input syntax for type uuid"),
         17 => parse_pg_bytea_hex(s)
             .map(Value::Bytes)
             .ok_or("invalid input syntax for type bytea"),
@@ -1182,7 +1205,11 @@ fn describe_dml_returning_columns(sql: &str, session: &AdapterSession) -> Option
                                 name: name.clone(),
                                 table_oid: 0,
                                 attr_num,
-                                type_oid: pg_oid_to_enum(map_field_type_to_pg_oid(fd.field_type)),
+                                type_oid: pg_oid_to_enum(map_field_def_to_pg_oid(
+                                    fd.field_type,
+                                    fd.is_uuid,
+                                    fd.is_jsonb,
+                                )),
                                 format_code: 0,
                             });
                             attr_num += 1;
@@ -1226,27 +1253,14 @@ fn map_adapter_type_to_pg_oid(ty: AdapterType) -> PgTypeOid {
         AdapterType::Bool => PgTypeOid::Bool,
         AdapterType::Float64 => PgTypeOid::Float8,
         AdapterType::Decimal => PgTypeOid::Numeric,
-        AdapterType::Timestamp | AdapterType::Date => PgTypeOid::Timestamp,
+        AdapterType::Timestamp | AdapterType::Date => PgTypeOid::Timestamptz,
         AdapterType::Json => PgTypeOid::Jsonb,
         _ => PgTypeOid::Text,
     }
 }
 
 fn parse_pg_temporal(s: &str) -> Option<Timestamp> {
-    let trimmed = s.trim();
-    let normalized = if trimmed.len() == 10 {
-        format!("{trimmed}T00:00:00Z")
-    } else if trimmed.len() >= 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
-        let rest = &trimmed[11..];
-        if rest.ends_with('Z') || rest.contains('+') || rest.contains('-') {
-            format!("{}T{rest}", &trimmed[..10])
-        } else {
-            format!("{}T{rest}Z", &trimmed[..10])
-        }
-    } else {
-        trimmed.to_string()
-    };
-    Timestamp::parse_rfc3339(&normalized).ok()
+    Timestamp::parse_pg_timestamp(s).ok()
 }
 
 fn parse_pg_bytea_hex(s: &str) -> Option<Vec<u8>> {
@@ -1286,9 +1300,9 @@ fn format_pg_timestamp(t: Timestamp) -> String {
         y += 1;
     }
     if micros == 0 {
-        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}+00")
     } else {
-        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{micros:06}")
+        format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}.{micros:06}+00")
     }
 }
 
@@ -4248,5 +4262,159 @@ mod tests {
         assert!(toks.iter().any(|t| t == "->>"));
         assert!(toks.iter().any(|t| t == "@>"));
         assert!(toks.iter().any(|t| t == "?"));
+    }
+
+    #[test]
+    fn wave65_pg_timestamptz_uuid_oid_and_wire_codec_tests() {
+        assert_eq!(
+            PgTypeOid::from_type_name("timestamptz"),
+            PgTypeOid::Timestamptz
+        );
+        assert_eq!(
+            PgTypeOid::from_type_name("timestamp with time zone"),
+            PgTypeOid::Timestamptz
+        );
+        assert_eq!(PgTypeOid::Timestamptz as i32, 1184);
+        assert_eq!(PgTypeOid::Timestamptz.type_size(), 8);
+        assert_eq!(pg_oid_to_enum(1184), PgTypeOid::Timestamptz);
+        assert_eq!(
+            map_adapter_type_to_pg_oid(AdapterType::Timestamp),
+            PgTypeOid::Timestamptz
+        );
+
+        assert_eq!(PgTypeOid::from_type_name("uuid"), PgTypeOid::Uuid);
+        assert_eq!(PgTypeOid::Uuid as i32, 2950);
+        assert_eq!(PgTypeOid::Uuid.type_size(), 16);
+        assert_eq!(pg_oid_to_enum(2950), PgTypeOid::Uuid);
+        assert_eq!(
+            map_field_def_to_pg_oid(FieldType::String, true, false),
+            2950
+        );
+        assert_eq!(
+            map_field_def_to_pg_oid(FieldType::Object, false, true),
+            3802
+        );
+
+        // Text TIMESTAMPTZ offset normalization (incl. short +07 / +0700 / +07:00) and +00 output.
+        let t_off = decode_pg_param(Some(b"2026-12-10 10:00:00+07:00".to_vec()), 0, 1184).unwrap();
+        let t_short = decode_pg_param(Some(b"2026-12-10 10:00:00+07".to_vec()), 0, 1184).unwrap();
+        let t_compact =
+            decode_pg_param(Some(b"2026-12-10 10:00:00+0700".to_vec()), 0, 1184).unwrap();
+        let t_utc = decode_pg_param(Some(b"2026-12-10 03:00:00Z".to_vec()), 0, 1184).unwrap();
+        assert_eq!(t_off, t_utc);
+        assert_eq!(t_short, t_utc);
+        assert_eq!(t_compact, t_utc);
+        assert_eq!(
+            value_to_pg_text(&t_utc),
+            Some(b"2026-12-10 03:00:00+00".to_vec())
+        );
+        // Invalid offsets rejected fail-closed.
+        assert!(decode_pg_param(Some(b"2026-12-10 10:00:00+25:00".to_vec()), 0, 1184).is_err());
+        assert!(decode_pg_param(Some(b"2026-12-10 10:00:00+07:60".to_vec()), 0, 1184).is_err());
+        assert!(decode_pg_param(Some(b"2026-12-10 10:00:00+7".to_vec()), 0, 1184).is_err());
+
+        // UUID binary 16-byte decode + text canonicalization + negatives.
+        let uuid_bytes: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            decode_pg_param(Some(uuid_bytes.to_vec()), 1, 2950),
+            Ok(Value::String(
+                "550e8400-e29b-41d4-a716-446655440000".to_string()
+            ))
+        );
+        assert!(decode_pg_param(Some(vec![1u8; 15]), 1, 2950).is_err());
+        assert_eq!(
+            decode_pg_param(
+                Some(b"550E8400-E29B-41D4-A716-446655440000".to_vec()),
+                0,
+                2950
+            ),
+            Ok(Value::String(
+                "550e8400-e29b-41d4-a716-446655440000".to_string()
+            ))
+        );
+        assert!(decode_pg_param(Some(b"not-a-uuid".to_vec()), 0, 2950).is_err());
+    }
+
+    #[tokio::test]
+    async fn wave65_pgwire_check_23514_timestamptz_uuid_and_jsonb_set_e2e() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x65; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-w65-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+        let (mut c, _, _) = connect_and_startup(addr, "owner", "default").await;
+
+        let ddl = run_simple_query_collect(
+            &mut c,
+            "CREATE TABLE w65_items (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), qty BIGINT NOT NULL CHECK (qty > 0), created_at TIMESTAMPTZ NOT NULL, meta JSONB NOT NULL);",
+        )
+        .await;
+        assert!(ddl.iter().any(|(t, _)| *t == b'C'));
+
+        // CHECK violation returns wire SQLSTATE 23514.
+        let chk_err = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO w65_items (qty, created_at, meta) VALUES (0, TIMESTAMPTZ '2026-12-10 10:00:00+07:00', CAST('{\"tier\":\"std\"}' AS JSONB));",
+        )
+        .await;
+        assert!(
+            chk_err
+                .iter()
+                .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23514")),
+            "expected 23514 in {chk_err:?}"
+        );
+
+        // Valid insert with default UUID, TIMESTAMPTZ offset, and jsonb_set.
+        let ins = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO w65_items (qty, created_at, meta) VALUES (5, TIMESTAMPTZ '2026-12-10 10:00:00+07', jsonb_set(CAST('{\"tier\":\"std\"}' AS JSONB), '{tier}', CAST('\"gold\"' AS JSONB)));",
+        )
+        .await;
+        assert!(ins.iter().any(|(t, _)| *t == b'C'));
+
+        let sel = run_simple_query_collect(
+            &mut c,
+            "SELECT id, created_at, meta ->> 'tier' AS tier FROM w65_items;",
+        )
+        .await;
+        let row = sel.iter().find(|(t, _)| *t == b'D').expect("DataRow");
+        let cells = decode_data_row_texts(&row.1);
+        let id_str = cells[0].as_deref().expect("uuid text");
+        assert_eq!(id_str.len(), 36);
+        assert_eq!(cells[1].as_deref(), Some("2026-12-10 03:00:00+00"));
+        assert_eq!(cells[2].as_deref(), Some("gold"));
+
+        // Verify RowDescription advertises OID 1184 for TIMESTAMPTZ column `created_at`.
+        let rd = sel.iter().find(|(t, _)| *t == b'T').expect("RowDesc");
+        // Parse type_oid of column 2 (`created_at`).
+        let mut off = 2usize;
+        let mut oids = Vec::new();
+        for _ in 0..3 {
+            let end = rd.1[off..].iter().position(|&b| b == 0).unwrap() + off;
+            off = end + 1 + 4 + 2; // nul + table_oid + attr_num
+            let oid = i32::from_be_bytes([rd.1[off], rd.1[off + 1], rd.1[off + 2], rd.1[off + 3]]);
+            off += 4 + 2 + 4 + 2; // oid + size + mod + fmt
+            oids.push(oid);
+        }
+        assert_eq!(oids[1], 1184);
+        assert_eq!(oids[2], 25); // meta ->> 'tier' is text
+
+        handle.abort();
     }
 }

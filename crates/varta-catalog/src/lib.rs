@@ -75,11 +75,18 @@ pub struct FieldDef {
     /// that accepts any valid JSON value (object, array, string, number, bool, or null).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_jsonb: bool,
+    /// When `true` alongside `field_type == FieldType::String`, marks a PostgreSQL `UUID` column
+    /// validated as canonical hyphenated RFC-4122/9562 text and exposed with PGWire OID `2950`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_uuid: bool,
+    /// When `true`, omitted or SQL `NULL` values on `INSERT` default to a fresh `gen_random_uuid()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_gen_uuid: bool,
 }
 
 impl FieldDef {
     /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`, `identity: None`,
-    /// and `is_jsonb: false`.
+    /// `is_jsonb: false`, `is_uuid: false`, and `default_gen_uuid: false`.
     pub fn scalar(field_type: FieldType, required: bool, nullable: bool) -> Self {
         Self {
             field_type,
@@ -88,6 +95,8 @@ impl FieldDef {
             nested_fields: None,
             identity: None,
             is_jsonb: false,
+            is_uuid: false,
+            default_gen_uuid: false,
         }
     }
 
@@ -100,6 +109,18 @@ impl FieldDef {
     /// Marks this [`FieldDef`] as a PostgreSQL `JSONB` column accepting any valid JSON value.
     pub fn with_jsonb(mut self) -> Self {
         self.is_jsonb = true;
+        self
+    }
+
+    /// Marks this [`FieldDef`] as a PostgreSQL `UUID` column validated as RFC-4122/9562 text.
+    pub fn with_uuid(mut self) -> Self {
+        self.is_uuid = true;
+        self
+    }
+
+    /// Marks this [`FieldDef`] as defaulting to `gen_random_uuid()` when omitted on `INSERT`.
+    pub fn with_default_gen_uuid(mut self) -> Self {
+        self.default_gen_uuid = true;
         self
     }
 }
@@ -162,27 +183,32 @@ impl CollectionSchema {
                     FieldConstraint::NonEmptyString => {
                         if let Value::String(s) = val {
                             if s.trim().is_empty() {
-                                return Err(VartaError::invalid_query(format!(
-                                    "field '{field}' must not be empty"
-                                )));
+                                return Err(VartaError::check_violation(
+                                    varta_types::ErrorCode::InvalidQuery,
+                                    format!("field '{field}' must not be empty"),
+                                ));
                             }
                         }
                     }
                     FieldConstraint::IntRange { min, max } => {
                         if let Value::Int(v) = val {
                             if min.is_some_and(|m| *v < m) || max.is_some_and(|m| *v > m) {
-                                return Err(VartaError::invalid_query(format!(
-                                    "field '{field}' value {v} out of allowed range"
-                                )));
+                                return Err(VartaError::check_violation(
+                                    varta_types::ErrorCode::InvalidQuery,
+                                    format!("field '{field}' value {v} out of allowed range"),
+                                ));
                             }
                         }
                     }
                     FieldConstraint::DecimalRange { min, max } => {
                         if let Value::Decimal(v) = val {
                             if min.is_some_and(|m| *v < m) || max.is_some_and(|m| *v > m) {
-                                return Err(VartaError::invalid_query(format!(
-                                    "field '{field}' decimal value {v} out of allowed range"
-                                )));
+                                return Err(VartaError::check_violation(
+                                    varta_types::ErrorCode::InvalidQuery,
+                                    format!(
+                                        "field '{field}' decimal value {v} out of allowed range"
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -332,11 +358,18 @@ fn validate_object_fields(
                         "field '{qualified}' expects {}, got {:?}",
                         if def.is_jsonb && def.field_type == FieldType::Object {
                             "Jsonb".to_string()
+                        } else if def.is_uuid && def.field_type == FieldType::String {
+                            "Uuid".to_string()
                         } else {
                             format!("{:?}", def.field_type)
                         },
                         val.field_type()
                     )));
+                }
+                if def.is_uuid && def.field_type == FieldType::String {
+                    if let Value::String(s) = val {
+                        varta_types::normalize_uuid(s)?;
+                    }
                 }
                 if let (Value::Object(nested_obj), Some(nested_schema)) =
                     (val, def.nested_fields.as_ref())
@@ -1176,6 +1209,8 @@ mod tests {
                     nested_fields: Some(nested_address),
                     identity: None,
                     is_jsonb: false,
+                    is_uuid: false,
+                    default_gen_uuid: false,
                 },
             ),
         ]);

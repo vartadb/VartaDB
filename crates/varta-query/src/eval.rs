@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
 use varta_types::{
-    cmp_numeric, from_canonical_json_str, parse_prefixed_bytes, to_canonical_json_string, Date,
-    Decimal, Document, FiniteF64, Limits, Result, RoundingMode, Timestamp, Value, VartaError,
+    cmp_numeric, from_canonical_json_str, generate_uuid_v4, normalize_uuid, parse_prefixed_bytes,
+    to_canonical_json_string, Date, Decimal, Document, FiniteF64, Limits, Result, RoundingMode,
+    Timestamp, Value, VartaError,
 };
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
 
@@ -778,9 +779,170 @@ fn eval_json_key_exists(lhs: Value, rhs: Value) -> Result<Value> {
         Value::Array(items) => items
             .iter()
             .any(|it| matches!(it, Value::String(s) if s == &key)),
+        Value::String(s) => s == key,
         _ => false,
     };
     Ok(Value::Bool(exists))
+}
+
+/// Parses a PostgreSQL text-array literal (`'{a,"b,c"}'`) or `Value::Array` of strings into path segments.
+fn parse_jsonb_path(path_val: &Value) -> Result<Vec<String>> {
+    match path_val {
+        Value::Array(items) => items
+            .iter()
+            .map(|it| match it {
+                Value::String(s) => Ok(s.clone()),
+                other => Err(VartaError::type_error(format!(
+                    "jsonb_set() path array elements must be text, got {:?}",
+                    other.field_type()
+                ))),
+            })
+            .collect(),
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                return Err(VartaError::invalid_query(format!(
+                    "malformed array literal '{raw}' in jsonb_set()"
+                )));
+            };
+            if inner.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            let mut chars = inner.chars().peekable();
+            loop {
+                while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    let mut seg = String::new();
+                    let mut closed = false;
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '\\' => {
+                                let Some(esc) = chars.next() else {
+                                    return Err(VartaError::invalid_query(
+                                        "unterminated escape in jsonb_set() path literal",
+                                    ));
+                                };
+                                seg.push(esc);
+                            }
+                            '"' => {
+                                closed = true;
+                                break;
+                            }
+                            _ => seg.push(c),
+                        }
+                    }
+                    if !closed {
+                        return Err(VartaError::invalid_query(
+                            "unterminated quoted segment in jsonb_set() path literal",
+                        ));
+                    }
+                    while matches!(chars.peek(), Some(c) if c.is_ascii_whitespace()) {
+                        chars.next();
+                    }
+                    out.push(seg);
+                } else {
+                    let mut seg = String::new();
+                    while let Some(&c) = chars.peek() {
+                        if c == ',' {
+                            break;
+                        }
+                        if c == '"' {
+                            return Err(VartaError::invalid_query(
+                                "unexpected quote in unquoted jsonb_set() path segment",
+                            ));
+                        }
+                        seg.push(c);
+                        chars.next();
+                    }
+                    let cleaned = seg.trim();
+                    if cleaned.is_empty() || cleaned.eq_ignore_ascii_case("NULL") {
+                        return Err(VartaError::invalid_query(
+                            "empty or NULL element in jsonb_set() path literal",
+                        ));
+                    }
+                    out.push(cleaned.to_string());
+                }
+                match chars.next() {
+                    None => break,
+                    Some(',') => continue,
+                    Some(other) => {
+                        return Err(VartaError::invalid_query(format!(
+                            "unexpected character '{other}' in jsonb_set() path literal"
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(VartaError::type_error(format!(
+            "jsonb_set() path argument must be a text array or PG array literal, got {:?}",
+            other.field_type()
+        ))),
+    }
+}
+
+fn jsonb_set_at(node: &mut Value, path: &[String], new_value: Value, create_if_missing: bool) {
+    let Some((seg, rest)) = path.split_first() else {
+        return;
+    };
+    let is_last = rest.is_empty();
+    match node {
+        Value::Object(map) => {
+            if is_last {
+                if map.contains_key(seg) || create_if_missing {
+                    map.insert(seg.clone(), new_value);
+                }
+            } else if let Some(child) = map.get_mut(seg) {
+                jsonb_set_at(child, rest, new_value, create_if_missing);
+            }
+        }
+        Value::Array(items) => {
+            let Ok(idx) = seg.parse::<i64>() else {
+                return;
+            };
+            let len_i64 = items.len() as i64;
+            let resolved = if idx >= 0 { idx } else { len_i64 + idx };
+            if is_last {
+                if resolved >= 0 && (resolved as usize) < items.len() {
+                    items[resolved as usize] = new_value;
+                } else if create_if_missing {
+                    if resolved < 0 {
+                        items.insert(0, new_value);
+                    } else {
+                        items.push(new_value);
+                    }
+                }
+            } else if resolved >= 0 && (resolved as usize) < items.len() {
+                jsonb_set_at(
+                    &mut items[resolved as usize],
+                    rest,
+                    new_value,
+                    create_if_missing,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluates PostgreSQL `jsonb_set(target, path, new_value [, create_if_missing])` under `limits`.
+pub fn eval_jsonb_set_with_limits(
+    mut target: Value,
+    path_val: Value,
+    new_value: Value,
+    create_if_missing: bool,
+    limits: &Limits,
+) -> Result<Value> {
+    let path = parse_jsonb_path(&path_val)?;
+    if !path.is_empty() {
+        jsonb_set_at(&mut target, &path, new_value, create_if_missing);
+    }
+    target.validate(limits)?;
+    Ok(target)
 }
 
 fn eval_cast(val: Value, target: CastType) -> Result<Value> {
@@ -898,7 +1060,7 @@ pub fn eval_cast_with_limits(val: Value, target: CastType, limits: &Limits) -> R
         },
         CastType::Timestamp => match val {
             Value::Timestamp(t) => Ok(Value::Timestamp(t)),
-            Value::String(s) => Timestamp::parse_rfc3339(&s).map(Value::Timestamp),
+            Value::String(s) => Timestamp::parse_pg_timestamp(&s).map(Value::Timestamp),
             other => Err(VartaError::type_error(format!(
                 "cannot cast {:?} to timestamp",
                 other.field_type()
@@ -925,6 +1087,13 @@ pub fn eval_cast_with_limits(val: Value, target: CastType, limits: &Limits) -> R
             }
             other => Err(VartaError::type_error(format!(
                 "cannot cast {:?} to jsonb",
+                other.field_type()
+            ))),
+        },
+        CastType::Uuid => match val {
+            Value::String(s) => normalize_uuid(&s).map(Value::String),
+            other => Err(VartaError::type_error(format!(
+                "cannot cast {:?} to uuid",
                 other.field_type()
             ))),
         },
@@ -1132,13 +1301,50 @@ fn eval_scalar_call(
                 Some(Value::Null) => Ok(Some(Value::Null)),
                 Some(Value::Timestamp(t)) => Ok(Some(Value::Timestamp(*t))),
                 Some(Value::String(s)) => {
-                    Timestamp::parse_rfc3339(s).map(|t| Some(Value::Timestamp(t)))
+                    Timestamp::parse_pg_timestamp(s).map(|t| Some(Value::Timestamp(t)))
                 }
                 Some(other) => Err(VartaError::type_error(format!(
                     "timestamp() expects String or Timestamp, got {:?}",
                     other.field_type()
                 ))),
             }
+        }
+        ScalarFunc::GenRandomUuid => {
+            if !evaluated.is_empty() {
+                return Err(VartaError::invalid_query(
+                    "gen_random_uuid() expects 0 arguments",
+                ));
+            }
+            Ok(Some(Value::String(generate_uuid_v4())))
+        }
+        ScalarFunc::JsonbSet => {
+            if evaluated.len() != 3 && evaluated.len() != 4 {
+                return Err(VartaError::invalid_query(
+                    "jsonb_set() expects 3 or 4 arguments",
+                ));
+            }
+            if evaluated.iter().any(Option::is_none) {
+                return Ok(None);
+            }
+            if evaluated.iter().any(|v| matches!(v, Some(Value::Null))) {
+                return Ok(Some(Value::Null));
+            }
+            let create_if_missing = match evaluated.get(3) {
+                None => true,
+                Some(Some(Value::Bool(b))) => *b,
+                Some(Some(other)) => {
+                    return Err(VartaError::type_error(format!(
+                        "jsonb_set() create_if_missing argument must be boolean, got {:?}",
+                        other.field_type()
+                    )));
+                }
+                Some(None) => return Ok(None),
+            };
+            let target = evaluated[0].clone().unwrap_or(Value::Null);
+            let path = evaluated[1].clone().unwrap_or(Value::Null);
+            let new_val = evaluated[2].clone().unwrap_or(Value::Null);
+            eval_jsonb_set_with_limits(target, path, new_val, create_if_missing, &Limits::default())
+                .map(Some)
         }
         ScalarFunc::FormatType => {
             let [oid_arg, typmod_arg] = evaluated.as_slice() else {
