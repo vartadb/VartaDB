@@ -1,11 +1,12 @@
 //! Strict three-valued expression evaluation for VartaQL/SQL (`missing` vs `null`, `T/F/U`).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
 use varta_types::{
-    parse_prefixed_bytes, Date, Decimal, Document, FiniteF64, Result, RoundingMode, Timestamp,
-    Value, VartaError,
+    cmp_numeric, from_canonical_json_str, parse_prefixed_bytes, to_canonical_json_string, Date,
+    Decimal, Document, FiniteF64, Limits, Result, RoundingMode, Timestamp, Value, VartaError,
 };
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
 
@@ -596,6 +597,13 @@ fn eval_value_lookup(
 }
 
 fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
+    match op {
+        BinaryOp::JsonGet => return eval_json_get(lhs, rhs),
+        BinaryOp::JsonGetText => return eval_json_get_text(lhs, rhs),
+        BinaryOp::JsonContains => return Ok(Value::Bool(jsonb_contains(&lhs, &rhs))),
+        BinaryOp::JsonKeyExists => return eval_json_key_exists(lhs, rhs),
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {}
+    }
     if lhs.field_type() != rhs.field_type() {
         return Err(VartaError::type_error(format!(
             "implicit mixed arithmetic between {:?} and {:?} is forbidden; use explicit cast(...)",
@@ -621,6 +629,12 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                 BinaryOp::Rem => a.checked_rem(b).ok_or_else(|| {
                     VartaError::numeric_overflow("integer remainder by zero or overflow")
                 }),
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => Err(VartaError::internal(
+                    "JSON operator unreachable in int math",
+                )),
             }?;
             Ok(Value::Int(res))
         }
@@ -643,6 +657,14 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                     }
                     af % bf
                 }
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => {
+                    return Err(VartaError::internal(
+                        "JSON operator unreachable in float math",
+                    ));
+                }
             };
             FiniteF64::new(raw)
                 .map(Value::Float)
@@ -658,6 +680,14 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
                         "decimal division requires explicit scale/rounding mode",
                     ));
                 }
+                BinaryOp::JsonGet
+                | BinaryOp::JsonGetText
+                | BinaryOp::JsonContains
+                | BinaryOp::JsonKeyExists => {
+                    return Err(VartaError::internal(
+                        "JSON operator unreachable in decimal math",
+                    ));
+                }
             };
             Ok(Value::Decimal(res))
         }
@@ -668,7 +698,97 @@ fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value> {
     }
 }
 
+fn eval_json_get(lhs: Value, rhs: Value) -> Result<Value> {
+    match rhs {
+        Value::String(key) => match lhs {
+            Value::Object(mut map) => Ok(map.remove(&key).unwrap_or(Value::Null)),
+            _ => Ok(Value::Null),
+        },
+        Value::Int(idx) => match lhs {
+            Value::Array(mut items) => {
+                let resolved = if idx >= 0 {
+                    usize::try_from(idx).ok()
+                } else {
+                    usize::try_from(idx.unsigned_abs())
+                        .ok()
+                        .and_then(|offset| items.len().checked_sub(offset))
+                };
+                match resolved {
+                    Some(i) if i < items.len() => Ok(items.swap_remove(i)),
+                    _ => Ok(Value::Null),
+                }
+            }
+            _ => Ok(Value::Null),
+        },
+        other => Err(VartaError::type_error(format!(
+            "JSONB -> / ->> right operand must be text or integer, got {:?}",
+            other.field_type()
+        ))),
+    }
+}
+
+fn eval_json_get_text(lhs: Value, rhs: Value) -> Result<Value> {
+    match eval_json_get(lhs, rhs)? {
+        Value::Null => Ok(Value::Null),
+        Value::String(s) => Ok(Value::String(s)),
+        Value::Bool(b) => Ok(Value::String(if b { "true" } else { "false" }.to_string())),
+        Value::Int(i) => Ok(Value::String(i.to_string())),
+        Value::Float(f) => Ok(Value::String(f.get().to_string())),
+        Value::Decimal(d) => Ok(Value::String(d.to_string())),
+        Value::Timestamp(t) => Ok(Value::String(t.to_string())),
+        other @ (Value::Array(_) | Value::Object(_) | Value::Bytes(_)) => {
+            to_canonical_json_string(&other).map(Value::String)
+        }
+    }
+}
+
+fn jsonb_contains(lhs: &Value, rhs: &Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Object(l), Value::Object(r)) => r
+            .iter()
+            .all(|(k, rv)| l.get(k).is_some_and(|lv| jsonb_contains(lv, rv))),
+        (Value::Array(l), Value::Array(r)) => {
+            r.iter().all(|rv| l.iter().any(|lv| jsonb_contains(lv, rv)))
+        }
+        (Value::Array(l), rv)
+            if matches!(
+                rv,
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            ) =>
+        {
+            l.iter().any(|lv| jsonb_contains(lv, rv))
+        }
+        (
+            Value::Int(_) | Value::Float(_) | Value::Decimal(_),
+            Value::Int(_) | Value::Float(_) | Value::Decimal(_),
+        ) => cmp_numeric(lhs, rhs).is_ok_and(|ord| ord == Ordering::Equal),
+        (l, r) => l == r,
+    }
+}
+
+fn eval_json_key_exists(lhs: Value, rhs: Value) -> Result<Value> {
+    let Value::String(key) = rhs else {
+        return Err(VartaError::type_error(format!(
+            "JSONB ? right operand must be text, got {:?}",
+            rhs.field_type()
+        )));
+    };
+    let exists = match lhs {
+        Value::Object(map) => map.contains_key(&key),
+        Value::Array(items) => items
+            .iter()
+            .any(|it| matches!(it, Value::String(s) if s == &key)),
+        _ => false,
+    };
+    Ok(Value::Bool(exists))
+}
+
 fn eval_cast(val: Value, target: CastType) -> Result<Value> {
+    eval_cast_with_limits(val, target, &Limits::default())
+}
+
+/// Evaluates an explicit cast under caller-supplied structural [`Limits`].
+pub fn eval_cast_with_limits(val: Value, target: CastType, limits: &Limits) -> Result<Value> {
     match target {
         CastType::Int => match val {
             Value::Int(i) => Ok(Value::Int(i)),
@@ -789,6 +909,22 @@ fn eval_cast(val: Value, target: CastType) -> Result<Value> {
             Value::String(s) => parse_prefixed_bytes(&s).map(Value::Bytes),
             other => Err(VartaError::type_error(format!(
                 "cannot cast {:?} to bytes",
+                other.field_type()
+            ))),
+        },
+        CastType::Jsonb => match val {
+            Value::String(s) => from_canonical_json_str(&s, limits),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Array(_)
+            | Value::Object(_) => {
+                val.validate(limits)?;
+                Ok(val)
+            }
+            other => Err(VartaError::type_error(format!(
+                "cannot cast {:?} to jsonb",
                 other.field_type()
             ))),
         },

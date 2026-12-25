@@ -71,10 +71,15 @@ pub struct FieldDef {
     /// Optional durable identity / auto-increment metadata backed by a native sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<IdentitySpec>,
+    /// When `true` alongside `field_type == FieldType::Object`, marks a PostgreSQL `JSONB` column
+    /// that accepts any valid JSON value (object, array, string, number, bool, or null).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_jsonb: bool,
 }
 
 impl FieldDef {
-    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None` and `identity: None`.
+    /// Constructs a scalar/untyped [`FieldDef`] with `nested_fields: None`, `identity: None`,
+    /// and `is_jsonb: false`.
     pub fn scalar(field_type: FieldType, required: bool, nullable: bool) -> Self {
         Self {
             field_type,
@@ -82,12 +87,19 @@ impl FieldDef {
             nullable,
             nested_fields: None,
             identity: None,
+            is_jsonb: false,
         }
     }
 
     /// Attaches an [`IdentitySpec`] to this [`FieldDef`].
     pub fn with_identity(mut self, spec: IdentitySpec) -> Self {
         self.identity = Some(spec);
+        self
+    }
+
+    /// Marks this [`FieldDef`] as a PostgreSQL `JSONB` column accepting any valid JSON value.
+    pub fn with_jsonb(mut self) -> Self {
+        self.is_jsonb = true;
         self
     }
 }
@@ -271,6 +283,22 @@ impl CollectionSchema {
     }
 }
 
+fn matches_field_def(val: &Value, def: &FieldDef) -> bool {
+    if def.is_jsonb && def.field_type == FieldType::Object {
+        matches!(
+            val,
+            Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::String(_)
+                | Value::Array(_)
+                | Value::Object(_)
+        )
+    } else {
+        val.field_type() == def.field_type
+    }
+}
+
 fn validate_object_fields(
     schema_fields: &BTreeMap<String, FieldDef>,
     obj: &BTreeMap<String, Value>,
@@ -299,10 +327,14 @@ fn validate_object_fields(
                 }
             }
             Some(val) => {
-                if val.field_type() != def.field_type {
+                if !matches_field_def(val, def) {
                     return Err(VartaError::type_error(format!(
-                        "field '{qualified}' expects {:?}, got {:?}",
-                        def.field_type,
+                        "field '{qualified}' expects {}, got {:?}",
+                        if def.is_jsonb && def.field_type == FieldType::Object {
+                            "Jsonb".to_string()
+                        } else {
+                            format!("{:?}", def.field_type)
+                        },
                         val.field_type()
                     )));
                 }
@@ -351,7 +383,7 @@ impl SchemaMigration {
         for (field, (def, default_val)) in &self.add_fields {
             if !doc.fields.contains_key(field) {
                 if let Some(val) = default_val {
-                    if !matches!(val, Value::Null) && val.field_type() != def.field_type {
+                    if !matches!(val, Value::Null) && !matches_field_def(val, def) {
                         return Err(VartaError::type_error(format!(
                             "migration default for '{field}' does not match {:?}",
                             def.field_type
@@ -1143,6 +1175,7 @@ mod tests {
                     nullable: false,
                     nested_fields: Some(nested_address),
                     identity: None,
+                    is_jsonb: false,
                 },
             ),
         ]);

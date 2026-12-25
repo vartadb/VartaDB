@@ -10,10 +10,10 @@ use varta_ir::{
     MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
 use varta_types::{
-    Decimal, Document, FieldType, FiniteF64, IndexKey, Limits, RecordId, Result, Timestamp, Value,
-    VartaError,
+    from_canonical_json_str, Decimal, Document, FieldType, FiniteF64, IndexKey, Limits, RecordId,
+    Result, Timestamp, Value, VartaError,
 };
-use varta_vql::{AggSpec, BinaryOp, Comparator, Expr, SortSpec, Statement, ValueExpr};
+use varta_vql::{AggSpec, BinaryOp, CastType, Comparator, Expr, SortSpec, Statement, ValueExpr};
 
 use crate::eval::{BoundExpr, BoundValueExpr};
 
@@ -695,11 +695,13 @@ pub fn plan_ir_statement_with_options(
         } => {
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
-            let bound_map = if pg_quoted_literal_coercion {
-                bind_object_pg_coerced(object, coll_def.schema.as_ref(), params)?
-            } else {
-                bind_object(object, params)?
-            };
+            let bound_map = bind_insert_object(
+                object,
+                coll_def.schema.as_ref(),
+                params,
+                limits,
+                pg_quoted_literal_coercion,
+            )?;
             let doc = Document::from_object(bound_map, limits)?;
             // Defer requiredness of identity columns until sequence allocation runs
             // in `varta-core`; `varta-txn` still enforces full schema at commit time.
@@ -741,13 +743,13 @@ pub fn plan_ir_statement_with_options(
                                         doc.fields.get(field).cloned().unwrap_or(Value::Null)
                                     }
                                 } else {
-                                    bind_value_expr(vexpr, params)?
+                                    bind_value_expr(vexpr, params, limits)?
                                 }
                             } else {
-                                bind_value_expr(vexpr, params)?
+                                bind_value_expr(vexpr, params, limits)?
                             }
                         } else {
-                            bind_value_expr(vexpr, params)?
+                            bind_value_expr(vexpr, params, limits)?
                         };
                         patch.insert(col.clone(), val);
                     }
@@ -785,7 +787,7 @@ pub fn plan_ir_statement_with_options(
         IrStatement::Get { collection, id } => {
             auth.authorize(QueryAction::Read, collection)?;
             let _ = catalog.get_collection(collection)?;
-            let val = bind_value_expr(id, params)?;
+            let val = bind_value_expr(id, params, limits)?;
             let id_str = match val {
                 Value::String(s) => s,
                 _ => {
@@ -827,15 +829,18 @@ pub fn plan_ir_statement_with_options(
                 }
                 validate_strict_schema_field(k, coll_def, collection, None, &BTreeSet::new())?;
                 validate_strict_value_expr(v, coll_def, collection, None, &BTreeSet::new())?;
-                let bound_rhs = if pg_quoted_literal_coercion {
-                    bind_pg_update_value_expr(v, k, coll_def.schema.as_ref(), params, limits)?
-                } else {
-                    bind_value_expr_to_bound(v, params, limits)?
-                };
+                let bound_rhs = bind_update_value_expr(
+                    v,
+                    k,
+                    coll_def.schema.as_ref(),
+                    params,
+                    limits,
+                    pg_quoted_literal_coercion,
+                )?;
                 bound_patch.insert(k.clone(), bound_rhs);
             }
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
-                let val = bind_value_expr(id_expr, params)?;
+                let val = bind_value_expr(id_expr, params, limits)?;
                 let id_str = match val {
                     Value::String(s) => s,
                     _ => {
@@ -910,7 +915,7 @@ pub fn plan_ir_statement_with_options(
             auth.authorize(QueryAction::Write, collection)?;
             let coll_def = catalog.get_collection(collection)?;
             let (scan_plan, require_target) = if let Some(id_expr) = target_id {
-                let val = bind_value_expr(id_expr, params)?;
+                let val = bind_value_expr(id_expr, params, limits)?;
                 let id_str = match val {
                     Value::String(s) => s,
                     _ => {
@@ -984,7 +989,7 @@ pub fn plan_ir_statement_with_options(
                     auth.authorize(QueryAction::Read, collection)?;
                     let coll_def = catalog.get_collection(collection)?;
                     validate_strict_expr(predicate, coll_def, collection, None, &BTreeSet::new())?;
-                    let val = bind_value_expr(id, params)?;
+                    let val = bind_value_expr(id, params, limits)?;
                     let id_str = match val {
                         Value::String(s) => s,
                         _ => {
@@ -2246,7 +2251,7 @@ pub fn bind_expr(expr: &Expr, params: &Params, limits: &Limits) -> Result<BoundE
         }
         Expr::Compare { field, op, value } => {
             validate_path_segments(field, limits)?;
-            let bound_val = bind_value_expr(value, params)?;
+            let bound_val = bind_value_expr(value, params, limits)?;
             Ok(BoundExpr::Compare {
                 field: field.clone(),
                 op: *op,
@@ -2364,25 +2369,40 @@ fn bind_value_expr_to_bound(
 fn bind_object(
     obj: &BTreeMap<String, ValueExpr>,
     params: &Params,
+    limits: &Limits,
 ) -> Result<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     for (k, v) in obj {
-        out.insert(k.clone(), bind_value_expr(v, params)?);
+        out.insert(k.clone(), bind_value_expr(v, params, limits)?);
     }
     Ok(out)
 }
 
-fn bind_object_pg_coerced(
+fn bind_insert_object(
     obj: &BTreeMap<String, ValueExpr>,
     schema: Option<&CollectionSchema>,
     params: &Params,
+    limits: &Limits,
+    pg_quoted_literal_coercion: bool,
 ) -> Result<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     for (k, v) in obj {
-        let val = bind_value_expr(v, params)?;
-        let final_val = match (schema.and_then(|s| s.fields.get(k)), &val, v) {
-            (Some(fdef), Value::String(s), ValueExpr::Literal(Value::String(_))) => {
-                coerce_pg_quoted_literal(s, fdef.field_type)?
+        let val = bind_value_expr(v, params, limits)?;
+        let fdef = schema.and_then(|s| s.fields.get(k));
+        let final_val = match (fdef, &val, v) {
+            (Some(fd), Value::String(s), ValueExpr::Literal(Value::String(_))) if fd.is_jsonb => {
+                if pg_quoted_literal_coercion {
+                    from_canonical_json_str(s, limits)?
+                } else {
+                    return Err(VartaError::type_error(
+                        "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
+                    ));
+                }
+            }
+            (Some(fd), Value::String(s), ValueExpr::Literal(Value::String(_)))
+                if pg_quoted_literal_coercion =>
+            {
+                coerce_pg_quoted_literal(s, fd.field_type)?
             }
             _ => val,
         };
@@ -2391,12 +2411,13 @@ fn bind_object_pg_coerced(
     Ok(out)
 }
 
-fn bind_pg_update_value_expr(
+fn bind_update_value_expr(
     expr: &ValueExpr,
     target_col: &str,
     schema: Option<&CollectionSchema>,
     params: &Params,
     limits: &Limits,
+    pg_quoted_literal_coercion: bool,
 ) -> Result<BoundValueExpr> {
     let Some(schema) = schema else {
         return bind_value_expr_to_bound(expr, params, limits);
@@ -2404,18 +2425,30 @@ fn bind_pg_update_value_expr(
     match expr {
         ValueExpr::Literal(Value::String(s)) => {
             if let Some(fdef) = schema.fields.get(target_col) {
-                return Ok(BoundValueExpr::Literal(coerce_pg_quoted_literal(
-                    s,
-                    fdef.field_type,
-                )?));
+                if fdef.is_jsonb {
+                    return if pg_quoted_literal_coercion {
+                        Ok(BoundValueExpr::Literal(from_canonical_json_str(s, limits)?))
+                    } else {
+                        Err(VartaError::type_error(
+                            "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
+                        ))
+                    };
+                }
+                if pg_quoted_literal_coercion {
+                    return Ok(BoundValueExpr::Literal(coerce_pg_quoted_literal(
+                        s,
+                        fdef.field_type,
+                    )?));
+                }
             }
             Ok(BoundValueExpr::Literal(Value::String(s.clone())))
         }
         ValueExpr::Binary { op, lhs, rhs }
-            if matches!(
-                op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
-            ) =>
+            if pg_quoted_literal_coercion
+                && matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
+                ) =>
         {
             // Only coerce a quoted scalar literal when paired with an explicitly typed column.
             // Never coerce `'4' + '5'` (ambiguous string vs numeric literal).
@@ -2542,7 +2575,7 @@ fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
     }
 }
 
-fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
+fn bind_value_expr(expr: &ValueExpr, params: &Params, limits: &Limits) -> Result<Value> {
     match expr {
         ValueExpr::Literal(v) => Ok(v.clone()),
         ValueExpr::Param(name) => params.get(name).cloned().ok_or_else(|| {
@@ -2551,11 +2584,11 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
         ValueExpr::Array(items) => Ok(Value::Array(
             items
                 .iter()
-                .map(|i| bind_value_expr(i, params))
+                .map(|i| bind_value_expr(i, params, limits))
                 .collect::<Result<Vec<_>>>()?,
         )),
-        ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params)?)),
-        ValueExpr::UnaryNeg(inner) => match bind_value_expr(inner, params)? {
+        ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params, limits)?)),
+        ValueExpr::UnaryNeg(inner) => match bind_value_expr(inner, params, limits)? {
             Value::Null => Ok(Value::Null),
             Value::Int(i) => i
                 .checked_neg()
@@ -2576,6 +2609,17 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
                 other.field_type()
             ))),
         },
+        ValueExpr::Cast {
+            expr,
+            target: CastType::Jsonb,
+        } => {
+            let inner = bind_value_expr(expr, params, limits)?;
+            if matches!(inner, Value::Null) {
+                Ok(Value::Null)
+            } else {
+                crate::eval::eval_cast_with_limits(inner, CastType::Jsonb, limits)
+            }
+        }
         ValueExpr::Field(_)
         | ValueExpr::Binary { .. }
         | ValueExpr::Cast { .. }
