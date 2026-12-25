@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use varta_catalog::{CollectionSchema, SchemaMigration};
-use varta_types::{Document, IndexKey, Limits, RecordId, Result, Value, VartaError};
+use varta_types::{Document, ErrorCode, IndexKey, Limits, RecordId, Result, Value, VartaError};
 
 use crate::mvcc::{index_key_for_doc, index_key_tuple_for_doc, CommitSeq, MvccStore};
 use crate::ssi::{IsolationLevel, SsiStats, SsiTracker, SsiWriteSet};
@@ -81,6 +81,9 @@ pub struct WalRecord {
     pub seq: CommitSeq,
     pub txn_id: TxnId,
     pub request_id: Option<String>,
+    /// Canonical SHA-256 hex digest of the committed write set paired with `request_id`
+    /// (`ADR-0028`, Wave 62 G4 closure).
+    pub payload_sha256: Option<String>,
     pub branch: Option<String>,
     pub mutations: Vec<WalMutation>,
 }
@@ -283,7 +286,9 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
             read_only: false,
@@ -323,7 +328,9 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: "main".to_string(),
             read_only: true,
@@ -837,9 +844,12 @@ impl TransactionManager {
                             })?;
                     let empty_excl = BTreeSet::new();
                     if !target_coll.has_fields_tuple_at(&target_fields, &fk_vals, &empty_excl, 0) {
-                        return Err(VartaError::invalid_query(format!(
-                            "foreign key violation during checkpoint recovery on '{collection}'"
-                        )));
+                        return Err(VartaError::foreign_key_violation(
+                            ErrorCode::InvalidQuery,
+                            format!(
+                                "foreign key violation during checkpoint recovery on '{collection}'"
+                            ),
+                        ));
                     }
                 }
             }
@@ -909,9 +919,12 @@ impl TransactionManager {
                     if !any_null
                         && !coll.has_fields_tuple_at(target_fields, &fk_vals, &empty_excl, 0)
                     {
-                        return Err(VartaError::invalid_query(format!(
-                            "self-referencing foreign key violation during checkpoint recovery on '{collection}'"
-                        )));
+                        return Err(VartaError::foreign_key_violation(
+                            ErrorCode::InvalidQuery,
+                            format!(
+                                "self-referencing foreign key violation during checkpoint recovery on '{collection}'"
+                            ),
+                        ));
                     }
                 }
             }
@@ -1027,7 +1040,9 @@ impl TransactionManager {
             durability: Arc::clone(&self.durability),
             inner: Arc::clone(&self.inner),
             write_set: BTreeMap::new(),
+            savepoints: Vec::new(),
             request_id: None,
+            request_payload_sha256: None,
             expected_collection_epoch: None,
             branch: branch.to_string(),
             read_only: false,
@@ -1187,6 +1202,8 @@ impl TransactionManager {
     }
 }
 
+type WriteSetSnapshot = BTreeMap<(String, RecordId), Option<Document>>;
+
 /// Active snapshot-isolated transaction with local write buffering (read-own-writes).
 #[derive(Debug)]
 pub struct Transaction {
@@ -1197,8 +1214,10 @@ pub struct Transaction {
     config: TxnConfig,
     durability: Arc<dyn DurabilityHook>,
     inner: Arc<Mutex<CoordinatorInner>>,
-    write_set: BTreeMap<(String, RecordId), Option<Document>>,
+    write_set: WriteSetSnapshot,
+    savepoints: Vec<(String, WriteSetSnapshot)>,
     request_id: Option<String>,
+    request_payload_sha256: Option<String>,
     expected_collection_epoch: Option<(String, u64)>,
     branch: String,
     read_only: bool,
@@ -1224,6 +1243,38 @@ impl Transaction {
     /// Associates a durable client `request_id` for idempotent commit reconciliation (`M11-01`).
     pub fn set_request_id(&mut self, request_id: impl Into<String>) {
         self.request_id = Some(request_id.into());
+    }
+
+    /// Associates a canonical write-set SHA-256 hex fingerprint persisted atomically in the WAL
+    /// alongside `request_id` (`ADR-0028`, Wave 62 G4 closure).
+    pub fn set_request_payload_sha256(&mut self, sha256_hex: impl Into<String>) {
+        self.request_payload_sha256 = Some(sha256_hex.into());
+    }
+
+    /// Returns a deterministic canonical length-prefixed byte representation of the staged write set
+    /// for idempotency payload fingerprinting (`OD-P3-W24-001` A2).
+    pub fn canonical_write_set_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(self.write_set.len() as u64).to_be_bytes());
+        // `self.write_set` is a `BTreeMap`, so iteration order is already deterministic.
+        for ((coll, id), doc_opt) in &self.write_set {
+            out.extend_from_slice(&(coll.len() as u64).to_be_bytes());
+            out.extend_from_slice(coll.as_bytes());
+            out.extend_from_slice(&(id.as_str().len() as u64).to_be_bytes());
+            out.extend_from_slice(id.as_str().as_bytes());
+            match doc_opt {
+                Some(doc) => {
+                    let doc_json = varta_types::to_canonical_json_string(
+                        &varta_types::Value::Object(doc.to_object()),
+                    )?;
+                    out.push(1);
+                    out.extend_from_slice(&(doc_json.len() as u64).to_be_bytes());
+                    out.extend_from_slice(doc_json.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+        Ok(out)
     }
 
     /// Returns the captured snapshot sequence.
@@ -1281,6 +1332,53 @@ impl Transaction {
             set.insert(coll.clone());
         }
         set.into_iter().collect()
+    }
+
+    /// Creates a named savepoint capturing the current staged write-set (`Wave 7`).
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(VartaError::invalid_query("savepoint name cannot be empty"));
+        }
+        self.savepoints
+            .push((trimmed.to_string(), self.write_set.clone()));
+        Ok(())
+    }
+
+    /// Releases the most recent savepoint matching `name` and any nested savepoints after it (`Wave 7`).
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!("savepoint '{trimmed}' does not exist"))
+            })?;
+        self.savepoints.truncate(pos);
+        Ok(())
+    }
+
+    /// Rolls back the staged write-set to the most recent savepoint matching `name` (`Wave 7`).
+    ///
+    /// Preserves the target savepoint (for repeated `ROLLBACK TO`) while discarding
+    /// any nested savepoints created after it, matching PostgreSQL semantics.
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_active()?;
+        let trimmed = name.trim();
+        let pos = self
+            .savepoints
+            .iter()
+            .rposition(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                VartaError::invalid_query(format!("savepoint '{trimmed}' does not exist"))
+            })?;
+        let snapshot = self.savepoints[pos].1.clone();
+        self.write_set = snapshot;
+        self.savepoints.truncate(pos + 1);
+        Ok(())
     }
 
     /// Reads a document by `_id`, honoring staged own writes before the MVCC snapshot.
@@ -1761,9 +1859,10 @@ impl Transaction {
             )));
         }
         if self.isolation == IsolationLevel::Serializable {
+            let scope = self.ssi_scope_coll(collection);
             guard
                 .ssi
-                .record_read_composite_point(self.id, collection, index_name, keys);
+                .record_read_composite_point(self.id, &scope, index_name, keys);
         }
         let coll =
             guard.store.collections.get(collection).ok_or_else(|| {
@@ -1978,11 +2077,14 @@ impl Transaction {
                                 &excluded,
                                 guard.latest_seq,
                             ) {
-                                return Err(VartaError::invalid_query(format!(
-                                    "foreign key violation on '{coll_name}.({})' -> '{target_coll_name}.({})'",
-                                    fk_fields.join(","),
-                                    target_fields.join(",")
-                                )));
+                                return Err(VartaError::foreign_key_violation(
+                                    ErrorCode::InvalidQuery,
+                                    format!(
+                                        "foreign key violation on '{coll_name}.({})' -> '{target_coll_name}.({})'",
+                                        fk_fields.join(","),
+                                        target_fields.join(",")
+                                    ),
+                                ));
                             }
                         }
                     }
@@ -2061,9 +2163,12 @@ impl Transaction {
                                 })
                         });
                         if staged_child_ref {
-                            return Err(VartaError::constraint_violation(format!(
-                                "referential integrity violation: '{coll_name}' record is referenced by staged '{child_name}'"
-                            )));
+                            return Err(VartaError::foreign_key_violation(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "referential integrity violation: '{coll_name}' record is referenced by staged '{child_name}'"
+                                ),
+                            ));
                         }
                         let child_coll =
                             guard.store.collections.get(&child_name).ok_or_else(|| {
@@ -2079,9 +2184,12 @@ impl Transaction {
                             &child_excluded,
                             guard.latest_seq,
                         ) {
-                            return Err(VartaError::constraint_violation(format!(
-                                "referential integrity violation: '{coll_name}' record is referenced by '{child_name}'"
-                            )));
+                            return Err(VartaError::foreign_key_violation(
+                                ErrorCode::ConstraintViolation,
+                                format!(
+                                    "referential integrity violation: '{coll_name}' record is referenced by '{child_name}'"
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2192,6 +2300,7 @@ impl Transaction {
             seq: next_seq,
             txn_id: self.id,
             request_id: self.request_id.clone(),
+            payload_sha256: self.request_payload_sha256.clone(),
             branch: if self.branch == "main" {
                 None
             } else {

@@ -9,12 +9,14 @@ pub mod spill;
 
 pub use eval::{eval_expr, eval_row_check, BoundExpr};
 pub use executor::{
-    execute_in_txn, execute_in_txn_with_info_schema, execute_in_txn_with_stats, CancelToken,
-    ExecutionLimits, ExecutionStats, QueryOutput,
+    execute_in_txn, execute_in_txn_positional, execute_in_txn_with_info_schema,
+    execute_in_txn_with_stats, CancelToken, ExecutionLimits, ExecutionStats, PositionalRows,
+    QueryOutput,
 };
 pub use planner::{
-    plan_ir_statement, plan_statement, AllowAllAuthorizer, CollectionStats, KeysetCursor, Params,
-    PhysicalPlan, PlanCost, QueryAction, QueryAuthorizer,
+    plan_ir_statement, plan_ir_statement_with_options, plan_statement, AllowAllAuthorizer,
+    BoundMergeMatchedAction, BoundMergeNotMatchedAction, BoundMergeSource, BoundMergeWhenClause,
+    CollectionStats, KeysetCursor, Params, PhysicalPlan, PlanCost, QueryAction, QueryAuthorizer,
 };
 pub use spill::EncryptedSpillSorter;
 

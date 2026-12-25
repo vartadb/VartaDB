@@ -569,6 +569,7 @@ async fn td03_security_sod_tenant_masking_and_stale_race() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Writer preview redacts masked ssn field
@@ -1109,6 +1110,7 @@ async fn td03_profile_b_resource_exhaustion() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
 
     // Unapproved execution denied
@@ -1146,6 +1148,7 @@ async fn td03_profile_b_resource_exhaustion() {
     owner
         .execute_undo(&prv.undo_preview_id, "pb-ok", 1_020)
         .unwrap();
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Preview registry capacity bound (MAX_UNDO_PREVIEWS = 256):
     // generating >256 previews evicts oldest entries cleanly without leaking or blocking fresh undo.
@@ -1160,6 +1163,7 @@ async fn td03_profile_b_resource_exhaustion() {
     )
     .await
     .unwrap();
+    let _retention_pin_b = owner.begin_managed().unwrap();
     let seq_b = tx_b.commit().await.unwrap();
     let mut last_prv_id = String::new();
     for i in 0..270u64 {
@@ -1170,6 +1174,7 @@ async fn td03_profile_b_resource_exhaustion() {
     owner
         .execute_undo(&last_prv_id, "pb-bounded-ok", 2_310)
         .unwrap();
+    let _ = owner.rollback_managed(_retention_pin_b);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1207,6 +1212,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
     )
     .await
     .unwrap();
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_main = tx.commit().await.unwrap();
 
     // Cross-tenant user with Read+Write grant on t_data but in tenant_b MUST be denied preview_undo
@@ -1230,6 +1236,7 @@ async fn td03_cross_tenant_isolation_and_branch_scoped_undo() {
         .preview_undo(seq_main, None, None, 1_000)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Forbidden);
+    let _ = owner.rollback_managed(_retention_pin);
 
     // Branch-scoped undo: commit on branch "dev", preview/approve/execute with branch=Some("dev")
     owner.create_branch("dev", None).unwrap();
