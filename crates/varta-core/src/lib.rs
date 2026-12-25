@@ -5521,14 +5521,16 @@ impl Drop for RestoreStagingGuard {
 }
 
 /// Restores an encrypted backup with optional Point-in-Time Recovery (`target_seq`) (`M11-02`,
-/// `ADR-0033`).
+/// `ADR-0036`).
 ///
 /// Security-preserving fail-closed contract:
-/// - Restores and AEAD-validates `security_catalog.vdb` (and writes
-///   `security_catalog.initialized`) **before** publishing `manifest.vdb` on both full
-///   restores (`target_seq = None`) and targeted WAL PITR (`target_seq = Some(seq)`), so
-///   disabled accounts, revoked grants, rotated passwords, and owner bootstrap fencing are
-///   always preserved (never silently dropped or downgraded to an empty security state).
+/// - Restores and AEAD-validates the backup's **backup-time** `security_catalog.vdb` snapshot
+///   (and writes `security_catalog.initialized`) **before** publishing `manifest.vdb` on both
+///   full restores (`target_seq = None`) and targeted WAL PITR (`target_seq = Some(seq)`), so
+///   backup-time disabled accounts, revoked grants, rotated passwords, and owner bootstrap
+///   fencing are always preserved (never silently dropped or downgraded to an empty security
+///   state). Security changes made **after** the backup was taken are not in the snapshot and
+///   must be re-applied and verified by operators after restore.
 /// - Fails closed before creating `target_dir` if the manifest declares
 ///   `has_security_catalog` without `security_catalog.vdb`, if
 ///   `security_catalog.initialized` exists without `security_catalog.vdb`, if a v2 backup

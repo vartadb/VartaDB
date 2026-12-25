@@ -1,8 +1,8 @@
-# ADR-0033 — Security-Preserving Fail-Closed Point-in-Time Recovery (PITR)
+# ADR-0036 — Security-Preserving Fail-Closed Point-in-Time Recovery (PITR)
 
-- **Status:** Implemented on isolated remediation branch `p3/wave65-pitr-security-fix` (branched from frozen RC5 `9e0d26841849961071562740aaf33c8d57d161a4`; requires Owner review and release-candidate promotion)
+- **Status:** Integrated on RC6 security closure branch `p3/wave66-alpha2-rc6-security-closure` (branched from frozen RC5 `9e0d26841849961071562740aaf33c8d57d161a4`; renumbered from `ADR-0033` to avoid collision with PR #33 reserving `0033..0035`; pending Owner review and release-candidate promotion)
 - **Date:** 2026-12-25
-- **Directive:** Wave 65 Addendum-002 Section 1 (P0 Security-Preserving PITR Investigation & Remediation)
+- **Directive:** Wave 65 Addendum-002 Section 1; Wave 66 Addendum-003 Sections 2 & 3
 
 ## Context
 
@@ -17,9 +17,10 @@ Investigation of frozen RC5 (`9e0d268418`) exposed a P0 security defect and mult
 
 ## Decision
 
-1. **Historical Data vs. Authoritative Security Policy:**
-   - Targeted PITR recovers **data** to the exact requested WAL sequence `target_seq`, while restoring the **authoritative `security_catalog.vdb` snapshot** from the backup (with active bearer tokens excluded).
-   - Historical data rollback must **never** silently resurrect disabled accounts, undo grant revocations, revert password rotations, or allow `bootstrap_owner` takeover.
+1. **Historical Data vs. Backup-Time Security Snapshot Semantics:**
+   - Targeted PITR recovers **data** to the exact requested WAL sequence `target_seq`, while restoring the **backup-time `security_catalog.vdb` snapshot** contained in backup `B` (with active bearer tokens excluded).
+   - Historical data rollback inside `B` must **never** silently drop `security_catalog.vdb`, roll back security policy to an earlier pre-`B` state, or allow `bootstrap_owner` takeover.
+   - **Post-backup security changes:** Because a snapshot backup `B` only contains the security catalog captured when `B` was created, security changes occurring **after** `B` (password rotations, account disables, grant/role revocations, or newly created accounts) are **NOT** present in `B` and are **NOT** silently claimed to be preserved by restoring `B`. When restoring to a historical backup or PITR target, operators **MUST** re-apply and verify all post-backup security deltas before re-exposing the restored instance to traffic. If required security metadata is missing, corrupt, undeclared, or key-mismatched, restore fails closed.
 2. **Pre-Staging Security Catalog Validation & Atomic Publish Ordering:**
    - Before creating `target_dir` or writing any files, `restore_pitr` enforces:
      - `manifest.has_security_catalog && !security_catalog.vdb.exists()` → `Corruption`

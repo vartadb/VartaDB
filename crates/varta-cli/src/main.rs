@@ -180,6 +180,10 @@ enum Commands {
         source_version: String,
     },
     /// Create a consistent encrypted backup from a data directory.
+    ///
+    /// If the directory contains `security_catalog.vdb` or `security_catalog.initialized`,
+    /// `--durable-security-catalog`, `--owner-user`, and `--owner-password-file` are mandatory
+    /// and must authenticate a principal with `Backup` (or `Admin`) permission.
     Backup {
         #[arg(long)]
         data_dir: PathBuf,
@@ -189,6 +193,15 @@ enum Commands {
         dest_dir: PathBuf,
         #[arg(long)]
         backup_key_file: PathBuf,
+        /// Enable durable SecurityCatalog mode (required when catalog files exist in `--data-dir`).
+        #[arg(long, default_value_t = false)]
+        durable_security_catalog: bool,
+        /// Username of a principal with `Backup` or `Admin` permission.
+        #[arg(long)]
+        owner_user: Option<String>,
+        /// Path to a protected file containing the principal's password (never pass via CLI args).
+        #[arg(long)]
+        owner_password_file: Option<PathBuf>,
     },
     /// Restore a verified encrypted backup (or PITR up to `--to-seq`) to a new directory.
     Restore {
@@ -914,11 +927,47 @@ async fn main() -> std::process::ExitCode {
             key_file,
             dest_dir,
             backup_key_file,
+            durable_security_catalog,
+            owner_user,
+            owner_password_file,
         } => {
             async {
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
                 let backup_key =
                     EncryptionKey::load_from_file(&backup_key_file).map_err(|e| e.to_string())?;
+                let cat_path = data_dir.join(varta_core::SECURITY_CATALOG_FILE);
+                let marker_path = data_dir.join(varta_core::SECURITY_CATALOG_INIT_MARKER);
+                let has_sec_catalog = fs::symlink_metadata(&cat_path).is_ok()
+                    || fs::symlink_metadata(&marker_path).is_ok();
+                let auth_requested = durable_security_catalog
+                    || owner_user.is_some()
+                    || owner_password_file.is_some();
+
+                let auth_creds = if has_sec_catalog || auth_requested {
+                    if !durable_security_catalog {
+                        return Err(CliExit::usage(
+                            "data directory has an initialized security catalog; --durable-security-catalog, --owner-user, and --owner-password-file are required",
+                        ));
+                    }
+                    let Some(user) = owner_user.filter(|u| !u.trim().is_empty()) else {
+                        return Err(CliExit::usage(
+                            "--owner-user is required with --durable-security-catalog",
+                        ));
+                    };
+                    let Some(pw_file) = owner_password_file else {
+                        return Err(CliExit::usage(
+                            "--owner-password-file is required with --durable-security-catalog",
+                        ));
+                    };
+                    let pw = read_secret_from_file_or_stdin(Some(&pw_file))?;
+                    Some(varta_security::Credentials {
+                        username: user,
+                        password: pw,
+                    })
+                } else {
+                    None
+                };
+
                 let engine = Engine::open(EngineConfig {
                     durability: DurabilityMode::Disk {
                         data_dir,
@@ -927,23 +976,41 @@ async fn main() -> std::process::ExitCode {
                             ..DiskConfig::default()
                         },
                     },
+                    durable_security_catalog: has_sec_catalog || durable_security_catalog,
                     ..EngineConfig::default()
                 })
                 .await
-                .map_err(|e| e.to_string())?;
-                let owner_pw = SecretString::new("local-backup-session-pass");
-                let _ = engine.bootstrap_owner("__backup_cli", &owner_pw);
-                let session = engine
-                    .authenticate(varta_security::Credentials {
-                        username: "__backup_cli".to_string(),
-                        password: owner_pw,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let seq = session
-                    .backup(&dest_dir, Some(backup_key), false)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                .map_err(CliExit::varta)?;
+
+                let op_res: Result<u64, CliExit> = async {
+                    let session = if let Some(creds) = auth_creds {
+                        engine.authenticate(creds).await.map_err(CliExit::varta)?
+                    } else {
+                        // Legacy non-durable-catalog local directory only (neither
+                        // security_catalog.vdb nor security_catalog.initialized exists).
+                        let owner_pw = SecretString::new("local-backup-session-pass");
+                        let _ = engine
+                            .bootstrap_owner("__backup_cli", &owner_pw)
+                            .map_err(CliExit::varta)?;
+                        engine
+                            .authenticate(varta_security::Credentials {
+                                username: "__backup_cli".to_string(),
+                                password: owner_pw,
+                            })
+                            .await
+                            .map_err(CliExit::varta)?
+                    };
+                    let seq_res = session
+                        .backup(&dest_dir, Some(backup_key), false)
+                        .await
+                        .map_err(CliExit::varta);
+                    drop(session);
+                    seq_res
+                }
+                .await;
+
+                engine.shutdown_and_wait().await;
+                let seq = op_res?;
                 println!("Backup created at '{}' (seq={seq})", dest_dir.display());
                 Ok(())
             }
