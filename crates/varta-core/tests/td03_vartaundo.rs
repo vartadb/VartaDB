@@ -1163,6 +1163,7 @@ async fn td03_profile_b_resource_exhaustion() {
     )
     .await
     .unwrap();
+    let _retention_pin_b = owner.begin_managed().unwrap();
     let seq_b = tx_b.commit().await.unwrap();
     let mut last_prv_id = String::new();
     for i in 0..270u64 {
@@ -1173,6 +1174,7 @@ async fn td03_profile_b_resource_exhaustion() {
     owner
         .execute_undo(&last_prv_id, "pb-bounded-ok", 2_310)
         .unwrap();
+    let _ = owner.rollback_managed(_retention_pin_b);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -251,6 +251,7 @@ async fn d1_10k_docs_checkpoint_gate_latency_and_scale_profile() {
         );
 
         drop(sess);
+        engine.shutdown_and_wait().await;
         drop(engine);
     }
 
