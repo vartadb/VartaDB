@@ -12,8 +12,8 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
-    AdapterError, AdapterQueryResult, AdapterSession, AdapterType, CancelHandle, Credentials,
-    ExperimentalEngineAdapter, Params, QueryLanguage, SecretString, TxState, Value,
+    AdapterError, AdapterPositionalResult, AdapterSession, AdapterType, CancelHandle, Credentials,
+    ExperimentalEngineAdapter, IsolationLevel, Params, SecretString, TxState, Value,
 };
 use varta_types::{Decimal, ErrorCode, FieldType, FiniteF64, Timestamp, VartaError};
 
@@ -489,19 +489,570 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
     }
 }
 
+fn pg_isolation_name(iso: IsolationLevel) -> &'static str {
+    match iso {
+        IsolationLevel::Serializable => "serializable",
+        IsolationLevel::SnapshotIsolation => "repeatable read",
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TxModeOptions {
+    isolation: Option<IsolationLevel>,
+    read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PgSetAction {
+    Transaction(TxModeOptions),
+    SessionCharacteristics(TxModeOptions),
+    DefaultIsolation(Option<IsolationLevel>),
+    LocalIsolation(Option<IsolationLevel>),
+    DefaultReadOnly(bool),
+    LocalReadOnly(bool),
+    ResetDefaultIsolation,
+    ResetDefaultReadOnly,
+    ResetAllTxDefaults(&'static str),
+    NoOp(&'static str),
+}
+
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(pos) => s = &rest[pos + 1..],
+                None => return "",
+            }
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(pos) => s = &rest[pos + 2..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Tokenizes control statements (`BEGIN`, `START TRANSACTION`, `SET`, `RESET`, `DISCARD`),
+/// skipping comments and splitting on ASCII whitespace, commas, and `=` while keeping
+/// single-quoted string literals intact.
+fn tokenize_pg_control(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' || b == b';' {
+            i += 1;
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if b == b'=' {
+            out.push("=".to_string());
+            i += 1;
+        } else if b == b'\'' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(raw[start..i].to_string());
+        } else {
+            let start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b','
+                && bytes[i] != b';'
+                && bytes[i] != b'='
+            {
+                i += 1;
+            }
+            out.push(raw[start..i].to_string());
+        }
+    }
+    out
+}
+
+fn unquote_pg_single(raw: &str) -> &str {
+    raw.strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(raw)
+}
+
+fn parse_pg_isolation_level(raw: &str) -> Option<IsolationLevel> {
+    let cleaned = unquote_pg_single(raw.trim());
+    let norm = cleaned
+        .split_ascii_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    match norm.as_str() {
+        "serializable" => Some(IsolationLevel::Serializable),
+        "repeatable read" | "read committed" | "read uncommitted" => {
+            Some(IsolationLevel::SnapshotIsolation)
+        }
+        _ => None,
+    }
+}
+
+fn parse_pg_bool(raw: &str) -> Option<bool> {
+    match unquote_pg_single(raw.trim())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "true" | "1" | "yes" => Some(true),
+        "off" | "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_pg_tx_mode_tokens(tokens: &[String]) -> Result<TxModeOptions, (&'static str, String)> {
+    let mut opts = TxModeOptions::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        let kw = tokens[i].to_ascii_uppercase();
+        match kw.as_str() {
+            "ISOLATION" => {
+                if !tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("LEVEL"))
+                {
+                    return Err((
+                        "42601",
+                        "syntax error: expected LEVEL after ISOLATION".to_string(),
+                    ));
+                }
+                let Some(lv1) = tokens.get(i + 2).map(|t| t.to_ascii_uppercase()) else {
+                    return Err((
+                        "42601",
+                        "syntax error: expected isolation level name after ISOLATION LEVEL"
+                            .to_string(),
+                    ));
+                };
+                match lv1.as_str() {
+                    "SERIALIZABLE" => {
+                        opts.isolation = Some(IsolationLevel::Serializable);
+                        i += 3;
+                    }
+                    "REPEATABLE" => {
+                        if !tokens
+                            .get(i + 3)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("READ"))
+                        {
+                            return Err((
+                                "42601",
+                                "syntax error: expected READ after REPEATABLE".to_string(),
+                            ));
+                        }
+                        opts.isolation = Some(IsolationLevel::SnapshotIsolation);
+                        i += 4;
+                    }
+                    "READ" => {
+                        let Some(lv2) = tokens.get(i + 3).map(|t| t.to_ascii_uppercase()) else {
+                            return Err((
+                                "42601",
+                                "syntax error: expected COMMITTED or UNCOMMITTED after READ"
+                                    .to_string(),
+                            ));
+                        };
+                        match lv2.as_str() {
+                            "COMMITTED" | "UNCOMMITTED" => {
+                                opts.isolation = Some(IsolationLevel::SnapshotIsolation);
+                                i += 4;
+                            }
+                            other => {
+                                return Err((
+                                    "0A000",
+                                    format!("unsupported transaction isolation level READ {other}"),
+                                ));
+                            }
+                        }
+                    }
+                    other => {
+                        return Err((
+                            "0A000",
+                            format!("unsupported transaction isolation level '{other}'"),
+                        ));
+                    }
+                }
+            }
+            "READ" => {
+                let Some(mode) = tokens.get(i + 1).map(|t| t.to_ascii_uppercase()) else {
+                    return Err((
+                        "42601",
+                        "syntax error: expected ONLY or WRITE after READ".to_string(),
+                    ));
+                };
+                match mode.as_str() {
+                    "ONLY" => {
+                        opts.read_only = Some(true);
+                        i += 2;
+                    }
+                    "WRITE" => {
+                        opts.read_only = Some(false);
+                        i += 2;
+                    }
+                    other => {
+                        return Err((
+                            "42601",
+                            format!(
+                                "syntax error: expected ONLY or WRITE after READ, got '{other}'"
+                            ),
+                        ));
+                    }
+                }
+            }
+            "NOT" => {
+                if !tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("DEFERRABLE"))
+                {
+                    return Err((
+                        "42601",
+                        "syntax error: expected DEFERRABLE after NOT".to_string(),
+                    ));
+                }
+                i += 2;
+            }
+            "DEFERRABLE" => {
+                return Err((
+                    "0A000",
+                    "DEFERRABLE transactions are not supported".to_string(),
+                ));
+            }
+            "SNAPSHOT" => {
+                return Err((
+                    "0A000",
+                    "SET TRANSACTION SNAPSHOT is not supported".to_string(),
+                ));
+            }
+            other => {
+                return Err((
+                    "42601",
+                    format!("syntax error in transaction mode near '{other}'"),
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_pg_begin_options(
+    tokens: &[String],
+) -> Result<Option<TxModeOptions>, (&'static str, String)> {
+    let Some(first) = tokens.first().map(|t| t.to_ascii_uppercase()) else {
+        return Ok(None);
+    };
+    if first == "BEGIN" {
+        let mut idx = 1;
+        if tokens.get(idx).is_some_and(|t| {
+            t.eq_ignore_ascii_case("WORK") || t.eq_ignore_ascii_case("TRANSACTION")
+        }) {
+            idx += 1;
+        }
+        return parse_pg_tx_mode_tokens(&tokens[idx..]).map(Some);
+    }
+    if first == "START"
+        && tokens
+            .get(1)
+            .is_some_and(|t| t.eq_ignore_ascii_case("TRANSACTION"))
+    {
+        return parse_pg_tx_mode_tokens(&tokens[2..]).map(Some);
+    }
+    Ok(None)
+}
+
+fn parse_pg_set_or_reset(tokens: &[String]) -> Result<Option<PgSetAction>, (&'static str, String)> {
+    let Some(first) = tokens.first().map(|t| t.to_ascii_uppercase()) else {
+        return Ok(None);
+    };
+    if first == "DISCARD" {
+        if tokens.get(1).is_some_and(|t| t.eq_ignore_ascii_case("ALL")) {
+            return Ok(Some(PgSetAction::ResetAllTxDefaults("DISCARD ALL")));
+        }
+        return Ok(Some(PgSetAction::NoOp("DISCARD")));
+    }
+    if first == "RESET" {
+        let target = tokens
+            .get(1)
+            .map(|t| t.to_ascii_lowercase())
+            .unwrap_or_default();
+        return Ok(Some(match target.as_str() {
+            "all" => PgSetAction::ResetAllTxDefaults("RESET"),
+            "default_transaction_isolation" => PgSetAction::ResetDefaultIsolation,
+            "default_transaction_read_only" => PgSetAction::ResetDefaultReadOnly,
+            _ => PgSetAction::NoOp("RESET"),
+        }));
+    }
+    if first != "SET" {
+        return Ok(None);
+    }
+
+    let mut idx = 1;
+    let mut has_session = false;
+    let mut has_local = false;
+    if tokens
+        .get(idx)
+        .is_some_and(|t| t.eq_ignore_ascii_case("SESSION"))
+    {
+        has_session = true;
+        idx += 1;
+    } else if tokens
+        .get(idx)
+        .is_some_and(|t| t.eq_ignore_ascii_case("LOCAL"))
+    {
+        has_local = true;
+        idx += 1;
+    }
+
+    let Some(head) = tokens.get(idx).map(|t| t.to_ascii_lowercase()) else {
+        return Err(("42601", "syntax error at end of SET statement".to_string()));
+    };
+
+    if head == "transaction" {
+        if has_session || has_local {
+            return Err((
+                "42601",
+                "syntax error: SET TRANSACTION does not accept SESSION/LOCAL prefix".to_string(),
+            ));
+        }
+        let opts = parse_pg_tx_mode_tokens(&tokens[idx + 1..])?;
+        return Ok(Some(PgSetAction::Transaction(opts)));
+    }
+
+    if has_session && head == "characteristics" {
+        if !tokens
+            .get(idx + 1)
+            .is_some_and(|t| t.eq_ignore_ascii_case("AS"))
+            || !tokens
+                .get(idx + 2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("TRANSACTION"))
+        {
+            return Err((
+                "42601",
+                "syntax error: expected AS TRANSACTION after SET SESSION CHARACTERISTICS"
+                    .to_string(),
+            ));
+        }
+        let opts = parse_pg_tx_mode_tokens(&tokens[idx + 3..])?;
+        return Ok(Some(PgSetAction::SessionCharacteristics(opts)));
+    }
+
+    if matches!(
+        head.as_str(),
+        "default_transaction_isolation"
+            | "transaction_isolation"
+            | "default_transaction_read_only"
+            | "transaction_read_only"
+    ) {
+        let mut val_idx = idx + 1;
+        if tokens
+            .get(val_idx)
+            .is_some_and(|t| t == "=" || t.eq_ignore_ascii_case("TO"))
+        {
+            val_idx += 1;
+        }
+        let val_tokens = &tokens[val_idx..];
+        if val_tokens.is_empty() {
+            return Err(("22023", format!("missing value for parameter \"{head}\"")));
+        }
+        let joined = val_tokens.join(" ");
+        let is_default = val_tokens.len() == 1 && val_tokens[0].eq_ignore_ascii_case("DEFAULT");
+        return match head.as_str() {
+            "default_transaction_isolation" => {
+                if has_local {
+                    return Err((
+                        "0A000",
+                        "SET LOCAL default_transaction_isolation is not supported".to_string(),
+                    ));
+                }
+                if is_default {
+                    Ok(Some(PgSetAction::DefaultIsolation(None)))
+                } else {
+                    parse_pg_isolation_level(&joined)
+                        .map(|iso| Some(PgSetAction::DefaultIsolation(Some(iso))))
+                        .ok_or_else(|| {
+                            (
+                                "22023",
+                                format!(
+                                    "invalid value for parameter \"default_transaction_isolation\": \"{joined}\""
+                                ),
+                            )
+                        })
+                }
+            }
+            "transaction_isolation" => {
+                if is_default {
+                    Ok(Some(PgSetAction::LocalIsolation(None)))
+                } else {
+                    parse_pg_isolation_level(&joined)
+                        .map(|iso| Some(PgSetAction::LocalIsolation(Some(iso))))
+                        .ok_or_else(|| {
+                            (
+                                "22023",
+                                format!(
+                                    "invalid value for parameter \"transaction_isolation\": \"{joined}\""
+                                ),
+                            )
+                        })
+                }
+            }
+            "default_transaction_read_only" => {
+                if has_local {
+                    return Err((
+                        "0A000",
+                        "SET LOCAL default_transaction_read_only is not supported".to_string(),
+                    ));
+                }
+                if is_default {
+                    Ok(Some(PgSetAction::DefaultReadOnly(false)))
+                } else {
+                    parse_pg_bool(&joined)
+                        .map(|ro| Some(PgSetAction::DefaultReadOnly(ro)))
+                        .ok_or_else(|| {
+                            (
+                                "22023",
+                                format!(
+                                    "invalid value for parameter \"default_transaction_read_only\": \"{joined}\""
+                                ),
+                            )
+                        })
+                }
+            }
+            "transaction_read_only" => {
+                if is_default {
+                    Ok(Some(PgSetAction::LocalReadOnly(false)))
+                } else {
+                    parse_pg_bool(&joined)
+                        .map(|ro| Some(PgSetAction::LocalReadOnly(ro)))
+                        .ok_or_else(|| {
+                            (
+                                "22023",
+                                format!(
+                                    "invalid value for parameter \"transaction_read_only\": \"{joined}\""
+                                ),
+                            )
+                        })
+                }
+            }
+            _ => Ok(Some(PgSetAction::NoOp("SET"))),
+        };
+    }
+
+    Ok(Some(PgSetAction::NoOp("SET")))
+}
+
+type StartupTxDefaultsResult =
+    Result<(Option<IsolationLevel>, Option<bool>), (&'static str, String)>;
+
+fn parse_startup_tx_defaults(params: &HashMap<String, String>) -> StartupTxDefaultsResult {
+    let mut default_iso = None;
+    let mut default_ro = None;
+
+    let mut apply_kv = |key: &str, val: &str| -> Result<(), (&'static str, String)> {
+        let k = key.trim().to_ascii_lowercase();
+        let unescaped = val.replace("\\ ", " ");
+        match k.as_str() {
+            "default_transaction_isolation" => {
+                default_iso = Some(parse_pg_isolation_level(&unescaped).ok_or_else(|| {
+                    (
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"default_transaction_isolation\": \"{val}\""
+                        ),
+                    )
+                })?);
+            }
+            "default_transaction_read_only" => {
+                default_ro = Some(parse_pg_bool(&unescaped).ok_or_else(|| {
+                    (
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"default_transaction_read_only\": \"{val}\""
+                        ),
+                    )
+                })?);
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
+    if let Some(opts) = params.get("options") {
+        let mut iter = opts.split_ascii_whitespace();
+        while let Some(tok) = iter.next() {
+            let kv_opt = if tok == "-c" {
+                iter.next()
+            } else {
+                tok.strip_prefix("-c").filter(|s| !s.is_empty())
+            };
+            if let Some(kv) = kv_opt {
+                if let Some((k, v)) = kv.split_once('=') {
+                    apply_kv(k, v)?;
+                }
+            }
+        }
+    }
+    if let Some(v) = params.get("default_transaction_isolation") {
+        apply_kv("default_transaction_isolation", v)?;
+    }
+    if let Some(v) = params.get("default_transaction_read_only") {
+        apply_kv("default_transaction_read_only", v)?;
+    }
+
+    Ok((default_iso, default_ro))
+}
+
+fn is_mutating_sql(cleaned_upper: &str) -> bool {
+    matches!(
+        cleaned_upper.split_ascii_whitespace().next(),
+        Some("INSERT" | "UPDATE" | "DELETE" | "MERGE" | "TRUNCATE" | "CREATE" | "DROP" | "ALTER")
+    ) || is_ddl_statement(cleaned_upper)
+}
+
 fn try_pg_metadata_row(
     raw_sql: &str,
     session: &AdapterSession,
 ) -> Option<(&'static str, String, &'static str)> {
-    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    let trimmed = strip_leading_sql_comments(raw_sql.trim())
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     let upper = trimmed.to_ascii_uppercase();
     match upper.as_str() {
         "SHOW STANDARD_CONFORMING_STRINGS" => {
             Some(("standard_conforming_strings", "on".to_string(), "SHOW"))
         }
-        "SHOW TRANSACTION ISOLATION LEVEL" => {
-            Some(("transaction_isolation", "serializable".to_string(), "SHOW"))
-        }
+        "SHOW TRANSACTION ISOLATION LEVEL" => Some((
+            "transaction_isolation",
+            pg_isolation_name(session.effective_isolation()).to_string(),
+            "SHOW",
+        )),
+        "SHOW DEFAULT_TRANSACTION_ISOLATION" => Some((
+            "default_transaction_isolation",
+            pg_isolation_name(session.default_isolation()).to_string(),
+            "SHOW",
+        )),
         "SHOW TIME ZONE" | "SHOW TIMEZONE" => Some(("TimeZone", "UTC".to_string(), "SHOW")),
         "SHOW SERVER_ENCODING" => Some(("server_encoding", "UTF8".to_string(), "SHOW")),
         "SHOW CLIENT_ENCODING" => Some(("client_encoding", "UTF8".to_string(), "SHOW")),
@@ -539,8 +1090,10 @@ fn try_pg_metadata_row(
         _ if upper.starts_with("SELECT CURRENT_SETTING(") => {
             let val = if upper.contains("SERVER_VERSION_NUM") {
                 "160000"
+            } else if upper.contains("DEFAULT_TRANSACTION_ISOLATION") {
+                pg_isolation_name(session.default_isolation())
             } else if upper.contains("TRANSACTION_ISOLATION") {
-                "serializable"
+                pg_isolation_name(session.effective_isolation())
             } else {
                 ""
             };
@@ -722,7 +1275,7 @@ fn pg_varta_sqlstate(err: &VartaError) -> &'static str {
     match err.code {
         ErrorCode::ResourceLimit => "53300",
         ErrorCode::Cancelled | ErrorCode::DeadlineExceeded => "57014",
-        _ => err.sqlstate(),
+        _ => err.pg_sqlstate(),
     }
 }
 
@@ -786,6 +1339,7 @@ async fn handle_pg_engine_conn(
 ) -> Result<(), PgWireError> {
     let mut database = None;
     let mut username = None;
+    let startup_tx_defaults;
 
     loop {
         match read_startup_packet(&mut stream, config.max_packet_bytes).await? {
@@ -798,6 +1352,7 @@ async fn handle_pg_engine_conn(
                 return Ok(());
             }
             StartupPacket::Startup { params, .. } => {
+                startup_tx_defaults = parse_startup_tx_defaults(&params);
                 for (k, v) in params {
                     if k == "database" && !v.is_empty() {
                         database = Some(v);
@@ -809,6 +1364,23 @@ async fn handle_pg_engine_conn(
             }
         }
     }
+
+    let (startup_iso, startup_ro) = match startup_tx_defaults {
+        Ok(vals) => vals,
+        Err((sqlstate, message)) => {
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: sqlstate.to_string(),
+                    message,
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+    };
 
     let creds = if config.require_password.is_some() {
         write_backend_message(
@@ -876,6 +1448,12 @@ async fn handle_pg_engine_conn(
             return Ok(());
         }
     };
+    if let Some(iso) = startup_iso {
+        session.set_default_isolation(Some(iso));
+    }
+    if let Some(ro) = startup_ro {
+        session.set_default_read_only(ro);
+    }
 
     let (pid, secret, cancel_flag) = cancels.register().await;
     let cancel_ctx = PgCancelCtx {
@@ -1144,17 +1722,15 @@ async fn handle_pg_engine_conn(
                                             secret: cancel_ctx.secret,
                                         };
                                         match session
-                                            .execute_with_dialect_and_cancel(
+                                            .execute_positional_with_dialect_and_cancel(
                                                 &query,
                                                 bound.clone(),
-                                                QueryLanguage::Sql,
-                                                None,
                                                 varta_core::SqlDialect::Postgres,
                                                 Some(&cancel_handle),
                                             )
                                             .await
                                         {
-                                            Ok(AdapterQueryResult::Rows {
+                                            Ok(AdapterPositionalResult::Rows {
                                                 columns,
                                                 rows,
                                                 total_rows,
@@ -1233,7 +1809,7 @@ async fn handle_pg_engine_conn(
                         )
                         .await?;
                     } else {
-                        let upper = query.trim().to_ascii_uppercase();
+                        let upper = strip_leading_sql_comments(query.trim()).to_ascii_uppercase();
                         if upper.starts_with("SELECT ")
                             || upper.starts_with("WITH ")
                             || has_dml_returning(&query)
@@ -1302,31 +1878,43 @@ async fn execute_sql_statement(
     params: Params,
     cancel_ctx: &PgCancelCtx,
 ) -> Result<(), PgWireError> {
-    let trimmed = raw_sql.trim().trim_end_matches(';').trim();
+    let trimmed = strip_leading_sql_comments(raw_sql.trim())
+        .trim()
+        .trim_end_matches(';')
+        .trim();
     if is_comment_or_whitespace_only(trimmed) {
         write_backend_message(stream, &BackendMessage::EmptyQueryResponse).await?;
         return Ok(());
     }
 
     let upper = trimmed.to_ascii_uppercase();
-    if upper == "BEGIN"
-        || upper == "START TRANSACTION"
-        || upper.starts_with("BEGIN ")
-        || upper.starts_with("START TRANSACTION ")
-    {
-        match session.begin(None) {
-            Ok(_) => {
-                write_backend_message(
-                    stream,
-                    &BackendMessage::CommandComplete("BEGIN".to_string()),
-                )
-                .await?;
+    let ctrl_tokens = tokenize_pg_control(trimmed);
+    let ctrl_upper: Vec<String> = ctrl_tokens.iter().map(|t| t.to_ascii_uppercase()).collect();
+    let ctrl_refs: Vec<&str> = ctrl_upper.iter().map(String::as_str).collect();
+    match parse_pg_begin_options(&ctrl_tokens) {
+        Ok(Some(opts)) => {
+            match session.begin_with_options(opts.isolation, opts.read_only) {
+                Ok(_) => {
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("BEGIN".to_string()),
+                    )
+                    .await?;
+                }
+                Err(err) => send_err(stream, err.sqlstate(), &err.to_string()).await?,
             }
-            Err(err) => send_err(stream, err.sqlstate(), &err.to_string()).await?,
+            return Ok(());
         }
-        return Ok(());
+        Ok(None) => {}
+        Err((sqlstate, msg)) => {
+            send_err(stream, sqlstate, &msg).await?;
+            return Ok(());
+        }
     }
-    if upper == "COMMIT" || upper == "END" {
+    if matches!(
+        ctrl_refs.as_slice(),
+        ["COMMIT"] | ["END"] | ["COMMIT", "WORK" | "TRANSACTION"] | ["END", "WORK" | "TRANSACTION"]
+    ) {
         if session.tx_state() == TxState::Idle {
             write_backend_message(
                 stream,
@@ -1347,7 +1935,10 @@ async fn execute_sql_statement(
         }
         return Ok(());
     }
-    if upper == "ROLLBACK" {
+    if matches!(
+        ctrl_refs.as_slice(),
+        ["ROLLBACK"] | ["ROLLBACK", "WORK" | "TRANSACTION"]
+    ) {
         if session.tx_state() == TxState::Idle {
             write_backend_message(
                 stream,
@@ -1368,15 +1959,170 @@ async fn execute_sql_statement(
         }
         return Ok(());
     }
-    if upper.starts_with("SET ") || upper.starts_with("RESET ") || upper.starts_with("DISCARD ") {
-        write_backend_message(stream, &BackendMessage::CommandComplete("SET".to_string())).await?;
-        return Ok(());
+    match parse_pg_set_or_reset(&ctrl_tokens) {
+        Ok(Some(action)) => {
+            match action {
+                PgSetAction::Transaction(opts) => {
+                    if session.tx_state() == TxState::Idle {
+                        send_err(
+                            stream,
+                            "25P01",
+                            "SET TRANSACTION must be called inside a transaction block",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if session.tx_state() == TxState::Aborted {
+                        send_err(
+                            stream,
+                            "25P02",
+                            "current transaction is aborted, commands ignored until end of transaction block",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if session.active_txn_has_query()
+                        && (opts.isolation.is_some() || opts.read_only.is_some())
+                    {
+                        send_err(
+                            stream,
+                            "25001",
+                            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    if let Some(iso) = opts.isolation {
+                        if let Err(err) = session.set_active_txn_isolation(iso) {
+                            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+                            return Ok(());
+                        }
+                    }
+                    if let Some(ro) = opts.read_only {
+                        if let Err(err) = session.set_active_txn_read_only(ro) {
+                            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+                            return Ok(());
+                        }
+                    }
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::SessionCharacteristics(opts) => {
+                    if let Some(iso) = opts.isolation {
+                        session.set_default_isolation(Some(iso));
+                    }
+                    if let Some(ro) = opts.read_only {
+                        session.set_default_read_only(ro);
+                    }
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::DefaultIsolation(iso) => {
+                    session.set_default_isolation(iso);
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::LocalIsolation(iso_opt) => {
+                    let target = iso_opt.unwrap_or_else(|| session.default_isolation());
+                    if let Err(err) = session.set_active_txn_isolation(target) {
+                        send_err(stream, err.sqlstate(), &err.to_string()).await?;
+                        return Ok(());
+                    }
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::DefaultReadOnly(ro) => {
+                    session.set_default_read_only(ro);
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::LocalReadOnly(ro) => {
+                    if let Err(err) = session.set_active_txn_read_only(ro) {
+                        send_err(stream, err.sqlstate(), &err.to_string()).await?;
+                        return Ok(());
+                    }
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("SET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::ResetDefaultIsolation => {
+                    session.set_default_isolation(None);
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("RESET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::ResetDefaultReadOnly => {
+                    session.set_default_read_only(false);
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete("RESET".to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::ResetAllTxDefaults(tag) => {
+                    session.set_default_isolation(None);
+                    session.set_default_read_only(false);
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete(tag.to_string()),
+                    )
+                    .await?;
+                }
+                PgSetAction::NoOp(tag) => {
+                    write_backend_message(
+                        stream,
+                        &BackendMessage::CommandComplete(tag.to_string()),
+                    )
+                    .await?;
+                }
+            }
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err((sqlstate, msg)) => {
+            send_err(stream, sqlstate, &msg).await?;
+            return Ok(());
+        }
     }
     if upper == "SHOW STANDARD_CONFORMING_STRINGS" {
         return send_single_text_row(stream, "standard_conforming_strings", "on", "SHOW").await;
     }
     if upper == "SHOW TRANSACTION ISOLATION LEVEL" {
-        return send_single_text_row(stream, "transaction_isolation", "serializable", "SHOW").await;
+        return send_single_text_row(
+            stream,
+            "transaction_isolation",
+            pg_isolation_name(session.effective_isolation()),
+            "SHOW",
+        )
+        .await;
+    }
+    if upper == "SHOW DEFAULT_TRANSACTION_ISOLATION" {
+        return send_single_text_row(
+            stream,
+            "default_transaction_isolation",
+            pg_isolation_name(session.default_isolation()),
+            "SHOW",
+        )
+        .await;
     }
     if upper == "SHOW TIME ZONE" || upper == "SHOW TIMEZONE" {
         return send_single_text_row(stream, "TimeZone", "UTC", "SHOW").await;
@@ -1431,24 +2177,40 @@ async fn execute_sql_statement(
     if upper.starts_with("SELECT CURRENT_SETTING(") {
         let val = if upper.contains("SERVER_VERSION_NUM") {
             "160000"
+        } else if upper.contains("DEFAULT_TRANSACTION_ISOLATION") {
+            pg_isolation_name(session.default_isolation())
         } else if upper.contains("TRANSACTION_ISOLATION") {
-            "serializable"
+            pg_isolation_name(session.effective_isolation())
         } else {
             ""
         };
         return send_single_text_row(stream, "current_setting", val, "SELECT 1").await;
     }
 
-    let reopen_tx_after_ddl =
-        if session.tx_state() == TxState::InTransaction && is_ddl_statement(&upper) {
-            if let Err(err) = session.commit().await {
-                send_err(stream, err.sqlstate(), &err.to_string()).await?;
-                return Ok(());
-            }
-            true
-        } else {
-            false
-        };
+    if session.active_txn_read_only() && is_mutating_sql(&upper) {
+        send_err(
+            stream,
+            "25006",
+            "cannot execute mutating statement in a read-only transaction",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let saved_tx_opts = if session.tx_state() == TxState::InTransaction && is_ddl_statement(&upper)
+    {
+        let opts = (
+            session.active_txn_isolation(),
+            session.active_txn_read_only(),
+        );
+        if let Err(err) = session.commit().await {
+            send_err(stream, err.sqlstate(), &err.to_string()).await?;
+            return Ok(());
+        }
+        Some(opts)
+    } else {
+        None
+    };
 
     let (_permit, _mem_res) = match admit_pg_query(session, raw_sql, params.len()).await {
         Ok(res) => res,
@@ -1472,17 +2234,15 @@ async fn execute_sql_statement(
     };
 
     match session
-        .execute_with_dialect_and_cancel(
+        .execute_positional_with_dialect_and_cancel(
             raw_sql,
             params,
-            QueryLanguage::Sql,
-            None,
             varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
     {
-        Ok(AdapterQueryResult::Rows {
+        Ok(AdapterPositionalResult::Rows {
             columns,
             rows,
             total_rows,
@@ -1500,20 +2260,17 @@ async fn execute_sql_statement(
                 .collect();
             write_backend_message(stream, &BackendMessage::RowDescription(descs)).await?;
             for row in rows {
-                let vals = columns
-                    .iter()
-                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
-                    .collect();
+                let vals = row.iter().map(value_to_pg_text).collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
             let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
             write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
-        Ok(AdapterQueryResult::Mutated { affected }) => {
+        Ok(AdapterPositionalResult::Mutated { affected }) => {
             let tag = pg_command_tag(&upper, affected);
             write_backend_message(stream, &BackendMessage::CommandComplete(tag)).await?;
         }
-        Ok(AdapterQueryResult::Explain { plan }) => {
+        Ok(AdapterPositionalResult::Explain { plan }) => {
             let descs = vec![ColumnDesc {
                 name: "QUERY PLAN".to_string(),
                 table_oid: 0,
@@ -1539,8 +2296,8 @@ async fn execute_sql_statement(
             send_err(stream, state, &err.to_string()).await?;
         }
     }
-    if reopen_tx_after_ddl {
-        if let Err(err) = session.begin(None) {
+    if let Some((iso, ro)) = saved_tx_opts {
+        if let Err(err) = session.begin_with_options(iso, Some(ro)) {
             send_err(stream, err.sqlstate(), &err.to_string()).await?;
         }
     }
@@ -1591,7 +2348,7 @@ fn pg_command_tag(upper: &str, affected: usize) -> String {
         format!("DELETE {affected}")
     } else if upper.starts_with("CREATE TABLE") {
         "CREATE TABLE".to_string()
-    } else if upper.starts_with("CREATE INDEX") {
+    } else if upper.starts_with("CREATE INDEX") || upper.starts_with("CREATE UNIQUE INDEX") {
         "CREATE INDEX".to_string()
     } else if upper.starts_with("DROP TABLE") {
         "DROP TABLE".to_string()
@@ -1643,6 +2400,17 @@ async fn execute_sql_rows_only(
     params: Params,
     cancel_ctx: &PgCancelCtx,
 ) -> Result<(), PgWireError> {
+    let cleaned_upper = strip_leading_sql_comments(raw_sql.trim()).to_ascii_uppercase();
+    if session.active_txn_read_only() && is_mutating_sql(&cleaned_upper) {
+        send_err(
+            stream,
+            "25006",
+            "cannot execute mutating statement in a read-only transaction",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let (_permit, _mem_res) = match admit_pg_query(session, raw_sql, params.len()).await {
         Ok(res) => res,
         Err(err) => {
@@ -1665,26 +2433,21 @@ async fn execute_sql_rows_only(
     };
 
     match session
-        .execute_with_dialect_and_cancel(
+        .execute_positional_with_dialect_and_cancel(
             raw_sql,
             params,
-            QueryLanguage::Sql,
-            None,
             varta_core::SqlDialect::Postgres,
             Some(&cancel_handle),
         )
         .await
     {
-        Ok(AdapterQueryResult::Rows {
-            columns,
+        Ok(AdapterPositionalResult::Rows {
+            columns: _,
             rows,
             total_rows,
         }) => {
             for row in rows {
-                let vals = columns
-                    .iter()
-                    .map(|c| row.get(&c.name).and_then(value_to_pg_text))
-                    .collect();
+                let vals = row.iter().map(value_to_pg_text).collect();
                 write_backend_message(stream, &BackendMessage::DataRow(vals)).await?;
             }
             let tag = pg_command_tag(&raw_sql.trim().to_ascii_uppercase(), total_rows);
@@ -2871,5 +3634,499 @@ mod tests {
             "INSERT INTO t (a) VALUES ($1) RETURNING id"
         ));
         assert!(!has_dml_returning("SELECT a FROM t WHERE b = 'RETURNING'"));
+    }
+
+    #[test]
+    fn wave64_pg_isolation_control_parser_unit_tests() {
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN")),
+            Ok(Some(TxModeOptions::default()))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("begin isolation level serializable")),
+            Ok(Some(TxModeOptions {
+                isolation: Some(IsolationLevel::Serializable),
+                read_only: None,
+            }))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control(
+                "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, NOT DEFERRABLE"
+            )),
+            Ok(Some(TxModeOptions {
+                isolation: Some(IsolationLevel::Serializable),
+                read_only: Some(true),
+            }))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control(
+                "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ WRITE"
+            )),
+            Ok(Some(TxModeOptions {
+                isolation: Some(IsolationLevel::SnapshotIsolation),
+                read_only: Some(false),
+            }))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN ISOLATION LEVEL READ COMMITTED")),
+            Ok(Some(TxModeOptions {
+                isolation: Some(IsolationLevel::SnapshotIsolation),
+                read_only: None,
+            }))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control(
+                "BEGIN ISOLATION LEVEL READ UNCOMMITTED"
+            )),
+            Ok(Some(TxModeOptions {
+                isolation: Some(IsolationLevel::SnapshotIsolation),
+                read_only: None,
+            }))
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN ISOLATION LEVEL DEFERRABLE"))
+                .unwrap_err()
+                .0,
+            "0A000"
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN DEFERRABLE"))
+                .unwrap_err()
+                .0,
+            "0A000"
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN ISOLATION LEVEL SNAPSHOT"))
+                .unwrap_err()
+                .0,
+            "0A000"
+        );
+        assert_eq!(
+            parse_pg_begin_options(&tokenize_pg_control("BEGIN BOGUS_OPT"))
+                .unwrap_err()
+                .0,
+            "42601"
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+            )),
+            Ok(Some(PgSetAction::Transaction(TxModeOptions {
+                isolation: Some(IsolationLevel::Serializable),
+                read_only: None,
+            })))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY"
+            )),
+            Ok(Some(PgSetAction::SessionCharacteristics(TxModeOptions {
+                isolation: Some(IsolationLevel::Serializable),
+                read_only: Some(true),
+            })))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET default_transaction_isolation='serializable'"
+            )),
+            Ok(Some(PgSetAction::DefaultIsolation(Some(
+                IsolationLevel::Serializable
+            ))))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET default_transaction_isolation TO 'repeatable read'"
+            )),
+            Ok(Some(PgSetAction::DefaultIsolation(Some(
+                IsolationLevel::SnapshotIsolation
+            ))))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET default_transaction_isolation = 'bogus'"
+            ))
+            .unwrap_err()
+            .0,
+            "22023"
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET LOCAL transaction_isolation = 'serializable'"
+            )),
+            Ok(Some(PgSetAction::LocalIsolation(Some(
+                IsolationLevel::Serializable
+            ))))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control(
+                "SET default_transaction_read_only = 'on'"
+            )),
+            Ok(Some(PgSetAction::DefaultReadOnly(true)))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control("RESET default_transaction_isolation")),
+            Ok(Some(PgSetAction::ResetDefaultIsolation))
+        );
+        assert_eq!(
+            parse_pg_set_or_reset(&tokenize_pg_control("DISCARD ALL")),
+            Ok(Some(PgSetAction::ResetAllTxDefaults("DISCARD ALL")))
+        );
+
+        let mut startup_params = HashMap::new();
+        startup_params.insert(
+            "options".to_string(),
+            "-c search_path=public -c default_transaction_isolation=serializable -c default_transaction_read_only=on".to_string(),
+        );
+        assert_eq!(
+            parse_startup_tx_defaults(&startup_params),
+            Ok((Some(IsolationLevel::Serializable), Some(true)))
+        );
+        let mut bad_startup = HashMap::new();
+        bad_startup.insert(
+            "default_transaction_isolation".to_string(),
+            "invalid".to_string(),
+        );
+        assert_eq!(
+            parse_startup_tx_defaults(&bad_startup).unwrap_err().0,
+            "22023"
+        );
+    }
+
+    async fn run_simple_query_collect(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+        send_query(stream, sql).await;
+        let mut msgs = Vec::new();
+        loop {
+            let msg = read_backend_msg(stream).await;
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                break;
+            }
+        }
+        msgs
+    }
+
+    #[tokio::test]
+    async fn wave64_pgwire_serializable_propagation_introspection_and_booking_race() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x64; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-w64-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut c1, _, _) = connect_and_startup(addr, "owner", "default").await;
+        let (mut c2, _, _) = connect_and_startup(addr, "owner", "default").await;
+
+        // Default isolation must be reported honestly as "repeatable read", not hardcoded "serializable".
+        let show_default =
+            run_simple_query_collect(&mut c1, "SHOW TRANSACTION ISOLATION LEVEL;").await;
+        let default_row = show_default
+            .iter()
+            .find(|(t, _)| *t == b'D')
+            .expect("default isolation row");
+        assert!(
+            String::from_utf8_lossy(&default_row.1).contains("repeatable read"),
+            "unexpected default isolation row: {:?}",
+            String::from_utf8_lossy(&default_row.1)
+        );
+
+        // DEFERRABLE must fail closed with SQLSTATE 0A000.
+        let def_err = run_simple_query_collect(&mut c1, "BEGIN DEFERRABLE;").await;
+        assert!(def_err
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("0A000")));
+
+        // BEGIN ISOLATION LEVEL SERIALIZABLE reports "serializable".
+        let begin_ser =
+            run_simple_query_collect(&mut c1, "BEGIN ISOLATION LEVEL SERIALIZABLE;").await;
+        assert!(begin_ser.iter().any(|(t, _)| *t == b'C'));
+        let show_ser = run_simple_query_collect(&mut c1, "SHOW TRANSACTION ISOLATION LEVEL;").await;
+        let ser_row = show_ser
+            .iter()
+            .find(|(t, _)| *t == b'D')
+            .expect("serializable row");
+        assert!(String::from_utf8_lossy(&ser_row.1).contains("serializable"));
+        run_simple_query_collect(&mut c1, "ROLLBACK;").await;
+
+        // READ ONLY rejects mutations with SQLSTATE 25006.
+        run_simple_query_collect(
+            &mut c1,
+            "CREATE TABLE bookings (_id TEXT PRIMARY KEY, room TEXT NOT NULL, start_ts BIGINT NOT NULL, end_ts BIGINT NOT NULL, status TEXT NOT NULL);",
+        )
+        .await;
+        run_simple_query_collect(&mut c1, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;").await;
+        let ro_err = run_simple_query_collect(
+            &mut c1,
+            "INSERT INTO bookings (_id, room, start_ts, end_ts, status) VALUES ('ro1', 'r1', 10, 20, 'confirmed');",
+        )
+        .await;
+        assert!(ro_err
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("25006")));
+        run_simple_query_collect(&mut c1, "ROLLBACK;").await;
+
+        // SET TRANSACTION ISOLATION LEVEL works before first query and fails with 25001 after query.
+        run_simple_query_collect(&mut c1, "BEGIN;").await;
+        let set_ok =
+            run_simple_query_collect(&mut c1, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
+                .await;
+        assert!(set_ok.iter().any(|(t, _)| *t == b'C'));
+        let show_after_set =
+            run_simple_query_collect(&mut c1, "SELECT current_setting('transaction_isolation');")
+                .await;
+        assert!(show_after_set
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains("serializable")));
+        run_simple_query_collect(&mut c1, "SELECT COUNT(*) AS cnt FROM bookings;").await;
+        let set_late =
+            run_simple_query_collect(&mut c1, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
+                .await;
+        assert!(set_late
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("25001")));
+        run_simple_query_collect(&mut c1, "ROLLBACK;").await;
+
+        // SET SESSION CHARACTERISTICS persists across transactions and RESET clears it.
+        run_simple_query_collect(
+            &mut c1,
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+        )
+        .await;
+        let show_sess =
+            run_simple_query_collect(&mut c1, "SHOW TRANSACTION ISOLATION LEVEL;").await;
+        assert!(show_sess
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains("serializable")));
+        run_simple_query_collect(&mut c1, "RESET default_transaction_isolation;").await;
+        let show_reset =
+            run_simple_query_collect(&mut c1, "SHOW TRANSACTION ISOLATION LEVEL;").await;
+        assert!(show_reset
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains("repeatable read")));
+
+        // Two-client W64_04 booking race over real TCP PGWire: exact 1 winner + 1 SQLSTATE 40001,
+        // and the rejected connection returns ReadyForQuery('I') so it can immediately retry.
+        run_simple_query_collect(&mut c1, "BEGIN ISOLATION LEVEL SERIALIZABLE;").await;
+        run_simple_query_collect(&mut c2, "BEGIN ISOLATION LEVEL SERIALIZABLE;").await;
+
+        let check_sql = "SELECT COUNT(*) AS cnt FROM bookings WHERE room = 'r1' AND start_ts < 20 AND end_ts > 10 AND status = 'confirmed';";
+        let r1 = run_simple_query_collect(&mut c1, check_sql).await;
+        let r2 = run_simple_query_collect(&mut c2, check_sql).await;
+        assert!(r1
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains('0')));
+        assert!(r2
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains('0')));
+
+        run_simple_query_collect(
+            &mut c1,
+            "INSERT INTO bookings (_id, room, start_ts, end_ts, status) VALUES ('b1', 'r1', 10, 20, 'confirmed');",
+        )
+        .await;
+        run_simple_query_collect(
+            &mut c2,
+            "INSERT INTO bookings (_id, room, start_ts, end_ts, status) VALUES ('b2', 'r1', 10, 20, 'confirmed');",
+        )
+        .await;
+
+        let commit1 = run_simple_query_collect(&mut c1, "COMMIT;").await;
+        let commit2 = run_simple_query_collect(&mut c2, "COMMIT;").await;
+        assert!(commit1.iter().any(|(t, _)| *t == b'C'));
+        assert!(commit2
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("40001")));
+        assert_eq!(commit2.last().expect("ReadyForQuery"), &(b'Z', vec![b'I']));
+
+        // Retry on c2 immediately succeeds in a fresh Serializable txn and observes count == 1.
+        let retry_begin =
+            run_simple_query_collect(&mut c2, "BEGIN ISOLATION LEVEL SERIALIZABLE;").await;
+        assert!(retry_begin.iter().any(|(t, _)| *t == b'C'));
+        let retry_check = run_simple_query_collect(&mut c2, check_sql).await;
+        assert!(retry_check
+            .iter()
+            .any(|(t, b)| *t == b'D' && String::from_utf8_lossy(b).contains('1')));
+        run_simple_query_collect(&mut c2, "COMMIT;").await;
+
+        handle.abort();
+    }
+
+    fn decode_row_desc_names(payload: &[u8]) -> Vec<(String, i16)> {
+        let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut off = 2;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let end = payload[off..]
+                .iter()
+                .position(|&b| b == 0)
+                .expect("nul-terminated col name")
+                + off;
+            let name = String::from_utf8(payload[off..end].to_vec()).expect("utf8 col name");
+            off = end + 1;
+            let _table_oid = &payload[off..off + 4];
+            off += 4;
+            let attr_num = i16::from_be_bytes([payload[off], payload[off + 1]]);
+            off += 2;
+            // type_oid (4) + type_size (2) + type_mod (4) + format_code (2)
+            off += 12;
+            out.push((name, attr_num));
+        }
+        out
+    }
+
+    fn decode_data_row_texts(payload: &[u8]) -> Vec<Option<String>> {
+        let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut off = 2;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let len = i32::from_be_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]);
+            off += 4;
+            if len < 0 {
+                out.push(None);
+            } else {
+                let n = len as usize;
+                out.push(Some(
+                    String::from_utf8(payload[off..off + n].to_vec()).expect("utf8 cell"),
+                ));
+                off += n;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn wave64_pgwire_app_compat_dup_cols_fk_23503_multirow_uniq_serial() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x6a; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-w64j-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+
+        let (mut c, _, _) = connect_and_startup(addr, "owner", "default").await;
+
+        run_simple_query_collect(
+            &mut c,
+            "CREATE TABLE authors (id SERIAL PRIMARY KEY, title TEXT NOT NULL);",
+        )
+        .await;
+        run_simple_query_collect(
+            &mut c,
+            "CREATE TABLE books (id BIGSERIAL PRIMARY KEY, author_id BIGINT NOT NULL REFERENCES authors(id), title TEXT NOT NULL, isbn TEXT);",
+        )
+        .await;
+
+        // CREATE UNIQUE INDEX command tag + enforcement (23505).
+        let uniq_tag = run_simple_query_collect(
+            &mut c,
+            "CREATE UNIQUE INDEX idx_books_isbn ON books (isbn);",
+        )
+        .await;
+        assert!(uniq_tag
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("CREATE INDEX")));
+
+        // Multi-row INSERT with SERIAL/BIGSERIAL.
+        let ins_a = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO authors (title) VALUES ('Dr'), ('Prof');",
+        )
+        .await;
+        assert!(ins_a
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("INSERT 0 2")));
+
+        let ins_b = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (1, 'Alpha', 'i1'), (2, 'Beta', 'i2');",
+        )
+        .await;
+        assert!(ins_b
+            .iter()
+            .any(|(t, b)| *t == b'C' && String::from_utf8_lossy(b).starts_with("INSERT 0 2")));
+
+        // Duplicate unaliased SELECT output column names preserve positional headers and values.
+        let dup_res = run_simple_query_collect(
+            &mut c,
+            "SELECT a.title, b.title FROM authors a JOIN books b ON a.id = b.author_id ORDER BY b.id ASC;",
+        )
+        .await;
+        let row_desc = dup_res
+            .iter()
+            .find(|(t, _)| *t == b'T')
+            .expect("RowDescription");
+        assert_eq!(
+            decode_row_desc_names(&row_desc.1),
+            vec![("title".to_string(), 1), ("title".to_string(), 2)]
+        );
+        let data_rows: Vec<Vec<Option<String>>> = dup_res
+            .iter()
+            .filter(|(t, _)| *t == b'D')
+            .map(|(_, p)| decode_data_row_texts(p))
+            .collect();
+        assert_eq!(
+            data_rows,
+            vec![
+                vec![Some("Dr".to_string()), Some("Alpha".to_string())],
+                vec![Some("Prof".to_string()), Some("Beta".to_string())],
+            ]
+        );
+
+        // Outbound and inbound FK violations return wire SQLSTATE 23503.
+        let fk_ins = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (999, 'Ghost', 'i9');",
+        )
+        .await;
+        assert!(fk_ins
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23503")));
+
+        let fk_del = run_simple_query_collect(&mut c, "DELETE FROM authors WHERE id = 1;").await;
+        assert!(fk_del
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23503")));
+
+        // Unique index violation returns wire SQLSTATE 23505.
+        let uniq_err = run_simple_query_collect(
+            &mut c,
+            "INSERT INTO books (author_id, title, isbn) VALUES (1, 'Dup', 'i1');",
+        )
+        .await;
+        assert!(uniq_err
+            .iter()
+            .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23505")));
+
+        handle.abort();
     }
 }

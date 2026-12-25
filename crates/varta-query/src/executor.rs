@@ -88,6 +88,13 @@ impl CancelToken {
     }
 }
 
+/// Positional query result preserving duplicate output column names in source order (`W64_03`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionalRows {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
 /// Result produced by executing a [`PhysicalPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryOutput {
@@ -137,6 +144,43 @@ pub fn execute_in_txn_with_info_schema(
         }
     }
     Ok((out, stats))
+}
+
+/// Executes a [`PhysicalPlan`] with pre-built `INFORMATION_SCHEMA` row sets and captures
+/// positional output rows when a `Project` stage executes, preserving duplicate SQL `SELECT`
+/// output column names (`W64_03`).
+pub fn execute_in_txn_positional(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) -> Result<(QueryOutput, Option<PositionalRows>, ExecutionStats)> {
+    let mut stats = ExecutionStats::default();
+    let mut ctx = MutationContext::default();
+    let mut pos_out = None;
+    let out = execute_in_txn_with_ctx_pos(
+        tx,
+        plan,
+        limits,
+        cancel,
+        &mut stats,
+        &mut ctx,
+        info_schema,
+        Some(&mut pos_out),
+    )?;
+    if let QueryOutput::Rows { total_rows, .. } = &out {
+        stats.returned_rows = *total_rows;
+        if let Some(max_mem) = limits.max_memory_bytes {
+            if stats.estimated_memory_bytes > max_mem {
+                return Err(VartaError::resource_limit(format!(
+                    "query memory {} exceeds max_memory_bytes ({max_mem})",
+                    stats.estimated_memory_bytes
+                )));
+            }
+        }
+    }
+    Ok((out, pos_out, stats))
 }
 
 /// Executes a [`PhysicalPlan`] inside an active [`Transaction`] and returns [`ExecutionStats`] (`S06`).
@@ -281,6 +325,20 @@ fn execute_in_txn_with_ctx(
     stats: &mut ExecutionStats,
     mctx: &mut MutationContext,
     info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) -> Result<QueryOutput> {
+    execute_in_txn_with_ctx_pos(tx, plan, limits, cancel, stats, mctx, info_schema, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_in_txn_with_ctx_pos(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+    mctx: &mut MutationContext,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    pos_out: Option<&mut Option<PositionalRows>>,
 ) -> Result<QueryOutput> {
     cancel.check()?;
     match plan {
@@ -749,16 +807,39 @@ fn execute_in_txn_with_ctx(
         }
         PhysicalPlan::TransactionBlock(plans) => {
             let mut total_affected = 0usize;
+            let mut rows_chunks: Vec<Vec<BTreeMap<String, Value>>> = Vec::new();
+            let mut total_rows = 0usize;
             for step in plans {
-                if let QueryOutput::Mutated { affected } =
-                    execute_in_txn_with_ctx(tx, step, limits, cancel, stats, mctx, info_schema)?
-                {
-                    total_affected = total_affected.saturating_add(affected);
+                match execute_in_txn_with_ctx(tx, step, limits, cancel, stats, mctx, info_schema)? {
+                    QueryOutput::Mutated { affected } => {
+                        total_affected = total_affected.saturating_add(affected);
+                    }
+                    QueryOutput::Rows {
+                        chunks,
+                        total_rows: n,
+                    } => {
+                        total_rows = total_rows.saturating_add(n);
+                        if total_rows > limits.max_result_rows {
+                            return Err(VartaError::resource_limit(format!(
+                                "result row count exceeds max_result_rows ({})",
+                                limits.max_result_rows
+                            )));
+                        }
+                        rows_chunks.extend(chunks);
+                    }
+                    QueryOutput::Explain { .. } => {}
                 }
             }
-            Ok(QueryOutput::Mutated {
-                affected: total_affected,
-            })
+            if total_rows > 0 {
+                Ok(QueryOutput::Rows {
+                    chunks: rows_chunks,
+                    total_rows,
+                })
+            } else {
+                Ok(QueryOutput::Mutated {
+                    affected: total_affected,
+                })
+            }
         }
         PhysicalPlan::HashJoin { .. }
         | PhysicalPlan::GroupAggregate { .. }
@@ -771,7 +852,7 @@ fn execute_in_txn_with_ctx(
         | PhysicalPlan::DerivedScan { .. }
         | PhysicalPlan::WithSubqueries { .. } => {
             let empty_ctes = BTreeMap::new();
-            let rows = execute_plan_rows_ctx(
+            let rows = execute_plan_rows_ctx_pos(
                 tx,
                 plan,
                 limits,
@@ -781,6 +862,7 @@ fn execute_in_txn_with_ctx(
                 &[],
                 None,
                 info_schema,
+                pos_out,
             )?;
             if rows.len() > limits.max_result_rows {
                 return Err(VartaError::resource_limit(format!(
@@ -1080,6 +1162,33 @@ fn execute_plan_rows_ctx(
     subqueries: &[(PhysicalPlan, Option<String>)],
     outer_row: Option<&BTreeMap<String, Value>>,
     info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    execute_plan_rows_ctx_pos(
+        tx,
+        plan,
+        limits,
+        cancel,
+        stats,
+        ctes,
+        subqueries,
+        outer_row,
+        info_schema,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn execute_plan_rows_ctx_pos(
+    tx: &mut Transaction,
+    plan: &PhysicalPlan,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+    ctes: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    subqueries: &[(PhysicalPlan, Option<String>)],
+    outer_row: Option<&BTreeMap<String, Value>>,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    pos_out: Option<&mut Option<PositionalRows>>,
 ) -> Result<Vec<BTreeMap<String, Value>>> {
     cancel.check()?;
     match plan {
@@ -1496,7 +1605,7 @@ fn execute_plan_rows_ctx(
                 )?;
                 next_ctes.insert(name.clone(), rows);
             }
-            execute_plan_rows_ctx(
+            execute_plan_rows_ctx_pos(
                 tx,
                 body,
                 limits,
@@ -1506,6 +1615,7 @@ fn execute_plan_rows_ctx(
                 subqueries,
                 outer_row,
                 info_schema,
+                pos_out,
             )
         }
         PhysicalPlan::CteScan { name, alias, .. } => {
@@ -1576,7 +1686,7 @@ fn execute_plan_rows_ctx(
         PhysicalPlan::WithSubqueries {
             subqueries: local_subs,
             inner,
-        } => execute_plan_rows_ctx(
+        } => execute_plan_rows_ctx_pos(
             tx,
             inner,
             limits,
@@ -1586,6 +1696,7 @@ fn execute_plan_rows_ctx(
             local_subs,
             outer_row,
             info_schema,
+            pos_out,
         ),
         PhysicalPlan::Pipeline {
             input,
@@ -1613,12 +1724,20 @@ fn execute_plan_rows_ctx(
                     (tie, r)
                 })
                 .collect();
+            let collect_pos = pos_out.is_some();
+            let mut pos_cols: Option<Vec<String>> = None;
+            let mut pos_rows: Option<Vec<Vec<Value>>> = None;
 
             for stage in stages {
                 cancel.check()?;
                 match stage {
                     PhysicalStage::Filter(expr) => {
                         let mut kept = Vec::with_capacity(items.len());
+                        let mut keep_flags = if pos_rows.is_some() {
+                            Vec::with_capacity(items.len())
+                        } else {
+                            Vec::new()
+                        };
                         for (tie, row) in items {
                             let matched = if !subqueries.is_empty() || outer_row.is_some() {
                                 let mut run_sub =
@@ -1653,16 +1772,38 @@ fn execute_plan_rows_ctx(
                             } else {
                                 eval_row(&row, expr)?
                             };
+                            if pos_rows.is_some() {
+                                keep_flags.push(matched);
+                            }
                             if matched {
                                 kept.push((tie, row));
                             }
                         }
                         items = kept;
+                        if let Some(prev_pos) = pos_rows.take() {
+                            pos_rows = Some(
+                                prev_pos
+                                    .into_iter()
+                                    .zip(keep_flags)
+                                    .filter_map(|(r, keep)| if keep { Some(r) } else { None })
+                                    .collect(),
+                            );
+                        }
                     }
                     PhysicalStage::Project(proj_items) => {
                         let mut projected = Vec::with_capacity(items.len());
+                        let mut next_pos = if collect_pos {
+                            Vec::with_capacity(items.len())
+                        } else {
+                            Vec::new()
+                        };
                         for (tie, row) in items {
                             let mut out = BTreeMap::new();
+                            let mut pvals = if collect_pos {
+                                Vec::with_capacity(proj_items.len())
+                            } else {
+                                Vec::new()
+                            };
                             for p in proj_items {
                                 if let Some(ref expr) = p.expr {
                                     let val_opt = if !subqueries.is_empty() || outer_row.is_some() {
@@ -1706,26 +1847,62 @@ fn execute_plan_rows_ctx(
                                         eval_value_expr(&row, expr)?
                                     };
                                     if let Some(val) = val_opt {
+                                        if collect_pos {
+                                            pvals.push(val.clone());
+                                        }
                                         out.insert(p.output_name.clone(), val);
-                                    } else if *mode == SemanticMode::Sql {
-                                        out.insert(p.output_name.clone(), Value::Null);
+                                    } else {
+                                        if collect_pos {
+                                            pvals.push(Value::Null);
+                                        }
+                                        if *mode == SemanticMode::Sql {
+                                            out.insert(p.output_name.clone(), Value::Null);
+                                        }
                                     }
                                 } else if let Some(v) = row_get_path(&row, &p.path) {
+                                    if collect_pos {
+                                        pvals.push(v.clone());
+                                    }
                                     out.insert(p.output_name.clone(), v.clone());
-                                } else if *mode == SemanticMode::Sql {
-                                    out.insert(p.output_name.clone(), Value::Null);
+                                } else {
+                                    if collect_pos {
+                                        pvals.push(Value::Null);
+                                    }
+                                    if *mode == SemanticMode::Sql {
+                                        out.insert(p.output_name.clone(), Value::Null);
+                                    }
                                 }
                             }
                             projected.push((tie, out));
+                            if collect_pos {
+                                next_pos.push(pvals);
+                            }
                         }
                         items = projected;
+                        if collect_pos {
+                            pos_cols =
+                                Some(proj_items.iter().map(|p| p.output_name.clone()).collect());
+                            pos_rows = Some(next_pos);
+                        }
                     }
                     PhysicalStage::Distinct => {
-                        let mut seen = BTreeSet::new();
                         let mut deduped = Vec::with_capacity(items.len());
-                        for (tie, row) in items {
-                            if seen.insert(row_dedup_key(&row)?) {
-                                deduped.push((tie, row));
+                        if let Some(prev_pos) = pos_rows.take() {
+                            let mut seen_pos = BTreeSet::new();
+                            let mut deduped_pos = Vec::with_capacity(prev_pos.len());
+                            for ((tie, row), pr) in items.into_iter().zip(prev_pos) {
+                                if seen_pos.insert(row_values_dedup_key(&pr)?) {
+                                    deduped.push((tie, row));
+                                    deduped_pos.push(pr);
+                                }
+                            }
+                            pos_rows = Some(deduped_pos);
+                        } else {
+                            let mut seen_named = BTreeSet::new();
+                            for (tie, row) in items {
+                                if seen_named.insert(row_dedup_key(&row)?) {
+                                    deduped.push((tie, row));
+                                }
                             }
                         }
                         items = deduped;
@@ -1734,36 +1911,38 @@ fn execute_plan_rows_ctx(
                         let est_bytes: usize =
                             items.iter().map(|(_, r)| estimate_row_bytes(r)).sum();
                         if est_bytes > limits.max_sort_memory_bytes {
-                            if let (Some(ref spill_dir), [single]) =
-                                (&limits.spill_dir, keys.as_slice())
-                            {
-                                let mut sorter = EncryptedSpillSorter::new(
-                                    spill_dir,
-                                    EncryptionKey::generate(),
-                                    single.descending,
-                                    limits.max_sort_memory_bytes.max(1),
-                                    Limits::default(),
-                                )?;
-                                for (tie, row) in items {
-                                    let key = match row_get_path(&row, &single.field) {
-                                        None => IndexKey::Missing,
-                                        Some(v) => v.to_index_key()?,
-                                    };
-                                    let row_bytes = estimate_row_bytes(&row);
-                                    sorter.push(key, tie, row, row_bytes)?;
-                                }
-                                let sorted = sorter.finish(&single.field, None)?;
-                                items = sorted
-                                    .into_iter()
-                                    .map(|r| {
-                                        let tie = match r.get("_id") {
-                                            Some(Value::String(id)) => id.clone(),
-                                            _ => String::new(),
+                            if pos_rows.is_none() {
+                                if let (Some(ref spill_dir), [single]) =
+                                    (&limits.spill_dir, keys.as_slice())
+                                {
+                                    let mut sorter = EncryptedSpillSorter::new(
+                                        spill_dir,
+                                        EncryptionKey::generate(),
+                                        single.descending,
+                                        limits.max_sort_memory_bytes.max(1),
+                                        Limits::default(),
+                                    )?;
+                                    for (tie, row) in items {
+                                        let key = match row_get_path(&row, &single.field) {
+                                            None => IndexKey::Missing,
+                                            Some(v) => v.to_index_key()?,
                                         };
-                                        (tie, r)
-                                    })
-                                    .collect();
-                                continue;
+                                        let row_bytes = estimate_row_bytes(&row);
+                                        sorter.push(key, tie, row, row_bytes)?;
+                                    }
+                                    let sorted = sorter.finish(&single.field, None)?;
+                                    items = sorted
+                                        .into_iter()
+                                        .map(|r| {
+                                            let tie = match r.get("_id") {
+                                                Some(Value::String(id)) => id.clone(),
+                                                _ => String::new(),
+                                            };
+                                            (tie, r)
+                                        })
+                                        .collect();
+                                    continue;
+                                }
                             }
                             return Err(VartaError::resource_limit(format!(
                                 "sort memory {est_bytes} exceeds max_sort_memory_bytes ({})",
@@ -1793,33 +1972,81 @@ fn execute_plan_rows_ctx(
                             }
                         }
 
-                        items.sort_by(|(tie_a, row_a), (tie_b, row_b)| {
-                            for k in keys {
-                                let ord = cmp_sort_values(
-                                    row_get_path(row_a, &k.field),
-                                    row_get_path(row_b, &k.field),
-                                    k.descending,
-                                    k.nulls_first,
-                                    *mode,
-                                );
-                                if ord != std::cmp::Ordering::Equal {
-                                    return ord;
+                        if let Some(prev_pos) = pos_rows.take() {
+                            let mut order: Vec<usize> = (0..items.len()).collect();
+                            order.sort_by(|&a, &b| {
+                                let (tie_a, row_a) = &items[a];
+                                let (tie_b, row_b) = &items[b];
+                                for k in keys {
+                                    let ord = cmp_sort_values(
+                                        row_get_path(row_a, &k.field),
+                                        row_get_path(row_b, &k.field),
+                                        k.descending,
+                                        k.nulls_first,
+                                        *mode,
+                                    );
+                                    if ord != std::cmp::Ordering::Equal {
+                                        return ord;
+                                    }
                                 }
-                            }
-                            tie_a.cmp(tie_b)
-                        });
+                                tie_a.cmp(tie_b)
+                            });
+                            let mut old_items: Vec<Option<(String, BTreeMap<String, Value>)>> =
+                                items.into_iter().map(Some).collect();
+                            items = order
+                                .iter()
+                                .filter_map(|&idx| old_items[idx].take())
+                                .collect();
+                            let mut old_pos: Vec<Option<Vec<Value>>> =
+                                prev_pos.into_iter().map(Some).collect();
+                            pos_rows = Some(
+                                order
+                                    .iter()
+                                    .filter_map(|&idx| old_pos[idx].take())
+                                    .collect(),
+                            );
+                        } else {
+                            items.sort_by(|(tie_a, row_a), (tie_b, row_b)| {
+                                for k in keys {
+                                    let ord = cmp_sort_values(
+                                        row_get_path(row_a, &k.field),
+                                        row_get_path(row_b, &k.field),
+                                        k.descending,
+                                        k.nulls_first,
+                                        *mode,
+                                    );
+                                    if ord != std::cmp::Ordering::Equal {
+                                        return ord;
+                                    }
+                                }
+                                tie_a.cmp(tie_b)
+                            });
+                        }
                     }
                     PhysicalStage::Offset(n) => {
                         if *n >= items.len() {
                             items.clear();
+                            if let Some(ref mut pr) = pos_rows {
+                                pr.clear();
+                            }
                         } else if *n > 0 {
                             items.drain(..*n);
+                            if let Some(ref mut pr) = pos_rows {
+                                pr.drain(..*n);
+                            }
                         }
                     }
                     PhysicalStage::Limit(n) => {
                         items.truncate(*n);
+                        if let Some(ref mut pr) = pos_rows {
+                            pr.truncate(*n);
+                        }
                     }
                 }
+            }
+
+            if let (Some(target), Some(columns), Some(rows)) = (pos_out, pos_cols, pos_rows) {
+                *target = Some(PositionalRows { columns, rows });
             }
 
             Ok(items.into_iter().map(|(_, r)| r).collect())
@@ -2175,6 +2402,14 @@ fn row_dedup_key(row: &BTreeMap<String, Value>) -> Result<Vec<(String, IndexKey)
     let mut out = Vec::with_capacity(row.len());
     for (k, v) in row {
         out.push((k.clone(), v.to_index_key()?));
+    }
+    Ok(out)
+}
+
+fn row_values_dedup_key(vals: &[Value]) -> Result<Vec<IndexKey>> {
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        out.push(v.to_index_key()?);
     }
     Ok(out)
 }

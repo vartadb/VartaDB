@@ -169,6 +169,7 @@ pub enum PhysicalPlan {
     CreateIndex {
         collection: String,
         field: String,
+        unique: bool,
     },
     Insert {
         collection: String,
@@ -342,8 +343,12 @@ impl PhysicalPlan {
             PhysicalPlan::CreateTable { collection, .. } => {
                 format!("CreateTable(collection={collection})")
             }
-            PhysicalPlan::CreateIndex { collection, field } => {
-                format!("CreateIndex(collection={collection}, field={field})")
+            PhysicalPlan::CreateIndex {
+                collection,
+                field,
+                unique,
+            } => {
+                format!("CreateIndex(collection={collection}, field={field}, unique={unique})")
             }
             PhysicalPlan::Insert {
                 collection, doc, ..
@@ -667,7 +672,11 @@ pub fn plan_ir_statement_with_options(
                 unique_indexes: unique_indexes.clone(),
             })
         }
-        IrStatement::CreateIndex { collection, field } => {
+        IrStatement::CreateIndex {
+            collection,
+            field,
+            unique,
+        } => {
             Catalog::validate_identifier(collection, limits)?;
             Catalog::validate_identifier(field, limits)?;
             auth.authorize(QueryAction::Ddl, collection)?;
@@ -675,6 +684,7 @@ pub fn plan_ir_statement_with_options(
             Ok(PhysicalPlan::CreateIndex {
                 collection: collection.clone(),
                 field: field.clone(),
+                unique: *unique,
             })
         }
         IrStatement::Insert {
@@ -1014,7 +1024,14 @@ pub fn plan_ir_statement_with_options(
         IrStatement::TransactionBlock(stmts) => {
             let mut planned = Vec::with_capacity(stmts.len());
             for s in stmts {
-                planned.push(plan_ir_statement(s, catalog, params, limits, auth)?);
+                planned.push(plan_ir_statement_with_options(
+                    s,
+                    catalog,
+                    params,
+                    limits,
+                    auth,
+                    pg_quoted_literal_coercion,
+                )?);
             }
             Ok(PhysicalPlan::TransactionBlock(planned))
         }
@@ -2538,8 +2555,28 @@ fn bind_value_expr(expr: &ValueExpr, params: &Params) -> Result<Value> {
                 .collect::<Result<Vec<_>>>()?,
         )),
         ValueExpr::Object(map) => Ok(Value::Object(bind_object(map, params)?)),
+        ValueExpr::UnaryNeg(inner) => match bind_value_expr(inner, params)? {
+            Value::Null => Ok(Value::Null),
+            Value::Int(i) => i
+                .checked_neg()
+                .map(Value::Int)
+                .ok_or_else(|| VartaError::numeric_overflow("integer negation overflow")),
+            Value::Float(f) => FiniteF64::new(-f.get())
+                .map(Value::Float)
+                .map_err(|_| VartaError::numeric_overflow("float negation overflow")),
+            Value::Decimal(d) => {
+                let neg_m = d
+                    .mantissa()
+                    .checked_neg()
+                    .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?;
+                Ok(Value::Decimal(Decimal::new(neg_m, d.scale())?))
+            }
+            other => Err(VartaError::type_error(format!(
+                "unary '-' not supported for {:?}",
+                other.field_type()
+            ))),
+        },
         ValueExpr::Field(_)
-        | ValueExpr::UnaryNeg(_)
         | ValueExpr::Binary { .. }
         | ValueExpr::Cast { .. }
         | ValueExpr::If { .. }

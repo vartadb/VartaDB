@@ -24,8 +24,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use varta_core::{
-    resolve_language_version, DurabilityMode, Engine, EngineConfig, QueryLanguage, Session,
-    SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
+    resolve_language_version, DurabilityMode, Engine, EngineConfig, PositionalRows, QueryLanguage,
+    Session, SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION,
+    SQL_COMPATIBILITY_PROFILE,
 };
 pub use varta_query::{Params, QueryOutput};
 pub use varta_security::{
@@ -96,7 +97,7 @@ impl From<VartaError> for AdapterError {
     fn from(err: VartaError) -> Self {
         Self::Engine {
             code: err.code,
-            sqlstate: err.code.sqlstate(),
+            sqlstate: err.pg_sqlstate(),
             message: err.message,
         }
     }
@@ -168,6 +169,22 @@ pub enum AdapterQueryResult {
     Rows {
         columns: Vec<ColumnMeta>,
         rows: Vec<BTreeMap<String, Value>>,
+        total_rows: usize,
+    },
+    Mutated {
+        affected: usize,
+    },
+    Explain {
+        plan: String,
+    },
+}
+
+/// Normalized positional query result preserving duplicate column names and exact order (`W64_03`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdapterPositionalResult {
+    Rows {
+        columns: Vec<ColumnMeta>,
+        rows: Vec<Vec<Value>>,
         total_rows: usize,
     },
     Mutated {
@@ -419,6 +436,11 @@ impl ExperimentalEngineAdapter {
             tenant_id,
             budgets: self.budgets,
             active_txn: None,
+            active_txn_isolation: None,
+            active_txn_read_only: false,
+            active_txn_has_query: false,
+            default_isolation: None,
+            default_read_only: false,
             tx_state: TxState::Idle,
             prepared: BTreeMap::new(),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -466,6 +488,11 @@ impl ExperimentalEngineAdapter {
             tenant_id,
             budgets: self.budgets,
             active_txn: None,
+            active_txn_isolation: None,
+            active_txn_read_only: false,
+            active_txn_has_query: false,
+            default_isolation: None,
+            default_read_only: false,
             tx_state: TxState::Idle,
             prepared: BTreeMap::new(),
             active_sessions: Arc::clone(&self.active_sessions),
@@ -530,6 +557,11 @@ pub struct AdapterSession {
     tenant_id: Option<String>,
     budgets: AdapterBudgets,
     active_txn: Option<TxnId>,
+    active_txn_isolation: Option<IsolationLevel>,
+    active_txn_read_only: bool,
+    active_txn_has_query: bool,
+    default_isolation: Option<IsolationLevel>,
+    default_read_only: bool,
     tx_state: TxState,
     prepared: BTreeMap<String, PreparedStatement>,
     active_sessions: Arc<AtomicUsize>,
@@ -585,16 +617,136 @@ impl AdapterSession {
         Ok(self.session.create_user(username, password, grants)?)
     }
 
+    /// Returns the isolation level of the currently active transaction, if any.
+    pub fn active_txn_isolation(&self) -> Option<IsolationLevel> {
+        self.active_txn_isolation
+    }
+
+    /// Returns whether the currently active transaction is read-only.
+    pub fn active_txn_read_only(&self) -> bool {
+        self.active_txn_read_only
+    }
+
+    /// Returns whether at least one data query has executed inside the active transaction.
+    pub fn active_txn_has_query(&self) -> bool {
+        self.active_txn_has_query
+    }
+
+    /// Returns the effective session default isolation level.
+    pub fn default_isolation(&self) -> IsolationLevel {
+        self.default_isolation
+            .unwrap_or_else(|| self.engine.default_isolation())
+    }
+
+    /// Returns the effective isolation level (active transaction if open, else session default).
+    pub fn effective_isolation(&self) -> IsolationLevel {
+        self.active_txn_isolation
+            .unwrap_or_else(|| self.default_isolation())
+    }
+
+    /// Sets (or resets when `None`) the session default isolation level.
+    pub fn set_default_isolation(&mut self, isolation: Option<IsolationLevel>) {
+        self.default_isolation = isolation;
+    }
+
+    /// Returns whether new transactions in this session default to read-only.
+    pub fn default_read_only(&self) -> bool {
+        self.default_read_only
+    }
+
+    /// Sets whether new transactions in this session default to read-only.
+    pub fn set_default_read_only(&mut self, read_only: bool) {
+        self.default_read_only = read_only;
+    }
+
+    /// Updates the read-only flag on the currently active transaction.
+    pub fn set_active_txn_read_only(&mut self, read_only: bool) -> Result<(), AdapterError> {
+        match self.tx_state {
+            TxState::Idle => Err(AdapterError::NoActiveTransaction),
+            TxState::Aborted => Err(AdapterError::TransactionAborted),
+            TxState::InTransaction => {
+                if self.active_txn.is_none() {
+                    return Err(AdapterError::NoActiveTransaction);
+                }
+                if self.active_txn_has_query && self.active_txn_read_only != read_only {
+                    return Err(AdapterError::Engine {
+                        code: ErrorCode::InvalidQuery,
+                        sqlstate: "25001",
+                        message: "SET TRANSACTION READ ONLY/WRITE must be called before any query"
+                            .to_string(),
+                    });
+                }
+                self.active_txn_read_only = read_only;
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets the isolation level of the active transaction before its first query.
+    pub fn set_active_txn_isolation(
+        &mut self,
+        isolation: IsolationLevel,
+    ) -> Result<(), AdapterError> {
+        match self.tx_state {
+            TxState::Idle => Err(AdapterError::NoActiveTransaction),
+            TxState::Aborted => Err(AdapterError::TransactionAborted),
+            TxState::InTransaction => {
+                if self.active_txn.is_none() {
+                    return Err(AdapterError::NoActiveTransaction);
+                }
+                if self.active_txn_has_query {
+                    return Err(AdapterError::Engine {
+                        code: ErrorCode::InvalidQuery,
+                        sqlstate: "25001",
+                        message: "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+                            .to_string(),
+                    });
+                }
+                if self.active_txn_isolation == Some(isolation) {
+                    return Ok(());
+                }
+                if let Some(old_id) = self.active_txn.take() {
+                    let _ = self.session.rollback_managed(old_id);
+                }
+                match self.session.begin_managed_with_isolation(isolation) {
+                    Ok(new_id) => {
+                        self.active_txn = Some(new_id);
+                        self.active_txn_isolation = Some(isolation);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        self.active_txn_isolation = None;
+                        self.active_txn_read_only = false;
+                        self.active_txn_has_query = false;
+                        self.tx_state = TxState::Idle;
+                        Err(err.into())
+                    }
+                }
+            }
+        }
+    }
+
     /// Begins an explicit transaction managed by `varta-core`.
     pub fn begin(&mut self, isolation: Option<IsolationLevel>) -> Result<TxnId, AdapterError> {
+        self.begin_with_options(isolation, None)
+    }
+
+    /// Begins an explicit transaction with explicit optional isolation and read-only overrides.
+    pub fn begin_with_options(
+        &mut self,
+        isolation: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    ) -> Result<TxnId, AdapterError> {
         if self.active_txn.is_some() || self.tx_state != TxState::Idle {
             return Err(AdapterError::TransactionAlreadyActive);
         }
-        let txn_id = match isolation {
-            Some(iso) => self.session.begin_managed_with_isolation(iso)?,
-            None => self.session.begin_managed()?,
-        };
+        let eff_iso = isolation.unwrap_or_else(|| self.default_isolation());
+        let eff_ro = read_only.unwrap_or(self.default_read_only);
+        let txn_id = self.session.begin_managed_with_isolation(eff_iso)?;
         self.active_txn = Some(txn_id);
+        self.active_txn_isolation = Some(eff_iso);
+        self.active_txn_read_only = eff_ro;
+        self.active_txn_has_query = false;
         self.tx_state = TxState::InTransaction;
         Ok(txn_id)
     }
@@ -607,6 +759,9 @@ impl AdapterSession {
                 if let Some(txn_id) = self.active_txn.take() {
                     let _ = self.session.rollback_managed(txn_id);
                 }
+                self.active_txn_isolation = None;
+                self.active_txn_read_only = false;
+                self.active_txn_has_query = false;
                 self.tx_state = TxState::Idle;
                 Ok(0)
             }
@@ -615,8 +770,14 @@ impl AdapterSession {
                     .active_txn
                     .take()
                     .ok_or(AdapterError::NoActiveTransaction)?;
-                let seq = self.session.commit_managed(txn_id).await?;
+                self.active_txn_isolation = None;
+                self.active_txn_read_only = false;
+                self.active_txn_has_query = false;
+                // `commit_managed` always removes and finishes the managed transaction on both
+                // `Ok` and `Err` (e.g. SQLSTATE 40001), so the session must return to `Idle`.
+                let res = self.session.commit_managed(txn_id).await;
                 self.tx_state = TxState::Idle;
+                let seq = res?;
                 Ok(seq)
             }
         }
@@ -628,6 +789,9 @@ impl AdapterSession {
             .active_txn
             .take()
             .ok_or(AdapterError::NoActiveTransaction)?;
+        self.active_txn_isolation = None;
+        self.active_txn_read_only = false;
+        self.active_txn_has_query = false;
         let res = self.session.rollback_managed(txn_id);
         self.tx_state = TxState::Idle;
         Ok(res?)
@@ -708,6 +872,9 @@ impl AdapterSession {
     ) -> Result<AdapterQueryResult, AdapterError> {
         if self.tx_state == TxState::Aborted {
             return Err(AdapterError::TransactionAborted);
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
         }
         let fut = async {
             match self.active_txn {
@@ -819,6 +986,9 @@ impl AdapterSession {
             if c.is_cancelled() {
                 return Err(AdapterError::Cancelled);
             }
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
         }
 
         let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
@@ -943,6 +1113,160 @@ impl AdapterSession {
         }
     }
 
+    /// Executes a SQL statement with explicit [`SqlDialect`], parameters, and cancellation,
+    /// returning positional rows that preserve duplicate `SELECT` output column names (`W64_03`).
+    pub async fn execute_positional_with_dialect_and_cancel(
+        &mut self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelHandle>,
+    ) -> Result<AdapterPositionalResult, AdapterError> {
+        if self.tx_state == TxState::Aborted {
+            return Err(AdapterError::TransactionAborted);
+        }
+        if let Some(c) = cancel {
+            if c.is_cancelled() {
+                return Err(AdapterError::Cancelled);
+            }
+        }
+        if self.active_txn.is_some() {
+            self.active_txn_has_query = true;
+        }
+
+        let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
+        let fut = async {
+            match self.active_txn {
+                Some(txn_id) => {
+                    self.session
+                        .query_managed_positional_with_sql_dialect_cancel(
+                            txn_id,
+                            input,
+                            params,
+                            sql_dialect,
+                            Some(&cancel_token),
+                        )
+                        .await
+                }
+                None => {
+                    self.session
+                        .query_positional_with_sql_dialect_cancel(
+                            input,
+                            params,
+                            sql_dialect,
+                            Some(&cancel_token),
+                        )
+                        .await
+                }
+            }
+        };
+
+        let raw_result = match cancel {
+            Some(c) => {
+                let mut rx = c.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::Cancelled);
+                    }
+                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "query timeout {:?} exceeded",
+                            self.budgets.query_timeout
+                        )));
+                    }
+                    res = fut => res,
+                }
+            }
+            None => {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                        cancel_token.cancel();
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "query timeout {:?} exceeded",
+                            self.budgets.query_timeout
+                        )));
+                    }
+                    res = fut => res,
+                }
+            }
+        };
+
+        let preferred_cols = varta_core::sql_select_column_order(input, sql_dialect);
+        match raw_result {
+            Ok((out, pos_opt)) => {
+                let fallback_schema = if matches!(&out, QueryOutput::Rows { total_rows: 0, .. }) {
+                    self.session
+                        .sql_select_column_schema(input, sql_dialect)
+                        .into_iter()
+                        .map(|(name, ft, nullable)| ColumnMeta {
+                            name,
+                            data_type: adapter_type_from_field_type(ft),
+                            nullable,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if let (QueryOutput::Rows { total_rows, .. }, Some(pos)) = (&out, pos_opt) {
+                    if *total_rows > self.budgets.max_rows {
+                        return Err(AdapterError::BudgetExceeded(format!(
+                            "result row count {total_rows} exceeds max_rows {}",
+                            self.budgets.max_rows
+                        )));
+                    }
+                    let columns = if pos.rows.is_empty() && !fallback_schema.is_empty() {
+                        fallback_schema
+                    } else {
+                        infer_positional_columns(&pos.columns, &pos.rows)
+                    };
+                    return Ok(AdapterPositionalResult::Rows {
+                        columns,
+                        rows: pos.rows,
+                        total_rows: *total_rows,
+                    });
+                }
+                match self.normalize_output_with_order(out, &preferred_cols, &fallback_schema)? {
+                    AdapterQueryResult::Rows {
+                        columns,
+                        rows,
+                        total_rows,
+                    } => {
+                        let pos_rows = rows
+                            .into_iter()
+                            .map(|row| {
+                                columns
+                                    .iter()
+                                    .map(|c| row.get(&c.name).cloned().unwrap_or(Value::Null))
+                                    .collect()
+                            })
+                            .collect();
+                        Ok(AdapterPositionalResult::Rows {
+                            columns,
+                            rows: pos_rows,
+                            total_rows,
+                        })
+                    }
+                    AdapterQueryResult::Mutated { affected } => {
+                        Ok(AdapterPositionalResult::Mutated { affected })
+                    }
+                    AdapterQueryResult::Explain { plan } => {
+                        Ok(AdapterPositionalResult::Explain { plan })
+                    }
+                }
+            }
+            Err(err) => {
+                if self.active_txn.is_some() {
+                    self.tx_state = TxState::Aborted;
+                }
+                Err(err.into())
+            }
+        }
+    }
+
     fn normalize_output(&self, out: QueryOutput) -> Result<AdapterQueryResult, AdapterError> {
         self.normalize_output_with_order(out, &[], &[])
     }
@@ -986,6 +1310,9 @@ impl AdapterSession {
         if let Some(txn_id) = self.active_txn.take() {
             let _ = self.session.rollback_managed(txn_id);
         }
+        self.active_txn_isolation = None;
+        self.active_txn_read_only = false;
+        self.active_txn_has_query = false;
         self.tx_state = TxState::Idle;
         if !self.closed {
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);
@@ -1055,6 +1382,33 @@ fn infer_columns_with_order(
     for (name, (data_type, nullable)) in col_types {
         out.push(ColumnMeta {
             name,
+            data_type,
+            nullable,
+        });
+    }
+    out
+}
+
+fn infer_positional_columns(col_names: &[String], rows: &[Vec<Value>]) -> Vec<ColumnMeta> {
+    let mut out = Vec::with_capacity(col_names.len());
+    for (idx, name) in col_names.iter().enumerate() {
+        let mut data_type = AdapterType::Null;
+        let mut nullable = rows.is_empty();
+        for row in rows {
+            if let Some(v) = row.get(idx) {
+                let ty = AdapterType::from_value(v);
+                if data_type == AdapterType::Null && ty != AdapterType::Null {
+                    data_type = ty;
+                }
+                if matches!(v, Value::Null) {
+                    nullable = true;
+                }
+            } else {
+                nullable = true;
+            }
+        }
+        out.push(ColumnMeta {
+            name: name.clone(),
             data_type,
             nullable,
         });

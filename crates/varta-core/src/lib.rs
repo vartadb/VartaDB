@@ -34,7 +34,7 @@ pub use query_registry::{
     ActiveQueryGuard, ActiveQueryInfo, ActiveQueryRegistry, CancelOutcome, QueryLifecycleState,
 };
 pub use varta_observability_proto::MetricRegistry;
-pub use varta_query::CancelToken;
+pub use varta_query::{CancelToken, PositionalRows};
 pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoPreview};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -52,9 +52,9 @@ use varta_ir::{
 };
 use varta_query::planner::AllowAllAuthorizer;
 use varta_query::{
-    eval_row_check, execute_in_txn, execute_in_txn_with_info_schema, plan_ir_statement,
-    plan_ir_statement_with_options, BoundExpr, ExecutionLimits, Params, PhysicalPlan, QueryAction,
-    QueryAuthorizer, QueryOutput,
+    eval_row_check, execute_in_txn, execute_in_txn_positional, execute_in_txn_with_info_schema,
+    plan_ir_statement, plan_ir_statement_with_options, BoundExpr, ExecutionLimits, Params,
+    PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
     AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
@@ -1795,6 +1795,11 @@ impl Engine {
         self.inner.txn_mgr.ssi_stats()
     }
 
+    /// Returns the engine's configured default transaction [`IsolationLevel`].
+    pub fn default_isolation(&self) -> IsolationLevel {
+        self.inner.config.txn_config.default_isolation
+    }
+
     /// Verifies the cryptographic SHA-256 hash chain across retained in-memory audit entries (`M12-04`, `S05`).
     pub fn verify_audit_chain(&self) -> Result<()> {
         self.inner.chained_audit.verify_chain()
@@ -2910,6 +2915,77 @@ impl Engine {
         }
     }
 
+    fn apply_row_field_policy_to_positional(
+        &self,
+        principal: &Principal,
+        collection: Option<&str>,
+        out: QueryOutput,
+        pos: Option<PositionalRows>,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
+        let Some(coll) = collection else {
+            return Ok((out, pos));
+        };
+        let policy_opt = self
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .get(coll)
+            .cloned();
+        let Some(policy) = policy_opt else {
+            return Ok((out, pos));
+        };
+        let Some(mut pr) = pos else {
+            return Ok((
+                self.apply_row_field_policy_to_output(principal, Some(coll), out)?,
+                None,
+            ));
+        };
+        let (_, actor_roles) = self.user_tenant_and_roles(principal)?;
+        match out {
+            QueryOutput::Rows { chunks, .. } => {
+                let map_rows: Vec<BTreeMap<String, Value>> = chunks.into_iter().flatten().collect();
+                let mut kept_maps = Vec::with_capacity(map_rows.len());
+                let mut kept_pos = Vec::with_capacity(pr.rows.len());
+                for (mut map_row, mut pos_row) in map_rows.into_iter().zip(pr.rows) {
+                    if policy.apply_to_row(&mut map_row, &principal.username, &actor_roles) {
+                        for (col_idx, col_name) in pr.columns.iter().enumerate() {
+                            if let Some((exempt_roles, rule)) = policy.field_masks.get(col_name) {
+                                let exempt = actor_roles.iter().any(|r| exempt_roles.contains(r));
+                                if !exempt {
+                                    if let Some(val) = pos_row.get_mut(col_idx) {
+                                        *val = rule.apply(val);
+                                    }
+                                }
+                            }
+                        }
+                        kept_maps.push(map_row);
+                        kept_pos.push(pos_row);
+                    }
+                }
+                let total_rows = kept_maps.len();
+                let chunk_size = self.inner.config.exec_limits.stream_chunk_size.max(1);
+                let out_chunks = if kept_maps.is_empty() {
+                    Vec::new()
+                } else {
+                    kept_maps
+                        .chunks(chunk_size)
+                        .map(<[BTreeMap<String, Value>]>::to_vec)
+                        .collect()
+                };
+                pr.rows = kept_pos;
+                Ok((
+                    QueryOutput::Rows {
+                        chunks: out_chunks,
+                        total_rows,
+                    },
+                    Some(pr),
+                ))
+            }
+            other => Ok((other, Some(pr))),
+        }
+    }
+
     /// Returns `true` if the engine is ready to accept reads and writes.
     pub fn is_ready(&self) -> bool {
         !self
@@ -3380,6 +3456,51 @@ impl Session {
         .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
     }
 
+    /// Executes a single SQL statement under an explicit [`SqlDialect`] and also returns
+    /// positional rows preserving duplicate output column names (`W64_03`).
+    pub async fn query_positional_with_sql_dialect(
+        &self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
+        self.query_positional_with_sql_dialect_cancel(input, params, sql_dialect, None)
+            .await
+    }
+
+    /// Executes a single SQL statement under an explicit [`SqlDialect`] with cooperative
+    /// [`CancelToken`], also returning positional rows when a `Project` stage ran (`W64_03`).
+    pub async fn query_positional_with_sql_dialect_cancel(
+        &self,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
+        let principal = self.ensure_valid()?;
+        let engine = self.engine.clone();
+        let seq_state = self.seq_state.clone();
+        let input = input.to_string();
+        let cancel_token = cancel.cloned();
+        tokio::task::spawn_blocking(move || {
+            Self::execute_single_blocking_with_sql_dialect_inner(
+                &engine,
+                &principal,
+                &seq_state,
+                &input,
+                &params,
+                QueryLanguage::Sql,
+                None,
+                sql_dialect,
+                None,
+                cancel_token.as_ref(),
+                true,
+            )
+        })
+        .await
+        .map_err(|e| VartaError::internal(format!("query worker panicked: {e}")))?
+    }
+
     /// Executes a single statement with explicit negotiated `language_version` (`LS03`, `LS18`).
     pub async fn query_with_language_version(
         &self,
@@ -3493,6 +3614,36 @@ impl Session {
         branch: Option<&str>,
         cancel: Option<&CancelToken>,
     ) -> Result<QueryOutput> {
+        Self::execute_single_blocking_with_sql_dialect_inner(
+            engine,
+            principal,
+            seq_state,
+            input,
+            params,
+            language,
+            language_version,
+            sql_dialect,
+            branch,
+            cancel,
+            false,
+        )
+        .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_single_blocking_with_sql_dialect_inner(
+        engine: &Engine,
+        principal: &Principal,
+        seq_state: &Arc<Mutex<varta_catalog::SessionSequenceState>>,
+        input: &str,
+        params: &Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        branch: Option<&str>,
+        cancel: Option<&CancelToken>,
+        collect_positional: bool,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
         let cancel_token = cancel.cloned().unwrap_or_default();
         cancel_token.check()?;
         let req_id = Uuid::new_v4().to_string();
@@ -3526,7 +3677,7 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             IrStatement::DropBranch { name } => {
                 principal.require(Permission::Write, "*")?;
@@ -3540,7 +3691,7 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             IrStatement::ListBranches => {
                 principal.require(Permission::Read, "*")?;
@@ -3572,20 +3723,23 @@ impl Session {
                 } else {
                     vec![rows]
                 };
-                return Ok(QueryOutput::Rows { chunks, total_rows });
+                return Ok((QueryOutput::Rows { chunks, total_rows }, None));
             }
             IrStatement::CreateRule {
                 name,
                 assertion_sql,
             } => {
                 let _rule = engine.create_rule_internal(principal, name, assertion_sql, &req_id)?;
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             IrStatement::DropRule { name, if_exists } => {
                 let dropped = engine.drop_rule_internal(principal, name, *if_exists, &req_id)?;
-                return Ok(QueryOutput::Mutated {
-                    affected: usize::from(dropped),
-                });
+                return Ok((
+                    QueryOutput::Mutated {
+                        affected: usize::from(dropped),
+                    },
+                    None,
+                ));
             }
             IrStatement::CreateSequence {
                 name,
@@ -3629,9 +3783,9 @@ impl Session {
                         engine,
                         vec![StorageOp::CreateSequence { sequence: seq_def }],
                     )?;
-                    return Ok(QueryOutput::Mutated { affected: 1 });
+                    return Ok((QueryOutput::Mutated { affected: 1 }, None));
                 }
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             IrStatement::DropSequence { name, if_exists } => {
                 principal.require(Permission::Ddl, "*")?;
@@ -3655,9 +3809,9 @@ impl Session {
                             name: name.clone(),
                         }],
                     )?;
-                    return Ok(QueryOutput::Mutated { affected: 1 });
+                    return Ok((QueryOutput::Mutated { affected: 1 }, None));
                 }
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             IrStatement::Explain(inner) => {
                 if let IrStatement::SequenceExpr { name, kind, alias } = inner.as_ref() {
@@ -3685,10 +3839,13 @@ impl Session {
                             alias.as_deref().unwrap_or("<default>")
                         )),
                     );
-                    return Ok(QueryOutput::Rows {
-                        chunks: vec![vec![row]],
-                        total_rows: 1,
-                    });
+                    return Ok((
+                        QueryOutput::Rows {
+                            chunks: vec![vec![row]],
+                            total_rows: 1,
+                        },
+                        None,
+                    ));
                 }
             }
             IrStatement::SequenceExpr { name, kind, alias } => {
@@ -3726,10 +3883,13 @@ impl Session {
                     alias.clone().unwrap_or_else(|| default_col.to_string()),
                     Value::Int(val),
                 );
-                return Ok(QueryOutput::Rows {
-                    chunks: vec![vec![row]],
-                    total_rows: 1,
-                });
+                return Ok((
+                    QueryOutput::Rows {
+                        chunks: vec![vec![row]],
+                        total_rows: 1,
+                    },
+                    None,
+                ));
             }
             IrStatement::ListRules => {
                 let rules = engine.list_rules_internal(principal)?;
@@ -3757,7 +3917,7 @@ impl Session {
                 } else {
                     vec![rows]
                 };
-                return Ok(QueryOutput::Rows { chunks, total_rows });
+                return Ok((QueryOutput::Rows { chunks, total_rows }, None));
             }
             _ => {}
         }
@@ -3784,7 +3944,7 @@ impl Session {
         };
         engine.attach_and_validate_check_constraints(&mut plan)?;
 
-        let out = match plan {
+        let (out, pos) = match plan {
             PhysicalPlan::Begin | PhysicalPlan::Commit | PhysicalPlan::Rollback => {
                 Err(VartaError::invalid_query(
                     "use session.begin() / commit() / rollback() for explicit transactions",
@@ -3800,7 +3960,7 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                Ok(QueryOutput::Mutated { affected: 0 })
+                Ok((QueryOutput::Mutated { affected: 0 }, None))
             }
             PhysicalPlan::DropCollection {
                 collection,
@@ -3815,9 +3975,12 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                Ok(QueryOutput::Mutated {
-                    affected: usize::from(dropped),
-                })
+                Ok((
+                    QueryOutput::Mutated {
+                        affected: usize::from(dropped),
+                    },
+                    None,
+                ))
             }
             PhysicalPlan::CreateTable {
                 collection,
@@ -3907,10 +4070,14 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                Ok(QueryOutput::Mutated { affected: 0 })
+                Ok((QueryOutput::Mutated { affected: 0 }, None))
             }
-            PhysicalPlan::CreateIndex { collection, field } => {
-                Self::apply_create_index(engine, &collection, &field)?;
+            PhysicalPlan::CreateIndex {
+                collection,
+                field,
+                unique,
+            } => {
+                Self::apply_create_index(engine, &collection, &field, unique)?;
                 engine.inner.security.audit(
                     &principal.username,
                     "create_index",
@@ -3919,7 +4086,7 @@ impl Session {
                     &req_id,
                     "ok",
                 );
-                Ok(QueryOutput::Mutated { affected: 0 })
+                Ok((QueryOutput::Mutated { affected: 0 }, None))
             }
             _ => {
                 let ir_colls = collect_ir_collections(&ir);
@@ -3943,7 +4110,21 @@ impl Session {
                     }
                     (None, None) => engine.inner.txn_mgr.begin_with_isolation(iso)?,
                 };
-                let out = if info_schema::plan_uses_info_schema(&plan) {
+                let (out, pos) = if collect_positional {
+                    let info_map = if info_schema::plan_uses_info_schema(&plan) {
+                        info_schema::build_info_schema_map(engine, principal)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let (o, p, _) = execute_in_txn_positional(
+                        &mut tx,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &cancel_token,
+                        &info_map,
+                    )?;
+                    (o, p)
+                } else if info_schema::plan_uses_info_schema(&plan) {
                     let info_map = info_schema::build_info_schema_map(engine, principal)?;
                     let (o, _) = execute_in_txn_with_info_schema(
                         &mut tx,
@@ -3952,14 +4133,15 @@ impl Session {
                         &cancel_token,
                         &info_map,
                     )?;
-                    o
+                    (o, None)
                 } else {
-                    execute_in_txn(
+                    let o = execute_in_txn(
                         &mut tx,
                         &plan,
                         &engine.inner.config.exec_limits,
                         &cancel_token,
-                    )?
+                    )?;
+                    (o, None)
                 };
                 if matches!(out, QueryOutput::Mutated { .. })
                     || !tx.written_collections().is_empty()
@@ -3970,7 +4152,7 @@ impl Session {
                 } else {
                     tx.rollback();
                 }
-                Ok(out)
+                Ok((out, pos))
             }
         }?;
         let (actor_tenant, _) = engine.user_tenant_and_roles(principal)?;
@@ -3983,7 +4165,7 @@ impl Session {
             &req_id,
             "ok",
         );
-        engine.apply_row_field_policy_to_output(principal, primary_coll.as_deref(), out)
+        engine.apply_row_field_policy_to_positional(principal, primary_coll.as_deref(), out, pos)
     }
 
     fn build_checkpoint_branches(txn_mgr: &TransactionManager) -> Result<Vec<CheckpointBranch>> {
@@ -4108,17 +4290,22 @@ impl Session {
         Ok(true)
     }
 
-    fn apply_create_index(engine: &Engine, collection: &str, field: &str) -> Result<()> {
+    fn apply_create_index(
+        engine: &Engine,
+        collection: &str,
+        field: &str,
+        unique: bool,
+    ) -> Result<()> {
         engine
             .inner
             .txn_mgr
-            .create_index(collection, field, false)?;
+            .create_index(collection, field, unique)?;
         Self::persist_ddl_ops(
             engine,
             vec![StorageOp::CreateIndex {
                 collection: collection.to_string(),
                 field: field.to_string(),
-                unique: false,
+                unique,
             }],
         )?;
         let mut cat = engine
@@ -4126,7 +4313,7 @@ impl Session {
             .catalog
             .lock()
             .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-        cat.create_index(collection, field, false, &engine.inner.config.limits)
+        cat.create_index(collection, field, unique, &engine.inner.config.limits)
     }
 
     /// Begins an explicit session-bound transaction using default isolation.
@@ -4422,6 +4609,29 @@ impl Session {
         .await
     }
 
+    /// Executes a SQL statement with explicit [`SqlDialect`] inside a server-managed transaction,
+    /// returning positional rows when a `Project` stage executes (`W64_03`).
+    pub async fn query_managed_positional_with_sql_dialect_cancel(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
+        self.query_managed_inner_pos(
+            txn_id,
+            input,
+            params,
+            QueryLanguage::Sql,
+            None,
+            sql_dialect,
+            cancel,
+            true,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn query_managed_inner(
         &self,
@@ -4433,6 +4643,32 @@ impl Session {
         sql_dialect: SqlDialect,
         cancel: Option<&CancelToken>,
     ) -> Result<QueryOutput> {
+        self.query_managed_inner_pos(
+            txn_id,
+            input,
+            params,
+            language,
+            language_version,
+            sql_dialect,
+            cancel,
+            false,
+        )
+        .await
+        .map(|(out, _)| out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn query_managed_inner_pos(
+        &self,
+        txn_id: TxnId,
+        input: &str,
+        params: Params,
+        language: QueryLanguage,
+        language_version: Option<&str>,
+        sql_dialect: SqlDialect,
+        cancel: Option<&CancelToken>,
+        collect_positional: bool,
+    ) -> Result<(QueryOutput, Option<PositionalRows>)> {
         let principal = self.ensure_valid()?;
         let engine = self.engine.clone();
         let input = input.to_string();
@@ -4472,7 +4708,7 @@ impl Session {
                     1 => managed.txn.release_savepoint(&sp_res.1)?,
                     _ => managed.txn.rollback_to_savepoint(&sp_res.1)?,
                 }
-                return Ok(QueryOutput::Mutated { affected: 0 });
+                return Ok((QueryOutput::Mutated { affected: 0 }, None));
             }
             engine.ensure_direct_mutation_allowed(&ir)?;
             let (_tenant_guard, primary_coll) =
@@ -4497,7 +4733,7 @@ impl Session {
             };
             engine.attach_and_validate_check_constraints(&mut plan)?;
 
-            let out = {
+            let (out, pos) = {
                 let mut guard = engine
                     .inner
                     .managed_txns
@@ -4511,7 +4747,21 @@ impl Session {
                         "transaction belongs to a different principal",
                     ));
                 }
-                if info_schema::plan_uses_info_schema(&plan) {
+                if collect_positional {
+                    let info_map = if info_schema::plan_uses_info_schema(&plan) {
+                        info_schema::build_info_schema_map(&engine, &principal)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let (o, p, _) = execute_in_txn_positional(
+                        &mut managed.txn,
+                        &plan,
+                        &engine.inner.config.exec_limits,
+                        &cancel_token,
+                        &info_map,
+                    )?;
+                    (o, p)
+                } else if info_schema::plan_uses_info_schema(&plan) {
                     let info_map = info_schema::build_info_schema_map(&engine, &principal)?;
                     let (o, _) = execute_in_txn_with_info_schema(
                         &mut managed.txn,
@@ -4520,17 +4770,23 @@ impl Session {
                         &cancel_token,
                         &info_map,
                     )?;
-                    o
+                    (o, None)
                 } else {
-                    execute_in_txn(
+                    let o = execute_in_txn(
                         &mut managed.txn,
                         &plan,
                         &engine.inner.config.exec_limits,
                         &cancel_token,
-                    )?
+                    )?;
+                    (o, None)
                 }
             };
-            engine.apply_row_field_policy_to_output(&principal, primary_coll.as_deref(), out)
+            engine.apply_row_field_policy_to_positional(
+                &principal,
+                primary_coll.as_deref(),
+                out,
+                pos,
+            )
         })
         .await
         .map_err(|e| VartaError::internal(format!("managed query panicked: {e}")))?

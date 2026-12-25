@@ -985,7 +985,18 @@ impl<'a> SqlParser<'a> {
                 } else {
                     let col = self.expect_ident("column name")?;
                     let ty_kw = self.expect_ident("column type")?;
+                    let mut nullable = true;
+                    let mut col_identity: Option<IdentitySpec> = None;
                     let field_type = match ty_kw.to_ascii_uppercase().as_str() {
+                        "SERIAL" | "BIGSERIAL" => {
+                            nullable = false;
+                            col_identity = Some(IdentitySpec {
+                                dialect: IdentityDialect::Postgres,
+                                always: false,
+                                sequence_name: format!("{table}_{col}_seq"),
+                            });
+                            FieldType::Int
+                        }
                         "TEXT" => FieldType::String,
                         "VARCHAR" => {
                             if self.peek_kind() == Some(&SqlTokenKind::LParen) {
@@ -1078,8 +1089,6 @@ impl<'a> SqlParser<'a> {
                             )));
                         }
                     };
-                    let mut nullable = true;
-                    let mut col_identity: Option<IdentitySpec> = None;
                     loop {
                         if self.consume_kw("PRIMARY") {
                             self.expect_kw("KEY")?;
@@ -1095,6 +1104,11 @@ impl<'a> SqlParser<'a> {
                         } else if self.consume_kw("NULL") {
                             nullable = true;
                         } else if self.consume_kw("GENERATED") {
+                            if col_identity.is_some() {
+                                return Err(VartaError::invalid_query(format!(
+                                    "column '{col}' already has an identity/SERIAL specification"
+                                )));
+                            }
                             let always = if self.consume_kw("ALWAYS") {
                                 true
                             } else if self.consume_kw("BY") {
@@ -1205,7 +1219,15 @@ impl<'a> SqlParser<'a> {
                 unique_indexes,
             });
         }
-        if self.consume_kw("INDEX") {
+        let unique_index = if self.consume_kw("UNIQUE") {
+            self.expect_kw("INDEX")?;
+            Some(true)
+        } else if self.consume_kw("INDEX") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(unique) = unique_index {
             let _idx_name = self.expect_ident("index name")?;
             self.expect_kw("ON")?;
             let table = self.expect_ident("table name")?;
@@ -1220,6 +1242,7 @@ impl<'a> SqlParser<'a> {
             return Ok(IrStatement::CreateIndex {
                 collection: table,
                 field: col,
+                unique,
             });
         }
         if self.consume_kw("BRANCH") {
@@ -1381,8 +1404,15 @@ impl<'a> SqlParser<'a> {
         let table = self.expect_ident("table name")?;
         self.expect_kind(&SqlTokenKind::LParen, "'('")?;
         let mut cols = Vec::new();
+        let mut seen_cols = BTreeSet::new();
         loop {
-            cols.push(self.expect_ident("column name")?);
+            let col = self.expect_ident("column name")?;
+            if !seen_cols.insert(col.clone()) {
+                return Err(VartaError::invalid_query(format!(
+                    "duplicate column '{col}' in INSERT"
+                )));
+            }
+            cols.push(col);
             if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                 self.next();
             } else {
@@ -1404,35 +1434,40 @@ impl<'a> SqlParser<'a> {
             None
         };
         self.expect_kw("VALUES")?;
-        self.expect_kind(&SqlTokenKind::LParen, "'('")?;
-        let mut vals = Vec::new();
+        let mut objects = Vec::new();
         loop {
-            vals.push(self.parse_value_expr()?);
+            self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+            let mut vals = Vec::new();
+            loop {
+                vals.push(self.parse_value_expr()?);
+                if self.peek_kind() == Some(&SqlTokenKind::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+            if cols.len() != vals.len() {
+                return Err(VartaError::invalid_query(format!(
+                    "INSERT column count ({}) does not match VALUES count ({})",
+                    cols.len(),
+                    vals.len()
+                )));
+            }
+            let mut object = BTreeMap::new();
+            for (c, v) in cols.iter().cloned().zip(vals) {
+                object.insert(c, v);
+            }
+            object.entry("_id".to_string()).or_insert_with(|| {
+                ValueExpr::Literal(Value::String(uuid::Uuid::new_v4().to_string()))
+            });
+            objects.push(object);
             if self.peek_kind() == Some(&SqlTokenKind::Comma) {
                 self.next();
             } else {
                 break;
             }
         }
-        self.expect_kind(&SqlTokenKind::RParen, "')'")?;
-        if cols.len() != vals.len() {
-            return Err(VartaError::invalid_query(format!(
-                "INSERT column count ({}) does not match VALUES count ({})",
-                cols.len(),
-                vals.len()
-            )));
-        }
-        let mut object = BTreeMap::new();
-        for (c, v) in cols.into_iter().zip(vals) {
-            if object.insert(c.clone(), v).is_some() {
-                return Err(VartaError::invalid_query(format!(
-                    "duplicate column '{c}' in INSERT"
-                )));
-            }
-        }
-        object
-            .entry("_id".to_string())
-            .or_insert_with(|| ValueExpr::Literal(Value::String(uuid::Uuid::new_v4().to_string())));
         let on_conflict = if self.consume_kw("ON") {
             self.expect_kw("CONFLICT")?;
             let mut target_columns = Vec::new();
@@ -1487,12 +1522,20 @@ impl<'a> SqlParser<'a> {
         } else {
             output
         };
-        Ok(IrStatement::Insert {
-            collection: table,
-            object,
-            on_conflict,
-            output,
-        })
+        let mut stmts = Vec::with_capacity(objects.len());
+        for object in objects {
+            stmts.push(IrStatement::Insert {
+                collection: table.clone(),
+                object,
+                on_conflict: on_conflict.clone(),
+                output: output.clone(),
+            });
+        }
+        if stmts.len() == 1 {
+            Ok(stmts.remove(0))
+        } else {
+            Ok(IrStatement::TransactionBlock(stmts))
+        }
     }
 
     fn parse_update(&mut self, depth: usize) -> Result<IrStatement> {
@@ -1978,7 +2021,6 @@ impl<'a> SqlParser<'a> {
             self.next();
             select_all = true;
         } else {
-            let mut seen_out = BTreeSet::new();
             let mut auto_idx = 0usize;
             loop {
                 let is_agg = matches!(
@@ -2018,11 +2060,6 @@ impl<'a> SqlParser<'a> {
                     } else {
                         ident.to_ascii_lowercase()
                     };
-                    if !seen_out.insert(alias.clone()) {
-                        return Err(VartaError::invalid_query(format!(
-                            "duplicate SELECT output '{alias}'"
-                        )));
-                    }
                     projections.push(IrProjection {
                         output_name: alias.clone(),
                         path: alias.clone(),
@@ -2065,11 +2102,6 @@ impl<'a> SqlParser<'a> {
                     } else {
                         default_name
                     };
-                    if !seen_out.insert(output_name.clone()) {
-                        return Err(VartaError::invalid_query(format!(
-                            "duplicate SELECT output '{output_name}'"
-                        )));
-                    }
                     projections.push(IrProjection {
                         output_name,
                         path,
