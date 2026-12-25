@@ -542,6 +542,7 @@ async fn wave65_pitr_preserves_security_catalog_rbac_disabled_revoked_and_tenant
     drop(revoked);
     drop(owner);
     restored.shutdown_and_wait().await;
+    drop(restored);
 
     // Removing security_catalog.vdb from restored dir MUST fail closed on reopen.
     fs::remove_file(rst_dir.join(SECURITY_CATALOG_FILE)).unwrap();

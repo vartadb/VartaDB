@@ -906,6 +906,35 @@ impl Engine {
         shared_security: Option<Arc<SecurityManager>>,
         shared_audit: Option<Arc<ChainedAuditLog>>,
     ) -> Result<Self> {
+        // Acquire the directory lock (and recover journal/checkpoint) strictly BEFORE reading
+        // `security_catalog.vdb`, `audit/`, or `cdc/`. Otherwise a concurrent `Engine::open`
+        // racing with `EngineInner::drop` on another thread/process can read stale or unflushed
+        // audit/CDC segments (and fork the hash chain) before acquiring `DirectoryLock`.
+        let disk_opened = match &config.durability {
+            DurabilityMode::Disk {
+                data_dir,
+                disk_config,
+            } => {
+                let mut attempts = 0usize;
+                let res = loop {
+                    match DiskJournal::open(data_dir, disk_config) {
+                        Ok(res) => break res,
+                        Err(err)
+                            if err.code == varta_types::ErrorCode::StorageError
+                                && err.message.contains("already locked by another process")
+                                && attempts < 6 =>
+                        {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                Some(res)
+            }
+            DurabilityMode::Memory => None,
+        };
+
         let (security, security_catalog_gen) = match shared_security {
             Some(s) => (s, 0u64),
             None => match &config.durability {
@@ -1053,25 +1082,9 @@ impl Engine {
                 data_dir,
                 disk_config,
             } => {
-                let (journal, recovered) = {
-                    let mut attempts = 0usize;
-                    loop {
-                        match DiskJournal::open(data_dir, disk_config) {
-                            Ok(res) => break res,
-                            Err(err)
-                                if err.code == varta_types::ErrorCode::StorageError
-                                    && err
-                                        .message
-                                        .contains("already locked by another process")
-                                    && attempts < 6 =>
-                            {
-                                attempts += 1;
-                                std::thread::sleep(std::time::Duration::from_millis(15));
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                };
+                let (journal, recovered) = disk_opened.ok_or_else(|| {
+                    VartaError::internal("disk journal missing after lock acquisition")
+                })?;
                 let journal_arc = Arc::new(Mutex::new(journal));
                 let data_dir_buf = data_dir.clone();
                 let group_committer = if let Some(ref gc_cfg) = disk_config.group_commit {
