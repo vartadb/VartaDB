@@ -98,3 +98,24 @@ path = "fuzz_targets/vscript_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_pitr_manifest"
+path = "fuzz_targets/fuzz_pitr_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_backup_chunk_stream"
+path = "fuzz_targets/fuzz_backup_chunk_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_live_checkpoint_stream"
+path = "fuzz_targets/fuzz_live_checkpoint_stream.rs"
+test = false
+doc = false
+bench = false
