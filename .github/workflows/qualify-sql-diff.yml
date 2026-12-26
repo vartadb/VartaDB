@@ -40,7 +40,7 @@ jobs:
       - name: Checkout fixed SQLLogicTest harness (f0088df318)
         uses: actions/checkout@v4
         with:
-          ref: f0088df318c7d419ed7a5078f6c5368bc4b670bb
+          ref: f0088df3181f49c1f9773242c5c0237c900d8504
           path: harness
       - name: Checkout frozen RC7 Option 2 Engine (ddbde5f3be)
         uses: actions/checkout@v4
