@@ -53,10 +53,11 @@ jobs:
       - name: Install PostgreSQL 16 client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Run unit & integration tests (varta-migrate)
+      - name: Run unit & integration tests (varta-txn + varta-migrate)
         run: |
-          cargo fmt -p varta-migrate -- --check
-          cargo clippy -p varta-migrate --all-targets -- -D warnings
+          cargo fmt -p varta-txn -p varta-migrate -- --check
+          cargo clippy -p varta-txn -p varta-migrate --all-targets -- -D warnings
+          cargo test -p varta-txn
           cargo test -p varta-migrate
 
       - name: Load synthetic staging schema into PG16 & run report-only compatibility check
@@ -115,6 +116,7 @@ jobs:
           grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
 
       - name: Wave 67 Track E + ADDENDUM-001 — 100k default 16 MiB + all 6 hardening controls
+        shell: bash
         env:
           PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
           PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_100k"
@@ -140,8 +142,8 @@ jobs:
             --checkpoint "$CKPT" \
             --batch-size 1000 \
             --strict-snapshot-check \
-            --fail-on-batch beebly_clicks:2 > "$OUT_DIR/interrupted.log" 2>&1
-          FAIL_RC=$?
+            --fail-on-batch beebly_clicks:2 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
           set -e
           test "$FAIL_RC" -eq 10
           grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
@@ -229,6 +231,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
       - name: Wave 67 Track E + ADDENDUM-001 — 1M default 16 MiB scale, resume, probe & cutover drill
+        shell: bash
         env:
           PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_1m"
         run: |
@@ -251,8 +254,8 @@ jobs:
             --checkpoint "$CKPT" \
             --batch-size 1000 \
             --strict-snapshot-check \
-            --fail-on-batch beebly_clicks:5 > "$OUT_DIR/interrupted.log" 2>&1
-          FAIL_RC=$?
+            --fail-on-batch beebly_clicks:5 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
           set -e
           test "$FAIL_RC" -eq 10
           grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"

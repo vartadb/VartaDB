@@ -12,6 +12,14 @@
 //! probe (`--verify-corrupted-target-probe`), constraint/FK/sequence validation, and verified
 //! cutover/rollback drills with live post-rollback checksum reconciliation.
 //!
+//! Batch write note: each `--batch-size` batch runs inside a single durable `session.begin(None)`
+//! -> parameterized `INSERT ... ON CONFLICT (_id) DO NOTHING` -> `session.commit().await`
+//! transaction (1,000 WAL `fsync` commits for 1M rows at `--batch-size 1000`). Multi-row
+//! `INSERT` is not used inside `session.begin` because `varta-sql` lowers multi-row `INSERT` to
+//! `IrStatement::TransactionBlock`, which `varta-core` disallows inside an active managed
+//! session transaction, and autocommit 50-row chunks (default `VqlLimits::max_tokens=4096`)
+//! would multiply WAL `fsync`s 20x.
+//!
 //! Zero production data, zero proprietary credentials, zero `unsafe` code.
 
 #![forbid(unsafe_code)]
@@ -1815,6 +1823,8 @@ fn stream_pg_table_stats(
 ) -> StreamStats {
     let mut stats = StreamStats::default();
     let mut last_id = 0i64;
+    let t0 = Instant::now();
+    let mut next_progress = 100_000usize;
     loop {
         let batch = fetch_pg_batch(psql, spec, last_id, chunk_size);
         if batch.is_empty() {
@@ -1833,6 +1843,18 @@ fn stream_pg_table_stats(
                 lr.insert(col.name.to_string(), value_to_canonical_cell(&val));
             }
             record_row_stats(&mut stats, spec, &lr);
+        }
+        if stats.rows >= next_progress {
+            let elapsed_s = t0.elapsed().as_secs_f64().max(0.001);
+            println!(
+                "RECON_PROGRESS source=pg16 table={} rows={} elapsed_s={elapsed_s:.2} \
+                 rows_per_s={:.1}",
+                spec.name,
+                stats.rows,
+                (stats.rows as f64) / elapsed_s
+            );
+            let _ = std::io::stdout().flush();
+            next_progress = (stats.rows / 100_000 + 1) * 100_000;
         }
     }
     stats
@@ -1855,6 +1877,8 @@ async fn stream_varta_table_stats(
     );
     let mut stats = StreamStats::default();
     let mut last_id = 0i64;
+    let t0 = Instant::now();
+    let mut next_progress = 100_000usize;
     loop {
         let mut params = Params::new();
         params.insert("1".to_string(), Value::Int(last_id));
@@ -1881,6 +1905,18 @@ async fn stream_varta_table_stats(
                 lr.insert(col.name.to_string(), value_to_canonical_cell(v));
             }
             record_row_stats(&mut stats, spec, &lr);
+        }
+        if stats.rows >= next_progress {
+            let elapsed_s = t0.elapsed().as_secs_f64().max(0.001);
+            println!(
+                "RECON_PROGRESS source=vartadb table={} rows={} elapsed_s={elapsed_s:.2} \
+                 rows_per_s={:.1}",
+                spec.name,
+                stats.rows,
+                (stats.rows as f64) / elapsed_s
+            );
+            let _ = std::io::stdout().flush();
+            next_progress = (stats.rows / 100_000 + 1) * 100_000;
         }
     }
     stats
@@ -2485,6 +2521,9 @@ async fn main() {
         if prog.completed {
             continue;
         }
+        let t_table = Instant::now();
+        let mut table_rows_this_run = 0usize;
+        let table_target_rows = current_bounds[spec.name].row_count;
         loop {
             if let Some((ftbl, fidx)) = cli.fail_on_batch.as_ref() {
                 if ftbl == spec.name && *fidx == prog.batches_done {
@@ -2501,6 +2540,7 @@ async fn main() {
                         "SimulatedFault table={} batch_index={} last_id={} max_frame_bytes={}",
                         spec.name, prog.batches_done, prog.last_id, cli.max_frame_bytes
                     );
+                    let _ = std::io::stderr().flush();
                     std::process::exit(EXIT_SIMULATED_FAULT);
                 }
             }
@@ -2516,14 +2556,37 @@ async fn main() {
             prog.last_id = max_id;
             prog.batches_done += 1;
             prog.rows_committed += batch_len;
+            table_rows_this_run += batch_len;
             rows_migrated_this_run += batch_len;
             ckpt.tables.insert(spec.name.to_string(), prog.clone());
             atomic_write_json_fsync(&cli.checkpoint, &ckpt).expect("save batch checkpoint");
+            if prog.batches_done == 1 || prog.batches_done.is_multiple_of(10) {
+                let elapsed_s = t_table.elapsed().as_secs_f64().max(0.001);
+                println!(
+                    "PROGRESS table={} rows_committed={}/{} batches={} last_id={} \
+                     elapsed_s={elapsed_s:.2} rows_per_s={:.1} rss_kib={:?}",
+                    spec.name,
+                    prog.rows_committed,
+                    table_target_rows,
+                    prog.batches_done,
+                    prog.last_id,
+                    (table_rows_this_run as f64) / elapsed_s,
+                    read_proc_status_kib("VmRSS:")
+                );
+                let _ = std::io::stdout().flush();
+            }
         }
+        let elapsed_s = t_table.elapsed().as_secs_f64().max(0.001);
         println!(
-            "TABLE_LOADED table={} rows_committed={} batches={}",
-            spec.name, prog.rows_committed, prog.batches_done
+            "TABLE_LOADED table={} rows_committed={} batches={} elapsed_s={elapsed_s:.2} \
+             rows_per_s={:.1} rss_kib={:?}",
+            spec.name,
+            prog.rows_committed,
+            prog.batches_done,
+            (table_rows_this_run as f64) / elapsed_s,
+            read_proc_status_kib("VmRSS:")
         );
+        let _ = std::io::stdout().flush();
     }
     let migrate_ms = t_mig.elapsed().as_millis();
 
