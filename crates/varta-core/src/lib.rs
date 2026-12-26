@@ -6233,27 +6233,6 @@ impl Drop for RestoreStagingGuard {
     }
 }
 
-/// Restores an encrypted backup with optional Point-in-Time Recovery (`target_seq`) (`M11-02`,
-/// `ADR-0036`).
-///
-/// Security-preserving fail-closed contract:
-/// - Restores and AEAD-validates the backup's **backup-time** `security_catalog.vdb` snapshot
-///   (and writes `security_catalog.initialized`) **before** publishing `manifest.vdb` on both
-///   full restores (`target_seq = None`) and targeted WAL PITR (`target_seq = Some(seq)`), so
-///   backup-time disabled accounts, revoked grants, rotated passwords, and owner bootstrap
-///   fencing are always preserved (never silently dropped or downgraded to an empty security
-///   state). Security changes made **after** the backup was taken are not in the snapshot and
-///   must be re-applied and verified by operators after restore.
-/// - Fails closed before creating `target_dir` if the manifest declares
-///   `has_security_catalog` without `security_catalog.vdb`, if
-///   `security_catalog.initialized` exists without `security_catalog.vdb`, if a v2 backup
-///   contains an undeclared `security_catalog.vdb`, or if the catalog is corrupt/wrong-key.
-/// - For targeted PITR (`target_seq = Some(seq)`), requires either a contiguous WAL archive
-///   covering `1..=seq` (rejecting gaps, duplicates, missing segments, torn trailing frames,
-///   and unreachable `target_seq`), or `wal_archive_file == None` with `seq == state.seq`.
-/// - Emits canonical v1 `manifest.vdb` (`checkpoint_file: None`, `checkpoint_chunked: false`,
-///   `checkpoint_generation: 0`) for WAL-only PITR and v2 chunked `manifest.vdb` for
-///   checkpoint restores. Cleans up staged files on failure so no partial directory remains.
 /// Explicit target coordinate for Point-in-Time Recovery (`W71-PITR-SEQ-DRIFT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PitrTarget {
@@ -6307,14 +6286,33 @@ pub fn restore_pitr_to_wal_seq(
     )
 }
 
-/// Legacy compatibility entry point for checkpoint restore (`target_seq = None`) or
-/// **WAL frame-sequence** PITR (`target_seq = Some(wal_seq)`).
+/// Restores an encrypted backup with optional Point-in-Time Recovery (`target_seq`) (`M11-02`,
+/// `ADR-0036`).
 ///
 /// **Warning (`W71-PITR-SEQ-DRIFT`):** `target_seq` is interpreted as a 1-based **WAL frame
 /// sequence** (`EngineMetrics::latest_wal_seq`), NOT a DML `CommitSeq`. Prefer
 /// [`restore_pitr_to_commit_seq`] when targeting `EngineMetrics::latest_commit_seq` or
 /// `commit_managed_idempotent` return values, or [`restore_pitr_to_wal_seq`] when targeting
 /// explicit WAL frame numbers.
+///
+/// Security-preserving fail-closed contract:
+/// - Restores and AEAD-validates the backup's **backup-time** `security_catalog.vdb` snapshot
+///   (and writes `security_catalog.initialized`) **before** publishing `manifest.vdb` on both
+///   full restores (`target_seq = None`) and targeted WAL PITR (`target_seq = Some(seq)`), so
+///   backup-time disabled accounts, revoked grants, rotated passwords, and owner bootstrap
+///   fencing are always preserved (never silently dropped or downgraded to an empty security
+///   state). Security changes made **after** the backup was taken are not in the snapshot and
+///   must be re-applied and verified by operators after restore.
+/// - Fails closed before creating `target_dir` if the manifest declares
+///   `has_security_catalog` without `security_catalog.vdb`, if
+///   `security_catalog.initialized` exists without `security_catalog.vdb`, if a v2 backup
+///   contains an undeclared `security_catalog.vdb`, or if the catalog is corrupt/wrong-key.
+/// - For targeted PITR (`target_seq = Some(wal_seq)`), requires either a contiguous WAL archive
+///   covering `1..=wal_seq` (rejecting gaps, duplicates, missing segments, torn trailing frames,
+///   and unreachable targets), or `wal_archive_file == None` with `wal_seq == ckpt_seq`.
+/// - Emits canonical v1 `manifest.vdb` (`checkpoint_file: None`, `checkpoint_chunked: false`,
+///   `checkpoint_generation: 0`) for WAL-only PITR and v2 chunked `manifest.vdb` for
+///   checkpoint restores. Cleans up staged files on failure so no partial directory remains.
 pub fn restore_pitr(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
