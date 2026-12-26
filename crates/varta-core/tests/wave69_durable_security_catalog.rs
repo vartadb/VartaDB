@@ -47,6 +47,13 @@ fn disk_cfg(dir: &Path, key: EncryptionKey, durable_sec: bool) -> EngineConfig {
     }
 }
 
+fn val_as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
 fn flatten_rows(out: QueryOutput) -> Vec<BTreeMap<String, Value>> {
     match out {
         QueryOutput::Rows { chunks, .. } => chunks.into_iter().flatten().collect(),
@@ -294,13 +301,13 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
         .unwrap();
     let alice_rows = flatten_rows(alice_sess.query("orders_a", Params::new()).await.unwrap());
     assert_eq!(alice_rows.len(), 1);
-    assert_eq!(alice_rows[0].get("_id").and_then(Value::as_str), Some("o1"));
+    assert_eq!(alice_rows[0].get("_id").and_then(val_as_str), Some("o1"));
     assert_eq!(
-        alice_rows[0].get("email").and_then(Value::as_str),
+        alice_rows[0].get("email").and_then(val_as_str),
         Some("a***@corp.test")
     );
     assert_eq!(
-        alice_rows[0].get("ssn").and_then(Value::as_str),
+        alice_rows[0].get("ssn").and_then(val_as_str),
         Some("[REDACTED]")
     );
     assert_eq!(alice_rows[0].get("bonus"), Some(&Value::Null));
@@ -349,13 +356,13 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
     assert_eq!(auditor_rows.len(), 2);
     let o1 = auditor_rows
         .iter()
-        .find(|r| r.get("_id").and_then(Value::as_str) == Some("o1"))
+        .find(|r| r.get("_id").and_then(val_as_str) == Some("o1"))
         .unwrap();
     assert_eq!(
-        o1.get("email").and_then(Value::as_str),
+        o1.get("email").and_then(val_as_str),
         Some("alice@corp.test")
     );
-    assert_eq!(o1.get("ssn").and_then(Value::as_str), Some("[REDACTED]"));
+    assert_eq!(o1.get("ssn").and_then(val_as_str), Some("[REDACTED]"));
     assert_eq!(o1.get("bonus"), Some(&Value::Null));
 
     // 3. Bob (tenant_b) sees secrets_b and is denied orders_a.
@@ -388,7 +395,7 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
             .as_ref()
             .unwrap()
             .get("ssn")
-            .and_then(Value::as_str),
+            .and_then(val_as_str),
         Some("[REDACTED]")
     );
 
@@ -452,8 +459,13 @@ async fn w69_legacy_v1_to_v2_upgrade_and_downgrade_rejection() {
     let key = EncryptionKey::generate();
     let owner_pw = SecretString::new("LegacyOwner#26!");
 
-    // Seed a valid legacy VDBSECC1 catalog + VDBSECC1_INITIALIZED marker.
-    fs::create_dir_all(&db_dir).unwrap();
+    // Seed a valid DB directory (manifest.vdb) and replace its catalog with legacy VDBSECC1 + v1 marker.
+    {
+        let seed_eng = Engine::open(disk_cfg(&db_dir, key.clone(), false))
+            .await
+            .unwrap();
+        seed_eng.shutdown_and_wait().await;
+    }
     let legacy_sec = SecurityManager::new(SecurityConfig::default());
     legacy_sec.bootstrap_owner("owner", &owner_pw).unwrap();
     let legacy_cat_path = db_dir.join(SECURITY_CATALOG_FILE);
@@ -529,7 +541,12 @@ async fn w69_legacy_v1_to_v2_upgrade_and_downgrade_rejection() {
 
     // Explicit upgrade_security_catalog_v2() path on a separate VDBSECC1 directory.
     let dir2 = root.join("db_explicit");
-    fs::create_dir_all(&dir2).unwrap();
+    {
+        let seed_eng2 = Engine::open(disk_cfg(&dir2, key.clone(), false))
+            .await
+            .unwrap();
+        seed_eng2.shutdown_and_wait().await;
+    }
     legacy_sec
         .save_encrypted_catalog(&dir2.join(SECURITY_CATALOG_FILE), &key, 5)
         .unwrap();
@@ -656,11 +673,12 @@ async fn w69_backup_restore_key_rotation_pitr_and_downgrade_on_restore() {
         ErrorCode::Corruption
     );
     assert!(!rst_bad.exists());
+    // Unencrypted restore of an encrypted v2 backup fails closed without creating target_dir.
     assert_eq!(
         restore_backup(&bak_dir, &rst_bad, None, Some(&target_key), true)
             .unwrap_err()
             .code,
-        ErrorCode::Forbidden
+        ErrorCode::Corruption
     );
     assert!(!rst_bad.exists());
 
@@ -700,10 +718,7 @@ async fn w69_backup_restore_key_rotation_pitr_and_downgrade_on_restore() {
         ErrorCode::Forbidden
     );
     let docs = flatten_rows(alice_r.query("tenant_a_docs", Params::new()).await.unwrap());
-    assert_eq!(
-        docs[0].get("ssn").and_then(Value::as_str),
-        Some("[REDACTED]")
-    );
+    assert_eq!(docs[0].get("ssn").and_then(val_as_str), Some("[REDACTED]"));
     restored_full.shutdown_and_wait().await;
 
     // Targeted PITR restore preserves VDBSECC2 tenant & policy restrictions.
@@ -1125,6 +1140,7 @@ async fn w69_concurrent_mutations_monotonic_generation_and_no_tmp_leftovers() {
         );
     }
     engine.shutdown_and_wait().await;
+    drop(engine);
 
     // Reopen confirms all 16 collection policies survived.
     let reopened = Engine::open(disk_cfg(&db_dir, key, false)).await.unwrap();

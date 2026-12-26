@@ -225,6 +225,10 @@ impl fmt::Debug for PersistedOidcState {
     }
 }
 
+/// Decoded OIDC runtime state: either an active verifier or pending `(issuer, audience)` metadata
+/// when secret storage is external-only.
+pub type ResolvedOidcVerifier = (Option<OidcVerifier>, Option<(String, String)>);
+
 impl PersistedOidcState {
     /// Captures verifier metadata and role grants for persistence, optionally omitting the
     /// HMAC secret when `external_secret_only` is `true`.
@@ -252,7 +256,7 @@ impl PersistedOidcState {
 
     /// Reconstructs an [`OidcVerifier`] if `hmac_secret_b64` is present, or returns pending
     /// `(issuer, audience)` metadata when secret storage is external-only.
-    pub fn to_verifier(&self) -> Result<(Option<OidcVerifier>, Option<(String, String)>)> {
+    pub fn to_verifier(&self) -> Result<ResolvedOidcVerifier> {
         match &self.hmac_secret_b64 {
             Some(encoded) => {
                 let decoded = decode_hmac_secret_b64(encoded)?;
