@@ -5712,7 +5712,9 @@ pub fn restore_pitr(
                     return Err(VartaError::corruption("backup manifest is truncated"));
                 }
             };
-            let ckpt_name = manifest.checkpoint_file.as_deref().unwrap_or("backup.vdb");
+            let ckpt_name = validate_wal_archive_name(
+                manifest.checkpoint_file.as_deref().unwrap_or("backup.vdb"),
+            )?;
             let b_file = fs::File::open(backup_dir.join(ckpt_name)).map_err(|e| {
                 VartaError::corruption(format!("backup payload '{ckpt_name}' missing: {e}"))
             })?;
@@ -5845,6 +5847,18 @@ pub fn restore_pitr(
     })?;
     let mut staging_guard = RestoreStagingGuard::new(target_dir.to_path_buf(), created_dir);
 
+    // Persist backup-time security catalog and marker before WAL/checkpoint files and
+    // before manifest.vdb so a crash mid-restore can never expose restored data without
+    // its security catalog.
+    if let Some((mgr, tk, gen)) = restored_sec_cat {
+        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
+        atomic_write_and_replace(
+            &target_dir.join("security_catalog.init.tmp"),
+            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+            b"VDBSECC1_INITIALIZED\n",
+        )?;
+    }
+
     if use_wal_pitr {
         if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
             let last_seq = stream_pitr_wal_restore(
@@ -5855,15 +5869,6 @@ pub fn restore_pitr(
                 target_cipher.as_ref(),
                 max_frame,
             )?;
-            // Restore & persist security catalog and marker BEFORE publishing manifest.vdb.
-            if let Some((mgr, tk, gen)) = restored_sec_cat {
-                mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
-                atomic_write_and_replace(
-                    &target_dir.join("security_catalog.init.tmp"),
-                    &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-                    b"VDBSECC1_INITIALIZED\n",
-                )?;
-            }
             // Canonical WAL-only manifest uses v1 (DiskJournal::open requires v2 manifests to
             // reference a chunked VDLI checkpoint with generation >= 1).
             let target_manifest = Manifest {
@@ -5903,15 +5908,6 @@ pub fn restore_pitr(
         restored_gen,
         varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
     )?;
-
-    if let Some((mgr, tk, gen)) = restored_sec_cat {
-        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
-        atomic_write_and_replace(
-            &target_dir.join("security_catalog.init.tmp"),
-            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-            b"VDBSECC1_INITIALIZED\n",
-        )?;
-    }
 
     let target_manifest = Manifest {
         format_version: FORMAT_VERSION_V2,

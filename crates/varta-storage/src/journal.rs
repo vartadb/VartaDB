@@ -383,6 +383,38 @@ impl DiskJournal {
                 }
             }
         } else {
+            // Fail closed if database artifacts exist without manifest.vdb (e.g., deleted
+            // manifest or interrupted restore killed mid-flight before manifest publication).
+            for entry in std::fs::read_dir(&dir).map_err(|e| {
+                VartaError::storage_error(format!(
+                    "failed to inspect data directory '{}': {e}",
+                    dir.display()
+                ))
+            })? {
+                let entry = entry.map_err(|e| {
+                    VartaError::storage_error(format!(
+                        "failed to read entry in data directory '{}': {e}",
+                        dir.display()
+                    ))
+                })?;
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                let is_orphan_artifact = name == WAL_FILE
+                    || name == "wal.tmp"
+                    || name == "manifest.tmp"
+                    || name == "security_catalog.vdb"
+                    || name == "security_catalog.initialized"
+                    || name == "security_catalog.init.tmp"
+                    || name.starts_with("ckpt_")
+                    || name.starts_with(".security_catalog.vdb.tmp.");
+                if is_orphan_artifact {
+                    return Err(VartaError::corruption(format!(
+                        "manifest file missing in '{}' while database artifact '{}' is present; refusing fail-open initialization",
+                        dir.display(),
+                        name
+                    )));
+                }
+            }
             let m = Manifest {
                 format_version: FORMAT_VERSION,
                 encrypted,

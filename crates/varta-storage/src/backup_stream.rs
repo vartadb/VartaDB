@@ -107,7 +107,16 @@ fn atomic_write_file(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> Result
             tmp_path.display(),
             final_path.display()
         ))
-    })
+    })?;
+    if let Some(parent) = final_path.parent() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Peeks the 2-byte little-endian frame version from `manifest.vdb` without loading its payload.
