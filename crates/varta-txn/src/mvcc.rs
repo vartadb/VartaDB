@@ -16,6 +16,96 @@ pub(crate) struct VersionEntry {
     pub doc: Option<Document>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum VersionChain {
+    /// Common single-version case stored inline to avoid `Vec`'s `MIN_NON_ZERO_CAP = 4`
+    /// heap allocation per document.
+    Single(VersionEntry),
+    Multi(Vec<VersionEntry>),
+}
+
+impl VersionChain {
+    #[inline]
+    fn as_slice(&self) -> &[VersionEntry] {
+        match self {
+            Self::Single(entry) => std::slice::from_ref(entry),
+            Self::Multi(entries) => entries.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn latest_seq(&self) -> CommitSeq {
+        match self {
+            Self::Single(entry) => entry.seq,
+            Self::Multi(entries) => entries.last().map_or(0, |e| e.seq),
+        }
+    }
+
+    fn visible_at(&self, snapshot_seq: CommitSeq) -> Option<&Document> {
+        let chain = self.as_slice();
+        let idx = chain.partition_point(|e| e.seq <= snapshot_seq);
+        if idx == 0 {
+            return None;
+        }
+        chain[idx - 1].doc.as_ref()
+    }
+
+    fn has_version_at(&self, snapshot_seq: CommitSeq) -> bool {
+        let chain = self.as_slice();
+        chain.partition_point(|e| e.seq <= snapshot_seq) > 0
+    }
+
+    fn push(&mut self, entry: VersionEntry) {
+        match self {
+            Self::Multi(v) => v.push(entry),
+            Self::Single(_) => {
+                let mut v = Vec::with_capacity(2);
+                let prev = std::mem::replace(self, Self::Multi(Vec::new()));
+                if let Self::Single(first) = prev {
+                    v.push(first);
+                }
+                v.push(entry);
+                *self = Self::Multi(v);
+            }
+        }
+    }
+
+    /// Reclaims superseded versions strictly before `safe_gc_seq`.
+    /// Returns `(reclaimed_count, remove_record_entry)`.
+    fn gc_before(&mut self, safe_gc_seq: CommitSeq) -> (usize, bool) {
+        match self {
+            Self::Single(e) => {
+                if e.seq <= safe_gc_seq && e.doc.is_none() {
+                    (1, true)
+                } else {
+                    (0, false)
+                }
+            }
+            Self::Multi(chain) => {
+                let mut reclaimed = 0usize;
+                let cut = chain.partition_point(|e| e.seq <= safe_gc_seq);
+                if cut > 1 {
+                    let drop_count = cut - 1;
+                    chain.drain(0..drop_count);
+                    reclaimed += drop_count;
+                }
+                if chain.len() == 1 {
+                    if chain[0].seq <= safe_gc_seq && chain[0].doc.is_none() {
+                        return (reclaimed + 1, true);
+                    }
+                    if let Some(only) = chain.pop() {
+                        *self = Self::Single(only);
+                    }
+                }
+                (reclaimed, false)
+            }
+        }
+    }
+}
+
+pub(crate) type ExportedVersionBatchJson =
+    (Option<RecordId>, Vec<(String, CommitSeq, Option<String>)>);
+
 type CompositeIndexEntries = BTreeSet<(Vec<IndexKey>, RecordId)>;
 type CompositeIndexState = (Vec<String>, CompositeIndexEntries);
 
@@ -23,7 +113,7 @@ type SingleFieldIndex = BTreeMap<IndexKey, BTreeSet<RecordId>>;
 
 #[derive(Debug, Default)]
 pub(crate) struct MvccCollection {
-    versions: BTreeMap<RecordId, Vec<VersionEntry>>,
+    versions: BTreeMap<RecordId, VersionChain>,
     /// Candidate single-field index entries `key -> set<id>` preserved across snapshots until GC.
     indexes: BTreeMap<String, SingleFieldIndex>,
     /// Candidate composite/unique index entries `(fields, set<(tuple, id)>)` keyed by index name.
@@ -32,20 +122,14 @@ pub(crate) struct MvccCollection {
 
 impl MvccCollection {
     pub fn visible_at(&self, id: &RecordId, snapshot_seq: CommitSeq) -> Option<&Document> {
-        let chain = self.versions.get(id)?;
-        // `chain` is sorted ascending by `seq`. Find the latest entry with `seq <= snapshot_seq`.
-        let idx = chain.partition_point(|e| e.seq <= snapshot_seq);
-        if idx == 0 {
-            return None;
-        }
-        chain[idx - 1].doc.as_ref()
+        self.versions.get(id)?.visible_at(snapshot_seq)
     }
 
     /// Returns `true` if a version (including a `None` tombstone) exists at `<= snapshot_seq`.
     pub fn has_version_at(&self, id: &RecordId, snapshot_seq: CommitSeq) -> bool {
         self.versions
             .get(id)
-            .is_some_and(|chain| chain.partition_point(|e| e.seq <= snapshot_seq) > 0)
+            .is_some_and(|chain| chain.has_version_at(snapshot_seq))
     }
 
     pub fn all_ids(&self) -> impl Iterator<Item = &RecordId> {
@@ -53,10 +137,7 @@ impl MvccCollection {
     }
 
     pub fn latest_seq(&self, id: &RecordId) -> CommitSeq {
-        self.versions
-            .get(id)
-            .and_then(|chain| chain.last())
-            .map_or(0, |e| e.seq)
+        self.versions.get(id).map_or(0, VersionChain::latest_seq)
     }
 
     pub fn apply_mutation(&mut self, seq: CommitSeq, id: RecordId, doc: Option<Document>) {
@@ -73,14 +154,19 @@ impl MvccCollection {
                 }
             }
         }
-        let chain = self.versions.entry(id).or_default();
-        chain.push(VersionEntry { seq, doc });
+        match self.versions.get_mut(&id) {
+            Some(chain) => chain.push(VersionEntry { seq, doc }),
+            None => {
+                self.versions
+                    .insert(id, VersionChain::Single(VersionEntry { seq, doc }));
+            }
+        }
     }
 
     pub fn create_index(&mut self, field: String) -> Result<()> {
         let mut key_map: SingleFieldIndex = BTreeMap::new();
         for (id, chain) in &self.versions {
-            for entry in chain {
+            for entry in chain.as_slice() {
                 if let Some(ref doc) = entry.doc {
                     let key = index_key_for_doc(doc, &field)?;
                     key_map.entry(key).or_default().insert(id.clone());
@@ -95,7 +181,7 @@ impl MvccCollection {
         let mut set = BTreeSet::new();
         let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
         for (id, chain) in &self.versions {
-            for entry in chain {
+            for entry in chain.as_slice() {
                 if let Some(ref doc) = entry.doc {
                     let tuple = index_key_tuple_for_doc(doc, &field_refs)?;
                     set.insert((tuple, id.clone()));
@@ -208,12 +294,49 @@ impl MvccCollection {
     pub fn export_all_versions(&self) -> Vec<(RecordId, CommitSeq, Option<Document>)> {
         let mut out = Vec::new();
         for (id, chain) in &self.versions {
-            for entry in chain {
+            for entry in chain.as_slice() {
                 out.push((id.clone(), entry.seq, entry.doc.clone()));
             }
         }
         out.sort_by_key(|(_, seq, _)| *seq);
         out
+    }
+
+    /// Exports up to `max_records` records strictly after `after_id`, serializing document
+    /// payloads directly from `&Document` (zero `Document`/`BTreeMap` clones).
+    /// Entries with `seq > max_seq` are skipped. Returns `(next_cursor, entries)`.
+    pub fn export_version_batch_json(
+        &self,
+        after_id: Option<&RecordId>,
+        max_seq: CommitSeq,
+        max_records: usize,
+    ) -> Result<ExportedVersionBatchJson> {
+        let start = match after_id {
+            Some(prev) => Bound::Excluded(prev),
+            None => Bound::Unbounded,
+        };
+        let mut out = Vec::new();
+        let mut count = 0usize;
+        let mut last_id: Option<RecordId> = None;
+        for (id, chain) in self.versions.range((start, Bound::Unbounded)) {
+            if count >= max_records {
+                break;
+            }
+            for entry in chain.as_slice() {
+                if entry.seq > max_seq {
+                    continue;
+                }
+                let doc_json = match &entry.doc {
+                    Some(d) => Some(varta_types::document_to_canonical_json_string(d)?),
+                    None => None,
+                };
+                out.push((id.as_str().to_string(), entry.seq, doc_json));
+            }
+            last_id = Some(id.clone());
+            count += 1;
+        }
+        let next_cursor = if count == max_records { last_id } else { None };
+        Ok((next_cursor, out))
     }
 
     pub fn scan_at(&self, snapshot_seq: CommitSeq) -> Vec<Document> {
@@ -375,17 +498,10 @@ impl MvccCollection {
         let mut empty_ids = Vec::new();
 
         for (id, chain) in &mut self.versions {
-            // Keep the latest version at or before `safe_gc_seq` plus all versions > `safe_gc_seq`.
-            let cut = chain.partition_point(|e| e.seq <= safe_gc_seq);
-            if cut > 1 {
-                let drop_count = cut - 1;
-                chain.drain(0..drop_count);
-                reclaimed += drop_count;
-            }
-            // If only a single tombstone remains and its seq <= safe_gc_seq, it can be dropped.
-            if chain.len() == 1 && chain[0].seq <= safe_gc_seq && chain[0].doc.is_none() {
+            let (dropped, remove_id) = chain.gc_before(safe_gc_seq);
+            reclaimed += dropped;
+            if remove_id {
                 empty_ids.push(id.clone());
-                reclaimed += 1;
             }
         }
 
@@ -404,7 +520,7 @@ impl MvccCollection {
         for field in fields {
             let mut key_map: SingleFieldIndex = BTreeMap::new();
             for (id, chain) in &self.versions {
-                for entry in chain {
+                for entry in chain.as_slice() {
                     if let Some(ref doc) = entry.doc {
                         if let Ok(key) = index_key_for_doc(doc, &field) {
                             key_map.entry(key).or_default().insert(id.clone());
@@ -508,9 +624,17 @@ impl MvccStore {
             false,
             &self.limits,
         )?;
-        coll.create_composite_index(name.clone(), fields.clone())?;
-        if fields.len() == 1 && !coll.indexes.contains_key(&fields[0]) {
-            coll.create_index(fields[0].clone())?;
+        // Non-unique single-field indexes only need `coll.indexes[field]`; skip duplicating
+        // them in `coll.composite_indexes` (which is only queried for composite or unique lookups).
+        if fields.len() == 1 && !unique {
+            if !coll.indexes.contains_key(&fields[0]) {
+                coll.create_index(fields[0].clone())?;
+            }
+        } else {
+            coll.create_composite_index(name.clone(), fields.clone())?;
+            if fields.len() == 1 && !coll.indexes.contains_key(&fields[0]) {
+                coll.create_index(fields[0].clone())?;
+            }
         }
         self.catalog.mark_index_online(collection, &name)?;
         Ok(())
@@ -559,15 +683,16 @@ impl MvccCollection {
     pub(crate) fn collect_versions_at_seq(&self, target_seq: CommitSeq) -> Vec<SeqVersionSlice> {
         let mut out = Vec::new();
         for (id, chain) in &self.versions {
-            if let Ok(idx) = chain.binary_search_by_key(&target_seq, |e| e.seq) {
+            let slice = chain.as_slice();
+            if let Ok(idx) = slice.binary_search_by_key(&target_seq, |e| e.seq) {
                 let has_prior_in_store = idx > 0;
                 let before_doc = if has_prior_in_store {
-                    chain[idx - 1].doc.clone()
+                    slice[idx - 1].doc.clone()
                 } else {
                     None
                 };
-                let after_doc = chain[idx].doc.clone();
-                let latest_seq = chain.last().map_or(0, |e| e.seq);
+                let after_doc = slice[idx].doc.clone();
+                let latest_seq = chain.latest_seq();
                 out.push(SeqVersionSlice {
                     id: id.clone(),
                     before_doc,
@@ -578,5 +703,117 @@ impl MvccCollection {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn mk_doc(id: &str, bucket: i64, amount: i64) -> Document {
+        let mut fields = BTreeMap::new();
+        fields.insert("_id".to_string(), Value::String(id.to_string()));
+        fields.insert("bucket".to_string(), Value::Int(bucket));
+        fields.insert("amount".to_string(), Value::Int(amount));
+        Document::from_object(fields, &Limits::default()).expect("valid doc")
+    }
+
+    #[test]
+    fn wave65_memory_size_breakdown_and_version_chain_gc() {
+        println!(
+            "SIZE_OF Value={} IndexKey={} RecordId={} Document={} VersionEntry={} VersionChain={} MvccCollection={} BTreeMap_SV={}",
+            std::mem::size_of::<Value>(),
+            std::mem::size_of::<IndexKey>(),
+            std::mem::size_of::<RecordId>(),
+            std::mem::size_of::<Document>(),
+            std::mem::size_of::<VersionEntry>(),
+            std::mem::size_of::<VersionChain>(),
+            std::mem::size_of::<MvccCollection>(),
+            std::mem::size_of::<BTreeMap<String, Value>>(),
+        );
+        // Inline `VersionChain` avoids `Vec`'s MIN_NON_ZERO_CAP = 4 heap allocation per doc.
+        assert!(std::mem::size_of::<VersionChain>() < 4 * std::mem::size_of::<VersionEntry>());
+
+        let mut store = MvccStore::new(Limits::default());
+        store.create_collection("items".to_string(), None).unwrap();
+        let id1 = RecordId::new("d0000001", &Limits::default()).unwrap();
+        let id2 = RecordId::new("d0000002", &Limits::default()).unwrap();
+
+        // Single-field non-unique index must NOT duplicate into `composite_indexes`.
+        store
+            .build_composite_index_online(
+                "items",
+                "idx_items_bucket".to_string(),
+                vec!["bucket".to_string()],
+                false,
+                0,
+            )
+            .unwrap();
+        // Single-field unique index retains `composite_indexes` for fast uniqueness checks.
+        store
+            .build_composite_index_online(
+                "items",
+                "uq_items_amount".to_string(),
+                vec!["amount".to_string()],
+                true,
+                0,
+            )
+            .unwrap();
+
+        let coll = store.collections.get_mut("items").unwrap();
+        assert!(coll.indexes.contains_key("bucket"));
+        assert!(!coll.composite_indexes.contains_key("idx_items_bucket"));
+        assert!(coll.composite_indexes.contains_key("uq_items_amount"));
+
+        coll.apply_mutation(1, id1.clone(), Some(mk_doc("d0000001", 1, 100)));
+        assert!(matches!(
+            coll.versions.get(&id1),
+            Some(VersionChain::Single(_))
+        ));
+        // Upgrade Single -> Multi on update.
+        coll.apply_mutation(2, id1.clone(), Some(mk_doc("d0000001", 2, 200)));
+        assert!(matches!(
+            coll.versions.get(&id1),
+            Some(VersionChain::Multi(_))
+        ));
+        assert_eq!(
+            coll.visible_at(&id1, 1).unwrap().fields.get("bucket"),
+            Some(&Value::Int(1))
+        );
+        assert_eq!(
+            coll.visible_at(&id1, 2).unwrap().fields.get("bucket"),
+            Some(&Value::Int(2))
+        );
+
+        // Single-field range scan still works without `composite_indexes`.
+        let k2 = IndexKey::Int(2);
+        let hits = coll
+            .index_range_scan_at_limit(
+                "items",
+                "bucket",
+                Bound::Included(&k2),
+                Bound::Included(&k2),
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id1);
+
+        // Tombstone lifecycle + GC collapse Multi -> Single and drop expired single tombstone.
+        coll.apply_mutation(3, id2.clone(), Some(mk_doc("d0000002", 3, 300)));
+        coll.apply_mutation(4, id2.clone(), None);
+        let reclaimed = coll.gc_before(5);
+        assert_eq!(reclaimed, 3); // id1 v1 + id2 v3 + id2 tombstone v4
+        assert!(matches!(
+            coll.versions.get(&id1),
+            Some(VersionChain::Single(_))
+        ));
+        assert!(!coll.versions.contains_key(&id2));
+        assert_eq!(
+            coll.visible_at(&id1, 5).unwrap().fields.get("bucket"),
+            Some(&Value::Int(2))
+        );
     }
 }
