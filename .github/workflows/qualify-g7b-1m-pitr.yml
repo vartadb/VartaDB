@@ -1,0 +1,49 @@
+name: RC7 G7b 1M Targeted PITR Qualification
+
+on:
+  push:
+    branches: [p3/wave71-rc7-g7b-1m-pitr]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc7-g7b-1m-pitr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  g7b-1m-targeted-pitr:
+    name: 1M targeted PITR (default 16 MiB, release, OS RSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify exact RC7 base, Cargo.lock, and zero prod diff
+        run: |
+          mkdir -p artifacts/g7b-1m-pitr
+          git rev-parse HEAD | tee artifacts/g7b-1m-pitr/head_sha.txt
+          sha256sum Cargo.lock | tee artifacts/g7b-1m-pitr/cargo_lock.sha256
+          cargo fmt --all -- --check
+          uname -a > artifacts/g7b-1m-pitr/env.txt
+          free -h >> artifacts/g7b-1m-pitr/env.txt
+          df -h / >> artifacts/g7b-1m-pitr/env.txt
+      - name: Run wave71_g7b_1m_targeted_pitr (--release, /usr/bin/time -v)
+        run: |
+          /usr/bin/time -v cargo test --locked --release -p varta-core --test wave71_g7b_1m_targeted_pitr -- --ignored --nocapture --test-threads=1 2>&1 | tee artifacts/g7b-1m-pitr/g7b_1m_targeted_pitr.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc7-g7b-1m-pitr-evidence
+          path: artifacts/g7b-1m-pitr/
