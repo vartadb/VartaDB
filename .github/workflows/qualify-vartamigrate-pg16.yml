@@ -53,12 +53,13 @@ jobs:
       - name: Install PostgreSQL 16 client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Run unit & integration tests (varta-txn + varta-migrate)
+      - name: Run unit & integration tests (varta-txn + varta-query + varta-migrate)
         run: |
-          cargo fmt -p varta-txn -p varta-migrate -- --check
-          cargo clippy -p varta-txn -p varta-migrate --all-targets -- -D warnings
-          cargo test -p varta-txn
-          cargo test -p varta-migrate
+          cargo fmt -p varta-txn -p varta-query -p varta-migrate -- --check
+          cargo clippy -p varta-txn -p varta-query -p varta-migrate --all-targets -- -D warnings
+          cargo test --locked -p varta-txn
+          cargo test --locked -p varta-query --lib
+          cargo test --locked -p varta-migrate
 
       - name: Load synthetic staging schema into PG16 & run report-only compatibility check
         env:
