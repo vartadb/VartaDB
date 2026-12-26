@@ -11,11 +11,11 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref or SHA to qualify"
+        description: "Engine SHA to qualify"
         required: false
-        default: "phase-2.6-validation"
+        default: "ddbde5f3be24c00dc597802a6b18fc6f11c94f5e"
   push:
-    branches: [qualify-run-phase-2.6, qualify-run-sql-diff, p3/wave67-sqllogictest-harness-fix]
+    branches: [p3/wave70-sqllogictest-vs-rc7]
 
 jobs:
   sql-differential:
@@ -37,36 +37,53 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout fixed SQLLogicTest harness (f0088df318)
+        uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.sha }}
+          ref: f0088df318c7d419ed7a5078f6c5368bc4b670bb
+          path: harness
+      - name: Checkout frozen RC7 Option 2 Engine (ddbde5f3be)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || 'ddbde5f3be24c00dc597802a6b18fc6f11c94f5e' }}
+          path: engine
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
       - name: Install SQLite3, PostgreSQL client & psycopg
         run: |
           mkdir -p artifacts/sql_diff
-          git rev-parse HEAD | tee artifacts/sql_diff/revision.txt
+          echo "engine_sha=$(git -C engine rev-parse HEAD)" | tee artifacts/sql_diff/revision.txt
+          echo "harness_sha=$(git -C harness rev-parse HEAD)" | tee -a artifacts/sql_diff/revision.txt
           sudo apt-get update
           sudo apt-get install -y sqlite3 postgresql-client python3-psycopg2
           sqlite3 --version | tee -a artifacts/sql_diff/revision.txt
           psql --version | tee -a artifacts/sql_diff/revision.txt
-      - name: Build vartadb CLI/server release
-        run: cargo build --release -p varta-cli
+      - name: Build frozen RC7 vartadb CLI/server release
+        run: |
+          cargo build --locked --release --manifest-path engine/Cargo.toml -p varta-cli
+          sha256sum engine/target/release/vartadb | tee artifacts/sql_diff/binary.sha256
+          mkdir -p harness/target/release
+          cp engine/target/release/vartadb harness/target/release/vartadb
       - name: Run VF-029 SQLite3 differential suite
-        run: python3 tools/varf/tests/vf029_independent_differential.py | tee artifacts/sql_diff/vf029_sqlite3.log
+        working-directory: harness
+        run: python3 tools/varf/tests/vf029_independent_differential.py | tee ../artifacts/sql_diff/vf029_sqlite3.log
       - name: Run PostgreSQL 16 differential & SQLLogicTest suite
+        working-directory: harness
         env:
           PGPASSWORD: postgres_test_pw
           REQUIRE_POSTGRES: "1"
         run: |
           set -euo pipefail
-          python3 tools/varf/tests/vf029_postgres_and_sqllogictest.py | tee artifacts/sql_diff/vf029_postgres_slt.log
+          python3 tools/varf/tests/vf029_postgres_and_sqllogictest.py | tee ../artifacts/sql_diff/vf029_postgres_slt.log
       - name: Run scoped external SQLLogicTest suite (OD-92)
+        working-directory: harness
         run: |
           set -euo pipefail
-          python3 tools/varf/tests/vf029_external_sqllogictest.py | tee artifacts/sql_diff/vf029_external_slt.log
+          python3 tools/varf/tests/vf029_external_sqllogictest.py | tee ../artifacts/sql_diff/vf029_external_slt.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
