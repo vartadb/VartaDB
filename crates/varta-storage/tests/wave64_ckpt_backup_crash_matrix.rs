@@ -88,6 +88,7 @@ fn wal_marker(seq: u64, req_id: &str, payload_sha: &str) -> WalEntry {
     WalEntry {
         seq,
         txn_id: [u8::try_from(seq & 0xff).unwrap(); 16],
+        commit_seq: None,
         ops: vec![StorageOp::IdempotencyMarker {
             request_id: req_id.to_string(),
             commit_seq: seq,

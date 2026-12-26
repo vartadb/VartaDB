@@ -29,6 +29,7 @@ fn make_entry(seq: u64) -> WalEntry {
     WalEntry {
         seq,
         txn_id: [seq as u8; 16],
+        commit_seq: None,
         ops: vec![StorageOp::put_document("tail_tbl", &doc).unwrap()],
     }
 }

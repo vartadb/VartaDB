@@ -81,12 +81,13 @@ use varta_storage::format::{
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
     peek_manifest_version, read_backup_manifest_v2, stream_decode_checkpoint_json,
-    stream_pitr_wal_restore, stream_wal_archive, validate_checkpoint_json_seq_streaming,
-    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointVersionEntry,
-    ChunkedBackupReader, ChunkedBackupWriter, DiskConfig, DiskJournal, Failpoint, GroupCommitStats,
-    GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats, Manifest, SegmentReader,
-    SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp, StreamedCheckpointMeta, WalEntry,
-    BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
+    stream_pitr_wal_restore, stream_pitr_wal_restore_by_commit_seq, stream_wal_archive,
+    validate_checkpoint_json_seq_streaming, write_backup_manifest_v2, BackupManifestV2,
+    CheckpointBranch, CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig,
+    DiskJournal, Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
+    HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
+    StorageOp, StreamedCheckpointMeta, WalEntry, BACKUP_FORMAT_CHUNKED_V2,
+    DEFAULT_BACKUP_CHUNK_BYTES,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
@@ -526,7 +527,7 @@ impl DurabilityHook for CoreDurabilityHook {
                     })?;
                     Arc::clone(&*guard)
                 };
-                gc.append_and_sync(*Uuid::new_v4().as_bytes(), ops)
+                gc.append_commit_and_sync(*Uuid::new_v4().as_bytes(), Some(record.seq), ops)
                     .map_err(|err| {
                         if err.code == varta_types::ErrorCode::UnknownCommit {
                             CommitPersistenceError::UncertainOutcome(err)
@@ -544,6 +545,7 @@ impl DurabilityHook for CoreDurabilityHook {
                 let entry = WalEntry {
                     seq: wal_seq,
                     txn_id: *Uuid::new_v4().as_bytes(),
+                    commit_seq: Some(record.seq),
                     ops,
                 };
                 guard.append_commit(&entry).map_err(|err| {
@@ -3569,11 +3571,22 @@ impl Engine {
         &self.inner.security
     }
 
+    fn latest_wal_seq(&self) -> u64 {
+        if let Some(ref gc_slot) = self.inner.group_committer {
+            gc_slot.lock().ok().map(|g| g.stats().last_seq).unwrap_or(0)
+        } else if let Some(ref journal_arc) = self.inner.journal {
+            journal_arc.lock().ok().map(|j| j.last_seq()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     /// Returns a snapshot of runtime engine observability metrics.
     pub fn metrics(&self) -> EngineMetrics {
         EngineMetrics {
             active_snapshots: self.inner.txn_mgr.active_snapshot_count().unwrap_or(0),
             latest_commit_seq: self.inner.txn_mgr.latest_seq().unwrap_or(0),
+            latest_wal_seq: self.latest_wal_seq(),
             write_disabled: self.inner.txn_mgr.is_write_disabled().unwrap_or(true),
             shutting_down: self
                 .inner
@@ -3645,6 +3658,9 @@ impl Engine {
 pub struct EngineMetrics {
     pub active_snapshots: usize,
     pub latest_commit_seq: CommitSeq,
+    /// Latest 1-based WAL frame sequence number (`wal.log`); may exceed `latest_commit_seq`
+    /// because DDL and sequence operations append WAL frames without advancing `CommitSeq`.
+    pub latest_wal_seq: u64,
     pub write_disabled: bool,
     pub shutting_down: bool,
     pub checkpoints_completed: u64,
@@ -4886,6 +4902,7 @@ impl Session {
             guard.append_commit(&WalEntry {
                 seq: wal_seq,
                 txn_id: *Uuid::new_v4().as_bytes(),
+                commit_seq: None,
                 ops,
             })?;
         }
@@ -6237,16 +6254,93 @@ impl Drop for RestoreStagingGuard {
 /// - Emits canonical v1 `manifest.vdb` (`checkpoint_file: None`, `checkpoint_chunked: false`,
 ///   `checkpoint_generation: 0`) for WAL-only PITR and v2 chunked `manifest.vdb` for
 ///   checkpoint restores. Cleans up staged files on failure so no partial directory remains.
+/// Explicit target coordinate for Point-in-Time Recovery (`W71-PITR-SEQ-DRIFT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PitrTarget {
+    /// 1-based physical WAL frame sequence (`EngineMetrics::latest_wal_seq`).
+    WalSeq(u64),
+    /// Logical DML transaction commit sequence (`EngineMetrics::latest_commit_seq`).
+    CommitSeq(CommitSeq),
+}
+
+/// Restores an encrypted backup to a logical DML transaction commit sequence
+/// (`EngineMetrics::latest_commit_seq`), eliminating the `wal_seq` vs `CommitSeq`
+/// ambiguity (`W71-PITR-SEQ-DRIFT`).
+///
+/// Fails closed if any DML frame in `wal_archive.log` lacks `commit_seq` metadata
+/// (legacy pre-RC8 WAL format) — use [`restore_pitr_to_wal_seq`] explicitly in that case.
+pub fn restore_pitr_to_commit_seq(
+    backup_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+    backup_key: Option<&EncryptionKey>,
+    target_key: Option<&EncryptionKey>,
+    target_commit_seq: CommitSeq,
+    allow_unencrypted: bool,
+) -> Result<CommitSeq> {
+    restore_pitr_inner(
+        backup_dir.as_ref(),
+        target_dir.as_ref(),
+        backup_key,
+        target_key,
+        Some(PitrTarget::CommitSeq(target_commit_seq)),
+        allow_unencrypted,
+    )
+}
+
+/// Restores an encrypted backup to an explicit 1-based WAL frame sequence
+/// (`EngineMetrics::latest_wal_seq`).
+pub fn restore_pitr_to_wal_seq(
+    backup_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+    backup_key: Option<&EncryptionKey>,
+    target_key: Option<&EncryptionKey>,
+    target_wal_seq: u64,
+    allow_unencrypted: bool,
+) -> Result<u64> {
+    restore_pitr_inner(
+        backup_dir.as_ref(),
+        target_dir.as_ref(),
+        backup_key,
+        target_key,
+        Some(PitrTarget::WalSeq(target_wal_seq)),
+        allow_unencrypted,
+    )
+}
+
+/// Legacy compatibility entry point for checkpoint restore (`target_seq = None`) or
+/// **WAL frame-sequence** PITR (`target_seq = Some(wal_seq)`).
+///
+/// **Warning (`W71-PITR-SEQ-DRIFT`):** `target_seq` is interpreted as a 1-based **WAL frame
+/// sequence** (`EngineMetrics::latest_wal_seq`), NOT a DML `CommitSeq`. Prefer
+/// [`restore_pitr_to_commit_seq`] when targeting `EngineMetrics::latest_commit_seq` or
+/// `commit_managed_idempotent` return values, or [`restore_pitr_to_wal_seq`] when targeting
+/// explicit WAL frame numbers.
 pub fn restore_pitr(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
     backup_key: Option<&EncryptionKey>,
     target_key: Option<&EncryptionKey>,
-    target_seq: Option<CommitSeq>,
+    target_seq: Option<u64>,
     allow_unencrypted: bool,
-) -> Result<CommitSeq> {
-    let backup_dir = backup_dir.as_ref();
-    let target_dir = target_dir.as_ref();
+) -> Result<u64> {
+    restore_pitr_inner(
+        backup_dir.as_ref(),
+        target_dir.as_ref(),
+        backup_key,
+        target_key,
+        target_seq.map(PitrTarget::WalSeq),
+        allow_unencrypted,
+    )
+}
+
+fn restore_pitr_inner(
+    backup_dir: &Path,
+    target_dir: &Path,
+    backup_key: Option<&EncryptionKey>,
+    target_key: Option<&EncryptionKey>,
+    target_seq: Option<PitrTarget>,
+    allow_unencrypted: bool,
+) -> Result<u64> {
     validate_safe_path(backup_dir)?;
     validate_safe_path(target_dir)?;
 
@@ -6441,9 +6535,12 @@ pub fn restore_pitr(
     let use_wal_pitr = match (target_seq, &wal_archive) {
         (Some(_), Some(_)) => true,
         (Some(target), None) => {
-            if target != ckpt_seq {
+            let requested = match target {
+                PitrTarget::WalSeq(s) | PitrTarget::CommitSeq(s) => s,
+            };
+            if requested != ckpt_seq {
                 return Err(VartaError::not_found(format!(
-                    "target_seq {target} cannot be reconstructed: backup has no WAL archive covering 1..={target} (checkpoint_seq={ckpt_seq})"
+                    "target {target:?} cannot be reconstructed: backup has no WAL archive covering 1..={requested} (checkpoint_seq={ckpt_seq})"
                 )));
             }
             false
@@ -6503,14 +6600,24 @@ pub fn restore_pitr(
             persist_restored_security_catalog(target_dir, restored_sec_cat)?;
             if use_wal_pitr {
                 if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
-                    let last_seq = stream_pitr_wal_restore(
-                        wal_path,
-                        &target_dir.join("wal.log"),
-                        target,
-                        backup_cipher.as_ref(),
-                        target_cipher.as_ref(),
-                        max_frame,
-                    )?;
+                    let last_seq = match target {
+                        PitrTarget::WalSeq(ws) => stream_pitr_wal_restore(
+                            wal_path,
+                            &target_dir.join("wal.log"),
+                            ws,
+                            backup_cipher.as_ref(),
+                            target_cipher.as_ref(),
+                            max_frame,
+                        )?,
+                        PitrTarget::CommitSeq(cs) => stream_pitr_wal_restore_by_commit_seq(
+                            wal_path,
+                            &target_dir.join("wal.log"),
+                            cs,
+                            backup_cipher.as_ref(),
+                            target_cipher.as_ref(),
+                            max_frame,
+                        )?,
+                    };
                     let target_manifest = Manifest {
                         format_version: FORMAT_VERSION,
                         encrypted: target_cipher.is_some(),
@@ -6604,14 +6711,24 @@ pub fn restore_pitr(
 
     if use_wal_pitr {
         if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
-            let last_seq = stream_pitr_wal_restore(
-                wal_path,
-                &target_dir.join("wal.log"),
-                target,
-                backup_cipher.as_ref(),
-                target_cipher.as_ref(),
-                max_frame,
-            )?;
+            let last_seq = match target {
+                PitrTarget::WalSeq(ws) => stream_pitr_wal_restore(
+                    wal_path,
+                    &target_dir.join("wal.log"),
+                    ws,
+                    backup_cipher.as_ref(),
+                    target_cipher.as_ref(),
+                    max_frame,
+                )?,
+                PitrTarget::CommitSeq(cs) => stream_pitr_wal_restore_by_commit_seq(
+                    wal_path,
+                    &target_dir.join("wal.log"),
+                    cs,
+                    backup_cipher.as_ref(),
+                    target_cipher.as_ref(),
+                    max_frame,
+                )?,
+            };
             // Canonical WAL-only manifest uses v1 (DiskJournal::open requires v2 manifests to
             // reference a chunked VDLI checkpoint with generation >= 1).
             let target_manifest = Manifest {

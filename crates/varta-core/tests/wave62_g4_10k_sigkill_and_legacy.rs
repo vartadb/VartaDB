@@ -375,6 +375,7 @@ async fn wave62_legacy_unfingerprinted_wal_and_checkpoint_recover_and_fail_close
             .append_commit(&WalEntry {
                 seq: 1,
                 txn_id: [1u8; 16],
+                commit_seq: None,
                 ops: vec![StorageOp::CreateCollection {
                     name: "leg_tbl".to_string(),
                     schema: None,
@@ -389,6 +390,7 @@ async fn wave62_legacy_unfingerprinted_wal_and_checkpoint_recover_and_fail_close
             .append_commit(&WalEntry {
                 seq: 2,
                 txn_id: [2u8; 16],
+                commit_seq: None,
                 ops: vec![
                     StorageOp::IdempotencyMarker {
                         request_id: "leg-wal-req".to_string(),
