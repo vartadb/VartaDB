@@ -450,7 +450,11 @@ fn execute_in_txn_with_ctx_pos(
         } => {
             let lower_ref = bound_as_ref(lower);
             let upper_ref = bound_as_ref(upper);
-            let docs = if residual_filter.is_none() && sort.is_none() {
+            let docs = if residual_filter.is_none()
+                && sort.as_ref().is_none_or(|s| !s.desc && &s.field == field)
+            {
+                // `Transaction::index_range_scan_limit` yields exact `(IndexKey ASC, doc.id ASC)`
+                // order across main, branch, and RYOW staged paths, matching `sort_docs`.
                 tx.index_range_scan_limit(collection, field, lower_ref, upper_ref, *limit)?
             } else {
                 tx.index_range_scan(collection, field, lower_ref, upper_ref)?
@@ -1067,7 +1071,7 @@ fn finish_read_pipeline(
                 }
             }
         }
-        if filtered.len() > limits.max_result_rows {
+        if (sort.is_none() || limit.is_none()) && filtered.len() > limits.max_result_rows {
             return Err(VartaError::resource_limit(format!(
                 "result row count exceeds max_result_rows ({})",
                 limits.max_result_rows
@@ -1097,6 +1101,12 @@ fn finish_read_pipeline(
                     sorter.push(key, tie_id, doc.to_object(), est)?;
                 }
                 let sorted_rows = sorter.finish(&spec.field, limit)?;
+                if sorted_rows.len() > limits.max_result_rows {
+                    return Err(VartaError::resource_limit(format!(
+                        "result row count exceeds max_result_rows ({})",
+                        limits.max_result_rows
+                    )));
+                }
                 let projected: Vec<BTreeMap<String, Value>> = sorted_rows
                     .into_iter()
                     .map(|r| project_row(r, select))
@@ -1107,6 +1117,12 @@ fn finish_read_pipeline(
         sort_docs(&mut filtered, spec)?;
         if let Some(lim) = limit {
             filtered.truncate(lim);
+        }
+        if filtered.len() > limits.max_result_rows {
+            return Err(VartaError::resource_limit(format!(
+                "result row count exceeds max_result_rows ({})",
+                limits.max_result_rows
+            )));
         }
     } else if let Some(lim) = limit {
         filtered.truncate(lim);
