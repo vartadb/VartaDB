@@ -153,10 +153,7 @@ async fn w70_b03_all_six_maps_and_tenant_quotas_survive_restart_backup_and_pitr(
             })
             .await
             .unwrap();
-        let err = alice
-            .query("patients", Params::new())
-            .await
-            .unwrap_err();
+        let err = alice.query("patients", Params::new()).await.unwrap_err();
         assert_eq!(err.code, ErrorCode::ResourceLimit);
 
         // Take encrypted chunked backup for backup/restore and targeted PITR verification.
@@ -189,10 +186,7 @@ async fn w70_b03_all_six_maps_and_tenant_quotas_survive_restart_backup_and_pitr(
                 })
                 .await
                 .unwrap();
-            let q_err = alice
-                .query("patients", Params::new())
-                .await
-                .unwrap_err();
+            let q_err = alice.query("patients", Params::new()).await.unwrap_err();
             assert_eq!(
                 q_err.code,
                 ErrorCode::ResourceLimit,
@@ -239,10 +233,7 @@ async fn w70_b03_all_six_maps_and_tenant_quotas_survive_restart_backup_and_pitr(
             engine
                 .set_collection_tenant("patients", "tenant_b")
                 .unwrap();
-            let ct_err = alice
-                .query("patients", Params::new())
-                .await
-                .unwrap_err();
+            let ct_err = alice.query("patients", Params::new()).await.unwrap_err();
             assert_eq!(ct_err.code, ErrorCode::Forbidden, "{label}: cross-tenant");
 
             let _owner = engine
@@ -291,10 +282,7 @@ async fn w70_b03_all_six_maps_and_tenant_quotas_survive_restart_backup_and_pitr(
         })
         .await
         .unwrap();
-    let err = alice
-        .query("patients", Params::new())
-        .await
-        .unwrap_err();
+    let err = alice.query("patients", Params::new()).await.unwrap_err();
     assert_eq!(
         err.code,
         ErrorCode::Forbidden,
