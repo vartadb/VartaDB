@@ -98,3 +98,24 @@ path = "fuzz_targets/vscript_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_security_catalog_v2"
+path = "fuzz_targets/fuzz_security_catalog_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sec_marker_and_upgrade"
+path = "fuzz_targets/fuzz_sec_marker_and_upgrade.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_manifest_paths_and_pitr_sec"
+path = "fuzz_targets/fuzz_manifest_paths_and_pitr_sec.rs"
+test = false
+doc = false
+bench = false

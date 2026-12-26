@@ -1,0 +1,158 @@
+name: Qualify Security Catalog Fuzzing (Wave 71 Track D)
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "p3/wave71-security-catalog-fuzz"
+      target:
+        description: "Fuzz target to run (all, fuzz_security_catalog_v2, fuzz_sec_marker_and_upgrade, or fuzz_manifest_paths_and_pitr_sec)"
+        required: false
+        default: "all"
+      seconds_per_target:
+        description: "Max fuzzing seconds per target (default 900 = 15m, max 3600)"
+        required: false
+        default: "900"
+  push:
+    branches:
+      - p3/wave71-security-catalog-fuzz
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.inputs.target || github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: nightly
+  RUST_UBSAN_ZSANITIZER_UNDEFINED: EXCLUDED_UNSUPPORTED
+  NATIVE_C_TSAN_LIMITATION: PRESERVED_NO_AUTO_WAIVER
+  ENGINE_BASE_SHA: ddbde5f3be24c00dc597802a6b18fc6f11c94f5e
+  EXPECTED_ROOT_CARGO_LOCK_SHA256: d626477453b6d25ecf4a43e77a8c71044a3e665df4bd8075fb82815a71bd3655
+
+jobs:
+  resolve-targets:
+    name: Resolve Fuzz Target Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - name: Select targets
+        id: select
+        run: |
+          set -euo pipefail
+          REQ="${{ github.event.inputs.target || 'all' }}"
+          case "$REQ" in
+            all)
+              TARGETS='["fuzz_security_catalog_v2","fuzz_sec_marker_and_upgrade","fuzz_manifest_paths_and_pitr_sec"]'
+              ;;
+            fuzz_security_catalog_v2|fuzz_sec_marker_and_upgrade|fuzz_manifest_paths_and_pitr_sec)
+              TARGETS="[\"$REQ\"]"
+              ;;
+            *)
+              echo "ERROR: invalid target '$REQ' (expected all, fuzz_security_catalog_v2, fuzz_sec_marker_and_upgrade, or fuzz_manifest_paths_and_pitr_sec)" >&2
+              exit 2
+              ;;
+          esac
+          echo "targets=$TARGETS" | tee -a "$GITHUB_OUTPUT"
+
+  fuzz-security:
+    name: Cargo-Fuzz Security (${{ matrix.target }})
+    needs: resolve-targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.resolve-targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Validate duration, Cargo.lock hash, and record environment
+        run: |
+          set -euo pipefail
+          SECS="${{ github.event.inputs.seconds_per_target || '900' }}"
+          if ! [[ "$SECS" =~ ^[0-9]+$ ]] || [ "$SECS" -lt 1 ] || [ "$SECS" -gt 3600 ]; then
+            echo "ERROR: seconds_per_target must be an integer in 1..=3600 (got '$SECS')" >&2
+            exit 2
+          fi
+          ACTUAL_LOCK="$(sha256sum Cargo.lock | awk '{print $1}')"
+          if [ "$ACTUAL_LOCK" != "$EXPECTED_ROOT_CARGO_LOCK_SHA256" ]; then
+            echo "ERROR: root Cargo.lock hash mismatch: got $ACTUAL_LOCK expected $EXPECTED_ROOT_CARGO_LOCK_SHA256" >&2
+            exit 2
+          fi
+          mkdir -p artifacts/fuzz "${{ runner.temp }}/varta-fuzz-tmp"
+          {
+            echo "target=${{ matrix.target }}"
+            echo "seconds_per_target=$SECS"
+            echo "rss_limit_mb=2048"
+            echo "max_len=65536"
+            echo "engine_base_sha=$ENGINE_BASE_SHA"
+            echo "git_head=$(git rev-parse HEAD)"
+            echo "root_cargo_lock_sha256=$ACTUAL_LOCK"
+            echo "rustc_version=$(rustc --version)"
+            echo "cargo_fuzz_version=$(cargo fuzz --version)"
+            echo "RUST_UBSAN_ZSANITIZER_UNDEFINED=EXCLUDED_UNSUPPORTED"
+            echo "NATIVE_C_TSAN_LIMITATION=PRESERVED_NO_AUTO_WAIVER"
+          } | tee "artifacts/fuzz/env_${{ matrix.target }}.txt"
+      - name: Verify fuzz target discovery
+        run: |
+          cargo fuzz list --fuzz-dir fuzz | grep -Fx "${{ matrix.target }}"
+      - name: Build fuzz target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then { echo "### Fuzz Build Failed (${{ matrix.target }}, exit $rc)"; echo "\`\`\`"; tail -n 120 "artifacts/fuzz/${{ matrix.target }}_build.log" 2>/dev/null || true; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          cargo fuzz build --fuzz-dir fuzz --target x86_64-unknown-linux-gnu -v ${{ matrix.target }} 2>&1 | tee "artifacts/fuzz/${{ matrix.target }}_build.log"
+      - name: Seed isolated writable corpus
+        run: |
+          set -euo pipefail
+          mkdir -p "artifacts/fuzz/corpus_${{ matrix.target }}" "artifacts/fuzz/smoke_${{ matrix.target }}"
+          if [ -d "fuzz/corpus/${{ matrix.target }}" ]; then
+            cp -a "fuzz/corpus/${{ matrix.target }}/." "artifacts/fuzz/corpus_${{ matrix.target }}/"
+            cp -a "fuzz/corpus/${{ matrix.target }}/." "artifacts/fuzz/smoke_${{ matrix.target }}/"
+          fi
+          ls -la "artifacts/fuzz/corpus_${{ matrix.target }}" | tee "artifacts/fuzz/${{ matrix.target }}_seeds.txt"
+      - name: Run 5s isolated smoke check (${{ matrix.target }})
+        env:
+          TMPDIR: ${{ runner.temp }}/varta-fuzz-tmp
+        run: |
+          set -euo pipefail
+          cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu ${{ matrix.target }} "artifacts/fuzz/smoke_${{ matrix.target }}" -- -max_total_time=5 -rss_limit_mb=2048 -max_len=65536 -print_final_stats=1 2>&1 | tee "artifacts/fuzz/${{ matrix.target }}_smoke.log"
+          rm -rf "artifacts/fuzz/smoke_${{ matrix.target }}"
+      - name: Run libFuzzer (${{ matrix.target }})
+        env:
+          TMPDIR: ${{ runner.temp }}/varta-fuzz-tmp
+        run: |
+          set -euo pipefail
+          SECS="${{ github.event.inputs.seconds_per_target || '900' }}"
+          trap 'rc=$?; { echo "### Fuzz Result: ${{ matrix.target }} (exit $rc, max_total_time=${SECS}s)"; echo "- engine_base_sha=$ENGINE_BASE_SHA"; echo "- RUST_UBSAN_ZSANITIZER_UNDEFINED=EXCLUDED_UNSUPPORTED"; echo "- NATIVE_C_TSAN_LIMITATION=PRESERVED_NO_AUTO_WAIVER"; echo "\`\`\`"; tail -n 60 "artifacts/fuzz/${{ matrix.target }}.log" 2>/dev/null || true; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"' EXIT
+          cargo fuzz run --fuzz-dir fuzz --target x86_64-unknown-linux-gnu ${{ matrix.target }} "artifacts/fuzz/corpus_${{ matrix.target }}" -- -max_total_time="$SECS" -rss_limit_mb=2048 -max_len=65536 -print_final_stats=1 2>&1 | tee "artifacts/fuzz/${{ matrix.target }}.log"
+          grep -E "Done [0-9]+ runs|stat::number_of_executed_units" "artifacts/fuzz/${{ matrix.target }}.log"
+          {
+            echo "corpus_files=$(find "artifacts/fuzz/corpus_${{ matrix.target }}" -type f | wc -l)"
+            echo "corpus_bytes=$(du -sb "artifacts/fuzz/corpus_${{ matrix.target }}" | awk '{print $1}')"
+          } | tee "artifacts/fuzz/${{ matrix.target }}_corpus_stats.txt"
+      - name: Upload logs, corpus stats, and crash artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-security-${{ matrix.target }}
+          path: |
+            artifacts/fuzz/
+            fuzz/artifacts/
+          retention-days: 30
