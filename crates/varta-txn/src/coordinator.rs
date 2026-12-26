@@ -2229,11 +2229,34 @@ impl Transaction {
             .collect();
         if self.isolation == IsolationLevel::Serializable {
             let mut fk_read_colls: Vec<String> = Vec::new();
+            let mut fk_read_points: Vec<(String, RecordId)> = Vec::new();
             for (coll_name, staged) in &self.write_set {
                 if let Ok(coll_def) = guard.store.catalog.get_collection(&coll_name.0) {
-                    if let Some(schema) = &coll_def.schema {
-                        for (_, target_coll_name, _) in schema.all_foreign_keys() {
-                            fk_read_colls.push(target_coll_name.to_string());
+                    if let (Some(doc), Some(schema)) = (staged, &coll_def.schema) {
+                        for (fk_fields, target_coll_name, target_fields) in
+                            schema.all_foreign_keys()
+                        {
+                            // Narrow outbound FK checks on parent `_id` to exact point SIREAD locks;
+                            // retain conservative collection-level tracking for non-PK FKs or non-strings.
+                            if target_fields.len() == 1
+                                && target_fields[0] == "_id"
+                                && fk_fields.len() == 1
+                            {
+                                match doc.get_field(fk_fields[0]) {
+                                    Some(Value::Null) | None => {}
+                                    Some(Value::String(pid)) => {
+                                        if let Ok(rid) = RecordId::new(pid, &self.config.limits) {
+                                            fk_read_points
+                                                .push((target_coll_name.to_string(), rid));
+                                        } else {
+                                            fk_read_colls.push(target_coll_name.to_string());
+                                        }
+                                    }
+                                    Some(_) => fk_read_colls.push(target_coll_name.to_string()),
+                                }
+                            } else {
+                                fk_read_colls.push(target_coll_name.to_string());
+                            }
                         }
                     }
                     if staged.is_none() {
@@ -2259,6 +2282,10 @@ impl Transaction {
                         }
                     }
                 }
+            }
+            for (fc, rid) in fk_read_points {
+                let scoped = self.ssi_scope_coll(&fc);
+                guard.ssi.record_read_point(self.id, &scoped, &rid);
             }
             for fc in fk_read_colls {
                 let scoped = self.ssi_scope_coll(&fc);

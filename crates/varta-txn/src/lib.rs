@@ -269,6 +269,133 @@ mod tests {
         assert_eq!(sum, 200);
     }
 
+    fn mk_parent_child_mgr() -> TransactionManager {
+        use varta_catalog::{CollectionSchema, FieldConstraint, FieldDef};
+        use varta_types::FieldType;
+
+        let mgr = TransactionManager::new(TxnConfig::default());
+        let mut p_schema = CollectionSchema::default();
+        p_schema.fields.insert(
+            "clicks".to_string(),
+            FieldDef::scalar(FieldType::Int, true, false),
+        );
+        mgr.create_collection("links", Some(p_schema))
+            .expect("create links");
+
+        let mut c_schema = CollectionSchema::default();
+        c_schema.fields.insert(
+            "link_id".to_string(),
+            FieldDef::scalar(FieldType::String, true, false),
+        );
+        c_schema.constraints.insert(
+            "link_id".to_string(),
+            vec![FieldConstraint::ForeignKey {
+                target_collection: "links".to_string(),
+                target_field: "_id".to_string(),
+            }],
+        );
+        mgr.create_collection("events", Some(c_schema))
+            .expect("create events");
+
+        let mut seed = mgr.begin().expect("seed");
+        for id in ["p1", "p2"] {
+            let mut m = BTreeMap::new();
+            m.insert("_id".to_string(), Value::String(id.to_string()));
+            m.insert("clicks".to_string(), Value::Int(0));
+            seed.insert(
+                "links",
+                Document::from_object(m, &Limits::default()).unwrap(),
+            )
+            .unwrap();
+        }
+        seed.commit().unwrap();
+        mgr
+    }
+
+    fn child_doc(id: &str, link_id: &str) -> Document {
+        let mut m = BTreeMap::new();
+        m.insert("_id".to_string(), Value::String(id.to_string()));
+        m.insert("link_id".to_string(), Value::String(link_id.to_string()));
+        Document::from_object(m, &Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn wave65_outbound_fk_pk_ssi_narrowing_positive_and_adversarial() {
+        // 1. Positive: inserting child referencing `p1` does NOT false-conflict with updating `p2`.
+        let mgr = mk_parent_child_mgr();
+        let mut t1 = mgr
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let mut t2 = mgr
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        t1.insert("events", child_doc("e1", "p1")).unwrap();
+        let mut patch_p2 = BTreeMap::new();
+        patch_p2.insert("clicks".to_string(), Value::Int(1));
+        t2.update("links", &rid("p2"), patch_p2).unwrap();
+        // Also have t2 read links? No, just verify t1 + t2 commit cleanly with 0 conflicts even
+        // when t2 commits first (creating potential rw edge if parent were collection-locked!).
+        t2.commit().expect("t2 unrelated parent update commits");
+        t1.commit()
+            .expect("t1 child FK insert to p1 commits with 0 false 40001");
+
+        // Verify exact scenario that previously triggered false 40001 via collection-wide FK lock:
+        // t_a writes events(link_id='p1') AND reads links/p2; t_b updates links/p2 AND writes events(link_id='p1')
+        // -> no cycle unless `events` FK falsely locks ALL of `links`.
+        let mut ta = mgr
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let mut tb = mgr
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let _ = ta.scan("events").unwrap();
+        ta.insert("events", child_doc("e2", "p1")).unwrap();
+        let mut patch_p2_b = BTreeMap::new();
+        patch_p2_b.insert("clicks".to_string(), Value::Int(2));
+        tb.update("links", &rid("p2"), patch_p2_b).unwrap();
+        tb.commit().expect("tb commits updating unrelated p2");
+        ta.commit()
+            .expect("ta must NOT abort due to unrelated update to p2");
+
+        // 2. Negative (adversarial FK write-skew): deleting `p1` while concurrently inserting child for `p1`.
+        let mgr2 = mk_parent_child_mgr();
+        let mut del_tx = mgr2
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let mut ins_tx = mgr2
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        del_tx.delete("links", &rid("p1")).unwrap();
+        ins_tx.insert("events", child_doc("e_bad", "p1")).unwrap();
+        let r_del = del_tx.commit();
+        let r_ins = ins_tx.commit();
+        assert!(
+            !(r_del.is_ok() && r_ins.is_ok()),
+            "delete parent/p1 and insert child referencing p1 must never both commit"
+        );
+
+        // 3. Regression (rw-antidependency cycle on SAME parent PK `p1` MUST still abort with 40001).
+        let mgr3 = mk_parent_child_mgr();
+        let mut u_tx = mgr3
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let mut c_tx = mgr3
+            .begin_with_isolation(IsolationLevel::Serializable)
+            .unwrap();
+        let _ = u_tx.scan("events").unwrap();
+        let mut patch_p1 = BTreeMap::new();
+        patch_p1.insert("clicks".to_string(), Value::Int(9));
+        u_tx.update("links", &rid("p1"), patch_p1).unwrap();
+        c_tx.insert("events", child_doc("e_cyc", "p1")).unwrap();
+        let ru = u_tx.commit();
+        let rc = c_tx.commit();
+        assert!(
+            ru.is_ok() && rc.as_ref().is_err_and(|e| e.code == ErrorCode::Conflict)
+                || rc.is_ok() && ru.as_ref().is_err_and(|e| e.code == ErrorCode::Conflict),
+            "rw-cycle via parent/p1 FK point lock must abort one txn with 40001; got ru={ru:?} rc={rc:?}"
+        );
+    }
+
     #[test]
     fn wave65_paginated_export_batch_json_handles_multi_batch_and_max_seq() {
         let mgr = TransactionManager::new(TxnConfig::default());
