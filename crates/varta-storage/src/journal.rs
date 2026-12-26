@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -21,7 +21,8 @@ use crate::format::{
 use crate::group_commit::GroupCommitConfig;
 use crate::live_ckpt_stream::{
     cleanup_orphan_live_checkpoints, live_ckpt_index_name, peek_live_manifest_version,
-    read_chunked_live_checkpoint, write_chunked_live_checkpoint, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+    read_chunked_live_checkpoint_stream, write_chunked_live_checkpoint,
+    DEFAULT_LIVE_CKPT_CHUNK_BYTES,
 };
 use crate::platform::{atomic_write_and_replace, sync_dir, sync_file, DirectoryLock};
 
@@ -266,6 +267,16 @@ pub struct RecoveredJournalState {
     pub replayed_wal_entries: Vec<WalEntry>,
 }
 
+/// State recovered on [`DiskJournal::open_with_checkpoint_handler`] with caller-defined
+/// checkpoint parsing output `T` (enabling bounded-memory streaming recovery).
+#[derive(Debug, Clone)]
+pub struct RecoveredJournalMeta<T> {
+    pub checkpoint_seq: u64,
+    pub latest_seq: u64,
+    pub checkpoint: Option<T>,
+    pub replayed_wal_entries: Vec<WalEntry>,
+}
+
 /// Durable WAL, manifest, and checkpoint manager for a single data directory.
 #[derive(Debug)]
 pub struct DiskJournal {
@@ -319,6 +330,43 @@ impl DiskJournal {
         dir: impl AsRef<Path>,
         config: &DiskConfig,
     ) -> Result<(Self, RecoveredJournalState)> {
+        let (journal, meta) = Self::open_with_checkpoint_handler(
+            dir,
+            config,
+            |reader, expected_seq| -> Result<CheckpointState> {
+                let state: CheckpointState = serde_json::from_reader(reader).map_err(|e| {
+                    VartaError::corruption(format!("corrupt checkpoint payload: {e}"))
+                })?;
+                if state.seq != expected_seq {
+                    return Err(VartaError::corruption(
+                        "checkpoint sequence mismatch against manifest",
+                    ));
+                }
+                Ok(state)
+            },
+        )?;
+        Ok((
+            journal,
+            RecoveredJournalState {
+                checkpoint_seq: meta.checkpoint_seq,
+                latest_seq: meta.latest_seq,
+                checkpoint: meta.checkpoint,
+                replayed_wal_entries: meta.replayed_wal_entries,
+            },
+        ))
+    }
+
+    /// Opens or initializes a durable data directory while streaming the checkpoint payload
+    /// through `parse_ckpt(reader, expected_seq)` so large live checkpoints never need to be
+    /// materialized in full as a [`CheckpointState`] in RAM.
+    pub fn open_with_checkpoint_handler<T, F>(
+        dir: impl AsRef<Path>,
+        config: &DiskConfig,
+        parse_ckpt: F,
+    ) -> Result<(Self, RecoveredJournalMeta<T>)>
+    where
+        F: FnOnce(&mut dyn Read, u64) -> Result<T>,
+    {
         let dir = dir.as_ref().to_path_buf();
         let lock = DirectoryLock::acquire(&dir)?;
 
@@ -464,15 +512,16 @@ impl DiskJournal {
 
         let checkpoint = if let Some(ref ckpt_name) = manifest.checkpoint_file {
             if manifest.checkpoint_chunked || manifest.format_version == FORMAT_VERSION_V2 {
-                let state = read_chunked_live_checkpoint(
+                let parsed = read_chunked_live_checkpoint_stream(
                     &dir,
                     ckpt_name,
                     manifest.checkpoint_seq,
                     manifest.checkpoint_generation,
                     config.max_frame_bytes,
                     cipher.as_ref(),
+                    |reader| parse_ckpt(reader, manifest.checkpoint_seq),
                 )?;
-                Some(state)
+                Some(parsed)
             } else {
                 let safe_ckpt =
                     validate_single_component_name(ckpt_name, "manifest checkpoint_file")?;
@@ -492,16 +541,13 @@ impl DiskJournal {
                     cipher.as_ref(),
                 )? {
                     FrameRead::Ok { seq, payload } => {
-                        let state: CheckpointState =
-                            serde_json::from_slice(&payload).map_err(|e| {
-                                VartaError::corruption(format!("corrupt checkpoint payload: {e}"))
-                            })?;
-                        if seq != manifest.checkpoint_seq || state.seq != manifest.checkpoint_seq {
+                        if seq != manifest.checkpoint_seq {
                             return Err(VartaError::corruption(
                                 "checkpoint sequence mismatch against manifest",
                             ));
                         }
-                        Some(state)
+                        let mut cursor = Cursor::new(payload);
+                        Some(parse_ckpt(&mut cursor, manifest.checkpoint_seq)?)
                     }
                     FrameRead::Eof | FrameRead::TornTrailingWrite => {
                         return Err(VartaError::corruption(
@@ -602,7 +648,7 @@ impl DiskJournal {
             failpoint: AtomicU8::new(Failpoint::None as u8),
         };
 
-        let recovered = RecoveredJournalState {
+        let recovered = RecoveredJournalMeta {
             checkpoint_seq: manifest.checkpoint_seq,
             latest_seq: last_seq,
             checkpoint,

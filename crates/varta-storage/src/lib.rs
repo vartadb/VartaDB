@@ -23,15 +23,17 @@ pub use backup_stream::{
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};
 pub use journal::{
     write_checkpoint_artifact, CheckpointBranch, CheckpointCollection, CheckpointState,
-    CheckpointVersionEntry, DiskConfig, DiskJournal, Failpoint, Manifest, RecoveredJournalState,
-    StorageOp, WalEntry,
+    CheckpointVersionEntry, DiskConfig, DiskJournal, Failpoint, Manifest, RecoveredJournalMeta,
+    RecoveredJournalState, StorageOp, WalEntry,
 };
 pub use live_ckpt_stream::{
     cleanup_orphan_live_checkpoints, live_ckpt_index_name, peek_live_manifest_version,
-    read_chunked_live_checkpoint, read_live_checkpoint_index, write_chunked_live_checkpoint,
-    write_chunked_live_checkpoint_with, LiveCheckpointChunkWriter, LiveCheckpointIndex,
-    LiveChunkMeta, DEFAULT_LIVE_CKPT_CHUNK_BYTES, MAGIC_LIVE_CKPT_CHUNK, MAGIC_LIVE_CKPT_INDEX,
-    MAX_LIVE_CKPT_CHUNKS, MAX_LIVE_CKPT_CHUNK_BYTES, MIN_LIVE_CKPT_CHUNK_BYTES,
+    read_chunked_live_checkpoint, read_chunked_live_checkpoint_stream, read_live_checkpoint_index,
+    stream_decode_checkpoint_json, validate_checkpoint_json_seq_streaming,
+    write_chunked_live_checkpoint, write_chunked_live_checkpoint_with, LiveCheckpointChunkWriter,
+    LiveCheckpointIndex, LiveChunkMeta, StreamedCheckpointMeta, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+    MAGIC_LIVE_CKPT_CHUNK, MAGIC_LIVE_CKPT_INDEX, MAX_LIVE_CKPT_CHUNKS, MAX_LIVE_CKPT_CHUNK_BYTES,
+    MIN_LIVE_CKPT_CHUNK_BYTES,
 };
 pub use platform::DirectoryLock;
 pub use segment::{

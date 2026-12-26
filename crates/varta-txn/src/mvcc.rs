@@ -349,6 +349,19 @@ impl MvccCollection {
         out
     }
 
+    /// Visits all live documents visible at `snapshot_seq` by reference without cloning.
+    pub fn visit_at<F>(&self, snapshot_seq: CommitSeq, mut f: F) -> Result<()>
+    where
+        F: FnMut(&Document) -> Result<()>,
+    {
+        for chain in self.versions.values() {
+            if let Some(doc) = chain.visible_at(snapshot_seq) {
+                f(doc)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn index_range_scan_at_limit(
         &self,
         collection: &str,

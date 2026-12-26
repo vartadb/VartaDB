@@ -39,9 +39,9 @@ pub use varta_undo::{UndoConflict, UndoOpKind, UndoOpPreview, UndoOutcome, UndoP
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use uuid::Uuid;
 pub use varta_catalog::RuleDef;
@@ -59,11 +59,11 @@ use varta_query::{
 use varta_security::{
     read_security_catalog_marker, AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats,
     AuditSyncPolicy, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
-    OidcConfig, OidcVerifier, Permission, PersistedOidcState, PersistedRowFieldPolicy,
-    PersistedTenancyState, PersistedTenantQuota, Principal, RowFieldPolicy, SecretString,
-    SecurityCatalogExtendedState, SecurityConfig, SecurityManager, TenantManager, TenantQueryGuard,
-    TenantQuota, SECURITY_CATALOG_V1_MARKER_BYTES, SECURITY_CATALOG_V2_FORMAT_VERSION,
-    SECURITY_CATALOG_V2_MARKER_BYTES,
+    LoadedSecurityCatalog, OidcConfig, OidcVerifier, Permission, PersistedOidcState,
+    PersistedRowFieldPolicy, PersistedTenancyState, PersistedTenantQuota, Principal,
+    RowFieldPolicy, SecretString, SecurityCatalogExtendedState, SecurityConfig, SecurityManager,
+    TenantManager, TenantQueryGuard, TenantQuota, SECURITY_CATALOG_V1_MARKER_BYTES,
+    SECURITY_CATALOG_V2_FORMAT_VERSION, SECURITY_CATALOG_V2_MARKER_BYTES,
 };
 pub use varta_sql::SqlDialect;
 use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
@@ -73,12 +73,13 @@ use varta_storage::format::{
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
-    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointState,
-    CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig, DiskJournal,
-    Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
-    HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
-    StorageOp, WalEntry, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
+    peek_manifest_version, read_backup_manifest_v2, stream_decode_checkpoint_json,
+    stream_pitr_wal_restore, stream_wal_archive, validate_checkpoint_json_seq_streaming,
+    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointVersionEntry,
+    ChunkedBackupReader, ChunkedBackupWriter, DiskConfig, DiskJournal, Failpoint, GroupCommitStats,
+    GroupCommitter, HybridBlockCache, HybridCacheConfig, HybridCacheStats, Manifest, SegmentReader,
+    SegmentRecord, SegmentWriteOptions, SegmentWriter, StorageOp, StreamedCheckpointMeta, WalEntry,
+    BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
 use varta_txn::{
@@ -444,12 +445,17 @@ impl IdempotencyStore {
 }
 
 #[derive(Debug)]
-struct CoreDurabilityHook {
-    replaying: Arc<std::sync::atomic::AtomicBool>,
+struct DurabilityTargets {
     journal: Option<Arc<Mutex<DiskJournal>>>,
     group_committer: Option<Arc<Mutex<Arc<GroupCommitter>>>>,
-    idempotency: Arc<Mutex<IdempotencyStore>>,
     cdc_store: Arc<CdcStore>,
+}
+
+#[derive(Debug)]
+struct CoreDurabilityHook {
+    replaying: Arc<std::sync::atomic::AtomicBool>,
+    targets: Arc<OnceLock<DurabilityTargets>>,
+    idempotency: Arc<Mutex<IdempotencyStore>>,
 }
 
 impl DurabilityHook for CoreDurabilityHook {
@@ -459,6 +465,11 @@ impl DurabilityHook for CoreDurabilityHook {
     ) -> std::result::Result<(), CommitPersistenceError> {
         let replaying = self.replaying.load(std::sync::atomic::Ordering::SeqCst);
         if !replaying {
+            let targets = self.targets.get().ok_or_else(|| {
+                CommitPersistenceError::UncertainOutcome(VartaError::internal(
+                    "durability targets uninitialized after replay",
+                ))
+            })?;
             let mut ops = Vec::with_capacity(record.mutations.len() + 1);
             if let Some(ref req_id) = record.request_id {
                 ops.push(StorageOp::IdempotencyMarker {
@@ -499,7 +510,7 @@ impl DurabilityHook for CoreDurabilityHook {
                 }
             }
 
-            if let Some(ref gc_slot) = self.group_committer {
+            if let Some(ref gc_slot) = targets.group_committer {
                 let gc = {
                     let guard = gc_slot.lock().map_err(|_| {
                         CommitPersistenceError::UncertainOutcome(VartaError::internal(
@@ -516,7 +527,7 @@ impl DurabilityHook for CoreDurabilityHook {
                             CommitPersistenceError::CertainFailure(err)
                         }
                     })?;
-            } else if let Some(ref journal_arc) = self.journal {
+            } else if let Some(ref journal_arc) = targets.journal {
                 let mut guard = journal_arc.lock().map_err(|_| {
                     CommitPersistenceError::UncertainOutcome(VartaError::internal(
                         "journal lock poisoned",
@@ -558,7 +569,8 @@ impl DurabilityHook for CoreDurabilityHook {
                         doc: m.doc.as_ref().map(varta_types::Document::to_object),
                     })
                     .collect();
-                self.cdc_store
+                targets
+                    .cdc_store
                     .publish_batch(batch)
                     .map_err(CommitPersistenceError::CertainFailure)?;
             }
@@ -925,10 +937,20 @@ impl Engine {
         shared_security: Option<Arc<SecurityManager>>,
         shared_audit: Option<Arc<ChainedAuditLog>>,
     ) -> Result<Self> {
-        // Acquire the directory lock (and recover journal/checkpoint) strictly BEFORE reading
-        // `security_catalog.vdb`, `audit/`, or `cdc/`. Otherwise a concurrent `Engine::open`
-        // racing with `EngineInner::drop` on another thread/process can read stale or unflushed
-        // audit/CDC segments (and fork the hash chain) before acquiring `DirectoryLock`.
+        // Create `txn_mgr` with `replaying = true` and deferred durability targets so
+        // `DiskJournal::open_with_checkpoint_handler` acquires `DirectoryLock` strictly BEFORE
+        // reading `security_catalog.vdb`/`audit/`/`cdc/`, while streaming live checkpoint
+        // `version_history` directly into `MvccCollection` in bounded 4,096-entry batches.
+        let idempotency = Arc::new(Mutex::new(IdempotencyStore::default()));
+        let replaying = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let durability_targets = Arc::new(OnceLock::new());
+        let hook = Arc::new(CoreDurabilityHook {
+            replaying: Arc::clone(&replaying),
+            targets: Arc::clone(&durability_targets),
+            idempotency: Arc::clone(&idempotency),
+        });
+        let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
+
         let disk_opened = match &config.durability {
             DurabilityMode::Disk {
                 data_dir,
@@ -936,7 +958,18 @@ impl Engine {
             } => {
                 let mut attempts = 0usize;
                 let res = loop {
-                    match DiskJournal::open(data_dir, disk_config) {
+                    match DiskJournal::open_with_checkpoint_handler(
+                        data_dir,
+                        disk_config,
+                        |reader, expected_seq| {
+                            stream_apply_checkpoint_to_txn_mgr(
+                                reader,
+                                expected_seq,
+                                &txn_mgr,
+                                &config.limits,
+                            )
+                        },
+                    ) {
                         Ok(res) => break res,
                         Err(err)
                             if err.code == varta_types::ErrorCode::StorageError
@@ -1068,7 +1101,6 @@ impl Engine {
         };
         let mut catalog = Catalog::new();
 
-        let idempotency = Arc::new(Mutex::new(IdempotencyStore::default()));
         let cdc_cfg = match (&config.cdc_config, &config.durability) {
             (Some(c), _) => c.clone(),
             (None, DurabilityMode::Memory) => CdcConfig::default(),
@@ -1087,18 +1119,15 @@ impl Engine {
         };
         let cdc_store = Arc::new(CdcStore::open(cdc_cfg)?);
         let cdc_preloaded = cdc_store.stats().map(|s| s.latest_seq > 0).unwrap_or(false);
-        let replaying = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         match &config.durability {
             DurabilityMode::Memory => {
-                let hook = Arc::new(CoreDurabilityHook {
-                    replaying,
+                let _ = durability_targets.set(DurabilityTargets {
                     journal: None,
                     group_committer: None,
-                    idempotency: Arc::clone(&idempotency),
                     cdc_store: Arc::clone(&cdc_store),
                 });
-                let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
+                replaying.store(false, std::sync::atomic::Ordering::SeqCst);
                 let governor = Arc::new(ResourceGovernor::new(config.governor_config.clone()));
                 let inner = Arc::new(EngineInner {
                     config,
@@ -1182,25 +1211,21 @@ impl Engine {
                     None
                 };
 
-                replaying.store(true, std::sync::atomic::Ordering::SeqCst);
-                let hook = Arc::new(CoreDurabilityHook {
-                    replaying: Arc::clone(&replaying),
+                let _ = durability_targets.set(DurabilityTargets {
                     journal: Some(Arc::clone(&journal_arc)),
                     group_committer: group_committer.clone(),
-                    idempotency: Arc::clone(&idempotency),
                     cdc_store: Arc::clone(&cdc_store),
                 });
-                let txn_mgr = TransactionManager::with_durability(config.txn_config.clone(), hook);
 
                 if let Some(ckpt) = recovered.checkpoint {
-                    let mut ordered_colls: Vec<(String, varta_storage::CheckpointCollection)> =
+                    let mut ordered_colls: Vec<(String, varta_catalog::CollectionDef)> =
                         Vec::with_capacity(ckpt.collections.len());
                     let mut remaining = ckpt.collections;
                     while !remaining.is_empty() {
                         let ready_name = remaining
                             .iter()
-                            .find(|(name, snap)| {
-                                snap.def.schema.as_ref().is_none_or(|s| {
+                            .find(|(name, def)| {
+                                def.schema.as_ref().is_none_or(|s| {
                                     s.all_foreign_keys().into_iter().all(|(_, target, _)| {
                                         target == *name || !remaining.contains_key(target)
                                     })
@@ -1211,86 +1236,58 @@ impl Engine {
                         let Some(name) = ready_name else {
                             break;
                         };
-                        if let Some(snap) = remaining.remove(&name) {
-                            ordered_colls.push((name, snap));
+                        if let Some(def) = remaining.remove(&name) {
+                            ordered_colls.push((name, def));
                         }
                     }
 
-                    let mut deferred_docs: Vec<(String, Vec<String>, Vec<CheckpointVersionEntry>)> =
-                        Vec::new();
-                    for (coll_name, coll_snap) in ordered_colls {
-                        txn_mgr.create_collection(&coll_name, coll_snap.def.schema.clone())?;
+                    let mut legacy_docs = ckpt.legacy_docs;
+                    for (coll_name, coll_def) in &ordered_colls {
                         catalog.create_collection(
-                            &coll_name,
-                            coll_snap.def.schema,
+                            coll_name,
+                            coll_def.schema.clone(),
                             &config.limits,
                         )?;
-                        for (idx_name, idx_def) in coll_snap.def.indexes {
-                            txn_mgr.build_index_online(
-                                &coll_name,
+                        for (idx_name, idx_def) in &coll_def.indexes {
+                            catalog.create_composite_index(
+                                coll_name,
                                 idx_name.clone(),
                                 idx_def.fields.clone(),
-                                idx_def.unique,
-                            )?;
-                            catalog.create_composite_index(
-                                &coll_name,
-                                idx_name,
-                                idx_def.fields,
                                 idx_def.unique,
                                 true,
                                 &config.limits,
                             )?;
-                        }
-                        if !coll_snap.docs_canonical_json.is_empty()
-                            || !coll_snap.version_history.is_empty()
-                        {
-                            deferred_docs.push((
-                                coll_name,
-                                coll_snap.docs_canonical_json,
-                                coll_snap.version_history,
-                            ));
                         }
                     }
                     txn_mgr.set_recovered_seq(ckpt.seq)?;
                     txn_mgr.set_min_retained_seq(ckpt.min_retained_seq)?;
                     let has_branches = !ckpt.branches.is_empty();
                     const RECOVERY_BATCH_SIZE: usize = 5_000;
-                    for (coll_name, docs_json, ver_hist) in deferred_docs {
-                        if !ver_hist.is_empty() {
-                            for chunk in ver_hist.chunks(RECOVERY_BATCH_SIZE) {
-                                let mut batch = Vec::with_capacity(chunk.len());
-                                for entry in chunk {
-                                    let rid = RecordId::new(&entry.id, &config.limits)?;
-                                    let doc = match &entry.doc_canonical_json {
-                                        Some(j) => {
-                                            Some(StorageOp::decode_document(j, &config.limits)?)
-                                        }
-                                        None => None,
-                                    };
-                                    batch.push((rid, entry.seq, doc));
-                                }
-                                txn_mgr.restore_checkpoint_versions(ckpt.seq, &coll_name, batch)?;
-                            }
-                        } else {
+                    for (coll_name, _) in &ordered_colls {
+                        if let Some(docs_json) = legacy_docs.remove(coll_name) {
                             if has_branches {
                                 return Err(VartaError::corruption(format!(
                                     "legacy checkpoint for collection '{coll_name}' without version_history cannot safely recover retained CoW branches"
                                 )));
                             }
                             txn_mgr.set_min_retained_seq(ckpt.seq)?;
-                            for chunk in docs_json.chunks(RECOVERY_BATCH_SIZE) {
-                                let mut batch = Vec::with_capacity(chunk.len());
-                                for json_str in chunk {
+                            let mut iter = docs_json.into_iter();
+                            loop {
+                                let mut batch = Vec::with_capacity(RECOVERY_BATCH_SIZE);
+                                for json_str in iter.by_ref().take(RECOVERY_BATCH_SIZE) {
                                     batch.push(StorageOp::decode_document(
-                                        json_str,
+                                        &json_str,
                                         &config.limits,
                                     )?);
                                 }
+                                if batch.is_empty() {
+                                    break;
+                                }
                                 txn_mgr
-                                    .restore_checkpoint_collection(ckpt.seq, &coll_name, batch)?;
+                                    .restore_checkpoint_collection(ckpt.seq, coll_name, batch)?;
                             }
                         }
-                        txn_mgr.validate_self_fks(&coll_name)?;
+                        txn_mgr.validate_self_fks(coll_name)?;
                     }
                     for cb in ckpt.branches {
                         let mut entries =
@@ -3719,6 +3716,46 @@ fn stream_checkpoint_state_json<W: std::io::Write>(
     serde_json::to_writer(&mut *writer, idempotency_fingerprints).map_err(map_json)?;
     writer.write_all(b"}").map_err(map_io)?;
     Ok(())
+}
+
+/// Streams a checkpoint JSON stream directly into `txn_mgr` in bounded 4,096-entry batches,
+/// verifying `seq == expected_seq` and rejecting trailing non-whitespace bytes.
+fn stream_apply_checkpoint_to_txn_mgr(
+    reader: &mut dyn Read,
+    expected_seq: u64,
+    txn_mgr: &TransactionManager,
+    limits: &Limits,
+) -> Result<StreamedCheckpointMeta> {
+    const STREAM_BATCH_SIZE: usize = 4_096;
+    stream_decode_checkpoint_json(
+        reader,
+        expected_seq,
+        STREAM_BATCH_SIZE,
+        |coll_name, def| {
+            txn_mgr.create_collection(coll_name, def.schema.clone())?;
+            for (idx_name, idx_def) in &def.indexes {
+                txn_mgr.build_index_online(
+                    coll_name,
+                    idx_name.clone(),
+                    idx_def.fields.clone(),
+                    idx_def.unique,
+                )?;
+            }
+            Ok(())
+        },
+        |coll_name, entries| {
+            let mut batch = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let rid = RecordId::new(&entry.id, limits)?;
+                let doc = match entry.doc_canonical_json {
+                    Some(ref j) => Some(StorageOp::decode_document(j, limits)?),
+                    None => None,
+                };
+                batch.push((rid, entry.seq, doc));
+            }
+            txn_mgr.restore_checkpoint_versions(expected_seq, coll_name, batch)
+        },
+    )
 }
 
 impl Session {
@@ -6216,13 +6253,18 @@ pub fn restore_pitr(
         }
     };
 
+    enum RecoveryCkptSource {
+        Legacy(varta_storage::CheckpointState),
+        StreamedV2(BackupManifestV2),
+    }
+
     let max_frame = 64 * 1024 * 1024;
     let live_max_frame = DiskConfig::default().max_frame_bytes;
     let manifest_path = backup_dir.join("manifest.vdb");
     let manifest_ver = peek_manifest_version(&manifest_path)?;
-    let (ckpt_seq, state, wal_archive_declared, manifest_has_sec_cat, is_v2_manifest): (
+    let (ckpt_seq, ckpt_source, wal_archive_declared, manifest_has_sec_cat, is_v2_manifest): (
         u64,
-        CheckpointState,
+        RecoveryCkptSource,
         Option<String>,
         bool,
         bool,
@@ -6250,16 +6292,17 @@ pub fn restore_pitr(
                 VartaError::corruption(format!("backup payload '{ckpt_name}' missing: {e}"))
             })?;
             let mut b_reader = BufReader::new(b_file);
-            let st: CheckpointState = match decode_frame(
+            let st: varta_storage::CheckpointState = match decode_frame(
                 &mut b_reader,
                 MAGIC_CHECKPOINT,
                 max_frame,
                 backup_cipher.as_ref(),
             )? {
                 FrameRead::Ok { seq, payload } => {
-                    let st: CheckpointState = serde_json::from_slice(&payload).map_err(|e| {
-                        VartaError::corruption(format!("corrupt backup state: {e}"))
-                    })?;
+                    let st: varta_storage::CheckpointState = serde_json::from_slice(&payload)
+                        .map_err(|e| {
+                            VartaError::corruption(format!("corrupt backup state: {e}"))
+                        })?;
                     if seq != manifest.checkpoint_seq || st.seq != manifest.checkpoint_seq {
                         return Err(VartaError::corruption("backup sequence mismatch"));
                     }
@@ -6269,29 +6312,27 @@ pub fn restore_pitr(
                     return Err(VartaError::corruption("backup checkpoint is truncated"));
                 }
             };
-            (manifest.checkpoint_seq, st, None, false, false)
+            (
+                manifest.checkpoint_seq,
+                RecoveryCkptSource::Legacy(st),
+                None,
+                false,
+                false,
+            )
         }
         BACKUP_FORMAT_CHUNKED_V2 => {
             let manifest = read_backup_manifest_v2(backup_dir, backup_cipher.as_ref())?;
-            let mut chunk_reader =
-                ChunkedBackupReader::new(backup_dir, &manifest, backup_cipher.as_ref())?;
-            let st: CheckpointState = serde_json::from_reader(&mut chunk_reader).map_err(|e| {
-                VartaError::corruption(format!("corrupt chunked backup payload: {e}"))
-            })?;
-            chunk_reader.verify_complete()?;
-            if st.seq != manifest.checkpoint_seq {
-                return Err(VartaError::corruption(
-                    "chunked backup checkpoint sequence mismatch",
-                ));
-            }
             if let Some(ref name) = manifest.wal_archive_file {
                 let _ = validate_wal_archive_name(name)?;
             }
+            let seq = manifest.checkpoint_seq;
+            let wal_file = manifest.wal_archive_file.clone();
+            let has_sec = manifest.has_security_catalog;
             (
-                manifest.checkpoint_seq,
-                st,
-                manifest.wal_archive_file,
-                manifest.has_security_catalog,
+                seq,
+                RecoveryCkptSource::StreamedV2(manifest),
+                wal_file,
+                has_sec,
                 true,
             )
         }
@@ -6301,7 +6342,6 @@ pub fn restore_pitr(
             )));
         }
     };
-    let _ = ckpt_seq;
 
     let wal_archive: Option<PathBuf> = match wal_archive_declared {
         Some(ref name) => {
@@ -6366,16 +6406,155 @@ pub fn restore_pitr(
     let use_wal_pitr = match (target_seq, &wal_archive) {
         (Some(_), Some(_)) => true,
         (Some(target), None) => {
-            if target != state.seq {
+            if target != ckpt_seq {
                 return Err(VartaError::not_found(format!(
-                    "target_seq {target} cannot be reconstructed: backup has no WAL archive covering 1..={target} (checkpoint_seq={})",
-                    state.seq
+                    "target_seq {target} cannot be reconstructed: backup has no WAL archive covering 1..={target} (checkpoint_seq={ckpt_seq})"
                 )));
             }
             false
         }
         (None, _) => false,
     };
+
+    // Persist backup-time security catalog and marker before WAL/checkpoint files and
+    // before manifest.vdb so a crash mid-restore can never expose restored data without
+    // its security catalog.
+    fn persist_restored_security_catalog(
+        target_dir: &Path,
+        restored_sec_cat: Option<(LoadedSecurityCatalog, &EncryptionKey)>,
+    ) -> Result<()> {
+        if let Some((loaded, tk)) = restored_sec_cat {
+            if loaded.format_version >= SECURITY_CATALOG_V2_FORMAT_VERSION {
+                loaded.manager.save_encrypted_catalog_v2(
+                    &target_dir.join(SECURITY_CATALOG_FILE),
+                    tk,
+                    loaded.generation,
+                    &loaded.extended,
+                )?;
+                atomic_write_and_replace(
+                    &target_dir.join("security_catalog.init.tmp"),
+                    &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+                    SECURITY_CATALOG_V2_MARKER_BYTES,
+                )?;
+            } else {
+                loaded.manager.save_encrypted_catalog(
+                    &target_dir.join(SECURITY_CATALOG_FILE),
+                    tk,
+                    loaded.generation,
+                )?;
+                atomic_write_and_replace(
+                    &target_dir.join("security_catalog.init.tmp"),
+                    &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+                    SECURITY_CATALOG_V1_MARKER_BYTES,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // For v2 chunked backups, pre-open reader BEFORE creating target_dir so unexpected extra
+    // chunk files fail closed without touching target_dir.
+    let v2_manifest_holder: Option<BackupManifestV2> = match ckpt_source {
+        RecoveryCkptSource::StreamedV2(manifest) => Some(manifest),
+        RecoveryCkptSource::Legacy(state) => {
+            let created_dir = !target_dir.exists();
+            fs::create_dir_all(target_dir).map_err(|e| {
+                VartaError::storage_error(format!(
+                    "failed to create restore directory '{}': {e}",
+                    target_dir.display()
+                ))
+            })?;
+            let mut staging_guard = RestoreStagingGuard::new(target_dir.to_path_buf(), created_dir);
+            persist_restored_security_catalog(target_dir, restored_sec_cat)?;
+            if use_wal_pitr {
+                if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
+                    let last_seq = stream_pitr_wal_restore(
+                        wal_path,
+                        &target_dir.join("wal.log"),
+                        target,
+                        backup_cipher.as_ref(),
+                        target_cipher.as_ref(),
+                        max_frame,
+                    )?;
+                    let target_manifest = Manifest {
+                        format_version: FORMAT_VERSION,
+                        encrypted: target_cipher.is_some(),
+                        checkpoint_seq: 0,
+                        checkpoint_file: None,
+                        wal_file: "wal.log".to_string(),
+                        checkpoint_generation: 0,
+                        checkpoint_chunked: false,
+                    };
+                    let tm_payload = serde_json::to_vec(&target_manifest).map_err(|e| {
+                        VartaError::internal(format!("restore manifest error: {e}"))
+                    })?;
+                    let tm_frame = encode_frame(
+                        MAGIC_MANIFEST,
+                        0,
+                        &tm_payload,
+                        live_max_frame,
+                        target_cipher.as_ref(),
+                    )?;
+                    atomic_write_and_replace(
+                        &target_dir.join("manifest.tmp"),
+                        &target_dir.join("manifest.vdb"),
+                        &tm_frame,
+                    )?;
+                    staging_guard.commit();
+                    return Ok(last_seq);
+                }
+            }
+            let restored_gen = 1u64;
+            let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
+                target_dir,
+                live_max_frame,
+                target_cipher.as_ref(),
+                &state,
+                restored_gen,
+                varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+            )?;
+            let target_manifest = Manifest {
+                format_version: FORMAT_VERSION_V2,
+                encrypted: target_cipher.is_some(),
+                checkpoint_seq: state.seq,
+                checkpoint_file: Some(restored_idx_name),
+                wal_file: "wal.log".to_string(),
+                checkpoint_generation: restored_gen,
+                checkpoint_chunked: true,
+            };
+            let tm_payload = serde_json::to_vec(&target_manifest)
+                .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
+            let tm_frame = encode_frame_with_version(
+                MAGIC_MANIFEST,
+                FORMAT_VERSION_V2,
+                state.seq,
+                &tm_payload,
+                live_max_frame,
+                target_cipher.as_ref(),
+            )?;
+            atomic_write_and_replace(
+                &target_dir.join("manifest.tmp"),
+                &target_dir.join("manifest.vdb"),
+                &tm_frame,
+            )?;
+            staging_guard.commit();
+            return Ok(state.seq);
+        }
+    };
+    let manifest_ref = v2_manifest_holder
+        .as_ref()
+        .ok_or_else(|| VartaError::internal("missing v2 backup manifest"))?;
+    let mut chunk_reader =
+        ChunkedBackupReader::new(backup_dir, manifest_ref, backup_cipher.as_ref())?;
+    if use_wal_pitr {
+        // Validate JSON structure, sequence, and chain digest in bounded RAM without
+        // materializing CheckpointState or staging unused checkpoint chunks.
+        {
+            let mut buf_reader = BufReader::with_capacity(64 * 1024, &mut chunk_reader);
+            validate_checkpoint_json_seq_streaming(&mut buf_reader, manifest_ref.checkpoint_seq)?;
+        }
+        chunk_reader.verify_complete()?;
+    }
 
     let created_dir = !target_dir.exists();
     fs::create_dir_all(target_dir).map_err(|e| {
@@ -6386,35 +6565,7 @@ pub fn restore_pitr(
     })?;
     let mut staging_guard = RestoreStagingGuard::new(target_dir.to_path_buf(), created_dir);
 
-    // Persist backup-time security catalog and marker before WAL/checkpoint files and
-    // before manifest.vdb so a crash mid-restore can never expose restored data without
-    // its security catalog.
-    if let Some((loaded, tk)) = restored_sec_cat {
-        if loaded.format_version >= SECURITY_CATALOG_V2_FORMAT_VERSION {
-            loaded.manager.save_encrypted_catalog_v2(
-                &target_dir.join(SECURITY_CATALOG_FILE),
-                tk,
-                loaded.generation,
-                &loaded.extended,
-            )?;
-            atomic_write_and_replace(
-                &target_dir.join("security_catalog.init.tmp"),
-                &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-                SECURITY_CATALOG_V2_MARKER_BYTES,
-            )?;
-        } else {
-            loaded.manager.save_encrypted_catalog(
-                &target_dir.join(SECURITY_CATALOG_FILE),
-                tk,
-                loaded.generation,
-            )?;
-            atomic_write_and_replace(
-                &target_dir.join("security_catalog.init.tmp"),
-                &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-                SECURITY_CATALOG_V1_MARKER_BYTES,
-            )?;
-        }
-    }
+    persist_restored_security_catalog(target_dir, restored_sec_cat)?;
 
     if use_wal_pitr {
         if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
@@ -6457,19 +6608,47 @@ pub fn restore_pitr(
     }
 
     let restored_gen = 1u64;
-    let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
+    let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint_with(
         target_dir,
+        ckpt_seq,
         live_max_frame,
         target_cipher.as_ref(),
-        &state,
         restored_gen,
         varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+        |chunk_writer| {
+            struct TeeReader<'a, R, W> {
+                reader: R,
+                writer: &'a mut W,
+            }
+            impl<R: Read, W: Write> Read for TeeReader<'_, R, W> {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    let n = self.reader.read(buf)?;
+                    if n > 0 {
+                        self.writer.write_all(&buf[..n])?;
+                    }
+                    Ok(n)
+                }
+            }
+            let tee = TeeReader {
+                reader: &mut chunk_reader,
+                writer: chunk_writer,
+            };
+            let mut buf_reader = BufReader::with_capacity(64 * 1024, tee);
+            validate_checkpoint_json_seq_streaming(&mut buf_reader, manifest_ref.checkpoint_seq)?;
+            // Drain any remaining trailing whitespace/EOF bytes into the chunk writer so
+            // total_payload_bytes and chain SHA-256 cover the exact backup payload.
+            let _ = std::io::copy(&mut buf_reader, &mut std::io::sink()).map_err(|e| {
+                VartaError::corruption(format!("corrupt chunked backup trailing bytes: {e}"))
+            })?;
+            Ok(())
+        },
     )?;
+    chunk_reader.verify_complete()?;
 
     let target_manifest = Manifest {
         format_version: FORMAT_VERSION_V2,
         encrypted: target_cipher.is_some(),
-        checkpoint_seq: state.seq,
+        checkpoint_seq: ckpt_seq,
         checkpoint_file: Some(restored_idx_name),
         wal_file: "wal.log".to_string(),
         checkpoint_generation: restored_gen,
@@ -6480,7 +6659,7 @@ pub fn restore_pitr(
     let tm_frame = encode_frame_with_version(
         MAGIC_MANIFEST,
         FORMAT_VERSION_V2,
-        state.seq,
+        ckpt_seq,
         &tm_payload,
         live_max_frame,
         target_cipher.as_ref(),
@@ -6492,7 +6671,7 @@ pub fn restore_pitr(
     )?;
     staging_guard.commit();
 
-    Ok(state.seq)
+    Ok(ckpt_seq)
 }
 
 /// Non-enumerating public denial diagnostic (`LS06`, `L11`): never names hidden

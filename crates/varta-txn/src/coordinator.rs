@@ -1623,9 +1623,40 @@ impl Transaction {
         Ok(current)
     }
 
+    /// Visits all documents visible in `collection` without cloning when reading on `main`
+    /// with no staged writes for `collection`. Falls back to `scan` for branches or staged writes.
+    pub fn visit_collection_docs<F>(&self, collection: &str, mut f: F) -> Result<()>
+    where
+        F: FnMut(&Document) -> Result<()>,
+    {
+        self.ensure_active()?;
+        let has_staged_for_coll = self.write_set.keys().any(|(c, _)| c == collection);
+        if self.branch == "main" && !has_staged_for_coll {
+            let mut guard = self.lock_inner()?;
+            if !guard.store.collections.contains_key(collection) {
+                return Err(VartaError::not_found(format!(
+                    "collection '{collection}' not found"
+                )));
+            }
+            if self.isolation == IsolationLevel::Serializable {
+                let scope = self.ssi_scope_coll(collection);
+                guard.ssi.record_read_collection(self.id, &scope);
+            }
+            let coll = guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+            return coll.visit_at(self.snapshot_seq, f);
+        }
+        for doc in self.scan(collection)? {
+            f(&doc)?;
+        }
+        Ok(())
+    }
+
     /// Scans all documents in `collection` visible in this transaction (snapshot + own writes).
     pub fn scan(&self, collection: &str) -> Result<Vec<Document>> {
         self.ensure_active()?;
+        let has_staged_for_coll = self.write_set.keys().any(|(c, _)| c == collection);
         let mut guard = self.lock_inner()?;
         if !guard.store.collections.contains_key(collection) {
             return Err(VartaError::not_found(format!(
@@ -1635,6 +1666,12 @@ impl Transaction {
         if self.isolation == IsolationLevel::Serializable {
             let scope = self.ssi_scope_coll(collection);
             guard.ssi.record_read_collection(self.id, &scope);
+        }
+        if self.branch == "main" && !has_staged_for_coll {
+            let coll = guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+            return Ok(coll.scan_at(self.snapshot_seq));
         }
         let mut merged: BTreeMap<RecordId, Document> = if self.branch != "main" {
             let base_seq = guard.branches.get(&self.branch).map_or(0, |b| b.base_seq);

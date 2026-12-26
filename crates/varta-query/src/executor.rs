@@ -15,8 +15,8 @@ use varta_types::{
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
 use crate::eval::{
-    eval_expr, eval_row, eval_row_check, eval_row_with_ctx, eval_value_expr,
-    eval_value_expr_with_ctx, row_get_path, BoundExpr,
+    doc_get_path, eval_expr, eval_expr_3vl, eval_row, eval_row_check, eval_row_with_ctx,
+    eval_value_expr, eval_value_expr_with_ctx, row_get_path, BoundExpr,
 };
 use crate::planner::{
     BoundEnsureTarget, BoundMergeMatchedAction, BoundMergeNotMatchedAction, BoundMergeSource,
@@ -1460,60 +1460,58 @@ fn execute_plan_rows_ctx_pos(
             sort,
             limit,
         } => {
-            let rows = execute_plan_rows_ctx(
-                tx,
-                input,
-                limits,
-                cancel,
-                stats,
-                ctes,
-                subqueries,
-                outer_row,
-                info_schema,
-            )?;
-            let mut groups: BTreeMap<Vec<IndexKey>, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
-            for row in rows {
-                cancel.check()?;
-                let mut key_tuple = Vec::with_capacity(group_by.len());
-                for f in group_by {
-                    let k = match row_get_path(&row, f) {
-                        None => match mode {
-                            SemanticMode::VartaQl => IndexKey::Missing,
-                            SemanticMode::Sql => IndexKey::Null,
-                        },
-                        Some(v) => v.to_index_key()?,
-                    };
-                    key_tuple.push(k);
+            let out_rows = if outer_row.is_none() && subqueries.is_empty() {
+                if let PhysicalPlan::CollectionScan {
+                    collection,
+                    filter,
+                    select: None,
+                    sort: None,
+                    limit: None,
+                } = input.as_ref()
+                {
+                    execute_streaming_group_agg(
+                        tx,
+                        collection,
+                        filter.as_ref(),
+                        group_by,
+                        agg,
+                        *mode,
+                        limits,
+                        cancel,
+                        stats,
+                    )?
+                } else {
+                    execute_materialized_group_agg(
+                        tx,
+                        input,
+                        group_by,
+                        agg,
+                        *mode,
+                        limits,
+                        cancel,
+                        stats,
+                        ctes,
+                        subqueries,
+                        outer_row,
+                        info_schema,
+                    )?
                 }
-                groups.entry(key_tuple).or_default().push(row);
-            }
-            if groups.is_empty() && group_by.is_empty() {
-                groups.insert(Vec::new(), Vec::new());
-            }
-
-            let mut out_rows = Vec::with_capacity(groups.len());
-            for (_key_tuple, group_rows) in groups {
-                cancel.check()?;
-                let mut out = BTreeMap::new();
-                if let Some(first) = group_rows.first() {
-                    for f in group_by {
-                        match row_get_path(first, f) {
-                            Some(v) => {
-                                out.insert(f.clone(), v.clone());
-                            }
-                            None if *mode == SemanticMode::Sql => {
-                                out.insert(f.clone(), Value::Null);
-                            }
-                            None => {}
-                        }
-                    }
-                }
-                for spec in agg {
-                    let val = compute_agg(&group_rows, spec)?;
-                    out.insert(spec.alias.clone(), val);
-                }
-                out_rows.push(out);
-            }
+            } else {
+                execute_materialized_group_agg(
+                    tx,
+                    input,
+                    group_by,
+                    agg,
+                    *mode,
+                    limits,
+                    cancel,
+                    stats,
+                    ctes,
+                    subqueries,
+                    outer_row,
+                    info_schema,
+                )?
+            };
 
             finish_row_pipeline(out_rows, select.as_deref(), sort.as_ref(), *limit, limits)
         }
@@ -2197,6 +2195,417 @@ fn resolve_join_key<'a>(
     row_get_path(row, field)
 }
 
+enum StreamingAggState {
+    Count(usize),
+    Min(Option<(IndexKey, Value)>),
+    Max(Option<(IndexKey, Value)>),
+    SumOrAvg {
+        is_avg: bool,
+        count: usize,
+        sum_int: i128,
+        sum_float: f64,
+        has_float: bool,
+        sum_dec: Option<Decimal>,
+    },
+}
+
+impl StreamingAggState {
+    fn new(func: AggFunc) -> Self {
+        match func {
+            AggFunc::Count => Self::Count(0),
+            AggFunc::Min => Self::Min(None),
+            AggFunc::Max => Self::Max(None),
+            AggFunc::Sum => Self::SumOrAvg {
+                is_avg: false,
+                count: 0,
+                sum_int: 0,
+                sum_float: 0.0,
+                has_float: false,
+                sum_dec: None,
+            },
+            AggFunc::Avg => Self::SumOrAvg {
+                is_avg: true,
+                count: 0,
+                sum_int: 0,
+                sum_float: 0.0,
+                has_float: false,
+                sum_dec: None,
+            },
+        }
+    }
+
+    fn update(&mut self, doc: &Document, spec: &AggSpec) -> Result<()> {
+        match self {
+            Self::Count(cnt) => {
+                let hit = match &spec.field {
+                    None => true,
+                    Some(f) => doc_has_non_null_path(doc, f),
+                };
+                if hit {
+                    *cnt = cnt.saturating_add(1);
+                }
+                Ok(())
+            }
+            Self::Min(best) => {
+                let field = spec
+                    .field
+                    .as_deref()
+                    .ok_or_else(|| VartaError::invalid_query("aggregate requires target field"))?;
+                if let Some(v) = doc_get_path_borrowed(doc, field) {
+                    if !matches!(v, Value::Null) {
+                        let k = v.to_index_key()?;
+                        if best.as_ref().is_none_or(|(bk, _)| k < *bk) {
+                            *best = Some((k, v.clone()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Max(best) => {
+                let field = spec
+                    .field
+                    .as_deref()
+                    .ok_or_else(|| VartaError::invalid_query("aggregate requires target field"))?;
+                if let Some(v) = doc_get_path_borrowed(doc, field) {
+                    if !matches!(v, Value::Null) {
+                        let k = v.to_index_key()?;
+                        if best.as_ref().is_none_or(|(bk, _)| k > *bk) {
+                            *best = Some((k, v.clone()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::SumOrAvg {
+                count,
+                sum_int,
+                sum_float,
+                has_float,
+                sum_dec,
+                ..
+            } => {
+                let field = spec
+                    .field
+                    .as_deref()
+                    .ok_or_else(|| VartaError::invalid_query("aggregate requires target field"))?;
+                let val_opt = doc_get_path_borrowed(doc, field);
+                let Some(v) = val_opt else {
+                    return Ok(());
+                };
+                if matches!(v, Value::Null) {
+                    return Ok(());
+                }
+                *count = count.saturating_add(1);
+                match v {
+                    Value::Int(i) => {
+                        *sum_int = sum_int
+                            .checked_add(i128::from(*i))
+                            .ok_or_else(|| VartaError::numeric_overflow("integer sum overflow"))?;
+                    }
+                    Value::Float(f) => {
+                        *has_float = true;
+                        *sum_float += f.get();
+                    }
+                    Value::Decimal(d) => {
+                        *sum_dec = Some(match *sum_dec {
+                            None => *d,
+                            Some(acc) => acc.checked_add(*d)?,
+                        });
+                    }
+                    _ => {
+                        return Err(VartaError::type_error(format!(
+                            "sum/avg requires numeric field '{field}'"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Value> {
+        match self {
+            Self::Count(cnt) => Ok(Value::Int(i64::try_from(cnt).unwrap_or(i64::MAX))),
+            Self::Min(best) | Self::Max(best) => Ok(best.map_or(Value::Null, |(_, v)| v)),
+            Self::SumOrAvg {
+                is_avg,
+                count,
+                sum_int,
+                sum_float,
+                has_float,
+                sum_dec,
+            } => {
+                if count == 0 {
+                    return Ok(Value::Null);
+                }
+                if has_float {
+                    let total = sum_float + (sum_int as f64);
+                    let out = if is_avg {
+                        total / (count as f64)
+                    } else {
+                        total
+                    };
+                    return FiniteF64::new(out)
+                        .map(Value::Float)
+                        .map_err(|_| VartaError::numeric_overflow("float sum/avg overflow"));
+                }
+                if let Some(dec) = sum_dec {
+                    let int_dec = Decimal::new(sum_int, 0)?;
+                    let total_dec = dec.checked_add(int_dec)?;
+                    if is_avg {
+                        let avg = (total_dec.mantissa() as f64)
+                            / 10f64.powi(i32::from(total_dec.scale()))
+                            / (count as f64);
+                        return FiniteF64::new(avg)
+                            .map(Value::Float)
+                            .map_err(|_| VartaError::numeric_overflow("decimal avg overflow"));
+                    }
+                    return Ok(Value::Decimal(total_dec));
+                }
+                if is_avg {
+                    let avg = (sum_int as f64) / (count as f64);
+                    return FiniteF64::new(avg)
+                        .map(Value::Float)
+                        .map_err(|_| VartaError::numeric_overflow("integer avg overflow"));
+                }
+                let total_i64 = i64::try_from(sum_int)
+                    .map_err(|_| VartaError::numeric_overflow("integer sum overflows i64"))?;
+                Ok(Value::Int(total_i64))
+            }
+        }
+    }
+}
+
+struct StreamingGroupEntry {
+    first_group_vals: Vec<Option<Value>>,
+    aggs: Vec<StreamingAggState>,
+}
+
+fn doc_get_path_borrowed<'a>(doc: &'a Document, path: &str) -> Option<&'a Value> {
+    if path == "_id" {
+        return None;
+    }
+    row_get_path(&doc.fields, path)
+}
+
+fn doc_has_non_null_path(doc: &Document, path: &str) -> bool {
+    if path == "_id" {
+        return true;
+    }
+    row_get_path(&doc.fields, path).is_some_and(|v| !matches!(v, Value::Null))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_streaming_group_agg(
+    tx: &mut Transaction,
+    collection: &str,
+    filter: Option<&BoundExpr>,
+    group_by: &[String],
+    agg: &[AggSpec],
+    mode: SemanticMode,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    let mut groups: BTreeMap<Vec<IndexKey>, StreamingGroupEntry> = BTreeMap::new();
+    let mut ungrouped: Option<StreamingGroupEntry> = if group_by.is_empty() {
+        Some(StreamingGroupEntry {
+            first_group_vals: Vec::new(),
+            aggs: agg.iter().map(|s| StreamingAggState::new(s.func)).collect(),
+        })
+    } else {
+        None
+    };
+
+    tx.visit_collection_docs(collection, |doc| {
+        cancel.check()?;
+        record_scanned_row(stats, limits)?;
+        if let Some(f) = filter {
+            if !eval_expr_3vl(doc, f)?.is_true() {
+                return Ok(());
+            }
+        }
+        if let Some(ref mut entry) = ungrouped {
+            for (state, spec) in entry.aggs.iter_mut().zip(agg.iter()) {
+                if spec.field.as_deref() == Some("_id") && !matches!(spec.func, AggFunc::Count) {
+                    let mut tmp = StreamingAggState::new(spec.func);
+                    let id_val = Value::String(doc.id.as_str().to_string());
+                    match (&mut tmp, &mut *state) {
+                        (StreamingAggState::Min(_), StreamingAggState::Min(best)) => {
+                            let k = id_val.to_index_key()?;
+                            if best.as_ref().is_none_or(|(bk, _)| k < *bk) {
+                                *best = Some((k, id_val));
+                            }
+                        }
+                        (StreamingAggState::Max(_), StreamingAggState::Max(best)) => {
+                            let k = id_val.to_index_key()?;
+                            if best.as_ref().is_none_or(|(bk, _)| k > *bk) {
+                                *best = Some((k, id_val));
+                            }
+                        }
+                        _ => {
+                            return Err(VartaError::type_error(
+                                "sum/avg requires numeric field '_id'",
+                            ));
+                        }
+                    }
+                } else {
+                    state.update(doc, spec)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut key_tuple = Vec::with_capacity(group_by.len());
+        for f in group_by {
+            let k = match doc_get_path(doc, f) {
+                None => match mode {
+                    SemanticMode::VartaQl => IndexKey::Missing,
+                    SemanticMode::Sql => IndexKey::Null,
+                },
+                Some(v) => v.to_index_key()?,
+            };
+            key_tuple.push(k);
+        }
+        let entry = groups.entry(key_tuple).or_insert_with(|| {
+            let first_vals = group_by.iter().map(|f| doc_get_path(doc, f)).collect();
+            StreamingGroupEntry {
+                first_group_vals: first_vals,
+                aggs: agg.iter().map(|s| StreamingAggState::new(s.func)).collect(),
+            }
+        });
+        for (state, spec) in entry.aggs.iter_mut().zip(agg.iter()) {
+            if spec.field.as_deref() == Some("_id") && !matches!(spec.func, AggFunc::Count) {
+                let id_val = Value::String(doc.id.as_str().to_string());
+                match state {
+                    StreamingAggState::Min(best) => {
+                        let k = id_val.to_index_key()?;
+                        if best.as_ref().is_none_or(|(bk, _)| k < *bk) {
+                            *best = Some((k, id_val));
+                        }
+                    }
+                    StreamingAggState::Max(best) => {
+                        let k = id_val.to_index_key()?;
+                        if best.as_ref().is_none_or(|(bk, _)| k > *bk) {
+                            *best = Some((k, id_val));
+                        }
+                    }
+                    _ => {
+                        return Err(VartaError::type_error(
+                            "sum/avg requires numeric field '_id'",
+                        ));
+                    }
+                }
+            } else {
+                state.update(doc, spec)?;
+            }
+        }
+        Ok(())
+    })?;
+
+    if let Some(entry) = ungrouped {
+        let mut out = BTreeMap::new();
+        for (state, spec) in entry.aggs.into_iter().zip(agg.iter()) {
+            out.insert(spec.alias.clone(), state.finish()?);
+        }
+        return Ok(vec![out]);
+    }
+
+    let mut out_rows = Vec::with_capacity(groups.len());
+    for (_key_tuple, entry) in groups {
+        cancel.check()?;
+        let mut out = BTreeMap::new();
+        for (f, val_opt) in group_by.iter().zip(entry.first_group_vals) {
+            match val_opt {
+                Some(v) => {
+                    out.insert(f.clone(), v);
+                }
+                None if mode == SemanticMode::Sql => {
+                    out.insert(f.clone(), Value::Null);
+                }
+                None => {}
+            }
+        }
+        for (state, spec) in entry.aggs.into_iter().zip(agg.iter()) {
+            out.insert(spec.alias.clone(), state.finish()?);
+        }
+        out_rows.push(out);
+    }
+    Ok(out_rows)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn execute_materialized_group_agg(
+    tx: &mut Transaction,
+    input: &PhysicalPlan,
+    group_by: &[String],
+    agg: &[AggSpec],
+    mode: SemanticMode,
+    limits: &ExecutionLimits,
+    cancel: &CancelToken,
+    stats: &mut ExecutionStats,
+    ctes: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+    subqueries: &[(PhysicalPlan, Option<String>)],
+    outer_row: Option<&BTreeMap<String, Value>>,
+    info_schema: &BTreeMap<String, Vec<BTreeMap<String, Value>>>,
+) -> Result<Vec<BTreeMap<String, Value>>> {
+    let rows = execute_plan_rows_ctx(
+        tx,
+        input,
+        limits,
+        cancel,
+        stats,
+        ctes,
+        subqueries,
+        outer_row,
+        info_schema,
+    )?;
+    let mut groups: BTreeMap<Vec<IndexKey>, Vec<BTreeMap<String, Value>>> = BTreeMap::new();
+    for row in rows {
+        cancel.check()?;
+        let mut key_tuple = Vec::with_capacity(group_by.len());
+        for f in group_by {
+            let k = match row_get_path(&row, f) {
+                None => match mode {
+                    SemanticMode::VartaQl => IndexKey::Missing,
+                    SemanticMode::Sql => IndexKey::Null,
+                },
+                Some(v) => v.to_index_key()?,
+            };
+            key_tuple.push(k);
+        }
+        groups.entry(key_tuple).or_default().push(row);
+    }
+    if groups.is_empty() && group_by.is_empty() {
+        groups.insert(Vec::new(), Vec::new());
+    }
+
+    let mut out_rows = Vec::with_capacity(groups.len());
+    for (_key_tuple, group_rows) in groups {
+        cancel.check()?;
+        let mut out = BTreeMap::new();
+        if let Some(first) = group_rows.first() {
+            for f in group_by {
+                match row_get_path(first, f) {
+                    Some(v) => {
+                        out.insert(f.clone(), v.clone());
+                    }
+                    None if mode == SemanticMode::Sql => {
+                        out.insert(f.clone(), Value::Null);
+                    }
+                    None => {}
+                }
+            }
+        }
+        for spec in agg {
+            let val = compute_agg(&group_rows, spec)?;
+            out.insert(spec.alias.clone(), val);
+        }
+        out_rows.push(out);
+    }
+    Ok(out_rows)
+}
+
 fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value> {
     if spec.func == AggFunc::Count {
         let count = match &spec.field {
@@ -2561,5 +2970,227 @@ fn cmp_sort_values(
                 }
             }
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use varta_txn::{TransactionManager, TxnConfig};
+
+    fn insert_row(tx: &mut Transaction, coll: &str, id: &str, fields: Vec<(&str, Value)>) {
+        let mut map = BTreeMap::new();
+        map.insert("_id".to_string(), Value::String(id.to_string()));
+        for (k, v) in fields {
+            map.insert(k.to_string(), v);
+        }
+        let doc = Document::from_object(map, &Limits::default()).unwrap();
+        tx.insert(coll, doc).unwrap();
+    }
+
+    #[test]
+    fn streaming_group_agg_matches_semantics_edge_cases_and_limits() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("items", None).unwrap();
+
+        // Empty collection ungrouped aggregate: COUNT(*) = 0, SUM/AVG/MIN/MAX = NULL.
+        let mut tx_empty = mgr.begin().unwrap();
+        let aggs = vec![
+            AggSpec {
+                func: AggFunc::Count,
+                field: None,
+                alias: "cnt".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Sum,
+                field: Some("amount".to_string()),
+                alias: "s".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Avg,
+                field: Some("amount".to_string()),
+                alias: "a".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Min,
+                field: Some("amount".to_string()),
+                alias: "mn".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Max,
+                field: Some("_id".to_string()),
+                alias: "mx_id".to_string(),
+            },
+        ];
+        let mut stats = ExecutionStats::default();
+        let empty_rows = execute_streaming_group_agg(
+            &mut tx_empty,
+            "items",
+            None,
+            &[],
+            &aggs,
+            SemanticMode::Sql,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(empty_rows.len(), 1);
+        assert_eq!(empty_rows[0].get("cnt"), Some(&Value::Int(0)));
+        assert_eq!(empty_rows[0].get("s"), Some(&Value::Null));
+        assert_eq!(empty_rows[0].get("a"), Some(&Value::Null));
+        assert_eq!(empty_rows[0].get("mn"), Some(&Value::Null));
+        assert_eq!(empty_rows[0].get("mx_id"), Some(&Value::Null));
+        tx_empty.rollback();
+
+        // Populate rows with ints, nulls, missing field, and group key.
+        let mut tx_w = mgr.begin().unwrap();
+        insert_row(
+            &mut tx_w,
+            "items",
+            "d1",
+            vec![("bucket", Value::Int(0)), ("amount", Value::Int(10))],
+        );
+        insert_row(
+            &mut tx_w,
+            "items",
+            "d2",
+            vec![("bucket", Value::Int(0)), ("amount", Value::Null)],
+        );
+        insert_row(
+            &mut tx_w,
+            "items",
+            "d3",
+            vec![("bucket", Value::Int(1)), ("amount", Value::Int(25))],
+        );
+        insert_row(&mut tx_w, "items", "d4", vec![("bucket", Value::Int(1))]);
+        tx_w.commit().unwrap();
+
+        // Ungrouped + staged write (exercises fallback inside visit_collection_docs).
+        let mut tx_r = mgr.begin().unwrap();
+        insert_row(
+            &mut tx_r,
+            "items",
+            "d5",
+            vec![("bucket", Value::Int(0)), ("amount", Value::Int(5))],
+        );
+        let aggs_cnt_col = vec![
+            AggSpec {
+                func: AggFunc::Count,
+                field: None,
+                alias: "cnt_all".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Count,
+                field: Some("amount".to_string()),
+                alias: "cnt_amt".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Sum,
+                field: Some("amount".to_string()),
+                alias: "sum_amt".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Avg,
+                field: Some("amount".to_string()),
+                alias: "avg_amt".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Min,
+                field: Some("amount".to_string()),
+                alias: "min_amt".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Max,
+                field: Some("_id".to_string()),
+                alias: "max_id".to_string(),
+            },
+        ];
+        let mut s2 = ExecutionStats::default();
+        let rows_u = execute_streaming_group_agg(
+            &mut tx_r,
+            "items",
+            None,
+            &[],
+            &aggs_cnt_col,
+            SemanticMode::Sql,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut s2,
+        )
+        .unwrap();
+        assert_eq!(s2.scanned_rows, 5);
+        assert_eq!(rows_u[0].get("cnt_all"), Some(&Value::Int(5)));
+        assert_eq!(rows_u[0].get("cnt_amt"), Some(&Value::Int(3)));
+        assert_eq!(rows_u[0].get("sum_amt"), Some(&Value::Int(40)));
+        assert_eq!(rows_u[0].get("min_amt"), Some(&Value::Int(5)));
+        assert_eq!(
+            rows_u[0].get("max_id"),
+            Some(&Value::String("d5".to_string()))
+        );
+        tx_r.rollback();
+
+        // Grouped query with WHERE filter + max_scanned_rows enforcement.
+        let mut tx_g = mgr.begin().unwrap();
+        let mut sg = ExecutionStats::default();
+        let rows_g = execute_streaming_group_agg(
+            &mut tx_g,
+            "items",
+            Some(&BoundExpr::Compare {
+                field: "bucket".to_string(),
+                op: varta_vql::Comparator::Eq,
+                value: Value::Int(1),
+            }),
+            &["bucket".to_string()],
+            &aggs_cnt_col[..3],
+            SemanticMode::Sql,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut sg,
+        )
+        .unwrap();
+        assert_eq!(rows_g.len(), 1);
+        assert_eq!(rows_g[0].get("bucket"), Some(&Value::Int(1)));
+        assert_eq!(rows_g[0].get("cnt_all"), Some(&Value::Int(2)));
+        assert_eq!(rows_g[0].get("cnt_amt"), Some(&Value::Int(1)));
+        assert_eq!(rows_g[0].get("sum_amt"), Some(&Value::Int(25)));
+
+        let err = execute_streaming_group_agg(
+            &mut tx_g,
+            "items",
+            None,
+            &[],
+            &aggs_cnt_col[..1],
+            SemanticMode::Sql,
+            &ExecutionLimits {
+                max_scanned_rows: Some(2),
+                ..ExecutionLimits::default()
+            },
+            &CancelToken::new(),
+            &mut ExecutionStats::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, varta_types::ErrorCode::ResourceLimit);
+
+        // Negative: SUM on string _id returns TypeError.
+        let err_type = execute_streaming_group_agg(
+            &mut tx_g,
+            "items",
+            None,
+            &[],
+            &[AggSpec {
+                func: AggFunc::Sum,
+                field: Some("_id".to_string()),
+                alias: "bad".to_string(),
+            }],
+            SemanticMode::Sql,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut ExecutionStats::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_type.code, varta_types::ErrorCode::TypeError);
+        tx_g.rollback();
     }
 }

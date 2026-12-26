@@ -4,11 +4,13 @@
 //! `DiskConfig::max_frame_bytes` or weakening integrity checks. Every chunk frame (`VDLC`)
 //! and per-generation index frame (`VDLI`) stays strictly within `max_frame_bytes`.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use varta_catalog::{CollectionDef, RuleDef, SequenceDef};
 use varta_security::{sha256_hex, AeadCipher};
 use varta_types::{Result, VartaError};
 
@@ -16,7 +18,7 @@ use crate::format::{
     decode_frame_with_version, encode_frame_with_version, FrameRead, FORMAT_VERSION_V2,
     MAGIC_MANIFEST,
 };
-use crate::journal::CheckpointState;
+use crate::journal::{CheckpointBranch, CheckpointState, CheckpointVersionEntry};
 use crate::platform::sync_dir;
 
 /// Magic bytes for live checkpoint chunk frames.
@@ -635,16 +637,24 @@ pub fn read_live_checkpoint_index(
     Ok(idx)
 }
 
-/// Streams and authenticates a [`CheckpointState`] from a `VDLI`/`VDLC` v2 live checkpoint
-/// using bounded chunk-sized read buffers.
-pub fn read_chunked_live_checkpoint(
+/// Streams and authenticates a `VDLI`/`VDLC` v2 live checkpoint through a caller-supplied
+/// reader callback using a 64 KiB `BufReader` and bounded chunk-sized decrypt buffers.
+///
+/// Trailing chunks, `total_plain_bytes`, and the final SHA-256 chain digest are verified
+/// strictly after `consume` returns `Ok`, guaranteeing fail-closed rejection of corrupted
+/// or truncated trailing chunks even if the JSON payload ended early.
+pub fn read_chunked_live_checkpoint_stream<T, F>(
     dir: &Path,
     index_file: &str,
     expected_seq: u64,
     expected_generation: u64,
     max_frame_bytes: usize,
     cipher: Option<&AeadCipher>,
-) -> Result<CheckpointState> {
+    consume: F,
+) -> Result<T>
+where
+    F: FnOnce(&mut dyn Read) -> Result<T>,
+{
     let idx = read_live_checkpoint_index(
         dir,
         index_file,
@@ -665,16 +675,505 @@ pub fn read_chunked_live_checkpoint(
         current_pos: 0,
         verified_end: false,
     };
-    let state: CheckpointState = serde_json::from_reader(&mut reader)
-        .map_err(|e| VartaError::corruption(format!("corrupt chunked checkpoint payload: {e}")))?;
+    let result = {
+        let mut buf_reader = BufReader::with_capacity(64 * 1024, &mut reader);
+        consume(&mut buf_reader)?
+    };
     // Ensure all trailing chunks and final chain digest are verified even if JSON ends early.
     reader.verify_trailing_done()?;
-    if state.seq != expected_seq {
+    Ok(result)
+}
+
+/// Streams and authenticates a [`CheckpointState`] from a `VDLI`/`VDLC` v2 live checkpoint
+/// using bounded chunk-sized read buffers.
+pub fn read_chunked_live_checkpoint(
+    dir: &Path,
+    index_file: &str,
+    expected_seq: u64,
+    expected_generation: u64,
+    max_frame_bytes: usize,
+    cipher: Option<&AeadCipher>,
+) -> Result<CheckpointState> {
+    read_chunked_live_checkpoint_stream(
+        dir,
+        index_file,
+        expected_seq,
+        expected_generation,
+        max_frame_bytes,
+        cipher,
+        |reader| {
+            let state: CheckpointState = serde_json::from_reader(reader).map_err(|e| {
+                VartaError::corruption(format!("corrupt chunked checkpoint payload: {e}"))
+            })?;
+            if state.seq != expected_seq {
+                return Err(VartaError::corruption(
+                    "chunked checkpoint inner sequence mismatch",
+                ));
+            }
+            Ok(state)
+        },
+    )
+}
+
+/// Lightweight metadata returned by [`stream_decode_checkpoint_json`] after streaming
+/// every collection's `version_history` in bounded batches.
+#[derive(Debug, Clone)]
+pub struct StreamedCheckpointMeta {
+    pub seq: u64,
+    pub collections: BTreeMap<String, CollectionDef>,
+    pub legacy_docs: BTreeMap<String, Vec<String>>,
+    pub branches: Vec<CheckpointBranch>,
+    pub min_retained_seq: u64,
+    pub rules: Vec<RuleDef>,
+    pub sequences: Vec<SequenceDef>,
+    pub idempotency_markers: Vec<(String, u64)>,
+    pub idempotency_fingerprints: Vec<(String, String)>,
+}
+
+/// Streams a checkpoint JSON payload, invoking `on_collection_def` as each collection's
+/// `def` arrives and `on_version_batch` in bounded batches of `batch_size` entries.
+/// Handles arbitrary JSON field ordering (buffering `version_history` entries only if they
+/// appear before `def`), rejects missing/mismatched/duplicate `seq`, and rejects trailing
+/// non-whitespace bytes.
+pub fn stream_decode_checkpoint_json<FDef, FVer>(
+    reader: &mut dyn Read,
+    expected_seq: u64,
+    batch_size: usize,
+    mut on_collection_def: FDef,
+    mut on_version_batch: FVer,
+) -> Result<StreamedCheckpointMeta>
+where
+    FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+    FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+{
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    let effective_batch = batch_size.max(1);
+
+    fn stash_err<E: de::Error>(slot: &mut Option<VartaError>, err: VartaError) -> E {
+        let msg = err.message.clone();
+        *slot = Some(err);
+        de::Error::custom(msg)
+    }
+
+    struct VersionHistorySeed<'a, FVer> {
+        coll_name: &'a str,
+        def_ready: bool,
+        batch_size: usize,
+        on_version_batch: &'a mut FVer,
+        pending: &'a mut Vec<CheckpointVersionEntry>,
+        saw_any: &'a mut bool,
+        err_slot: &'a mut Option<VartaError>,
+    }
+
+    impl<'de, FVer> DeserializeSeed<'de> for VersionHistorySeed<'_, FVer>
+    where
+        FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+    {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<(), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct VHVisitor<'a, FVer>(VersionHistorySeed<'a, FVer>);
+            impl<'de, FVer> Visitor<'de> for VHVisitor<'_, FVer>
+            where
+                FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+            {
+                type Value = ();
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint version_history array")
+                }
+                fn visit_seq<A>(self, mut seq: A) -> std::result::Result<(), A::Error>
+                where
+                    A: SeqAccess<'de>,
+                {
+                    let s = self.0;
+                    let mut batch = Vec::with_capacity(if s.def_ready { s.batch_size } else { 0 });
+                    while let Some(entry) = seq.next_element::<CheckpointVersionEntry>()? {
+                        *s.saw_any = true;
+                        if s.def_ready {
+                            batch.push(entry);
+                            if batch.len() >= s.batch_size {
+                                let flush =
+                                    std::mem::replace(&mut batch, Vec::with_capacity(s.batch_size));
+                                if let Err(e) = (s.on_version_batch)(s.coll_name, flush) {
+                                    return Err(stash_err(s.err_slot, e));
+                                }
+                            }
+                        } else {
+                            s.pending.push(entry);
+                        }
+                    }
+                    if s.def_ready && !batch.is_empty() {
+                        if let Err(e) = (s.on_version_batch)(s.coll_name, batch) {
+                            return Err(stash_err(s.err_slot, e));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            deserializer.deserialize_seq(VHVisitor(self))
+        }
+    }
+
+    struct CollEntrySeed<'a, FDef, FVer> {
+        coll_name: &'a str,
+        batch_size: usize,
+        on_collection_def: &'a mut FDef,
+        on_version_batch: &'a mut FVer,
+        err_slot: &'a mut Option<VartaError>,
+    }
+
+    impl<'de, FDef, FVer> DeserializeSeed<'de> for CollEntrySeed<'_, FDef, FVer>
+    where
+        FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+        FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+    {
+        type Value = (CollectionDef, Vec<String>);
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct CEVisitor<'a, FDef, FVer>(CollEntrySeed<'a, FDef, FVer>);
+            impl<'de, FDef, FVer> Visitor<'de> for CEVisitor<'_, FDef, FVer>
+            where
+                FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+                FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+            {
+                type Value = (CollectionDef, Vec<String>);
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint collection object")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let s = self.0;
+                    let mut def: Option<CollectionDef> = None;
+                    let mut docs_canonical_json: Vec<String> = Vec::new();
+                    let mut pending_versions: Vec<CheckpointVersionEntry> = Vec::new();
+                    let mut saw_version_history = false;
+
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "def" => {
+                                if def.is_some() {
+                                    return Err(de::Error::duplicate_field("def"));
+                                }
+                                let d: CollectionDef = map.next_value()?;
+                                if let Err(e) = (s.on_collection_def)(s.coll_name, &d) {
+                                    return Err(stash_err(s.err_slot, e));
+                                }
+                                if !pending_versions.is_empty() {
+                                    let mut iter = pending_versions.drain(..);
+                                    loop {
+                                        let batch: Vec<_> =
+                                            iter.by_ref().take(s.batch_size).collect();
+                                        if batch.is_empty() {
+                                            break;
+                                        }
+                                        if let Err(e) = (s.on_version_batch)(s.coll_name, batch) {
+                                            return Err(stash_err(s.err_slot, e));
+                                        }
+                                    }
+                                }
+                                def = Some(d);
+                            }
+                            "docs_canonical_json" => {
+                                let docs: Vec<String> = map.next_value()?;
+                                if !saw_version_history {
+                                    docs_canonical_json = docs;
+                                }
+                            }
+                            "version_history" => {
+                                let def_ready = def.is_some();
+                                map.next_value_seed(VersionHistorySeed {
+                                    coll_name: s.coll_name,
+                                    def_ready,
+                                    batch_size: s.batch_size,
+                                    on_version_batch: s.on_version_batch,
+                                    pending: &mut pending_versions,
+                                    saw_any: &mut saw_version_history,
+                                    err_slot: s.err_slot,
+                                })?;
+                                if saw_version_history {
+                                    docs_canonical_json.clear();
+                                    docs_canonical_json.shrink_to_fit();
+                                }
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+
+                    let def = def.ok_or_else(|| de::Error::missing_field("def"))?;
+                    Ok((def, docs_canonical_json))
+                }
+            }
+            deserializer.deserialize_map(CEVisitor(self))
+        }
+    }
+
+    struct CollectionsMapSeed<'a, FDef, FVer> {
+        batch_size: usize,
+        on_collection_def: &'a mut FDef,
+        on_version_batch: &'a mut FVer,
+        err_slot: &'a mut Option<VartaError>,
+    }
+
+    impl<'de, FDef, FVer> DeserializeSeed<'de> for CollectionsMapSeed<'_, FDef, FVer>
+    where
+        FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+        FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+    {
+        type Value = (
+            BTreeMap<String, CollectionDef>,
+            BTreeMap<String, Vec<String>>,
+        );
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct CMVisitor<'a, FDef, FVer>(CollectionsMapSeed<'a, FDef, FVer>);
+            impl<'de, FDef, FVer> Visitor<'de> for CMVisitor<'_, FDef, FVer>
+            where
+                FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+                FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+            {
+                type Value = (
+                    BTreeMap<String, CollectionDef>,
+                    BTreeMap<String, Vec<String>>,
+                );
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint collections map")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let s = self.0;
+                    let mut defs = BTreeMap::new();
+                    let mut legacy_docs = BTreeMap::new();
+                    while let Some(coll_name) = map.next_key::<String>()? {
+                        let (def, docs) = map.next_value_seed(CollEntrySeed {
+                            coll_name: &coll_name,
+                            batch_size: s.batch_size,
+                            on_collection_def: s.on_collection_def,
+                            on_version_batch: s.on_version_batch,
+                            err_slot: s.err_slot,
+                        })?;
+                        if !docs.is_empty() {
+                            legacy_docs.insert(coll_name.clone(), docs);
+                        }
+                        defs.insert(coll_name, def);
+                    }
+                    Ok((defs, legacy_docs))
+                }
+            }
+            deserializer.deserialize_map(CMVisitor(self))
+        }
+    }
+
+    struct TopSeed<'a, FDef, FVer> {
+        expected_seq: u64,
+        batch_size: usize,
+        on_collection_def: &'a mut FDef,
+        on_version_batch: &'a mut FVer,
+        err_slot: &'a mut Option<VartaError>,
+    }
+
+    impl<'de, FDef, FVer> DeserializeSeed<'de> for TopSeed<'_, FDef, FVer>
+    where
+        FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+        FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+    {
+        type Value = StreamedCheckpointMeta;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct TopVisitor<'a, FDef, FVer>(TopSeed<'a, FDef, FVer>);
+            impl<'de, FDef, FVer> Visitor<'de> for TopVisitor<'_, FDef, FVer>
+            where
+                FDef: FnMut(&str, &CollectionDef) -> Result<()>,
+                FVer: FnMut(&str, Vec<CheckpointVersionEntry>) -> Result<()>,
+            {
+                type Value = StreamedCheckpointMeta;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint state object")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let s = self.0;
+                    let mut seq_opt: Option<u64> = None;
+                    let mut collections = BTreeMap::new();
+                    let mut legacy_docs = BTreeMap::new();
+                    let mut branches = Vec::new();
+                    let mut min_retained_seq = 0u64;
+                    let mut rules = Vec::new();
+                    let mut sequences = Vec::new();
+                    let mut idempotency_markers = Vec::new();
+                    let mut idempotency_fingerprints = Vec::new();
+
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "seq" => {
+                                if seq_opt.is_some() {
+                                    return Err(de::Error::duplicate_field("seq"));
+                                }
+                                let v: u64 = map.next_value()?;
+                                if v != s.expected_seq {
+                                    return Err(stash_err(
+                                        s.err_slot,
+                                        VartaError::corruption(
+                                            "checkpoint sequence mismatch against manifest",
+                                        ),
+                                    ));
+                                }
+                                seq_opt = Some(v);
+                            }
+                            "collections" => {
+                                let (defs, ldocs) = map.next_value_seed(CollectionsMapSeed {
+                                    batch_size: s.batch_size,
+                                    on_collection_def: s.on_collection_def,
+                                    on_version_batch: s.on_version_batch,
+                                    err_slot: s.err_slot,
+                                })?;
+                                collections = defs;
+                                legacy_docs = ldocs;
+                            }
+                            "branches" => branches = map.next_value()?,
+                            "min_retained_seq" => min_retained_seq = map.next_value()?,
+                            "rules" => rules = map.next_value()?,
+                            "sequences" => sequences = map.next_value()?,
+                            "idempotency_markers" => idempotency_markers = map.next_value()?,
+                            "idempotency_fingerprints" => {
+                                idempotency_fingerprints = map.next_value()?
+                            }
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+
+                    let seq = seq_opt.ok_or_else(|| de::Error::missing_field("seq"))?;
+                    Ok(StreamedCheckpointMeta {
+                        seq,
+                        collections,
+                        legacy_docs,
+                        branches,
+                        min_retained_seq,
+                        rules,
+                        sequences,
+                        idempotency_markers,
+                        idempotency_fingerprints,
+                    })
+                }
+            }
+            deserializer.deserialize_map(TopVisitor(self))
+        }
+    }
+
+    let mut err_slot: Option<VartaError> = None;
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let seed = TopSeed {
+        expected_seq,
+        batch_size: effective_batch,
+        on_collection_def: &mut on_collection_def,
+        on_version_batch: &mut on_version_batch,
+        err_slot: &mut err_slot,
+    };
+    let meta = match seed.deserialize(&mut de) {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(ve) = err_slot {
+                return Err(ve);
+            }
+            return Err(VartaError::corruption(format!(
+                "corrupt checkpoint payload: {e}"
+            )));
+        }
+    };
+    de.end().map_err(|e| {
+        VartaError::corruption(format!("trailing garbage in checkpoint payload: {e}"))
+    })?;
+    if meta.seq != expected_seq {
         return Err(VartaError::corruption(
-            "chunked checkpoint inner sequence mismatch",
+            "checkpoint sequence mismatch against manifest",
         ));
     }
-    Ok(state)
+    Ok(meta)
+}
+
+/// Validates checkpoint JSON syntax, exact unique `seq` field match, and absence of trailing
+/// non-whitespace bytes in bounded O(1) memory (used by streaming backup restore).
+pub fn validate_checkpoint_json_seq_streaming<R: Read>(reader: R, expected_seq: u64) -> Result<()> {
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+    use std::fmt;
+
+    struct SeqOnlySeed(u64);
+    impl<'de> DeserializeSeed<'de> for SeqOnlySeed {
+        type Value = u64;
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<u64, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct SeqOnlyVisitor(u64);
+            impl<'de> Visitor<'de> for SeqOnlyVisitor {
+                type Value = u64;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint state JSON object")
+                }
+                fn visit_map<A>(self, mut map: A) -> std::result::Result<u64, A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut seq_opt = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "seq" {
+                            if seq_opt.is_some() {
+                                return Err(de::Error::duplicate_field("seq"));
+                            }
+                            let v: u64 = map.next_value()?;
+                            if v != self.0 {
+                                return Err(de::Error::custom(
+                                    "chunked backup checkpoint sequence mismatch",
+                                ));
+                            }
+                            seq_opt = Some(v);
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    seq_opt.ok_or_else(|| de::Error::missing_field("seq"))
+                }
+            }
+            deserializer.deserialize_map(SeqOnlyVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let seq = SeqOnlySeed(expected_seq)
+        .deserialize(&mut de)
+        .map_err(|e| VartaError::corruption(format!("corrupt chunked backup payload: {e}")))?;
+    de.end().map_err(|e| {
+        VartaError::corruption(format!("trailing garbage in chunked backup payload: {e}"))
+    })?;
+    if seq != expected_seq {
+        return Err(VartaError::corruption(
+            "chunked backup checkpoint sequence mismatch",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_ckpt_seq_gen(name: &str) -> Option<(u64, u64)> {
@@ -745,4 +1244,117 @@ pub fn cleanup_orphan_live_checkpoints(
         }
     }
     removed
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_json(seq: u64) -> String {
+        format!(
+            r#"{{"seq":{seq},"collections":{{"items":{{"def":{{"name":"items","schema":null,"indexes":{{}}}},"docs_canonical_json":[],"version_history":[{{"id":"a","seq":1,"doc_canonical_json":"{{\"_id\":\"a\",\"v\":1}}"}},{{"id":"b","seq":2,"doc_canonical_json":"{{\"_id\":\"b\",\"v\":2}}"}},{{"id":"c","seq":3,"doc_canonical_json":null}}]}}}},"branches":[],"min_retained_seq":0,"rules":[],"sequences":[],"idempotency_markers":[["r1",2]],"idempotency_fingerprints":[["r1","abc"]]}}"#
+        )
+    }
+
+    #[test]
+    fn stream_decode_checkpoint_handles_canonical_and_reversed_order_and_rejects_bad_inputs() {
+        // Canonical order with batch_size=2 yields batches [2, 1].
+        let payload = sample_json(7);
+        let mut defs = Vec::new();
+        let mut batch_sizes = Vec::new();
+        let mut ids = Vec::new();
+        let meta = stream_decode_checkpoint_json(
+            &mut Cursor::new(payload.as_bytes()),
+            7,
+            2,
+            |name, def| {
+                defs.push((name.to_string(), def.name.clone()));
+                Ok(())
+            },
+            |_name, batch| {
+                batch_sizes.push(batch.len());
+                for e in batch {
+                    ids.push((e.id, e.seq, e.doc_canonical_json.is_some()));
+                }
+                Ok(())
+            },
+        )
+        .expect("canonical stream decode");
+        assert_eq!(meta.seq, 7);
+        assert_eq!(defs, vec![("items".to_string(), "items".to_string())]);
+        assert_eq!(batch_sizes, vec![2, 1]);
+        assert_eq!(
+            ids,
+            vec![
+                ("a".to_string(), 1, true),
+                ("b".to_string(), 2, true),
+                ("c".to_string(), 3, false),
+            ]
+        );
+        assert_eq!(meta.idempotency_markers, vec![("r1".to_string(), 2)]);
+        assert_eq!(
+            meta.idempotency_fingerprints,
+            vec![("r1".to_string(), "abc".to_string())]
+        );
+
+        // Reversed key order: version_history before def, seq at end.
+        let reversed = r#"{"collections":{"items":{"version_history":[{"id":"x","seq":4,"doc_canonical_json":"{\"_id\":\"x\"}"}],"def":{"name":"items","schema":null,"indexes":{}}}},"seq":4}"#;
+        let mut rev_ids = Vec::new();
+        let meta2 = stream_decode_checkpoint_json(
+            &mut Cursor::new(reversed.as_bytes()),
+            4,
+            2,
+            |_, _| Ok(()),
+            |_, batch| {
+                for e in batch {
+                    rev_ids.push(e.id);
+                }
+                Ok(())
+            },
+        )
+        .expect("reversed stream decode");
+        assert_eq!(meta2.seq, 4);
+        assert_eq!(rev_ids, vec!["x".to_string()]);
+
+        // Negative cases: missing seq, mismatched seq, duplicate seq, trailing garbage.
+        for bad in [
+            r#"{"collections":{}}"#.to_string(),
+            sample_json(8),
+            r#"{"seq":7,"seq":7,"collections":{}}"#.to_string(),
+            format!("{} trailing", sample_json(7)),
+            r#"{"seq":7,"collections":{"items":{"version_history":[]}}}"#.to_string(),
+        ] {
+            let err = stream_decode_checkpoint_json(
+                &mut Cursor::new(bad.as_bytes()),
+                7,
+                2,
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, varta_types::ErrorCode::Corruption);
+        }
+
+        // validate_checkpoint_json_seq_streaming positive & negative.
+        validate_checkpoint_json_seq_streaming(Cursor::new(payload.as_bytes()), 7)
+            .expect("valid seq streaming check");
+        validate_checkpoint_json_seq_streaming(
+            Cursor::new(format!("{}   \n", sample_json(7)).into_bytes()),
+            7,
+        )
+        .expect("trailing whitespace allowed");
+        for bad in [
+            sample_json(9),
+            r#"{"collections":{}}"#.to_string(),
+            r#"{"seq":7,"seq":7,"collections":{}}"#.to_string(),
+            format!("{} junk", sample_json(7)),
+            "{broken".to_string(),
+        ] {
+            let err = validate_checkpoint_json_seq_streaming(Cursor::new(bad.into_bytes()), 7)
+                .unwrap_err();
+            assert_eq!(err.code, varta_types::ErrorCode::Corruption);
+        }
+    }
 }
