@@ -221,7 +221,27 @@ impl MvccCollection {
             }
             return false;
         }
-        // Fallback scan if single-field index was created via P1 `create_index`.
+        if fields.len() == 1 {
+            if let Some(key_map) = self.indexes.get(fields[0]) {
+                if let [key] = tuple {
+                    if let Some(ids) = key_map.get(key) {
+                        for id in ids {
+                            if !excluded_ids.contains(id) {
+                                if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                                    if let Ok(actual) = index_key_tuple_for_doc(doc, fields) {
+                                        if actual.as_slice() == tuple {
+                                            return true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        // Fallback scan if no index exists for `fields`.
         for id in self.versions.keys() {
             if excluded_ids.contains(id) {
                 continue;
@@ -264,6 +284,55 @@ impl MvccCollection {
     ) -> bool {
         if fields.len() != values.len() {
             return false;
+        }
+        if let ([field], [value]) = (fields, values) {
+            if let Some(key_map) = self.indexes.get(*field) {
+                if let Ok(key) = value.to_index_key() {
+                    if let Some(ids) = key_map.get(&key) {
+                        for id in ids {
+                            if excluded_ids.contains(id) {
+                                continue;
+                            }
+                            if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                                if doc.get_field(*field).as_ref() == Some(value) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        if let Ok(tuple) = values
+            .iter()
+            .map(Value::to_index_key)
+            .collect::<Result<Vec<IndexKey>>>()
+        {
+            if let Some((_, set)) = self.composite_indexes.values().find(|(cols, _)| {
+                cols.len() == fields.len() && cols.iter().zip(fields.iter()).all(|(c, f)| c == f)
+            }) {
+                if let Ok(min_id) = RecordId::new("\x00", &varta_types::Limits::default()) {
+                    for (cand_tuple, id) in set.range((tuple.clone(), min_id)..) {
+                        if cand_tuple.as_slice() != tuple.as_slice() {
+                            break;
+                        }
+                        if excluded_ids.contains(id) {
+                            continue;
+                        }
+                        if let Some(doc) = self.visible_at(id, snapshot_seq) {
+                            let all_match = fields
+                                .iter()
+                                .zip(values.iter())
+                                .all(|(f, v)| doc.get_field(f).as_ref() == Some(v));
+                            if all_match {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
         }
         for id in self.versions.keys() {
             if excluded_ids.contains(id) {
@@ -830,5 +899,74 @@ mod tests {
             coll.visible_at(&id1, 5).unwrap().fields.get("bucket"),
             Some(&Value::Int(2))
         );
+    }
+
+    fn mk_doc_fk(id: &str, pid: i64, code: &str) -> Document {
+        let mut map = BTreeMap::new();
+        map.insert("_id".to_string(), Value::String(id.to_string()));
+        map.insert("pid".to_string(), Value::Int(pid));
+        map.insert("code".to_string(), Value::String(code.to_string()));
+        Document::from_object(map, &Limits::default()).expect("valid doc")
+    }
+
+    fn mk_id(id: &str) -> RecordId {
+        RecordId::new(id, &Limits::default()).expect("valid rid")
+    }
+
+    #[test]
+    fn indexed_unique_and_fk_lookups_respect_exclusions_and_snapshots() {
+        let mut coll = MvccCollection::default();
+        // Simulate WAL replay of single-field index (populates `indexes` only) plus composite index.
+        coll.create_index("pid".to_string()).expect("single index");
+        coll.create_composite_index(
+            "uq_pid_code".to_string(),
+            vec!["pid".to_string(), "code".to_string()],
+        )
+        .expect("composite index");
+
+        coll.apply_mutation(1, mk_id("r1"), Some(mk_doc_fk("r1", 10, "a")));
+        coll.apply_mutation(2, mk_id("r2"), Some(mk_doc_fk("r2", 20, "b")));
+        coll.apply_mutation(3, mk_id("r2"), None);
+
+        let empty = BTreeSet::new();
+        let excl_r1 = BTreeSet::from([mk_id("r1")]);
+
+        // Single-field `indexes` path for UNIQUE (`has_other_with_tuple`) and FK (`has_fields_tuple_at`).
+        assert!(coll.has_other_with_tuple("uq_pid", &["pid"], &[IndexKey::Int(10)], &empty, 3));
+        assert!(!coll.has_other_with_tuple("uq_pid", &["pid"], &[IndexKey::Int(10)], &excl_r1, 3));
+        assert!(!coll.has_other_with_tuple("uq_pid", &["pid"], &[IndexKey::Int(20)], &empty, 3));
+        assert!(coll.has_other_with_tuple("uq_pid", &["pid"], &[IndexKey::Int(20)], &empty, 2));
+
+        assert!(coll.has_fields_tuple_at(&["pid"], &[Value::Int(10)], &empty, 3));
+        assert!(!coll.has_fields_tuple_at(&["pid"], &[Value::Int(10)], &excl_r1, 3));
+        assert!(!coll.has_fields_tuple_at(&["pid"], &[Value::Int(20)], &empty, 3));
+        assert!(coll.has_fields_tuple_at(&["pid"], &[Value::Int(20)], &empty, 2));
+        assert!(!coll.has_fields_tuple_at(&["pid"], &[Value::Int(999)], &empty, 3));
+
+        // Composite index path for FK (`has_fields_tuple_at`).
+        assert!(coll.has_fields_tuple_at(
+            &["pid", "code"],
+            &[Value::Int(10), Value::String("a".to_string())],
+            &empty,
+            3
+        ));
+        assert!(!coll.has_fields_tuple_at(
+            &["pid", "code"],
+            &[Value::Int(10), Value::String("a".to_string())],
+            &excl_r1,
+            3
+        ));
+        assert!(!coll.has_fields_tuple_at(
+            &["pid", "code"],
+            &[Value::Int(20), Value::String("b".to_string())],
+            &empty,
+            3
+        ));
+        assert!(coll.has_fields_tuple_at(
+            &["pid", "code"],
+            &[Value::Int(20), Value::String("b".to_string())],
+            &empty,
+            2
+        ));
     }
 }

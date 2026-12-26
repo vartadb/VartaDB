@@ -2101,15 +2101,16 @@ impl Transaction {
                         if any_null_or_missing {
                             continue;
                         }
-                        let staged_match = self.write_set.iter().any(|((c, _), target_staged)| {
-                            c == target_coll_name
-                                && target_staged.as_ref().is_some_and(|td| {
-                                    target_fields
-                                        .iter()
-                                        .zip(fk_vals.iter())
-                                        .all(|(tf, fv)| td.get_field(tf).as_ref() == Some(fv))
-                                })
-                        });
+                        let staged_match = staged_by_coll.contains_key(target_coll_name)
+                            && self.write_set.iter().any(|((c, _), target_staged)| {
+                                c == target_coll_name
+                                    && target_staged.as_ref().is_some_and(|td| {
+                                        target_fields
+                                            .iter()
+                                            .zip(fk_vals.iter())
+                                            .all(|(tf, fv)| td.get_field(tf).as_ref() == Some(fv))
+                                    })
+                            });
                         if !staged_match {
                             let target_coll = guard
                                 .store
