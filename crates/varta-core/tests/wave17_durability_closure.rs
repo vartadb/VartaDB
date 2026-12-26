@@ -109,19 +109,57 @@ fn append_ack_fsync(ack_path: &Path, seq_id: i64, val: i64) {
         .append(true)
         .open(ack_path)
         .unwrap();
-    writeln!(f, "{seq_id},{val}").unwrap();
+    // Write the full record in one buffer rather than fragmented `writeln!` calls
+    // so forced termination (`taskkill /F` / `SIGKILL`) minimizes partial lines.
+    let line = format!("{seq_id},{val}\n");
+    f.write_all(line.as_bytes()).unwrap();
     f.sync_all().unwrap();
+}
+
+fn parse_ack_ledger_str(text: &str) -> Vec<(i64, i64)> {
+    let mut entries = Vec::new();
+    for chunk in text.split_inclusive('\n') {
+        // Only a final chunk lacking '\n' represents an un-acknowledged write torn by
+        // forced termination before `write_all` + `sync_all` completed; any '\n'-terminated
+        // malformed line (including interior corruption) MUST fail closed.
+        let Some(without_lf) = chunk.strip_suffix('\n') else {
+            continue;
+        };
+        let line = without_lf.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (a, b) = line
+            .split_once(',')
+            .unwrap_or_else(|| panic!("malformed terminated ack_ledger line: {line:?}"));
+        entries.push((a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap()));
+    }
+    entries
 }
 
 fn read_ack_ledger(ack_path: &Path) -> Vec<(i64, i64)> {
     let text = fs::read_to_string(ack_path).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let (a, b) = l.split_once(',').unwrap();
-            (a.parse::<i64>().unwrap(), b.parse::<i64>().unwrap())
-        })
-        .collect()
+    parse_ack_ledger_str(&text)
+}
+
+#[test]
+fn ack_ledger_parser_drops_only_unterminated_trailing_tear() {
+    assert_eq!(parse_ack_ledger_str(""), vec![]);
+    assert_eq!(parse_ack_ledger_str("1,7\n2,14\r\n"), vec![(1, 7), (2, 14)]);
+    // Trailing torn prefix without terminating '\n' (pre-sync taskkill /F) is un-acked.
+    assert_eq!(
+        parse_ack_ledger_str("1,7\n2,14\n523"),
+        vec![(1, 7), (2, 14)]
+    );
+    assert_eq!(
+        parse_ack_ledger_str("1,7\n2,14\n523,"),
+        vec![(1, 7), (2, 14)]
+    );
+    // Corrupted '\n'-terminated interior line MUST panic (fail closed).
+    let interior_bad = std::panic::catch_unwind(|| parse_ack_ledger_str("1,7\ncorrupt\n2,14\n"));
+    assert!(interior_bad.is_err());
+    let interior_bad_int = std::panic::catch_unwind(|| parse_ack_ledger_str("1,7\n2,oops\n"));
+    assert!(interior_bad_int.is_err());
 }
 
 #[cfg(unix)]
