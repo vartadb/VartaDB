@@ -1,0 +1,57 @@
+name: RC8 Windows wave17 Harness Qualification
+
+on:
+  push:
+    branches: [p3/wave71-rc8-win-harness-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc8-win-wave17-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows-wave17-and-no-default:
+    name: Windows wave17 (5x) & workspace --no-default-features
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting and verify exact SHA/Cargo.lock
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          git rev-parse HEAD
+          sha256sum Cargo.lock
+      - name: Run wave17_durability_closure 5x (--no-default-features)
+        shell: bash
+        run: |
+          mkdir -p artifacts/rc8-win-wave17
+          git rev-parse HEAD > artifacts/rc8-win-wave17/head_sha.txt
+          sha256sum Cargo.lock > artifacts/rc8-win-wave17/cargo_lock.sha256
+          for i in 1 2 3 4 5; do
+            echo "=== wave17 repeat $i/5 ==="
+            cargo test --locked -p varta-core --test wave17_durability_closure --no-default-features -- --nocapture --test-threads=1 2>&1 | tee "artifacts/rc8-win-wave17/wave17_repeat_${i}.log"
+          done
+      - name: Run full workspace --no-default-features
+        shell: bash
+        run: |
+          cargo test --locked --workspace --no-default-features 2>&1 | tee artifacts/rc8-win-wave17/workspace_no_default_features.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc8-win-wave17-evidence
+          path: artifacts/rc8-win-wave17/
