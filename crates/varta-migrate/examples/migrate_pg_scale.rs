@@ -952,14 +952,20 @@ fn seed_synthetic_pg16(conninfo: &str, total_rows: usize) {
          SELECT setval(pg_get_serial_sequence('public.pi3_rooms', 'id'), {rooms});\n\
          SELECT setval(pg_get_serial_sequence('public.pi3_bookings', 'id'), {bookings});\n\
          SELECT setval(pg_get_serial_sequence('public.beebly_links', 'id'), {links});\n\
-         SELECT setval(pg_get_serial_sequence('public.beebly_clicks', 'id'), {clicks});\n\
-         ANALYZE public.pi3_rooms, public.pi3_bookings, public.beebly_links, public.beebly_clicks;",
+         SELECT setval(pg_get_serial_sequence('public.beebly_clicks', 'id'), {clicks});",
         rooms = split.rooms,
         bookings = split.bookings,
         links = split.links,
         clicks = split.clicks
     );
     let _ = run_psql_oneshot(conninfo, &sql);
+    // Run VACUUM ANALYZE in its own autocommit statement (outside an implicit txn block)
+    // so n_ins_since_vacuum / n_mod_since_analyze are cleared before interrupted/resumed
+    // runs capture pg_current_snapshot(), preventing spurious autovacuum XID drift.
+    let _ = run_psql_oneshot(
+        conninfo,
+        "VACUUM ANALYZE public.pi3_rooms, public.pi3_bookings, public.beebly_links, public.beebly_clicks;",
+    );
     println!(
         "SEED_PASS total_rows={} rooms={} bookings={} links={} clicks={} elapsed_ms={}",
         total_rows,
@@ -2462,6 +2468,7 @@ async fn main() {
             }
             Err(msg) => {
                 eprintln!("SOURCE_MUTATION_DETECTED: {msg}");
+                let _ = std::io::stderr().flush();
                 std::process::exit(EXIT_SOURCE_MUTATION);
             }
         }

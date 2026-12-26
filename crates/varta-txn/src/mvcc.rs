@@ -208,7 +208,7 @@ impl MvccCollection {
                                 continue;
                             }
                             if let Some(doc) = self.visible_at(id, snapshot_seq) {
-                                if doc.get_field(*field).as_ref() == Some(value) {
+                                if doc.get_field(field).as_ref() == Some(value) {
                                     return true;
                                 }
                             }

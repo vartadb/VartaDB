@@ -158,7 +158,7 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
@@ -269,7 +269,7 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
