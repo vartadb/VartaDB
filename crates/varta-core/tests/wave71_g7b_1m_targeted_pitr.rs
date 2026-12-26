@@ -491,17 +491,29 @@ async fn wave71_g7b_1m_docs_targeted_pitr_security_g4_seq_and_neg_controls() {
             other => panic!("expected Int nextval, got {other:?}"),
         };
 
+        owner
+            .query_with_language(
+                "CREATE TABLE quota_items (_id TEXT PRIMARY KEY, val INT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
         let read_grants =
             BTreeMap::from([("items".to_string(), BTreeSet::from([Permission::Read]))]);
+        let quota_grants = BTreeMap::from([(
+            "quota_items".to_string(),
+            BTreeSet::from([Permission::Read]),
+        )]);
         owner
             .create_user("r1m", &reader_pw, read_grants.clone())
             .unwrap();
         owner
-            .create_user("disabled_1m", &disabled_pw, read_grants.clone())
+            .create_user("disabled_1m", &disabled_pw, read_grants)
             .unwrap();
         owner.disable_user("disabled_1m").unwrap();
         owner
-            .create_user("quota_1m", &quota_pw, read_grants)
+            .create_user("quota_1m", &quota_pw, quota_grants)
             .unwrap();
         engine
             .register_tenant(
@@ -512,6 +524,9 @@ async fn wave71_g7b_1m_docs_targeted_pitr_security_g4_seq_and_neg_controls() {
                     max_concurrent_queries: 0,
                 },
             )
+            .unwrap();
+        engine
+            .set_collection_tenant("quota_items", "tenant_blocked")
             .unwrap();
         engine
             .assign_user_tenant_and_roles("quota_1m", "tenant_blocked", BTreeSet::new())
@@ -559,7 +574,7 @@ async fn wave71_g7b_1m_docs_targeted_pitr_security_g4_seq_and_neg_controls() {
         }
 
         let m_target = engine.metrics();
-        assert_eq!(m_target.latest_wal_seq, m_target.latest_commit_seq + 4);
+        assert_eq!(m_target.latest_wal_seq, m_target.latest_commit_seq + 5);
 
         let mut extra = 0i64;
         while extra < extra_docs {
@@ -866,7 +881,7 @@ async fn wave71_g7b_1m_docs_targeted_pitr_security_g4_seq_and_neg_controls() {
     assert_eq!(
         quota_sess
             .query_with_language(
-                "SELECT COUNT(*) AS cnt FROM items WHERE bucket = 0;",
+                "SELECT COUNT(*) AS cnt FROM quota_items;",
                 Params::new(),
                 QueryLanguage::Sql,
             )
@@ -874,6 +889,18 @@ async fn wave71_g7b_1m_docs_targeted_pitr_security_g4_seq_and_neg_controls() {
             .unwrap_err()
             .code,
         ErrorCode::ResourceLimit
+    );
+    assert_eq!(
+        reader
+            .query_with_language(
+                "SELECT COUNT(*) AS cnt FROM quota_items;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
     );
 
     let rto_s = t_rst.elapsed().as_secs_f64();
