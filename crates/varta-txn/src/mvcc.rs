@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn wave65_memory_size_breakdown_and_version_chain_gc() {
         println!(
-            "SIZE_OF Value={} IndexKey={} RecordId={} Document={} VersionEntry={} VersionChain={} MvccCollection={} BTreeMap_SV={}",
+            "SIZE_OF Value={} IndexKey={} RecordId={} Document={} VersionEntry={} VersionChain={} MvccCollection={} FieldMap={} FieldKey={} BTreeMap_SV={}",
             std::mem::size_of::<Value>(),
             std::mem::size_of::<IndexKey>(),
             std::mem::size_of::<RecordId>(),
@@ -743,6 +743,8 @@ mod tests {
             std::mem::size_of::<VersionEntry>(),
             std::mem::size_of::<VersionChain>(),
             std::mem::size_of::<MvccCollection>(),
+            std::mem::size_of::<varta_types::FieldMap>(),
+            std::mem::size_of::<varta_types::FieldKey>(),
             std::mem::size_of::<BTreeMap<String, Value>>(),
         );
         // Inline `VersionChain` avoids `Vec`'s MIN_NON_ZERO_CAP = 4 heap allocation per doc.

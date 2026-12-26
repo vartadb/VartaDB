@@ -191,7 +191,7 @@ impl Serialize for CanonicalDocument<'_> {
         // (guaranteed byte-identical to `Document::to_object()` without cloning any keys/values).
         let mut id_emitted = false;
         for (k, v) in &doc.fields {
-            if !id_emitted && "_id" < k.as_str() {
+            if !id_emitted && "_id" < k {
                 map.serialize_entry("_id", doc.id.as_str())?;
                 id_emitted = true;
             }

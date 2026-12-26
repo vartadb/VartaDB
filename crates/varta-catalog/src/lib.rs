@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use varta_types::{Decimal, Document, FieldType, Limits, Result, Value, VartaError};
+use varta_types::{Decimal, Document, FieldMap, FieldType, Limits, Result, Value, VartaError};
 
 fn default_schema_version() -> u32 {
     1
@@ -136,7 +136,7 @@ impl CollectionSchema {
     /// Validates a [`Document`] against this schema and its scalar constraints
     /// without any silent type coercion.
     pub fn validate_document(&self, doc: &Document) -> Result<()> {
-        validate_object_fields(&self.fields, &doc.fields, self.strict, "")?;
+        validate_object_fields(&self.fields, ObjMap::FieldMap(&doc.fields), self.strict, "")?;
 
         for (field, list) in &self.constraints {
             let Some(val) = doc.fields.get(field) else {
@@ -271,9 +271,60 @@ impl CollectionSchema {
     }
 }
 
+enum ObjMap<'a> {
+    FieldMap(&'a FieldMap),
+    BTree(&'a BTreeMap<String, Value>),
+}
+
+impl<'a> ObjMap<'a> {
+    fn get(self, key: &str) -> Option<&'a Value> {
+        match self {
+            ObjMap::FieldMap(m) => m.get(key),
+            ObjMap::BTree(m) => m.get(key),
+        }
+    }
+
+    fn check_strict(self, schema_fields: &BTreeMap<String, FieldDef>, prefix: &str) -> Result<()> {
+        let reject = |key: &str| {
+            let qualified = if prefix.is_empty() {
+                key.to_string()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            Err(VartaError::unknown_field(format!(
+                "unknown field '{qualified}' rejected in strict schema mode"
+            )))
+        };
+        match self {
+            ObjMap::FieldMap(m) => {
+                for key in m.keys() {
+                    if !schema_fields.contains_key(key) {
+                        return reject(key);
+                    }
+                }
+            }
+            ObjMap::BTree(m) => {
+                for key in m.keys() {
+                    if !schema_fields.contains_key(key) {
+                        return reject(key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Copy for ObjMap<'a> {}
+impl<'a> Clone for ObjMap<'a> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 fn validate_object_fields(
     schema_fields: &BTreeMap<String, FieldDef>,
-    obj: &BTreeMap<String, Value>,
+    obj: ObjMap<'_>,
     strict: bool,
     prefix: &str,
 ) -> Result<()> {
@@ -309,25 +360,19 @@ fn validate_object_fields(
                 if let (Value::Object(nested_obj), Some(nested_schema)) =
                     (val, def.nested_fields.as_ref())
                 {
-                    validate_object_fields(nested_schema, nested_obj, strict, &qualified)?;
+                    validate_object_fields(
+                        nested_schema,
+                        ObjMap::BTree(nested_obj),
+                        strict,
+                        &qualified,
+                    )?;
                 }
             }
         }
     }
 
     if strict {
-        for key in obj.keys() {
-            if !schema_fields.contains_key(key) {
-                let qualified = if prefix.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{prefix}.{key}")
-                };
-                return Err(VartaError::unknown_field(format!(
-                    "unknown field '{qualified}' rejected in strict schema mode"
-                )));
-            }
-        }
+        obj.check_strict(schema_fields, prefix)?;
     }
 
     Ok(())

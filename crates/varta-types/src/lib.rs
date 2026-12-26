@@ -3,11 +3,15 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod field_map;
 pub mod json;
 pub mod limits;
 pub mod value;
 
 pub use error::{ErrorCode, Result, VartaError};
+pub use field_map::{
+    FieldKey, FieldMap, COMPACT_SHRINK_THRESHOLD, COMPACT_SPILL_THRESHOLD, INLINE_KEY_MAX_BYTES,
+};
 pub use json::{
     document_to_canonical_json_string, from_canonical_json_str, parse_prefixed_bytes,
     to_canonical_json, to_canonical_json_string, JS_MAX_SAFE_INT, JS_MIN_SAFE_INT,
@@ -400,6 +404,39 @@ mod tests {
         assert_eq!(
             document_to_canonical_json_string(&doc_last).expect("direct"),
             to_canonical_json_string(&Value::Object(doc_last.to_object())).expect("via_object")
+        );
+    }
+
+    #[test]
+    fn document_fieldmap_decimal_serde_and_layout_parity() {
+        let d = Decimal::parse("-12345.67890123456789").unwrap();
+        let raw = serde_json::to_string(&d).unwrap();
+        assert_eq!(
+            raw,
+            format!(r#"{{"mantissa":{},"scale":{}}}"#, d.mantissa(), d.scale())
+        );
+        let decoded: Decimal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, d);
+
+        assert_eq!(std::mem::size_of::<Decimal>(), 17);
+        assert_eq!(std::mem::align_of::<Decimal>(), 1);
+        assert_eq!(std::mem::size_of::<Value>(), 32);
+        assert_eq!(std::mem::size_of::<IndexKey>(), 32);
+        assert_eq!(std::mem::size_of::<FieldKey>(), 24);
+        assert_eq!(std::mem::size_of::<FieldMap>(), 16);
+        assert_eq!(std::mem::size_of::<Document>(), 40);
+
+        let limits = Limits::default();
+        let mut map = BTreeMap::new();
+        map.insert("_id".to_string(), Value::String("doc-1".to_string()));
+        map.insert("bucket".to_string(), Value::Int(7));
+        map.insert("amount".to_string(), Value::Decimal(d));
+        let doc = Document::from_object(map.clone(), &limits).unwrap();
+        assert!(doc.fields.is_compact());
+        assert_eq!(doc.to_object(), map);
+        assert_eq!(
+            document_to_canonical_json_string(&doc).unwrap(),
+            to_canonical_json_string(&Value::Object(map)).unwrap()
         );
     }
 

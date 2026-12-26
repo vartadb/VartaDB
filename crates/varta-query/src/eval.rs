@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
 use varta_types::{
-    parse_prefixed_bytes, Date, Decimal, Document, FiniteF64, Result, RoundingMode, Timestamp,
-    Value, VartaError,
+    parse_prefixed_bytes, Date, Decimal, Document, FieldMap, FiniteF64, Result, RoundingMode,
+    Timestamp, Value, VartaError,
 };
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
 
@@ -100,7 +100,7 @@ pub fn doc_get_path(doc: &Document, path: &str) -> Option<Value> {
     if path == "_id" {
         return Some(Value::String(doc.id.as_str().to_string()));
     }
-    row_get_path(&doc.fields, path).cloned()
+    field_map_get_path(&doc.fields, path).cloned()
 }
 
 /// Evaluates a [`BoundExpr`] against a [`Document`] using Kleene three-valued logic (`T/F/U`).
@@ -185,6 +185,22 @@ pub fn eval_value_expr_with_ctx(
         expr,
         run_subquery,
     )
+}
+
+/// Resolves a dotted field path against a compact [`FieldMap`] (`address.city`).
+pub fn field_map_get_path<'a>(row: &'a FieldMap, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut cur = row.get(first)?;
+    for seg in parts {
+        match cur {
+            Value::Object(map) => {
+                cur = map.get(seg)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
 }
 
 /// Resolves a dotted field path against a row map (`address.city`).

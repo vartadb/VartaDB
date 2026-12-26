@@ -1516,7 +1516,7 @@ impl Engine {
                                     }]);
                                 }
                                 if t.get(&collection, &doc.id)?.is_some() {
-                                    let patch = doc.fields.clone();
+                                    let patch = doc.fields.to_btree_map();
                                     t.update(&collection, &doc.id, patch)?;
                                 } else {
                                     t.insert(&collection, doc)?;

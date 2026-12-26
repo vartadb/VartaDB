@@ -16,7 +16,7 @@ use varta_vql::{AggFunc, AggSpec, SortSpec};
 
 use crate::eval::{
     doc_get_path, eval_expr, eval_expr_3vl, eval_row, eval_row_check, eval_row_with_ctx,
-    eval_value_expr, eval_value_expr_with_ctx, row_get_path, BoundExpr,
+    eval_value_expr, eval_value_expr_with_ctx, field_map_get_path, row_get_path, BoundExpr,
 };
 use crate::planner::{
     BoundEnsureTarget, BoundMergeMatchedAction, BoundMergeNotMatchedAction, BoundMergeSource,
@@ -2385,14 +2385,14 @@ fn doc_get_path_borrowed<'a>(doc: &'a Document, path: &str) -> Option<&'a Value>
     if path == "_id" {
         return None;
     }
-    row_get_path(&doc.fields, path)
+    field_map_get_path(&doc.fields, path)
 }
 
 fn doc_has_non_null_path(doc: &Document, path: &str) -> bool {
     if path == "_id" {
         return true;
     }
-    row_get_path(&doc.fields, path).is_some_and(|v| !matches!(v, Value::Null))
+    field_map_get_path(&doc.fields, path).is_some_and(|v| !matches!(v, Value::Null))
 }
 
 #[allow(clippy::too_many_arguments)]
