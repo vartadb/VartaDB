@@ -15,7 +15,7 @@ on:
         required: false
         default: "phase-2.6-validation"
   push:
-    branches: [qualify-run-phase-2.6, qualify-run-sql-diff]
+    branches: [qualify-run-phase-2.6, qualify-run-sql-diff, p3/wave67-sqllogictest-harness-fix]
 
 jobs:
   sql-differential:

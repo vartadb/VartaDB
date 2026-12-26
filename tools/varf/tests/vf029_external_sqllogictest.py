@@ -37,6 +37,87 @@ CORPUS_FILES = [
     ROOT / "tools" / "varf" / "fixtures" / "external_evidence_aggfunc.test",
 ]
 HASH_RE = re.compile(r"^(\d+)\s+values\s+hashing\s+([0-9a-f]{32})$")
+INSERT_VALUES_RE = re.compile(
+    r"^\s*INSERT\s+INTO\s+(\w+)(?:\s*\(([^)]+)\))?\s*VALUES\s*\((.+)\)\s*;?\s*$",
+    re.I | re.S,
+)
+SIGNED_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+class SumInsertTracker:
+    """Tracks accepted integer values inserted into `t1(x)` for exact residual `sum(x)` checks.
+
+    Prevents stale hardcoded expected sums (e.g. `5` vs `4` after `INSERT INTO t1 VALUES(-1,'true')`
+    started succeeding while `4.0` and `1<<63` remained rejected). Never waives any sum mismatch
+    when no insert was rejected, when an unrecognized succeeded insert occurred, or when the
+    engine returns any value other than the exact sum of accepted integer rows.
+    """
+
+    def __init__(self, target_table: str = "t1", target_col: str = "x") -> None:
+        self.target_table = target_table.lower()
+        self.target_col = target_col.lower()
+        self.accepted_int_sum = 0
+        self.accepted_rows = 0
+        self.rejected_inserts: list[str] = []
+        self.unknown_insert = False
+
+    def record_insert(self, sql: str, succeeded: bool) -> None:
+        m = INSERT_VALUES_RE.match(sql)
+        if not m:
+            if self.target_table in sql.lower() and sql.lstrip().upper().startswith("INSERT"):
+                if succeeded:
+                    self.unknown_insert = True
+                else:
+                    self.rejected_inserts.append(sql.strip()[:120])
+            return
+        tname = m.group(1).lower()
+        if tname != self.target_table:
+            return
+        cols_raw = m.group(2)
+        vals_raw = m.group(3)
+        first_expr = vals_raw.split(",", 1)[0].strip()
+        if cols_raw:
+            cols = [c.strip().lower() for c in cols_raw.split(",")]
+            if self.target_col not in cols:
+                return
+            col_idx = cols.index(self.target_col)
+            parts = [p.strip() for p in vals_raw.split(",")]
+            if col_idx >= len(parts):
+                if succeeded:
+                    self.unknown_insert = True
+                else:
+                    self.rejected_inserts.append(sql.strip()[:120])
+                return
+            first_expr = parts[col_idx]
+
+        if not succeeded:
+            self.rejected_inserts.append(first_expr)
+            return
+        if first_expr.upper() == "NULL":
+            self.accepted_rows += 1
+        elif SIGNED_INT_RE.match(first_expr):
+            self.accepted_int_sum += int(first_expr)
+            self.accepted_rows += 1
+        else:
+            self.unknown_insert = True
+
+    def is_exact_residual_sum_x(
+        self,
+        sql: str,
+        exp_cmp: list[str],
+        raw_vals: list[str],
+        typed_vals: list[str],
+    ) -> bool:
+        sql_l = " ".join(sql.lower().split())
+        if "sum(x)" not in sql_l or "distinct" in sql_l or " where " in sql_l:
+            return False
+        if exp_cmp not in (["9.000"], []):
+            return False
+        if not self.rejected_inserts or self.unknown_insert:
+            return False
+        exp_raw = [str(self.accepted_int_sum)]
+        exp_typed = [f"{float(self.accepted_int_sum):.3f}"]
+        return raw_vals == exp_raw and typed_vals == exp_typed
 
 # Explicit SQL S2 out-of-scope allowlist (OD-112: arbitrary INVALID_QUERY is NEVER auto-waived)
 UNSUPPORTED_SQL_S2_ALLOWLIST: list[tuple[str, re.Pattern[str]]] = [
@@ -177,6 +258,7 @@ def main() -> int:
         "varchar_normalizations": [],
         "unsupported_reasons": {},
         "sqlite_difference_details": [],
+        "setup_failure_details": [],
         "confirmed_failure_details": [],
     }
     try:
@@ -256,6 +338,7 @@ def main() -> int:
             adapted_tables: set[str] = set()
             failed_setup_tables: set[str] = set()
             table_cols: dict[str, list[str]] = {}
+            sum_tracker = SumInsertTracker(target_table="t1", target_col="x")
             while i < len(lines):
                 line = lines[i].strip()
                 if not line or line.startswith("#") or line.startswith("hash-threshold") or line == "halt":
@@ -323,7 +406,9 @@ def main() -> int:
                         if (st2 == 200) == (expect == "ok"):
                             summary["adapted_semantic_passed"] += 1
                             f_stats["adapted_passed"] += 1
+                            sum_tracker.record_insert(sql, succeeded=(st2 == 200))
                         else:
+                            sum_tracker.record_insert(sql, succeeded=(st2 == 200))
                             code2 = res2.get("code", "ERR")
                             msg2 = res2.get("message", "")
                             unsup = classify_unsupported(code2, msg2)
@@ -345,7 +430,11 @@ def main() -> int:
                     elif (st_v == 200) == (expect == "ok"):
                         summary["original_corpus_passed"] += 1
                         f_stats["original_passed"] += 1
+                        if sql.lstrip().upper().startswith("INSERT INTO"):
+                            sum_tracker.record_insert(sql, succeeded=(st_v == 200))
                     else:
+                        if sql.lstrip().upper().startswith("INSERT INTO"):
+                            sum_tracker.record_insert(sql, succeeded=(st_v == 200))
                         code = res_v.get("code", "ERR")
                         msg = res_v.get("message", "")
                         unsup = classify_unsupported(code, msg)
@@ -464,10 +553,21 @@ def main() -> int:
                                 summary["sqlite_difference_details"].append(
                                     {"file": corpus_path.name, "sql": sql[:100], "expected": exp_cmp, "actual": typed_vals}
                                 )
-                            elif "sum(x)" in sql.lower() and (raw_vals == ["5"] and exp_cmp in (["9.000"], [])):
-                                # Downstream of SQLite float-into-Int / 1<<63 / -1 setup rejections
+                            elif sum_tracker.is_exact_residual_sum_x(sql, exp_cmp, raw_vals, typed_vals):
+                                # Downstream of tracked SQLite float-into-Int / 1<<63 / -1 insert rejections;
+                                # actual sum matches the exact sum of accepted integer inserts.
                                 summary["setup_failures"] += 1
                                 f_stats["setup_failures"] += 1
+                                summary["setup_failure_details"].append(
+                                    {
+                                        "file": corpus_path.name,
+                                        "sql": sql[:100],
+                                        "expected_sqlite": exp_cmp,
+                                        "expected_residual_sum": sum_tracker.accepted_int_sum,
+                                        "rejected_inserts": list(sum_tracker.rejected_inserts),
+                                        "actual": typed_vals,
+                                    }
+                                )
                             else:
                                 summary["confirmed_engine_failures"] += 1
                                 f_stats["confirmed_engine_failures"] += 1
