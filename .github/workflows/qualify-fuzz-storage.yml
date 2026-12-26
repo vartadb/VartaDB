@@ -14,6 +14,10 @@ on:
         description: "Git ref or SHA to qualify"
         required: false
         default: "p3/wave69-storage-security-fuzz"
+      target:
+        description: "Fuzz target to run (all, fuzz_pitr_manifest, fuzz_backup_chunk_stream, or fuzz_live_checkpoint_stream)"
+        required: false
+        default: "all"
       seconds_per_target:
         description: "Max fuzzing seconds per target (default 1800 = 30m, max 3600)"
         required: false
@@ -22,23 +26,51 @@ on:
     branches:
       - p3/wave69-storage-security-fuzz
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.inputs.target || github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   RUSTUP_TOOLCHAIN: nightly
   RUST_UBSAN_ZSANITIZER_UNDEFINED: EXCLUDED_UNSUPPORTED
   NATIVE_C_TSAN_LIMITATION: PRESERVED_NO_AUTO_WAIVER
 
 jobs:
+  resolve-targets:
+    name: Resolve Fuzz Target Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - name: Select targets
+        id: select
+        run: |
+          set -euo pipefail
+          REQ="${{ github.event.inputs.target || 'all' }}"
+          case "$REQ" in
+            all)
+              TARGETS='["fuzz_pitr_manifest","fuzz_backup_chunk_stream","fuzz_live_checkpoint_stream"]'
+              ;;
+            fuzz_pitr_manifest|fuzz_backup_chunk_stream|fuzz_live_checkpoint_stream)
+              TARGETS="[\"$REQ\"]"
+              ;;
+            *)
+              echo "ERROR: invalid target '$REQ' (expected all, fuzz_pitr_manifest, fuzz_backup_chunk_stream, or fuzz_live_checkpoint_stream)" >&2
+              exit 2
+              ;;
+          esac
+          echo "targets=$TARGETS" | tee -a "$GITHUB_OUTPUT"
+
   fuzz-storage:
     name: Cargo-Fuzz Storage (${{ matrix.target }})
+    needs: resolve-targets
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - fuzz_pitr_manifest
-          - fuzz_backup_chunk_stream
-          - fuzz_live_checkpoint_stream
+        target: ${{ fromJSON(needs.resolve-targets.outputs.targets) }}
     steps:
       - uses: actions/checkout@v4
         with:

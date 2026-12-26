@@ -258,7 +258,7 @@ fn fuzz_mutated_live_checkpoint(payload: &[u8], cipher_a: &AeadCipher, cipher_b:
     let encrypted = (flags & 1) != 0;
     let cipher = if encrypted { Some(cipher_a) } else { None };
     let seq = u64::from(flags) + 1;
-    let gen = u64::from(arg_a % 64) + 2; // >= 2 so older generation gen - 1 >= 1 exists.
+    let gen = u64::from(payload[2] % 64) + 2; // >= 2 so older generation gen - 1 >= 1 exists.
     let state = make_multichunk_state(seq, seed);
 
     let Ok((idx_name, mut idx)) = write_chunked_live_checkpoint(
