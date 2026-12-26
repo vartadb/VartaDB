@@ -1,54 +1,446 @@
-name: Go Client Qualification (pgx / GORM)
+name: Go Client Qualification (pgx / GORM — Exact SHA Hardened)
 
 on:
+  workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: "Required full 40-char lowercase hex git commit SHA of the VartaDB engine to qualify"
+        required: true
+        type: string
+      harness_sha:
+        description: "Optional full 40-char lowercase hex git commit SHA for the Go pgx/GORM test harness (default: verified Wave 61/67 harness)"
+        required: false
+        default: "69215c09117fb45f2538543ff9550cd0acb7899a"
+        type: string
   push:
     branches:
-      - "p3/wave42-native-identity"
-      - "p3/go-qual-**"
-    paths:
-      - ".github/workflows/go-client-qual.yml"
-  pull_request:
-    paths:
-      - ".github/workflows/go-client-qual.yml"
+      - "p3/wave71-go-client-qual-fix"
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  go-client-qual:
-    name: Build pinned vartadb & verify Go 1.23 toolchain
+  sha-guard-negative-control:
+    name: Negative control — exact-SHA guard fails closed
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 5
     steps:
-      - name: Checkout VartaDB
+      - name: Checkout workflow file (sparse)
         uses: actions/checkout@v4
         with:
-          ref: "1ea110a64a64f7c2cb96ee247f8e7bb5c49aeb15"
+          sparse-checkout: .github/workflows/go-client-qual.yml
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Test exact-SHA guard rejects invalid and mismatched SHAs
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/go-qual-neg
+          WORKFLOW=".github/workflows/go-client-qual.yml"
+          LOG="artifacts/go-qual-neg/NEGATIVE_CONTROL.txt"
+          LAB="$(mktemp -d)"
+          trap 'rm -rf "$LAB"' EXIT
+
+          # Ensure legacy hardcoded PR #16 pin is completely absent from this workflow.
+          LEGACY_PIN="1ea110a64a64""f7c2cb96ee247f8e7bb5c49aeb15"
+          if grep -qF "$LEGACY_PIN" "$WORKFLOW"; then
+            echo "ERROR: legacy hardcoded engine pin detected in $WORKFLOW" >&2
+            exit 1
+          fi
+
+          # Extract the exact production SHA-guard function (anchored markers) so zero drift is possible.
+          awk '/^[[:space:]]*# BEGIN_EXACT_SHA_GUARD$/{flag=1;next}/^[[:space:]]*# END_EXACT_SHA_GUARD$/{flag=0}flag' "$WORKFLOW" > "$LAB/guard.sh"
+          if ! grep -q "verify_exact_sha()" "$LAB/guard.sh"; then
+            echo "ERROR: failed to extract verify_exact_sha() guard from $WORKFLOW" >&2
+            exit 1
+          fi
+          # shellcheck source=/dev/null
+          source "$LAB/guard.sh"
+
+          # Create a tiny local dummy git repository (no network or Rust build).
+          git init -q "$LAB/dummy_engine"
+          git -C "$LAB/dummy_engine" -c user.name="ci-neg-control" -c user.email="ci-neg-control@local" \
+            commit --allow-empty -q -m "dummy engine commit"
+          ACTUAL_HEAD="$(git -C "$LAB/dummy_engine" rev-parse HEAD)"
+
+          if [ "$ACTUAL_HEAD" = "0000000000000000000000000000000000000000" ]; then
+            MISMATCH_SHA="1111111111111111111111111111111111111111"
+          else
+            MISMATCH_SHA="0000000000000000000000000000000000000000"
+          fi
+
+          assert_reject() {
+            local case_name="$1"
+            local dir="$2"
+            local req_sha="$3"
+            local out
+            if out="$(verify_exact_sha "neg:${case_name}" "$dir" "$req_sha" 2>&1)"; then
+              echo "FAIL case=${case_name} expected=REJECT actual=ACCEPT output=${out}" | tee -a "$LOG" >&2
+              exit 1
+            fi
+            echo "PASS case=${case_name} expected=REJECT actual=REJECT" | tee -a "$LOG"
+          }
+
+          assert_accept() {
+            local case_name="$1"
+            local dir="$2"
+            local req_sha="$3"
+            local out
+            if ! out="$(verify_exact_sha "pos:${case_name}" "$dir" "$req_sha" 2>&1)"; then
+              echo "FAIL case=${case_name} expected=ACCEPT actual=REJECT output=${out}" | tee -a "$LOG" >&2
+              exit 1
+            fi
+            echo "PASS case=${case_name} expected=ACCEPT actual=ACCEPT" | tee -a "$LOG"
+          }
+
+          {
+            echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "dummy_engine_head=${ACTUAL_HEAD}"
+            echo "legacy_pin_absent=true"
+          } > "$LOG"
+
+          assert_reject "empty_sha" "$LAB/dummy_engine" ""
+          assert_reject "short_sha" "$LAB/dummy_engine" "${ACTUAL_HEAD:0:10}"
+          assert_reject "branch_ref" "$LAB/dummy_engine" "phase-3-dev"
+          assert_reject "uppercase_hex" "$LAB/dummy_engine" "$(echo "$ACTUAL_HEAD" | tr 'a-f' 'A-F')"
+          assert_reject "trailing_space" "$LAB/dummy_engine" "${ACTUAL_HEAD} "
+          assert_reject "sha_mismatch_40hex" "$LAB/dummy_engine" "$MISMATCH_SHA"
+          assert_reject "missing_dir" "$LAB/does_not_exist" "$ACTUAL_HEAD"
+          assert_accept "exact_head_match" "$LAB/dummy_engine" "$ACTUAL_HEAD"
+
+          echo "neg_control_status=PASS" | tee -a "$LOG"
+          (cd artifacts/go-qual-neg && sha256sum NEGATIVE_CONTROL.txt > SHA256SUMS.txt)
+
+      - name: Upload negative control evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: go-client-qual-sha-guard-neg-control
+          path: artifacts/go-qual-neg/
+          retention-days: 14
+
+  go-client-qual:
+    name: Build exact engine_sha & run Go pgx/v5 + GORM suite
+    needs: sha-guard-negative-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve and validate requested engine_sha and harness_sha
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_ENGINE_SHA: ${{ github.event.inputs.engine_sha }}
+          INPUT_HARNESS_SHA: ${{ github.event.inputs.harness_sha }}
+        run: |
+          set -euo pipefail
+          DEFAULT_PUSH_ENGINE_SHA="ddbde5f3be24c00dc597802a6b18fc6f11c94f5e"
+          DEFAULT_HARNESS_SHA="69215c09117fb45f2538543ff9550cd0acb7899a"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ENGINE_SHA="${INPUT_ENGINE_SHA}"
+            RESOLUTION_MODE="workflow_dispatch_explicit"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/p3/wave71-go-client-qual-fix" ]; then
+            ENGINE_SHA="${DEFAULT_PUSH_ENGINE_SHA}"
+            RESOLUTION_MODE="push_branch_pinned_rc7_verification"
+          else
+            echo "ERROR: unsupported event='${EVENT_NAME}' ref='${GITHUB_REF}'; refusing implicit SHA fallback" >&2
+            exit 1
+          fi
+
+          HARNESS_SHA="${INPUT_HARNESS_SHA:-$DEFAULT_HARNESS_SHA}"
+
+          if [[ ! "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: engine_sha '${ENGINE_SHA}' is required and must be a full 40-char lowercase hex SHA" >&2
+            exit 1
+          fi
+          if [[ ! "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: harness_sha '${HARNESS_SHA}' must be a full 40-char lowercase hex SHA" >&2
+            exit 1
+          fi
+
+          {
+            echo "engine_sha=${ENGINE_SHA}"
+            echo "harness_sha=${HARNESS_SHA}"
+            echo "resolution_mode=${RESOLUTION_MODE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved engine_sha=${ENGINE_SHA} harness_sha=${HARNESS_SHA} mode=${RESOLUTION_MODE}"
+
+      - name: Checkout requested VartaDB engine into engine/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.resolve.outputs.engine_sha }}
+          path: engine
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout Go pgx/v5 + GORM test harness into harness/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.resolve.outputs.harness_sha }}
+          path: harness
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact engine_sha and harness_sha (fail closed)
+        id: verify_sha
+        env:
+          REQUESTED_ENGINE_SHA: ${{ steps.resolve.outputs.engine_sha }}
+          REQUESTED_HARNESS_SHA: ${{ steps.resolve.outputs.harness_sha }}
+        run: |
+          set -euo pipefail
+          # BEGIN_EXACT_SHA_GUARD
+          verify_exact_sha() {
+            local label="$1"
+            local dir="$2"
+            local expected="$3"
+            if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: ${label} requested SHA '${expected}' is not a full 40-char lowercase hex SHA" >&2
+              return 1
+            fi
+            if [ ! -d "$dir" ]; then
+              echo "ERROR: ${label} directory '${dir}' does not exist" >&2
+              return 1
+            fi
+            local actual
+            actual="$(git -C "$dir" rev-parse HEAD)"
+            if [[ ! "$actual" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: ${label} resolved HEAD '${actual}' is not a full 40-char lowercase hex SHA" >&2
+              return 1
+            fi
+            if [ "$actual" != "$expected" ]; then
+              echo "ERROR: ${label} SHA mismatch! requested=${expected} actual=${actual}" >&2
+              return 1
+            fi
+            echo "SHA_GUARD_OK label=${label} sha=${actual}"
+          }
+          # END_EXACT_SHA_GUARD
+
+          verify_exact_sha "engine" "engine" "$REQUESTED_ENGINE_SHA"
+          verify_exact_sha "harness" "harness" "$REQUESTED_HARNESS_SHA"
+
+          if [ ! -f "harness/tests/go_w60_qual/go.mod" ]; then
+            echo "ERROR: harness/tests/go_w60_qual/go.mod missing in harness SHA ${REQUESTED_HARNESS_SHA}" >&2
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100"
+          toolchain: "1.100.1"
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
 
-      - name: Setup Go
+      - name: Setup Go 1.23
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
 
-      - name: Build vartadb binary from pinned PR #16
+      - name: Build vartadb (--locked) and export provenance metadata
+        env:
+          REQUESTED_ENGINE_SHA: ${{ steps.resolve.outputs.engine_sha }}
+          REQUESTED_HARNESS_SHA: ${{ steps.resolve.outputs.harness_sha }}
+          RESOLUTION_MODE: ${{ steps.resolve.outputs.resolution_mode }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ github.ref }}
+          WORKFLOW_EVENT: ${{ github.event_name }}
         run: |
+          set -euo pipefail
           mkdir -p artifacts/go-qual
-          cargo build -p varta-cli --bin vartadb
-          sha256sum target/debug/vartadb | tee artifacts/go-qual/BINARY_SHA256.txt
-          echo "engine_sha=$(git rev-parse HEAD)" | tee artifacts/go-qual/PROVENANCE.txt
-          go version | tee -a artifacts/go-qual/PROVENANCE.txt
 
-      - name: Upload Go qual build artifacts
+          (cd engine && cargo build --locked -p varta-cli --bin vartadb)
+
+          ENGINE_HEAD="$(git -C engine rev-parse HEAD)"
+          HARNESS_HEAD="$(git -C harness rev-parse HEAD)"
+          if [ "$ENGINE_HEAD" != "$REQUESTED_ENGINE_SHA" ] || [ "$HARNESS_HEAD" != "$REQUESTED_HARNESS_SHA" ]; then
+            echo "ERROR: post-build SHA invariant violated (engine=${ENGINE_HEAD} harness=${HARNESS_HEAD})" >&2
+            exit 1
+          fi
+
+          BINARY_SHA256="$(sha256sum engine/target/debug/vartadb | awk '{print $1}')"
+          CARGO_LOCK_SHA256="$(sha256sum engine/Cargo.lock | awk '{print $1}')"
+          HARNESS_GO_MOD_SHA256="$(sha256sum harness/tests/go_w60_qual/go.mod | awk '{print $1}')"
+          HARNESS_SOURCES_SHA256="$(cd harness/tests/go_w60_qual && sha256sum go.mod *.go | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+
+          sha256sum engine/target/debug/vartadb | tee artifacts/go-qual/BINARY_SHA256.txt
+
+          {
+            echo "engine_sha=${ENGINE_HEAD}"
+            echo "requested_engine_sha=${REQUESTED_ENGINE_SHA}"
+            echo "harness_sha=${HARNESS_HEAD}"
+            echo "requested_harness_sha=${REQUESTED_HARNESS_SHA}"
+            echo "binary_sha256=${BINARY_SHA256}"
+            echo "cargo_lock_sha256=${CARGO_LOCK_SHA256}"
+            echo "harness_go_mod_sha256=${HARNESS_GO_MOD_SHA256}"
+            echo "harness_sources_sha256=${HARNESS_SOURCES_SHA256}"
+            echo "rustc_version=$(rustc --version)"
+            echo "cargo_version=$(cargo --version)"
+            echo "go_version=$(go version)"
+            echo "os_kernel_arch=$(uname -srmo)"
+            echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "workflow_run_id=${WORKFLOW_RUN_ID}"
+            echo "workflow_ref=${WORKFLOW_REF}"
+            echo "workflow_event=${WORKFLOW_EVENT}"
+            echo "resolution_mode=${RESOLUTION_MODE}"
+            echo "sha_guard_verified=true"
+          } | tee artifacts/go-qual/PROVENANCE.txt
+
+      - name: Launch vartadb (--durable-security-catalog) and execute Go pgx/v5 + GORM tests
+        run: |
+          set -euo pipefail
+          VARTADB_BIN="$PWD/engine/target/debug/vartadb"
+          HARNESS_DIR="$PWD/harness/tests/go_w60_qual"
+          LAB="$(mktemp -d)"
+
+          # Generate ephemeral credentials per run and mask them in GitHub Actions logs.
+          OWNER_PASS="Vq1!$(openssl rand -hex 18)"
+          VIEWER_PASS="Vq2!$(openssl rand -hex 18)"
+          TRACKD_PASS_OLD="Vq3!$(openssl rand -hex 18)"
+          TRACKD_PASS_NEW="Vq4!$(openssl rand -hex 18)"
+          for sname in OWNER_PASS VIEWER_PASS TRACKD_PASS_OLD TRACKD_PASS_NEW; do
+            echo "::add-mask::${!sname}"
+          done
+
+          SRV_PID=""
+          cleanup() {
+            if [ -n "${SRV_PID:-}" ] && kill -0 "$SRV_PID" 2>/dev/null; then
+              kill -TERM "$SRV_PID" 2>/dev/null || true
+              wait "$SRV_PID" 2>/dev/null || true
+            fi
+            rm -rf "$LAB"
+          }
+          trap cleanup EXIT
+
+          openssl rand 32 > "$LAB/enc.key"
+          chmod 600 "$LAB/enc.key"
+          printf '%s' "$OWNER_PASS" > "$LAB/owner.pass"
+          chmod 600 "$LAB/owner.pass"
+
+          # Negative control: non-loopback --pgwire-bind MUST fail closed.
+          if "$VARTADB_BIN" serve \
+            --data-dir "$LAB/bad_data" \
+            --key-file "$LAB/enc.key" \
+            --bind 127.0.0.1:17444 \
+            --allow-insecure-loopback-plaintext \
+            --owner-user varta \
+            --owner-password-file "$LAB/owner.pass" \
+            --pgwire-bind 0.0.0.0:15433 \
+            > artifacts/go-qual/non_loopback_reject.log 2>&1; then
+            echo "ERROR: non-loopback --pgwire-bind unexpectedly succeeded!" >&2
+            echo "non_loopback_rejected=false" | tee -a artifacts/go-qual/PROVENANCE.txt
+            exit 1
+          fi
+          echo "non_loopback_rejected=true" | tee -a artifacts/go-qual/PROVENANCE.txt
+
+          start_server() {
+            local log_file="$1"
+            "$VARTADB_BIN" serve \
+              --data-dir "$LAB/data" \
+              --key-file "$LAB/enc.key" \
+              --bind 127.0.0.1:17443 \
+              --allow-insecure-loopback-plaintext \
+              --owner-user varta \
+              --owner-password-file "$LAB/owner.pass" \
+              --pgwire-bind 127.0.0.1:15432 \
+              --durable-security-catalog \
+              > "$log_file" 2>&1 &
+            SRV_PID=$!
+            local ready=0
+            for i in $(seq 1 60); do
+              if curl -sf http://127.0.0.1:17443/v1/health >/dev/null && grep -q "PGWire" "$log_file"; then
+                echo "unified server ready ($log_file) on attempt $i"
+                ready=1
+                break
+              fi
+              if ! kill -0 "$SRV_PID" 2>/dev/null; then
+                echo "ERROR: vartadb exited early" >&2
+                cat "$log_file" >&2 || true
+                exit 1
+              fi
+              sleep 0.5
+            done
+            if [ "$ready" -ne 1 ]; then
+              echo "ERROR: unified server failed to become ready" >&2
+              cat "$log_file" >&2 || true
+              exit 1
+            fi
+          }
+
+          start_server artifacts/go-qual/vartadb_server_phase1.log
+
+          (cd "$HARNESS_DIR" && go mod tidy && go list -m gorm.io/gorm gorm.io/driver/postgres github.com/jackc/pgx/v5) | tee -a artifacts/go-qual/PROVENANCE.txt
+          UNFORMATTED="$(gofmt -l "$HARNESS_DIR")"
+          echo "harness_gofmt_unformatted_count=$(printf '%s\n' "$UNFORMATTED" | sed '/^$/d' | wc -l | tr -d ' ')" | tee -a artifacts/go-qual/PROVENANCE.txt
+          go vet -C "$HARNESS_DIR" ./...
+
+          TEST_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$OWNER_PASS" \
+          VARTADB_VIEWER_PASSWORD="$VIEWER_PASS" \
+          VARTADB_TRACKD_PASS_OLD="$TRACKD_PASS_OLD" \
+          VARTADB_TRACKD_PASS_NEW="$TRACKD_PASS_NEW" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/go-qual/COMPAT_SUMMARY_PHASE1.txt" \
+          go test -C "$HARNESS_DIR" -v -count=1 -timeout 5m ./... 2>&1 | tee artifacts/go-qual/go_phase1.log || TEST_RC=$?
+          echo "go_test_phase1_exit_code=$TEST_RC" | tee -a artifacts/go-qual/PROVENANCE.txt
+
+          # Phase 2: Graceful SIGTERM restart on identical data-dir, key-file, and durable security catalog.
+          kill -TERM "$SRV_PID"
+          wait "$SRV_PID" || true
+          SRV_PID=""
+
+          start_server artifacts/go-qual/vartadb_server_phase2.log
+
+          RESTART_RC=0
+          VARTADB_HTTP_URL="http://127.0.0.1:17443" \
+          VARTADB_PG_ADDR="127.0.0.1:15432" \
+          VARTADB_USER="varta" \
+          VARTADB_PASSWORD="$OWNER_PASS" \
+          VARTADB_VIEWER_PASSWORD="$VIEWER_PASS" \
+          VARTADB_TRACKD_PASS_OLD="$TRACKD_PASS_OLD" \
+          VARTADB_TRACKD_PASS_NEW="$TRACKD_PASS_NEW" \
+          VARTADB_RUN_POST_RESTART="1" \
+          VARTADB_SUMMARY_PATH="$PWD/artifacts/go-qual/COMPAT_SUMMARY_PHASE2.txt" \
+          go test -C "$HARNESS_DIR" -v -count=1 -run TestW61_TrackD_PostRestartPersistence -timeout 2m ./... 2>&1 | tee artifacts/go-qual/go_phase2_restart.log || RESTART_RC=$?
+          echo "go_test_phase2_exit_code=$RESTART_RC" | tee -a artifacts/go-qual/PROVENANCE.txt
+
+          # Secret redaction control across ALL generated logs and provenance files.
+          LEAKED=0
+          for sname in OWNER_PASS VIEWER_PASS TRACKD_PASS_OLD TRACKD_PASS_NEW; do
+            sval="${!sname}"
+            if grep -rnqF -- "$sval" artifacts/go-qual/; then
+              echo "ERROR: ephemeral credential $sname leaked into artifacts/go-qual/!" >&2
+              LEAKED=1
+            fi
+          done
+          if [ "$LEAKED" -ne 0 ]; then
+            echo "server_log_secrets_redacted=false" | tee -a artifacts/go-qual/PROVENANCE.txt
+          else
+            echo "server_log_secrets_redacted=true" | tee -a artifacts/go-qual/PROVENANCE.txt
+          fi
+
+          # Record checksums of all evidence files before returning status.
+          (cd artifacts/go-qual && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt)
+
+          if [ "$TEST_RC" -ne 0 ] || [ "$RESTART_RC" -ne 0 ] || [ "$LEAKED" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload hardened Go client qualification evidence
         uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: go-client-qual-evidence
+          name: go-client-qual-evidence-hardened
           path: artifacts/go-qual/
           retention-days: 14
