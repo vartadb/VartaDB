@@ -71,9 +71,9 @@ use varta_storage::format::{
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
     peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
-    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointCollection,
-    CheckpointState, CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig,
-    DiskJournal, Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
+    write_backup_manifest_v2, BackupManifestV2, CheckpointBranch, CheckpointState,
+    CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig, DiskJournal,
+    Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
     HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
     StorageOp, WalEntry, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
 };
@@ -459,10 +459,8 @@ impl DurabilityHook for CoreDurabilityHook {
                         Some(doc) => ops.push(StorageOp::BranchPutRecord {
                             branch: branch_name.clone(),
                             collection: m.collection.clone(),
-                            doc_canonical_json: varta_types::to_canonical_json_string(
-                                &varta_types::Value::Object(doc.to_object()),
-                            )
-                            .map_err(CommitPersistenceError::CertainFailure)?,
+                            doc_canonical_json: varta_types::document_to_canonical_json_string(doc)
+                                .map_err(CommitPersistenceError::CertainFailure)?,
                         }),
                         None => ops.push(StorageOp::BranchDeleteRecord {
                             branch: branch_name.clone(),
@@ -2084,38 +2082,10 @@ impl Engine {
                 }
                 let _tx_pin = RollbackGuard(Some(tx));
 
-                let mut collections = BTreeMap::new();
+                let mut coll_defs = BTreeMap::new();
                 for coll_name in cat_snapshot.list_collections() {
                     let def = cat_snapshot.get_collection(coll_name)?.clone();
-                    let ver_entries = engine
-                        .inner
-                        .txn_mgr
-                        .export_retained_versions_for_checkpoint(coll_name)?;
-                    let mut version_history = Vec::with_capacity(ver_entries.len());
-                    for (rid, vseq, doc_opt) in ver_entries {
-                        if vseq > snap_seq {
-                            continue;
-                        }
-                        let doc_canonical_json = match doc_opt {
-                            Some(d) => Some(varta_types::to_canonical_json_string(
-                                &Value::Object(d.to_object()),
-                            )?),
-                            None => None,
-                        };
-                        version_history.push(CheckpointVersionEntry {
-                            id: rid.as_str().to_string(),
-                            seq: vseq,
-                            doc_canonical_json,
-                        });
-                    }
-                    collections.insert(
-                        coll_name.to_string(),
-                        CheckpointCollection {
-                            def,
-                            docs_canonical_json: Vec::new(),
-                            version_history,
-                        },
-                    );
+                    coll_defs.insert(coll_name.to_string(), def);
                 }
 
                 let cipher = match &engine.inner.config.durability {
@@ -2124,23 +2094,30 @@ impl Engine {
                     }
                     DurabilityMode::Memory => None,
                 };
-                let state = CheckpointState {
-                    seq: ckpt_seq,
-                    collections,
-                    branches,
-                    min_retained_seq,
-                    rules: cat_snapshot.list_rules(),
-                    sequences: cat_snapshot.all_sequences(),
-                    idempotency_markers,
-                    idempotency_fingerprints,
-                };
-                let (idx_name, _idx) = varta_storage::write_chunked_live_checkpoint(
+                let rules = cat_snapshot.list_rules();
+                let sequences = cat_snapshot.all_sequences();
+                let (idx_name, _idx) = varta_storage::write_chunked_live_checkpoint_with(
                     &dir_buf,
+                    ckpt_seq,
                     max_frame_bytes,
                     cipher.as_ref(),
-                    &state,
                     next_gen,
                     varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+                    |writer| {
+                        stream_checkpoint_state_json(
+                            writer,
+                            ckpt_seq,
+                            snap_seq,
+                            &coll_defs,
+                            &engine.inner.txn_mgr,
+                            &branches,
+                            min_retained_seq,
+                            &rules,
+                            &sequences,
+                            &idempotency_markers,
+                            &idempotency_fingerprints,
+                        )
+                    },
                 )?;
                 let mut j = journal_arc
                     .lock()
@@ -2162,40 +2139,11 @@ impl Engine {
                 guard.clone()
             };
 
-            let mut collections = BTreeMap::new();
+            let mut coll_defs = BTreeMap::new();
             for coll_name in cat_snapshot.list_collections() {
                 let def = cat_snapshot.get_collection(coll_name)?.clone();
-                let ver_entries = engine
-                    .inner
-                    .txn_mgr
-                    .export_retained_versions_for_checkpoint(coll_name)?;
-                let mut version_history = Vec::with_capacity(ver_entries.len());
-                for (rid, vseq, doc_opt) in ver_entries {
-                    if vseq > seq {
-                        continue;
-                    }
-                    let doc_canonical_json = match doc_opt {
-                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
-                            d.to_object(),
-                        ))?),
-                        None => None,
-                    };
-                    version_history.push(CheckpointVersionEntry {
-                        id: rid.as_str().to_string(),
-                        seq: vseq,
-                        doc_canonical_json,
-                    });
-                }
-                collections.insert(
-                    coll_name.to_string(),
-                    CheckpointCollection {
-                        def,
-                        docs_canonical_json: Vec::new(),
-                        version_history,
-                    },
-                );
+                coll_defs.insert(coll_name.to_string(), def);
             }
-            tx.rollback();
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
@@ -2215,23 +2163,53 @@ impl Engine {
                 .unwrap_or(0);
             // Acquire journal_arc strictly AFTER txn_mgr/group_committer queries to preserve
             // lock ordering (txn_mgr -> journal) and prevent AB-BA deadlock with concurrent commits.
+            let (ckpt_seq, next_gen, dir_buf, max_frame_bytes) = {
+                let j = journal_arc
+                    .lock()
+                    .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                (
+                    j.last_seq().max(gc_last_seq).max(seq),
+                    j.next_checkpoint_generation(),
+                    j.dir().to_path_buf(),
+                    j.max_frame_bytes(),
+                )
+            };
+            let cipher = match &engine.inner.config.durability {
+                DurabilityMode::Disk { disk_config, .. } => {
+                    disk_config.encryption_key.as_ref().map(AeadCipher::new)
+                }
+                DurabilityMode::Memory => None,
+            };
+            let rules = cat_snapshot.list_rules();
+            let sequences = cat_snapshot.all_sequences();
+            let (idx_name, _idx) = varta_storage::write_chunked_live_checkpoint_with(
+                &dir_buf,
+                ckpt_seq,
+                max_frame_bytes,
+                cipher.as_ref(),
+                next_gen,
+                varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+                |writer| {
+                    stream_checkpoint_state_json(
+                        writer,
+                        ckpt_seq,
+                        seq,
+                        &coll_defs,
+                        &engine.inner.txn_mgr,
+                        &branches,
+                        min_retained_seq,
+                        &rules,
+                        &sequences,
+                        &idempotency_markers,
+                        &idempotency_fingerprints,
+                    )
+                },
+            )?;
+            tx.rollback();
             let mut j = journal_arc
                 .lock()
                 .map_err(|_| VartaError::internal("journal lock poisoned"))?;
-            let ckpt_seq = j.last_seq().max(gc_last_seq).max(seq);
-            j.checkpoint_chunked(
-                &CheckpointState {
-                    seq: ckpt_seq,
-                    collections,
-                    branches,
-                    min_retained_seq,
-                    rules: cat_snapshot.list_rules(),
-                    sequences: cat_snapshot.all_sequences(),
-                    idempotency_markers,
-                    idempotency_fingerprints,
-                },
-                varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
-            )?;
+            j.publish_chunked_checkpoint_and_reclaim_wal(ckpt_seq, next_gen, idx_name)?;
             drop(j);
 
             if let (
@@ -3195,6 +3173,96 @@ pub struct Session {
     principal: Principal,
     token: AuthToken,
     seq_state: Arc<Mutex<varta_catalog::SessionSequenceState>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_checkpoint_state_json<W: std::io::Write>(
+    writer: &mut W,
+    seq: u64,
+    snap_seq: CommitSeq,
+    coll_defs: &BTreeMap<String, varta_catalog::CollectionDef>,
+    txn_mgr: &TransactionManager,
+    branches: &[CheckpointBranch],
+    min_retained_seq: u64,
+    rules: &[varta_catalog::RuleDef],
+    sequences: &[varta_catalog::SequenceDef],
+    idempotency_markers: &[(String, u64)],
+    idempotency_fingerprints: &[(String, String)],
+) -> Result<()> {
+    const BATCH_RECORDS: usize = 4_096;
+    let map_io =
+        |e: std::io::Error| VartaError::storage_error(format!("checkpoint write error: {e}"));
+    let map_json = |e: serde_json::Error| {
+        VartaError::internal(format!("streaming checkpoint serialize error: {e}"))
+    };
+
+    writer.write_all(br#"{"seq":"#).map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, &seq).map_err(map_json)?;
+    writer.write_all(br#","collections":{"#).map_err(map_io)?;
+
+    for (idx, (name, def)) in coll_defs.iter().enumerate() {
+        if idx > 0 {
+            writer.write_all(b",").map_err(map_io)?;
+        }
+        serde_json::to_writer(&mut *writer, name).map_err(map_json)?;
+        writer.write_all(br#":{"def":"#).map_err(map_io)?;
+        serde_json::to_writer(&mut *writer, def).map_err(map_json)?;
+        writer
+            .write_all(br#","docs_canonical_json":[],"version_history":["#)
+            .map_err(map_io)?;
+
+        let mut cursor: Option<RecordId> = None;
+        let mut first_entry = true;
+        loop {
+            let (next_cursor, batch) = txn_mgr.export_retained_versions_json_batch(
+                name,
+                cursor.as_ref(),
+                snap_seq,
+                BATCH_RECORDS,
+            )?;
+            for (id, ver_seq, doc_canonical_json) in batch {
+                if !first_entry {
+                    writer.write_all(b",").map_err(map_io)?;
+                }
+                first_entry = false;
+                serde_json::to_writer(
+                    &mut *writer,
+                    &CheckpointVersionEntry {
+                        id,
+                        seq: ver_seq,
+                        doc_canonical_json,
+                    },
+                )
+                .map_err(map_json)?;
+            }
+            match next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        writer.write_all(b"]}").map_err(map_io)?;
+    }
+
+    writer.write_all(br#"},"branches":"#).map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, branches).map_err(map_json)?;
+    writer
+        .write_all(br#","min_retained_seq":"#)
+        .map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, &min_retained_seq).map_err(map_json)?;
+    writer.write_all(br#","rules":"#).map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, rules).map_err(map_json)?;
+    writer.write_all(br#","sequences":"#).map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, sequences).map_err(map_json)?;
+    writer
+        .write_all(br#","idempotency_markers":"#)
+        .map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, idempotency_markers).map_err(map_json)?;
+    writer
+        .write_all(br#","idempotency_fingerprints":"#)
+        .map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, idempotency_fingerprints).map_err(map_json)?;
+    writer.write_all(b"}").map_err(map_io)?;
+    Ok(())
 }
 
 impl Session {
@@ -5202,40 +5270,11 @@ impl Session {
                 guard.clone()
             };
 
-            let mut collections = BTreeMap::new();
+            let mut coll_defs = BTreeMap::new();
             for coll_name in cat_snapshot.list_collections() {
                 let def = cat_snapshot.get_collection(coll_name)?.clone();
-                let ver_entries = engine
-                    .inner
-                    .txn_mgr
-                    .export_retained_versions_for_checkpoint(coll_name)?;
-                let mut version_history = Vec::with_capacity(ver_entries.len());
-                for (rid, vseq, doc_opt) in ver_entries {
-                    if vseq > seq {
-                        continue;
-                    }
-                    let doc_canonical_json = match doc_opt {
-                        Some(d) => Some(varta_types::to_canonical_json_string(&Value::Object(
-                            d.to_object(),
-                        ))?),
-                        None => None,
-                    };
-                    version_history.push(CheckpointVersionEntry {
-                        id: rid.as_str().to_string(),
-                        seq: vseq,
-                        doc_canonical_json,
-                    });
-                }
-                collections.insert(
-                    coll_name.to_string(),
-                    CheckpointCollection {
-                        def,
-                        docs_canonical_json: Vec::new(),
-                        version_history,
-                    },
-                );
+                coll_defs.insert(coll_name.to_string(), def);
             }
-            tx.rollback();
 
             let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
             let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
@@ -5254,21 +5293,25 @@ impl Session {
                     .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
                 guard.snapshot(seq)
             };
-            let state = CheckpointState {
-                seq,
-                collections,
-                branches,
-                min_retained_seq,
-                rules: cat_snapshot.list_rules(),
-                sequences: cat_snapshot.all_sequences(),
-                idempotency_markers,
-                idempotency_fingerprints,
-            };
+            let rules = cat_snapshot.list_rules();
+            let sequences = cat_snapshot.all_sequences();
 
             let mut chunk_writer =
                 ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
-            serde_json::to_writer(&mut chunk_writer, &state)
-                .map_err(|e| VartaError::internal(format!("backup chunk encode error: {e}")))?;
+            stream_checkpoint_state_json(
+                &mut chunk_writer,
+                seq,
+                seq,
+                &coll_defs,
+                &engine.inner.txn_mgr,
+                &branches,
+                min_retained_seq,
+                &rules,
+                &sequences,
+                &idempotency_markers,
+                &idempotency_fingerprints,
+            )?;
+            tx.rollback();
             let summary = chunk_writer.finish()?;
 
             // Stream WAL frames for PITR without buffering the entire archive in RAM (`ADR-0029`).

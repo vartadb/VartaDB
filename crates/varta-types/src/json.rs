@@ -11,11 +11,12 @@ use std::fmt;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Number, Value as JsonValue};
 
 use crate::error::{Result, VartaError};
 use crate::limits::Limits;
-use crate::value::{Decimal, FiniteF64, Timestamp, Value};
+use crate::value::{Decimal, Document, FiniteF64, Timestamp, Value};
 
 /// Maximum integer safely representable in IEEE-754 double precision (`2^53 - 1`).
 pub const JS_MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
@@ -120,9 +121,99 @@ pub fn to_canonical_json(value: &Value) -> JsonValue {
     }
 }
 
-/// Serializes a [`Value`] into a canonical JSON string.
+struct CanonicalValue<'a>(&'a Value);
+
+impl Serialize for CanonicalValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => {
+                if (JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(i) {
+                    serializer.serialize_i64(*i)
+                } else {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry(TAG_I64, &i.to_string())?;
+                    map.end()
+                }
+            }
+            Value::Float(f) => match Number::from_f64(f.get()) {
+                Some(n) => n.serialize(serializer),
+                None => serializer.serialize_unit(),
+            },
+            Value::Decimal(d) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(TAG_DECIMAL, &d.to_string())?;
+                map.end()
+            }
+            Value::Timestamp(t) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(TAG_TS_NANOS, &t.to_string())?;
+                map.end()
+            }
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Bytes(bytes) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(TAG_BYTES_B64, &BASE64.encode(bytes))?;
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&CanonicalValue(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(obj) => {
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for (k, v) in obj {
+                    map.serialize_entry(k, &CanonicalValue(v))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+struct CanonicalDocument<'a>(&'a Document);
+
+impl Serialize for CanonicalDocument<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let doc = self.0;
+        let mut map = serializer.serialize_map(Some(doc.fields.len().saturating_add(1)))?;
+        // Emit `_id` in exact BTreeMap lexicographical order relative to user field keys
+        // (guaranteed byte-identical to `Document::to_object()` without cloning any keys/values).
+        let mut id_emitted = false;
+        for (k, v) in &doc.fields {
+            if !id_emitted && "_id" < k.as_str() {
+                map.serialize_entry("_id", doc.id.as_str())?;
+                id_emitted = true;
+            }
+            map.serialize_entry(k, &CanonicalValue(v))?;
+        }
+        if !id_emitted {
+            map.serialize_entry("_id", doc.id.as_str())?;
+        }
+        map.end()
+    }
+}
+
+/// Serializes a [`Value`] into a canonical JSON string without materializing an intermediate DOM.
 pub fn to_canonical_json_string(value: &Value) -> Result<String> {
-    serde_json::to_string(&to_canonical_json(value))
+    serde_json::to_string(&CanonicalValue(value))
+        .map_err(|e| VartaError::internal(format!("failed to serialize canonical JSON: {e}")))
+}
+
+/// Serializes a [`Document`] (including `_id`) into a canonical JSON string without cloning
+/// `doc.fields` or materializing an intermediate `serde_json::Value` DOM.
+pub fn document_to_canonical_json_string(doc: &Document) -> Result<String> {
+    serde_json::to_string(&CanonicalDocument(doc))
         .map_err(|e| VartaError::internal(format!("failed to serialize canonical JSON: {e}")))
 }
 

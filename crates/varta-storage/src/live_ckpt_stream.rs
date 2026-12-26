@@ -53,16 +53,15 @@ pub struct LiveCheckpointIndex {
     pub chunks: Vec<LiveChunkMeta>,
 }
 
-/// Authenticated inner envelope encrypted inside each `VDLC` v2 chunk frame to bind
-/// generation, sequence, chunk index, and chain predecessor against replay/reordering.
+/// Authenticated header fields parsed from a `VDLC` v2 chunk envelope without copying `plain_bytes`.
 #[derive(Debug)]
-struct LiveChunkEnvelope {
+struct LiveChunkEnvelopeHeader {
     generation: u64,
     seq: u64,
     index: u64,
     prev_chain_sha256: String,
     plain_len: u64,
-    plain_bytes: Vec<u8>,
+    plain_start: usize,
 }
 
 fn validate_chunk_size(chunk_size_bytes: usize) -> Result<usize> {
@@ -317,7 +316,7 @@ impl Write for LiveCheckpointChunkWriter<'_> {
     }
 }
 
-fn decode_chunk_envelope(bytes: &[u8]) -> Result<LiveChunkEnvelope> {
+fn decode_chunk_envelope_header(bytes: &[u8]) -> Result<LiveChunkEnvelopeHeader> {
     if bytes.len() < 34 {
         return Err(VartaError::corruption(
             "live checkpoint chunk envelope truncated",
@@ -359,19 +358,18 @@ fn decode_chunk_envelope(bytes: &[u8]) -> Result<LiveChunkEnvelope> {
     let prev_chain_sha256 = std::str::from_utf8(&bytes[34..prev_end])
         .map_err(|_| VartaError::corruption("invalid UTF-8 in chunk prev_chain"))?
         .to_string();
-    let plain_bytes = bytes[prev_end..].to_vec();
-    if plain_bytes.len() as u64 != plain_len {
+    if (bytes.len() - prev_end) as u64 != plain_len {
         return Err(VartaError::corruption(
             "live checkpoint chunk plain_len mismatch",
         ));
     }
-    Ok(LiveChunkEnvelope {
+    Ok(LiveChunkEnvelopeHeader {
         generation,
         seq,
         index,
         prev_chain_sha256,
         plain_len,
-        plain_bytes,
+        plain_start: prev_end,
     })
 }
 
@@ -465,7 +463,7 @@ impl<'a> LiveCheckpointChunkReader<'a> {
             ));
         }
 
-        let env = decode_chunk_envelope(&payload)?;
+        let env = decode_chunk_envelope_header(&payload)?;
         if env.generation != self.index.generation
             || env.seq != self.index.seq
             || env.index != meta.index
@@ -477,7 +475,7 @@ impl<'a> LiveCheckpointChunkReader<'a> {
                 meta.file_name
             )));
         }
-        let actual_sha = sha256_hex(&env.plain_bytes);
+        let actual_sha = sha256_hex(&payload[env.plain_start..]);
         if actual_sha != meta.sha256 {
             return Err(VartaError::corruption(format!(
                 "live checkpoint chunk '{}' SHA-256 mismatch",
@@ -494,8 +492,9 @@ impl<'a> LiveCheckpointChunkReader<'a> {
             &actual_sha,
         );
         self.read_bytes = self.read_bytes.saturating_add(meta.plain_len);
-        self.current_buf = env.plain_bytes;
-        self.current_pos = 0;
+        // Reuse the decoded frame payload buffer directly instead of copying 4 MiB per chunk.
+        self.current_buf = payload;
+        self.current_pos = env.plain_start;
         self.next_chunk += 1;
         Ok(true)
     }
@@ -525,6 +524,34 @@ impl Read for LiveCheckpointChunkReader<'_> {
     }
 }
 
+/// Streams arbitrary checkpoint payload bytes written by `write_fn` directly into
+/// AEAD-encrypted `VDLC` v2 chunks + `VDLI` index using bounded `chunk_size_bytes` buffers.
+pub fn write_chunked_live_checkpoint_with<F>(
+    dir: &Path,
+    seq: u64,
+    max_frame_bytes: usize,
+    cipher: Option<&AeadCipher>,
+    generation: u64,
+    chunk_size_bytes: usize,
+    write_fn: F,
+) -> Result<(String, LiveCheckpointIndex)>
+where
+    F: FnOnce(&mut LiveCheckpointChunkWriter<'_>) -> Result<()>,
+{
+    let validated = validate_chunk_size(chunk_size_bytes)?;
+    let effective_chunk = validated.min((max_frame_bytes / 2).max(MIN_LIVE_CKPT_CHUNK_BYTES));
+    let mut writer = LiveCheckpointChunkWriter::new(
+        dir,
+        seq,
+        generation,
+        effective_chunk,
+        max_frame_bytes,
+        cipher,
+    )?;
+    write_fn(&mut writer)?;
+    writer.finish()
+}
+
 /// Streams a [`CheckpointState`] directly into AEAD-encrypted `VDLC` v2 chunks + `VDLI` index
 /// using bounded `chunk_size_bytes` buffer (never allocates full serialized JSON in RAM).
 pub fn write_chunked_live_checkpoint(
@@ -535,19 +562,19 @@ pub fn write_chunked_live_checkpoint(
     generation: u64,
     chunk_size_bytes: usize,
 ) -> Result<(String, LiveCheckpointIndex)> {
-    let validated = validate_chunk_size(chunk_size_bytes)?;
-    let effective_chunk = validated.min((max_frame_bytes / 2).max(MIN_LIVE_CKPT_CHUNK_BYTES));
-    let mut writer = LiveCheckpointChunkWriter::new(
+    write_chunked_live_checkpoint_with(
         dir,
         state.seq,
-        generation,
-        effective_chunk,
         max_frame_bytes,
         cipher,
-    )?;
-    serde_json::to_writer(&mut writer, state)
-        .map_err(|e| VartaError::internal(format!("streaming checkpoint serialize error: {e}")))?;
-    writer.finish()
+        generation,
+        chunk_size_bytes,
+        |writer| {
+            serde_json::to_writer(writer, state).map_err(|e| {
+                VartaError::internal(format!("streaming checkpoint serialize error: {e}"))
+            })
+        },
+    )
 }
 
 /// Reads and verifies the `VDLI` v2 live checkpoint index frame.

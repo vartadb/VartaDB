@@ -644,6 +644,24 @@ impl TransactionManager {
         Ok(coll.export_all_versions())
     }
 
+    /// Exports a bounded paginated batch of retained MVCC versions strictly after `after_id`,
+    /// serializing canonical JSON directly from `&Document` without cloning `Document`s.
+    #[allow(clippy::type_complexity)]
+    pub fn export_retained_versions_json_batch(
+        &self,
+        collection: &str,
+        after_id: Option<&RecordId>,
+        max_seq: CommitSeq,
+        max_records: usize,
+    ) -> Result<(Option<RecordId>, Vec<(String, CommitSeq, Option<String>)>)> {
+        let guard = self.lock_inner()?;
+        let coll =
+            guard.store.collections.get(collection).ok_or_else(|| {
+                VartaError::not_found(format!("collection '{collection}' not found"))
+            })?;
+        coll.export_version_batch_json(after_id, max_seq, max_records)
+    }
+
     fn resolve_branch_parent_doc(
         guard: &CoordinatorInner,
         branch: &str,
@@ -1264,9 +1282,7 @@ impl Transaction {
             out.extend_from_slice(id.as_str().as_bytes());
             match doc_opt {
                 Some(doc) => {
-                    let doc_json = varta_types::to_canonical_json_string(
-                        &varta_types::Value::Object(doc.to_object()),
-                    )?;
+                    let doc_json = varta_types::document_to_canonical_json_string(doc)?;
                     out.push(1);
                     out.extend_from_slice(&(doc_json.len() as u64).to_be_bytes());
                     out.extend_from_slice(doc_json.as_bytes());

@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use varta_catalog::{CollectionDef, CollectionSchema};
 use varta_security::{AeadCipher, EncryptionKey};
 use varta_types::{
-    from_canonical_json_str, to_canonical_json_string, Document, Limits, Result, Value, VartaError,
+    document_to_canonical_json_string, from_canonical_json_str, Document, Limits, Result, Value,
+    VartaError,
 };
 
 use crate::format::{
@@ -161,8 +162,7 @@ pub enum StorageOp {
 impl StorageOp {
     /// Helper to encode a [`Document`] into [`StorageOp::PutRecord`].
     pub fn put_document(collection: impl Into<String>, doc: &Document) -> Result<Self> {
-        let obj = Value::Object(doc.to_object());
-        let doc_canonical_json = to_canonical_json_string(&obj)?;
+        let doc_canonical_json = document_to_canonical_json_string(doc)?;
         Ok(Self::PutRecord {
             collection: collection.into(),
             doc_canonical_json,

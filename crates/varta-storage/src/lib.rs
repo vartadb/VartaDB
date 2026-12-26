@@ -29,9 +29,9 @@ pub use journal::{
 pub use live_ckpt_stream::{
     cleanup_orphan_live_checkpoints, live_ckpt_index_name, peek_live_manifest_version,
     read_chunked_live_checkpoint, read_live_checkpoint_index, write_chunked_live_checkpoint,
-    LiveCheckpointIndex, LiveChunkMeta, DEFAULT_LIVE_CKPT_CHUNK_BYTES, MAGIC_LIVE_CKPT_CHUNK,
-    MAGIC_LIVE_CKPT_INDEX, MAX_LIVE_CKPT_CHUNKS, MAX_LIVE_CKPT_CHUNK_BYTES,
-    MIN_LIVE_CKPT_CHUNK_BYTES,
+    write_chunked_live_checkpoint_with, LiveCheckpointChunkWriter, LiveCheckpointIndex,
+    LiveChunkMeta, DEFAULT_LIVE_CKPT_CHUNK_BYTES, MAGIC_LIVE_CKPT_CHUNK, MAGIC_LIVE_CKPT_INDEX,
+    MAX_LIVE_CKPT_CHUNKS, MAX_LIVE_CKPT_CHUNK_BYTES, MIN_LIVE_CKPT_CHUNK_BYTES,
 };
 pub use platform::DirectoryLock;
 pub use segment::{
