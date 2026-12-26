@@ -24,7 +24,7 @@ on:
         default: "1800"
   push:
     branches:
-      - p3/wave69-storage-security-fuzz
+      - p3/wave69-storage-fuzz-lckpt
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.target || github.event_name }}-${{ github.ref }}
@@ -47,7 +47,14 @@ jobs:
         id: select
         run: |
           set -euo pipefail
-          REQ="${{ github.event.inputs.target || 'all' }}"
+          REQ="${{ github.event.inputs.target || '' }}"
+          if [ -z "$REQ" ]; then
+            if [ "${{ github.ref_name }}" = "p3/wave69-storage-fuzz-lckpt" ]; then
+              REQ="fuzz_live_checkpoint_stream"
+            else
+              REQ="all"
+            fi
+          fi
           case "$REQ" in
             all)
               TARGETS='["fuzz_pitr_manifest","fuzz_backup_chunk_stream","fuzz_live_checkpoint_stream"]'
