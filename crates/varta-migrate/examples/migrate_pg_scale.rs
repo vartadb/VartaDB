@@ -1,10 +1,16 @@
-//! Wave 67 Track E: Large-scale live PostgreSQL 16 -> VartaDB migration qualification harness.
+//! Wave 67 Track E + ADDENDUM-001: Large-scale live PostgreSQL 16 -> VartaDB migration
+//! qualification harness with fail-closed hardening controls.
 //!
 //! Exercises strictly synthetic `PI3` (digital signage / room booking) and `beeb.ly` (slug /
-//! analytics) datasets at configurable scale (`--rows 100000` / `--rows 1000000`) with bounded
-//! `O(1)` streaming memory for cryptographic multiset parity checks, repeatable-read PG16
-//! snapshots, fault-injected checkpoint resume, constraint/FK/sequence validation, source
-//! mutation detection, fail-closed cutover/rollback drills, and structured JSON telemetry.
+//! analytics) datasets at configurable scale (`--rows 100000` / `--rows 1000000`) under the
+//! default `16 MiB` (`16_777_216`) `DiskConfig::max_frame_bytes` limit via chunked live
+//! checkpoints (`--max-frame-bytes` optional override available strictly for comparison
+//! diagnostics), bounded `O(1)` streaming memory for cryptographic multiset parity checks,
+//! repeatable-read PG16 snapshots with strict `pg_current_snapshot()` + bounds + source digest
+//! parity across resume (`--strict-snapshot-check`), fault-injected checkpoint resume,
+//! existing-row mutation and equal-row-count non-PK mutation drills, corrupted-target negative
+//! probe (`--verify-corrupted-target-probe`), constraint/FK/sequence validation, and verified
+//! cutover/rollback drills with live post-rollback checksum reconciliation.
 //!
 //! Zero production data, zero proprietary credentials, zero `unsafe` code.
 
@@ -34,7 +40,11 @@ use varta_types::Timestamp;
 const EOB_SENTINEL: &str = "__VARTA_SCALE_EOB_7F3A9C__";
 const STANDALONE_SEQ_NAME: &str = "beebly_audit_seq";
 const STANDALONE_SEQ_EXPECTED_NEXT: i64 = 5010;
+/// Default `DiskConfig::max_frame_bytes` (`16 MiB`, matching `varta_storage::DiskConfig::default()`).
+const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const EXIT_SOURCE_MUTATION: i32 = 3;
+const EXIT_RECONCILE_MISMATCH: i32 = 4;
+const EXIT_SIMULATED_FAULT: i32 = 10;
 
 #[derive(Debug, Clone, Copy)]
 enum ColKind {
@@ -293,7 +303,10 @@ struct CliArgs {
     target_dir: PathBuf,
     batch_size: usize,
     read_chunk_size: usize,
+    max_frame_bytes: usize,
     fail_on_batch: Option<(String, usize)>,
+    strict_snapshot_check: bool,
+    verify_corrupted_target_probe: bool,
     run_cutover_drill: bool,
     keep_target: bool,
 }
@@ -303,6 +316,40 @@ enum RunMode {
     Seed,
     Migrate,
     VerifyMutationDetection,
+    VerifyExistingRowMutation,
+    VerifyEqualRowcountMutation,
+}
+
+fn print_usage() {
+    println!(
+        "Usage: migrate_pg_scale [OPTIONS]\n\
+         Modes:\n\
+           --seed-only                       Seed synthetic PI3/beeb.ly dataset in PG16\n\
+           --verify-mutation-detection       Prove snapshot isolation + row-insert drift detection\n\
+           --verify-existing-row-mutation    Interrupt -> mutate id<=last_id -> assert resume exits 3\n\
+           --verify-equal-rowcount-mutation  Mutate 1 non-PK cell (same count/bounds) -> assert digest fails closed\n\
+         Options:\n\
+           --rows <N|100k|1m>                Total synthetic rows (default: 100000, min: 100)\n\
+           --output-dir <PATH>               Report/log output directory\n\
+           --checkpoint <PATH>               Checkpoint JSON path\n\
+           --target-dir <PATH>               Encrypted VartaDB target directory\n\
+           --batch-size <N>                  Migration write batch size (default: 1000)\n\
+           --read-chunk-size <N>             Streaming read chunk size (1..=100000, default: 10000)\n\
+           --max-frame-bytes <BYTES>         DiskConfig::max_frame_bytes (default: {DEFAULT_MAX_FRAME_BYTES}; override for diagnostics only)\n\
+           --fail-on-batch <table:index>     Inject SimulatedFault (exit {EXIT_SIMULATED_FAULT})\n\
+           --strict-snapshot-check           Enforce pg_current_snapshot(), bounds, and per-table source SHA-256 across resume\n\
+           --verify-corrupted-target-probe   Mutate 1 target cell, assert matched=false & fail closed, then restore\n\
+           --run-cutover-drill               Run cutover, negative rollback, cleanup, and post-rollback reconciliation\n\
+           --keep-target                     Keep target directory after run\n\
+           -h, --help                        Print this help text"
+    );
+}
+
+fn next_arg(args: &[String], i: &mut usize, flag: &str) -> String {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing value for {flag}"))
 }
 
 fn parse_args() -> CliArgs {
@@ -314,51 +361,69 @@ fn parse_args() -> CliArgs {
     let mut target_dir: Option<PathBuf> = None;
     let mut batch_size = 1_000usize;
     let mut read_chunk_size = 10_000usize;
+    let mut max_frame_bytes = DEFAULT_MAX_FRAME_BYTES;
     let mut fail_on_batch: Option<(String, usize)> = None;
+    let mut strict_snapshot_check = false;
+    let mut verify_corrupted_target_probe = false;
     let mut run_cutover_drill = false;
     let mut keep_target = false;
 
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
             "--seed-only" => mode = RunMode::Seed,
             "--verify-mutation-detection" => mode = RunMode::VerifyMutationDetection,
+            "--verify-existing-row-mutation" => mode = RunMode::VerifyExistingRowMutation,
+            "--verify-equal-rowcount-mutation" => mode = RunMode::VerifyEqualRowcountMutation,
             "--rows" => {
-                i += 1;
-                rows = parse_row_count(&args[i]);
+                rows = parse_row_count(&next_arg(&args, &mut i, "--rows"));
             }
             "--output-dir" => {
-                i += 1;
-                output_dir = PathBuf::from(&args[i]);
+                output_dir = PathBuf::from(next_arg(&args, &mut i, "--output-dir"));
             }
             "--checkpoint" => {
-                i += 1;
-                checkpoint = Some(PathBuf::from(&args[i]));
+                checkpoint = Some(PathBuf::from(next_arg(&args, &mut i, "--checkpoint")));
             }
             "--target-dir" => {
-                i += 1;
-                target_dir = Some(PathBuf::from(&args[i]));
+                target_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--target-dir")));
             }
             "--batch-size" => {
-                i += 1;
-                batch_size = args[i].parse().expect("valid --batch-size");
+                batch_size = next_arg(&args, &mut i, "--batch-size")
+                    .parse()
+                    .expect("valid --batch-size");
                 assert!(batch_size > 0, "--batch-size must be > 0");
             }
             "--read-chunk-size" => {
-                i += 1;
-                read_chunk_size = args[i].parse().expect("valid --read-chunk-size");
+                read_chunk_size = next_arg(&args, &mut i, "--read-chunk-size")
+                    .parse()
+                    .expect("valid --read-chunk-size");
                 assert!(
                     (1..=100_000).contains(&read_chunk_size),
                     "--read-chunk-size must be in 1..=100000"
                 );
             }
+            "--max-frame-bytes" => {
+                max_frame_bytes = next_arg(&args, &mut i, "--max-frame-bytes")
+                    .parse()
+                    .expect("valid --max-frame-bytes");
+                assert!(
+                    max_frame_bytes >= 1024,
+                    "--max-frame-bytes must be >= 1024 bytes"
+                );
+            }
             "--fail-on-batch" => {
-                i += 1;
-                let (tbl, idx) = args[i]
+                let raw = next_arg(&args, &mut i, "--fail-on-batch");
+                let (tbl, idx) = raw
                     .split_once(':')
                     .expect("--fail-on-batch expects table:index");
                 fail_on_batch = Some((tbl.to_string(), idx.parse().expect("valid batch index")));
             }
+            "--strict-snapshot-check" => strict_snapshot_check = true,
+            "--verify-corrupted-target-probe" => verify_corrupted_target_probe = true,
             "--run-cutover-drill" => run_cutover_drill = true,
             "--keep-target" => keep_target = true,
             other => panic!("unknown argument: {other}"),
@@ -377,7 +442,10 @@ fn parse_args() -> CliArgs {
         target_dir,
         batch_size,
         read_chunk_size,
+        max_frame_bytes,
         fail_on_batch,
+        strict_snapshot_check,
+        verify_corrupted_target_probe,
         run_cutover_drill,
         keep_target,
     }
@@ -635,13 +703,38 @@ fn run_digest_self_checks() {
         d_zero_hex,
         "duplicate rows must never cancel out"
     );
+
+    // Equal-row-count single non-PK cell change check
+    let mut r_cell_a = LogicalRow::new();
+    r_cell_a.insert("id".to_string(), CellValue::Int(7));
+    r_cell_a.insert("latency_ms".to_string(), CellValue::Int(42));
+    let mut r_cell_b = LogicalRow::new();
+    r_cell_b.insert("id".to_string(), CellValue::Int(7));
+    r_cell_b.insert("latency_ms".to_string(), CellValue::Int(43));
+    let mut d_cell_a = MultisetDigest::new();
+    d_cell_a.add_row(&r_cell_a);
+    let mut d_cell_b = MultisetDigest::new();
+    d_cell_b.add_row(&r_cell_b);
+    assert_ne!(
+        d_cell_a.finalize_hex(),
+        d_cell_b.finalize_hex(),
+        "single non-PK cell mutation must change multiset digest"
+    );
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TableSnapshotBounds {
     row_count: usize,
     min_id: Option<i64>,
     max_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TableSourceDigest {
+    row_count: usize,
+    sha256: String,
+    null_text_cells: u64,
+    empty_text_cells: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -659,9 +752,21 @@ struct ScaleCheckpoint {
     version: u32,
     schema_fingerprint_sha256: String,
     expected_total_rows: usize,
+    #[serde(default)]
+    pg_snapshot_id: Option<String>,
     source_bounds: BTreeMap<String, TableSnapshotBounds>,
+    #[serde(default)]
+    source_digests: BTreeMap<String, TableSourceDigest>,
     tables: BTreeMap<String, ScaleTableProgress>,
     standalone_sequence_migrated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ChunkedCheckpointStats {
+    chunk_files: usize,
+    index_files: usize,
+    max_file_bytes: u64,
+    total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -686,9 +791,18 @@ struct ScaleTelemetryReport {
     actual_total_rows: usize,
     batch_size: usize,
     read_chunk_size: usize,
+    max_frame_bytes: usize,
+    max_frame_bytes_is_default: bool,
+    chunked_live_checkpoint_verified: bool,
+    checkpoint_chunk_files: usize,
+    checkpoint_index_files: usize,
+    max_checkpoint_file_bytes: u64,
     resumed_from_checkpoint: bool,
     resumed_from_table: Option<String>,
     resumed_from_last_id: Option<i64>,
+    strict_snapshot_check: bool,
+    snapshot_id_matched_on_resume: Option<bool>,
+    source_digests_matched_on_resume: Option<bool>,
     snapshot_isolation_level: String,
     pg_snapshot_id: String,
     schema_fingerprint_sha256: String,
@@ -704,8 +818,11 @@ struct ScaleTelemetryReport {
     final_rss_kib: Option<u64>,
     target_disk_bytes: u64,
     constraints_negative_checks_passed: bool,
+    corrupted_target_probe_verified: Option<bool>,
     sequences_verified: Vec<SequenceReconciliation>,
     cutover_rollback_verified: Option<bool>,
+    pre_cutover_backup_verified: Option<bool>,
+    post_rollback_reconciliation_passed: Option<bool>,
     cutover_final_state: Option<String>,
     tables: Vec<TableTelemetry>,
     passed: bool,
@@ -1005,14 +1122,377 @@ fn fetch_pg_batch(
     serde_json::from_str::<Vec<JsonValue>>(raw.trim()).expect("valid json array batch from pg16")
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct ExistingRowMutationReport {
+    table: String,
+    mutated_id: i64,
+    last_id_at_interrupt: i64,
+    fail_batch_index: usize,
+    max_frame_bytes: usize,
+    interrupt_exit_code: Option<i32>,
+    resume_exit_code: Option<i32>,
+    count_unchanged: bool,
+    bounds_unchanged: bool,
+    snapshot_mismatch_detected: bool,
+    source_digest_mismatch_detected: bool,
+    restored_digest_matched: bool,
+    resume_stderr: String,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EqualRowcountMutationReport {
+    table: String,
+    mutated_id: i64,
+    column: String,
+    old_value: i64,
+    new_value: i64,
+    row_count: usize,
+    count_unchanged: bool,
+    bounds_unchanged: bool,
+    null_empty_counts_unchanged: bool,
+    snapshot_isolated: bool,
+    source_sha256_before: String,
+    source_sha256_after: String,
+    reconcile_matched: bool,
+    fail_closed_error: String,
+    restored_digest_matched: bool,
+    passed: bool,
+}
+
+fn table_spec_by_name(name: &str) -> &'static TableSpec {
+    TABLE_SPECS
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("unknown table spec: {name}"))
+}
+
+fn verify_existing_row_mutation(cli: &CliArgs, conninfo: &str) {
+    let exe = std::env::current_exe().expect("current executable path");
+    let drill_dir = cli.output_dir.join("existing_row_mutation_drill");
+    let _ = std::fs::remove_dir_all(&drill_dir);
+    let interrupt_dir = drill_dir.join("interrupted");
+    let resume_dir = drill_dir.join("resumed");
+    let target_dir = drill_dir.join("target");
+    let ckpt_path = drill_dir.join("ckpt.json");
+    std::fs::create_dir_all(&interrupt_dir).expect("create interrupt drill dir");
+    std::fs::create_dir_all(&resume_dir).expect("create resume drill dir");
+
+    let split = compute_row_split(cli.rows);
+    let fail_batch_index = if split.clicks / cli.batch_size >= 2 {
+        2
+    } else {
+        1
+    };
+    assert!(
+        split.clicks > cli.batch_size,
+        "--rows {} with --batch-size {} leaves too few beebly_clicks rows for interrupt drill",
+        cli.rows,
+        cli.batch_size
+    );
+
+    let mut cmd1 = Command::new(&exe);
+    cmd1.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        interrupt_dir.to_str().expect("utf8 interrupt dir"),
+        "--target-dir",
+        target_dir.to_str().expect("utf8 target dir"),
+        "--checkpoint",
+        ckpt_path.to_str().expect("utf8 ckpt path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+        "--fail-on-batch",
+        &format!("beebly_clicks:{fail_batch_index}"),
+    ]);
+    if !conninfo.is_empty() {
+        cmd1.env("PG_CONNINFO", conninfo);
+    }
+    let out1 = cmd1.output().expect("spawn interrupted migration child");
+    let stderr1 = String::from_utf8_lossy(&out1.stderr).into_owned();
+    let rc1 = out1.status.code();
+    assert_eq!(
+        rc1,
+        Some(EXIT_SIMULATED_FAULT),
+        "expected SimulatedFault exit {EXIT_SIMULATED_FAULT}, got {rc1:?}: {stderr1}"
+    );
+    assert!(
+        stderr1.contains("SimulatedFault"),
+        "expected SimulatedFault marker in stderr: {stderr1}"
+    );
+
+    let (ckpt, loaded) = load_or_new_checkpoint(&ckpt_path);
+    assert!(loaded, "interrupt checkpoint missing at {ckpt_path:?}");
+    let last_id = ckpt
+        .tables
+        .get("beebly_clicks")
+        .expect("beebly_clicks checkpoint entry")
+        .last_id;
+    let mutated_id = 1i64;
+    assert!(
+        mutated_id <= last_id,
+        "mutated_id={mutated_id} must be <= last_id={last_id}"
+    );
+    let saved_digest = ckpt
+        .source_digests
+        .get("beebly_clicks")
+        .expect("saved beebly_clicks source digest")
+        .clone();
+
+    let mut read_sess = PsqlSession::open(conninfo, true);
+    let orig_raw = read_sess.query_raw(&format!(
+        "SELECT CASE WHEN referrer IS NULL THEN 'N' ELSE 'T:' || referrer END \
+         FROM public.beebly_clicks WHERE id = {mutated_id};"
+    ));
+    let orig_encoded = orig_raw.trim_end_matches(['\r', '\n']).to_string();
+    let (restore_sql, mutated_val) = if orig_encoded == "N" {
+        ("NULL".to_string(), "w67-existing-row-mutated")
+    } else if let Some(orig_text) = orig_encoded.strip_prefix("T:") {
+        let next = if orig_text == "w67-existing-row-mutated" {
+            "w67-existing-row-mutated-alt"
+        } else {
+            "w67-existing-row-mutated"
+        };
+        (quote_pg_literal(orig_text), next)
+    } else {
+        panic!("unexpected encoded referrer for id={mutated_id}: {orig_encoded:?}");
+    };
+    drop(read_sess);
+
+    // Mutate an already-migrated row (id <= last_id) while leaving COUNT(*), MIN(id), MAX(id) identical.
+    run_psql_oneshot(
+        conninfo,
+        &format!(
+            "UPDATE public.beebly_clicks SET referrer = {} WHERE id = {mutated_id};",
+            quote_pg_literal(mutated_val)
+        ),
+    );
+
+    let mut cmd2 = Command::new(&exe);
+    cmd2.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        resume_dir.to_str().expect("utf8 resume dir"),
+        "--target-dir",
+        target_dir.to_str().expect("utf8 target dir"),
+        "--checkpoint",
+        ckpt_path.to_str().expect("utf8 ckpt path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+    ]);
+    if !conninfo.is_empty() {
+        cmd2.env("PG_CONNINFO", conninfo);
+    }
+    let out2 = cmd2.output().expect("spawn resumed migration child");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr).into_owned();
+    let rc2 = out2.status.code();
+
+    // Always restore the synthetic PG16 row before checking assertions.
+    run_psql_oneshot(
+        conninfo,
+        &format!(
+            "UPDATE public.beebly_clicks SET referrer = {restore_sql} WHERE id = {mutated_id};"
+        ),
+    );
+
+    let mut verify_sess = PsqlSession::open(conninfo, true);
+    let restored_stats = stream_pg_table_stats(
+        &mut verify_sess,
+        table_spec_by_name("beebly_clicks"),
+        cli.read_chunk_size,
+    );
+    let restored_digest = stats_to_source_digest(&restored_stats);
+    drop(verify_sess);
+    let restored_digest_matched = restored_digest == saved_digest;
+
+    if !cli.keep_target {
+        let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    let snapshot_mismatch_detected = stderr2.contains("snapshot_mismatch");
+    let source_digest_mismatch_detected =
+        stderr2.contains("source_digest_mismatch") && stderr2.contains("table=beebly_clicks");
+    let bounds_unchanged = !stderr2.contains("bounds_mismatch");
+    let count_unchanged = restored_stats.rows == saved_digest.row_count;
+    let passed = rc2 == Some(EXIT_SOURCE_MUTATION)
+        && stderr2.contains("SOURCE_MUTATION_DETECTED")
+        && snapshot_mismatch_detected
+        && source_digest_mismatch_detected
+        && bounds_unchanged
+        && count_unchanged
+        && restored_digest_matched;
+
+    let report = ExistingRowMutationReport {
+        table: "beebly_clicks".to_string(),
+        mutated_id,
+        last_id_at_interrupt: last_id,
+        fail_batch_index,
+        max_frame_bytes: cli.max_frame_bytes,
+        interrupt_exit_code: rc1,
+        resume_exit_code: rc2,
+        count_unchanged,
+        bounds_unchanged,
+        snapshot_mismatch_detected,
+        source_digest_mismatch_detected,
+        restored_digest_matched,
+        resume_stderr: stderr2.trim().to_string(),
+        passed,
+    };
+    let report_path = cli.output_dir.join("existing_row_mutation_report.json");
+    atomic_write_json_fsync(&report_path, &report)
+        .expect("write existing_row_mutation_report.json");
+
+    assert!(
+        passed,
+        "existing-row mutation drill failed: {}",
+        serde_json::to_string(&report).expect("serialize failure report")
+    );
+    println!(
+        "EXISTING_ROW_MUTATION_PASS table=beebly_clicks mutated_id={mutated_id} \
+         last_id={last_id} max_frame_bytes={} exit_code={} count_unchanged=true \
+         bounds_unchanged=true snapshot_mismatch=true source_digest_mismatch=true \
+         restored_digest_matched=true",
+        cli.max_frame_bytes, EXIT_SOURCE_MUTATION
+    );
+}
+
+fn verify_equal_rowcount_mutation(cli: &CliArgs, conninfo: &str) {
+    let clicks_spec = table_spec_by_name("beebly_clicks");
+    let mut snap = PsqlSession::open(conninfo, true);
+    let iso = snap.query_raw("SHOW transaction_isolation;");
+    assert_eq!(iso.trim(), "repeatable read");
+    let before_bounds = capture_all_bounds(&mut snap);
+    let total: usize = before_bounds.values().map(|b| b.row_count).sum();
+    assert_eq!(
+        total, cli.rows,
+        "unexpected pre-mutation row count: {total} != {}",
+        cli.rows
+    );
+    let max_id = before_bounds["beebly_clicks"].max_id.unwrap_or(1);
+    let target_id = (max_id / 2).max(1);
+    let orig_latency: i64 = snap
+        .query_raw(&format!(
+            "SELECT latency_ms FROM public.beebly_clicks WHERE id = {target_id};"
+        ))
+        .trim()
+        .parse()
+        .expect("parse orig latency_ms");
+    let new_latency = orig_latency.checked_add(1).unwrap_or(0);
+    assert_ne!(orig_latency, new_latency);
+    let before_stats = stream_pg_table_stats(&mut snap, clicks_spec, cli.read_chunk_size);
+    let before_sha = before_stats.digest.finalize_hex();
+
+    // Mutate a single non-PK column value on a separate connection (COUNT/MIN/MAX unchanged).
+    run_psql_oneshot(
+        conninfo,
+        &format!(
+            "UPDATE public.beebly_clicks SET latency_ms = {new_latency} WHERE id = {target_id};"
+        ),
+    );
+
+    // Open repeatable-read snapshot MUST still see pre-mutation digest.
+    let during_stats = stream_pg_table_stats(&mut snap, clicks_spec, cli.read_chunk_size);
+    let snapshot_isolated =
+        during_stats.rows == before_stats.rows && during_stats.digest.finalize_hex() == before_sha;
+
+    // Fresh connection captures mutated source state.
+    let mut fresh = PsqlSession::open(conninfo, true);
+    let after_bounds = capture_all_bounds(&mut fresh);
+    let after_stats = stream_pg_table_stats(&mut fresh, clicks_spec, cli.read_chunk_size);
+    drop(fresh);
+    drop(snap);
+
+    // Always restore original non-PK cell value before assertions.
+    run_psql_oneshot(
+        conninfo,
+        &format!(
+            "UPDATE public.beebly_clicks SET latency_ms = {orig_latency} WHERE id = {target_id};"
+        ),
+    );
+
+    let mut verify_sess = PsqlSession::open(conninfo, true);
+    let restored_stats = stream_pg_table_stats(&mut verify_sess, clicks_spec, cli.read_chunk_size);
+    drop(verify_sess);
+    let restored_digest_matched = restored_stats.rows == before_stats.rows
+        && restored_stats.digest.finalize_hex() == before_sha;
+
+    let count_unchanged = after_bounds["beebly_clicks"].row_count
+        == before_bounds["beebly_clicks"].row_count
+        && after_stats.rows == before_stats.rows;
+    let bounds_unchanged = after_bounds == before_bounds;
+    let null_empty_counts_unchanged = after_stats.null_text_cells == before_stats.null_text_cells
+        && after_stats.empty_text_cells == before_stats.empty_text_cells;
+    let (tel, _) = reconcile_table_parity("beebly_clicks", &before_stats, &after_stats, 0);
+    let fail_closed_err = ensure_reconciliation_passed(std::slice::from_ref(&tel)).err();
+    let passed = snapshot_isolated
+        && count_unchanged
+        && bounds_unchanged
+        && null_empty_counts_unchanged
+        && tel.source_sha256 != tel.target_sha256
+        && !tel.matched
+        && fail_closed_err.is_some()
+        && restored_digest_matched;
+
+    let report = EqualRowcountMutationReport {
+        table: "beebly_clicks".to_string(),
+        mutated_id: target_id,
+        column: "latency_ms".to_string(),
+        old_value: orig_latency,
+        new_value: new_latency,
+        row_count: before_stats.rows,
+        count_unchanged,
+        bounds_unchanged,
+        null_empty_counts_unchanged,
+        snapshot_isolated,
+        source_sha256_before: before_sha,
+        source_sha256_after: tel.target_sha256,
+        reconcile_matched: tel.matched,
+        fail_closed_error: fail_closed_err.unwrap_or_default(),
+        restored_digest_matched,
+        passed,
+    };
+    let report_path = cli.output_dir.join("equal_rowcount_mutation_report.json");
+    atomic_write_json_fsync(&report_path, &report)
+        .expect("write equal_rowcount_mutation_report.json");
+
+    assert!(
+        passed,
+        "equal-row-count mutation drill failed: {}",
+        serde_json::to_string(&report).expect("serialize failure report")
+    );
+    println!(
+        "EQUAL_ROWCOUNT_MUTATION_PASS table=beebly_clicks mutated_id={target_id} \
+         column=latency_ms old_val={orig_latency} new_val={new_latency} \
+         count_unchanged=true bounds_unchanged=true null_empty_counts_unchanged=true \
+         snapshot_isolated=true matched=false fail_closed=true restored_digest_matched=true"
+    );
+}
+
 #[allow(clippy::field_reassign_with_default)]
-fn open_scale_adapter(target_dir: &Path) -> EngineConfig {
+fn open_scale_adapter(target_dir: &Path, max_frame_bytes: usize) -> EngineConfig {
+    assert_eq!(
+        DiskConfig::default().max_frame_bytes,
+        DEFAULT_MAX_FRAME_BYTES,
+        "DiskConfig::default().max_frame_bytes must equal 16 MiB (16777216)"
+    );
     let mut cfg = EngineConfig::default();
     cfg.durability = DurabilityMode::Disk {
         data_dir: target_dir.to_path_buf(),
         disk_config: DiskConfig {
             encryption_key: Some(EncryptionKey::from_bytes([0x67u8; 32])),
-            max_frame_bytes: 256 * 1024 * 1024,
+            max_frame_bytes,
             ..DiskConfig::default()
         },
     };
@@ -1021,6 +1501,45 @@ fn open_scale_adapter(target_dir: &Path) -> EngineConfig {
     cfg.lifecycle_config.checkpoint_wal_bytes_threshold = 32 * 1024 * 1024;
     cfg.exec_limits.max_result_rows = 100_000;
     cfg
+}
+
+fn verify_chunked_checkpoints(target_dir: &Path, max_frame_bytes: usize) -> ChunkedCheckpointStats {
+    let mut chunk_files = 0usize;
+    let mut index_files = 0usize;
+    let mut max_file_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    for entry in std::fs::read_dir(target_dir)
+        .expect("read target_dir for checkpoint inspection")
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("ckpt_") && name.ends_with(".vdb") {
+            let len = entry.metadata().expect("ckpt metadata").len();
+            assert!(
+                len <= max_frame_bytes as u64,
+                "checkpoint artifact '{name}' ({len} bytes) exceeded max_frame_bytes ({max_frame_bytes})"
+            );
+            if name.ends_with(".idx.vdb") {
+                index_files += 1;
+            } else if name.contains("_c") {
+                chunk_files += 1;
+            }
+            if len > max_file_bytes {
+                max_file_bytes = len;
+            }
+            total_bytes += len;
+        }
+    }
+    assert!(
+        index_files >= 1 && chunk_files >= 1,
+        "expected chunked live checkpoint files (index_files={index_files}, chunk_files={chunk_files}) in {target_dir:?}"
+    );
+    ChunkedCheckpointStats {
+        chunk_files,
+        index_files,
+        max_file_bytes,
+        total_bytes,
+    }
 }
 
 async fn ensure_schema(session: &mut AdapterSession) {
@@ -1107,12 +1626,172 @@ async fn recreate_sequence(session: &mut AdapterSession, name: &str, start: i64,
         .expect("create seq");
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct StreamStats {
     rows: usize,
     null_text_cells: u64,
     empty_text_cells: u64,
     digest: MultisetDigest,
+}
+
+fn stats_to_source_digest(stats: &StreamStats) -> TableSourceDigest {
+    TableSourceDigest {
+        row_count: stats.rows,
+        sha256: stats.digest.finalize_hex(),
+        null_text_cells: stats.null_text_cells,
+        empty_text_cells: stats.empty_text_cells,
+    }
+}
+
+fn stream_all_pg_digests(
+    psql: &mut PsqlSession,
+    chunk_size: usize,
+) -> BTreeMap<String, TableSourceDigest> {
+    let mut out = BTreeMap::new();
+    for spec in TABLE_SPECS {
+        let stats = stream_pg_table_stats(psql, spec, chunk_size);
+        out.insert(spec.name.to_string(), stats_to_source_digest(&stats));
+    }
+    out
+}
+
+fn reconcile_table_parity(
+    table: &str,
+    src_stats: &StreamStats,
+    tgt_stats: &StreamStats,
+    batches_migrated: usize,
+) -> (TableTelemetry, TableReconciliation) {
+    let src_sha = src_stats.digest.finalize_hex();
+    let tgt_sha = tgt_stats.digest.finalize_hex();
+    let matched = src_stats.rows == tgt_stats.rows
+        && src_sha == tgt_sha
+        && src_stats.null_text_cells == tgt_stats.null_text_cells
+        && src_stats.empty_text_cells == tgt_stats.empty_text_cells;
+    let tel = TableTelemetry {
+        table: table.to_string(),
+        source_rows: src_stats.rows,
+        target_rows: tgt_stats.rows,
+        batches_migrated,
+        source_sha256: src_sha.clone(),
+        target_sha256: tgt_sha.clone(),
+        source_null_text_cells: src_stats.null_text_cells,
+        target_null_text_cells: tgt_stats.null_text_cells,
+        source_empty_text_cells: src_stats.empty_text_cells,
+        target_empty_text_cells: tgt_stats.empty_text_cells,
+        matched,
+    };
+    let rec = TableReconciliation {
+        table: table.to_string(),
+        source_rows: src_stats.rows,
+        target_rows: tgt_stats.rows,
+        source_checksum: 0,
+        target_checksum: 0,
+        source_sha256: src_sha,
+        target_sha256: tgt_sha,
+        missing_rows: src_stats.rows.saturating_sub(tgt_stats.rows),
+        extra_rows: tgt_stats.rows.saturating_sub(src_stats.rows),
+        sample_missing_digests: Vec::new(),
+        sample_extra_digests: Vec::new(),
+        constraint_violations: Vec::new(),
+        matched,
+    };
+    (tel, rec)
+}
+
+fn ensure_reconciliation_passed(tables: &[TableTelemetry]) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for t in tables {
+        if !t.matched || t.source_sha256 != t.target_sha256 {
+            errs.push(format!(
+                "table={} src_rows={} tgt_rows={} src_sha256={} tgt_sha256={} \
+                 nulls={}/{} empties={}/{} matched={}",
+                t.table,
+                t.source_rows,
+                t.target_rows,
+                t.source_sha256,
+                t.target_sha256,
+                t.source_null_text_cells,
+                t.target_null_text_cells,
+                t.source_empty_text_cells,
+                t.target_empty_text_cells,
+                t.matched
+            ));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
+}
+
+async fn run_corrupted_target_probe(
+    session: &mut AdapterSession,
+    src_rooms_stats: &StreamStats,
+    chunk_size: usize,
+) -> bool {
+    let rooms_spec = table_spec_by_name("pi3_rooms");
+    let orig_res = session
+        .execute_sql(
+            "SELECT capacity FROM pi3_rooms WHERE id = 1;",
+            Params::new(),
+        )
+        .await
+        .expect("read original pi3_rooms.capacity");
+    let orig_cap = match orig_res {
+        AdapterQueryResult::Rows { rows, .. } => match rows[0].get("capacity") {
+            Some(Value::Int(v)) => *v,
+            other => panic!("unexpected capacity value: {other:?}"),
+        },
+        other => panic!("unexpected capacity query result: {other:?}"),
+    };
+    let corrupted_cap = if orig_cap <= 1 { 2 } else { orig_cap - 1 };
+
+    // Corrupt exactly 1 target cell while leaving row count and CHECK constraint valid.
+    session
+        .execute_sql(
+            &format!("UPDATE pi3_rooms SET capacity = {corrupted_cap} WHERE id = 1;"),
+            Params::new(),
+        )
+        .await
+        .expect("inject single-cell target corruption");
+    let corrupted_tgt = stream_varta_table_stats(session, rooms_spec, chunk_size).await;
+    let (probe_tel, _) = reconcile_table_parity("pi3_rooms", src_rooms_stats, &corrupted_tgt, 0);
+    let fail_closed = ensure_reconciliation_passed(std::slice::from_ref(&probe_tel)).is_err();
+
+    // Always restore the mutated target cell and verify full parity returns.
+    session
+        .execute_sql(
+            &format!("UPDATE pi3_rooms SET capacity = {orig_cap} WHERE id = 1;"),
+            Params::new(),
+        )
+        .await
+        .expect("restore corrupted target cell");
+    let restored_tgt = stream_varta_table_stats(session, rooms_spec, chunk_size).await;
+    let (restored_tel, _) = reconcile_table_parity("pi3_rooms", src_rooms_stats, &restored_tgt, 0);
+
+    assert_eq!(
+        probe_tel.source_rows, probe_tel.target_rows,
+        "corrupted-target probe must keep row count identical"
+    );
+    assert_ne!(
+        probe_tel.source_sha256, probe_tel.target_sha256,
+        "corrupted-target probe must change target SHA-256"
+    );
+    assert!(
+        !probe_tel.matched && fail_closed,
+        "corrupted-target probe must return matched=false and fail closed"
+    );
+    assert!(
+        restored_tel.matched && ensure_reconciliation_passed(&[restored_tel]).is_ok(),
+        "restoring corrupted target cell must recover exact source-target parity"
+    );
+    println!(
+        "CORRUPTED_TARGET_PROBE_PASS table=pi3_rooms mutated_id=1 column=capacity \
+         old_val={orig_cap} new_val={corrupted_cap} rows_unchanged=true matched=false \
+         fail_closed=true restored_matched=true"
+    );
+    true
 }
 
 fn record_row_stats(stats: &mut StreamStats, spec: &TableSpec, row: &LogicalRow) {
@@ -1360,10 +2039,11 @@ async fn verify_standalone_sequence(session: &mut AdapterSession) {
 
 async fn run_cutover_and_rollback_drill(
     cli: &CliArgs,
+    psql: &mut PsqlSession,
     session: &mut AdapterSession,
     source_bounds: &BTreeMap<String, TableSnapshotBounds>,
     pre_recon: &ReconciliationReport,
-) -> (bool, String) {
+) -> (bool, String, bool, bool) {
     let backup_dir = cli.output_dir.join("pre_cutover_backup");
     let manifest_path = cli.output_dir.join("cutover_manifest.json");
     let prepared = prepare_cutover(
@@ -1377,6 +2057,23 @@ async fn run_cutover_and_rollback_drill(
     )
     .expect("prepare_cutover");
     assert_eq!(prepared.state, CutoverState::Prepared);
+
+    let backup_ckpt_path = backup_dir.join("checkpoint.pre_cutover.json");
+    let backup_recon_path = backup_dir.join("reconciliation.pre_cutover.json");
+    let backup_ckpt_sha = sha256_hex(&std::fs::read(&backup_ckpt_path).expect("read backup ckpt"));
+    assert_eq!(
+        backup_ckpt_sha, prepared.checkpoint_sha256,
+        "pre-cutover checkpoint backup SHA-256 mismatch"
+    );
+    let backup_recon: ReconciliationReport =
+        serde_json::from_slice(&std::fs::read(&backup_recon_path).expect("read backup recon"))
+            .expect("parse backup recon");
+    assert!(backup_recon.passed, "backup reconciliation must be passing");
+    for (pre_t, bak_t) in pre_recon.tables.iter().zip(backup_recon.tables.iter()) {
+        assert_eq!(pre_t.table, bak_t.table);
+        assert_eq!(pre_t.source_sha256, bak_t.source_sha256);
+        assert_eq!(pre_t.target_sha256, bak_t.target_sha256);
+    }
 
     let active = execute_cutover(&manifest_path).expect("execute_cutover");
     assert_eq!(active.state, CutoverState::CutoverActive);
@@ -1460,17 +2157,27 @@ async fn run_cutover_and_rollback_drill(
         other => panic!("unexpected link result: {other:?}"),
     }
 
-    // Build post-cutover reconciliation snapshot (source untouched, +1 target row on 2 tables).
-    let mut post_recon = pre_recon.clone();
-    post_recon.passed = false;
-    for t in &mut post_recon.tables {
-        if t.table == "pi3_rooms" || t.table == "beebly_links" {
-            t.target_rows += 1;
-            t.extra_rows = 1;
-            t.target_sha256 = sha256_hex(format!("post-cutover:{}", t.table).as_bytes());
-            t.matched = false;
+    // Build real live post-cutover reconciliation snapshot (PG16 untouched, +1 target row on 2 tables).
+    let mut post_tables = Vec::new();
+    let mut all_post_matched = true;
+    for spec in TABLE_SPECS {
+        let src_stats = stream_pg_table_stats(psql, spec, cli.read_chunk_size);
+        let tgt_stats = stream_varta_table_stats(session, spec, cli.read_chunk_size).await;
+        let (tel, rec) = reconcile_table_parity(spec.name, &src_stats, &tgt_stats, 0);
+        if !tel.matched {
+            all_post_matched = false;
         }
+        post_tables.push(rec);
     }
+    assert!(
+        !all_post_matched,
+        "post-cutover target writes must diverge from untouched pre-cutover source"
+    );
+    let post_recon = ReconciliationReport {
+        passed: all_post_matched,
+        tables: post_tables,
+        sequences: pre_recon.sequences.clone(),
+    };
 
     // Negative rollback check: tampered source checksum must fail closed.
     let mut tampered = post_recon.clone();
@@ -1480,11 +2187,11 @@ async fn run_cutover_and_rollback_drill(
         Err(MigrateError::Cutover(_))
     ));
 
-    // Positive rollback drill against untouched source.
+    // Positive rollback drill against live untouched source.
     let rolled = execute_rollback(
         &manifest_path,
         &post_recon,
-        "wave67 synthetic rollback verification",
+        "wave67 synthetic post-cutover failure rollback verification",
     )
     .expect("execute_rollback");
     assert_eq!(rolled.state, CutoverState::RolledBack);
@@ -1498,7 +2205,60 @@ async fn run_cutover_and_rollback_drill(
         rolled.post_cutover_delta_tables.get("beebly_links"),
         Some(&1)
     );
-    (true, format!("{:?}", rolled.state))
+
+    // Roll back the 2 post-cutover delta rows and restore identity sequences on target.
+    session
+        .execute_sql(
+            &format!("DELETE FROM pi3_rooms WHERE id = {expected_room_id};"),
+            Params::new(),
+        )
+        .await
+        .expect("rollback delete pi3_rooms post-cutover row");
+    session
+        .execute_sql(
+            &format!("DELETE FROM beebly_links WHERE id = {expected_link_id};"),
+            Params::new(),
+        )
+        .await
+        .expect("rollback delete beebly_links post-cutover row");
+    recreate_sequence(session, "pi3_rooms_id_seq", expected_room_id, 1).await;
+    recreate_sequence(session, "beebly_links_id_seq", expected_link_id, 1).await;
+
+    // Verify full live source-target checksum reconciliation matches exact pre-cutover state.
+    let mut post_rollback_tables = Vec::new();
+    for (spec, pre_t) in TABLE_SPECS.iter().zip(pre_recon.tables.iter()) {
+        assert_eq!(spec.name, pre_t.table);
+        let src_stats = stream_pg_table_stats(psql, spec, cli.read_chunk_size);
+        let tgt_stats = stream_varta_table_stats(session, spec, cli.read_chunk_size).await;
+        let (tel, _) = reconcile_table_parity(spec.name, &src_stats, &tgt_stats, 0);
+        assert_eq!(
+            tel.source_sha256, pre_t.source_sha256,
+            "source SHA-256 drifted after rollback on {}",
+            spec.name
+        );
+        assert_eq!(
+            tel.target_sha256, pre_t.target_sha256,
+            "target SHA-256 did not return to pre-cutover state after rollback on {}",
+            spec.name
+        );
+        post_rollback_tables.push(tel);
+    }
+    ensure_reconciliation_passed(&post_rollback_tables)
+        .expect("post-rollback full checksum reconciliation must pass");
+    let backup_ckpt_sha_after =
+        sha256_hex(&std::fs::read(&backup_ckpt_path).expect("re-read backup ckpt"));
+    assert_eq!(
+        backup_ckpt_sha_after, prepared.checkpoint_sha256,
+        "pre-cutover checkpoint backup altered during rollback"
+    );
+
+    println!(
+        "CUTOVER_ROLLBACK_PASS final_state={:?} backup_verified=true \
+         negative_tampered_source_rejected=true post_rollback_reconciled=true tables_verified={}",
+        rolled.state,
+        post_rollback_tables.len()
+    );
+    (true, format!("{:?}", rolled.state), true, true)
 }
 
 fn load_or_new_checkpoint(path: &Path) -> (ScaleCheckpoint, bool) {
@@ -1509,7 +2269,7 @@ fn load_or_new_checkpoint(path: &Path) -> (ScaleCheckpoint, bool) {
     } else {
         (
             ScaleCheckpoint {
-                version: 1,
+                version: 2,
                 ..ScaleCheckpoint::default()
             },
             false,
@@ -1528,13 +2288,62 @@ fn check_snapshot_bounds_match(
         let Some(cb) = current.get(tbl) else {
             return Err(format!("missing table '{tbl}' on resume"));
         };
-        if sb.row_count != cb.row_count || sb.min_id != cb.min_id || sb.max_id != cb.max_id {
+        if sb != cb {
             return Err(format!(
-                "source mutation detected on '{tbl}': saved={sb:?}, current={cb:?}"
+                "source bounds changed on '{tbl}': saved={sb:?}, current={cb:?}"
             ));
         }
     }
     Ok(())
+}
+
+fn check_snapshot_and_source_parity(
+    ckpt: &ScaleCheckpoint,
+    current_snap_id: &str,
+    current_bounds: &BTreeMap<String, TableSnapshotBounds>,
+    psql: &mut PsqlSession,
+    chunk_size: usize,
+    strict_snapshot_check: bool,
+) -> Result<(Option<bool>, Option<bool>), String> {
+    let enforce_snap_id = strict_snapshot_check || ckpt.pg_snapshot_id.is_some();
+    let enforce_digests = strict_snapshot_check || !ckpt.source_digests.is_empty();
+    let mut errors = Vec::new();
+
+    if enforce_snap_id && ckpt.pg_snapshot_id.as_deref() != Some(current_snap_id) {
+        errors.push(format!(
+            "snapshot_mismatch saved={:?} current={current_snap_id}",
+            ckpt.pg_snapshot_id
+        ));
+    }
+
+    if let Err(msg) = check_snapshot_bounds_match(&ckpt.source_bounds, current_bounds) {
+        errors.push(format!("bounds_mismatch {msg}"));
+    }
+
+    if enforce_digests {
+        let current_digests = stream_all_pg_digests(psql, chunk_size);
+        for spec in TABLE_SPECS {
+            match (
+                ckpt.source_digests.get(spec.name),
+                current_digests.get(spec.name),
+            ) {
+                (Some(saved), Some(cur)) if saved == cur => {}
+                (saved, cur) => errors.push(format!(
+                    "source_digest_mismatch table={} saved={saved:?} current={cur:?}",
+                    spec.name
+                )),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok((
+            enforce_snap_id.then_some(true),
+            enforce_digests.then_some(true),
+        ))
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[tokio::main]
@@ -1553,8 +2362,29 @@ async fn main() {
             verify_mutation_detection(&conninfo, cli.rows);
             return;
         }
+        RunMode::VerifyExistingRowMutation => {
+            verify_existing_row_mutation(&cli, &conninfo);
+            return;
+        }
+        RunMode::VerifyEqualRowcountMutation => {
+            verify_equal_rowcount_mutation(&cli, &conninfo);
+            return;
+        }
         RunMode::Migrate => {}
     }
+
+    let max_frame_bytes_is_default = cli.max_frame_bytes == DEFAULT_MAX_FRAME_BYTES;
+    println!(
+        "CONFIG rows={} batch_size={} read_chunk_size={} max_frame_bytes={} \
+         is_default={} strict_snapshot_check={} corrupted_target_probe={}",
+        cli.rows,
+        cli.batch_size,
+        cli.read_chunk_size,
+        cli.max_frame_bytes,
+        max_frame_bytes_is_default,
+        cli.strict_snapshot_check,
+        cli.verify_corrupted_target_probe
+    );
 
     let t_total = Instant::now();
     std::fs::create_dir_all(&cli.target_dir).expect("create target dir");
@@ -1575,14 +2405,29 @@ async fn main() {
     let (mut ckpt, resumed_from_checkpoint) = load_or_new_checkpoint(&cli.checkpoint);
     let mut resumed_from_table: Option<String> = None;
     let mut resumed_from_last_id: Option<i64> = None;
+    let mut snapshot_id_matched_on_resume: Option<bool> = None;
+    let mut source_digests_matched_on_resume: Option<bool> = None;
     if resumed_from_checkpoint {
         assert_eq!(
             ckpt.schema_fingerprint_sha256, fp,
             "checkpoint schema fingerprint mismatch"
         );
-        if let Err(msg) = check_snapshot_bounds_match(&ckpt.source_bounds, &current_bounds) {
-            eprintln!("SOURCE_MUTATION_DETECTED: {msg}");
-            std::process::exit(EXIT_SOURCE_MUTATION);
+        match check_snapshot_and_source_parity(
+            &ckpt,
+            &snap_id,
+            &current_bounds,
+            &mut psql,
+            cli.read_chunk_size,
+            cli.strict_snapshot_check,
+        ) {
+            Ok((snap_ok, digest_ok)) => {
+                snapshot_id_matched_on_resume = snap_ok;
+                source_digests_matched_on_resume = digest_ok;
+            }
+            Err(msg) => {
+                eprintln!("SOURCE_MUTATION_DETECTED: {msg}");
+                std::process::exit(EXIT_SOURCE_MUTATION);
+            }
         }
         for spec in TABLE_SPECS {
             if let Some(p) = ckpt.tables.get(spec.name) {
@@ -1594,13 +2439,18 @@ async fn main() {
             }
         }
     } else {
+        ckpt.version = 2;
         ckpt.schema_fingerprint_sha256 = fp.clone();
         ckpt.expected_total_rows = actual_total_rows;
+        ckpt.pg_snapshot_id = Some(snap_id.clone());
         ckpt.source_bounds = current_bounds.clone();
+        if cli.strict_snapshot_check {
+            ckpt.source_digests = stream_all_pg_digests(&mut psql, cli.read_chunk_size);
+        }
         atomic_write_json_fsync(&cli.checkpoint, &ckpt).expect("save initial checkpoint");
     }
 
-    let engine_cfg = open_scale_adapter(&cli.target_dir);
+    let engine_cfg = open_scale_adapter(&cli.target_dir, cli.max_frame_bytes);
     let budgets = AdapterBudgets {
         max_rows: 100_000,
         query_timeout: Duration::from_secs(120),
@@ -1638,15 +2488,20 @@ async fn main() {
         loop {
             if let Some((ftbl, fidx)) = cli.fail_on_batch.as_ref() {
                 if ftbl == spec.name && *fidx == prog.batches_done {
-                    let _ = adapter.engine().checkpoint().await;
+                    let _ckpt_seq = adapter
+                        .engine()
+                        .checkpoint()
+                        .await
+                        .expect("checkpoint before simulated fault");
+                    let _ = verify_chunked_checkpoints(&cli.target_dir, cli.max_frame_bytes);
                     let _ = session.logout();
                     adapter.engine().shutdown_and_wait().await;
                     drop(psql);
                     eprintln!(
-                        "SimulatedFault table={} batch_index={} last_id={}",
-                        spec.name, prog.batches_done, prog.last_id
+                        "SimulatedFault table={} batch_index={} last_id={} max_frame_bytes={}",
+                        spec.name, prog.batches_done, prog.last_id, cli.max_frame_bytes
                     );
-                    std::process::exit(10);
+                    std::process::exit(EXIT_SIMULATED_FAULT);
                 }
             }
             let batch = fetch_pg_batch(&mut psql, spec, prog.last_id, cli.batch_size);
@@ -1719,75 +2574,72 @@ async fn main() {
         collision_free: true,
     });
     atomic_write_json_fsync(&cli.checkpoint, &ckpt).expect("save post-load checkpoint");
-    let _ = adapter.engine().checkpoint().await;
+    let ckpt_seq = adapter
+        .engine()
+        .checkpoint()
+        .await
+        .expect("explicit chunked live checkpoint");
+    let ckpt_stats = verify_chunked_checkpoints(&cli.target_dir, cli.max_frame_bytes);
+    println!(
+        "CHUNKED_CHECKPOINT_PASS seq={ckpt_seq} max_frame_bytes={} is_default={} \
+         chunk_files={} index_files={} max_file_bytes={} total_ckpt_bytes={}",
+        cli.max_frame_bytes,
+        max_frame_bytes_is_default,
+        ckpt_stats.chunk_files,
+        ckpt_stats.index_files,
+        ckpt_stats.max_file_bytes,
+        ckpt_stats.total_bytes
+    );
     let index_seq_ms = t_idx_seq.elapsed().as_millis();
 
     // 3. Streaming O(1)-memory multiset SHA-256 reconciliation (source PG16 vs target VartaDB).
     let t_rec = Instant::now();
     let mut table_telemetry = Vec::new();
     let mut recon_tables = Vec::new();
-    let mut all_matched = true;
+    let mut src_rooms_stats: Option<StreamStats> = None;
     for spec in TABLE_SPECS {
         let src_stats = stream_pg_table_stats(&mut psql, spec, cli.read_chunk_size);
         let tgt_stats = stream_varta_table_stats(&mut session, spec, cli.read_chunk_size).await;
-        let src_sha = src_stats.digest.finalize_hex();
-        let tgt_sha = tgt_stats.digest.finalize_hex();
-        let matched = src_stats.rows == tgt_stats.rows
-            && src_sha == tgt_sha
-            && src_stats.null_text_cells == tgt_stats.null_text_cells
-            && src_stats.empty_text_cells == tgt_stats.empty_text_cells;
-        if !matched {
-            all_matched = false;
+        if spec.name == "pi3_rooms" && cli.verify_corrupted_target_probe {
+            src_rooms_stats = Some(src_stats.clone());
         }
         let batches_migrated = ckpt.tables.get(spec.name).map_or(0, |p| p.batches_done);
+        let (tel, rec) =
+            reconcile_table_parity(spec.name, &src_stats, &tgt_stats, batches_migrated);
         println!(
             "RECONCILED table={} src_rows={} tgt_rows={} src_sha256={} tgt_sha256={} \
              nulls={}/{} empties={}/{} matched={}",
-            spec.name,
-            src_stats.rows,
-            tgt_stats.rows,
-            src_sha,
-            tgt_sha,
-            src_stats.null_text_cells,
-            tgt_stats.null_text_cells,
-            src_stats.empty_text_cells,
-            tgt_stats.empty_text_cells,
-            matched
+            tel.table,
+            tel.source_rows,
+            tel.target_rows,
+            tel.source_sha256,
+            tel.target_sha256,
+            tel.source_null_text_cells,
+            tel.target_null_text_cells,
+            tel.source_empty_text_cells,
+            tel.target_empty_text_cells,
+            tel.matched
         );
-        table_telemetry.push(TableTelemetry {
-            table: spec.name.to_string(),
-            source_rows: src_stats.rows,
-            target_rows: tgt_stats.rows,
-            batches_migrated,
-            source_sha256: src_sha.clone(),
-            target_sha256: tgt_sha.clone(),
-            source_null_text_cells: src_stats.null_text_cells,
-            target_null_text_cells: tgt_stats.null_text_cells,
-            source_empty_text_cells: src_stats.empty_text_cells,
-            target_empty_text_cells: tgt_stats.empty_text_cells,
-            matched,
-        });
-        recon_tables.push(TableReconciliation {
-            table: spec.name.to_string(),
-            source_rows: src_stats.rows,
-            target_rows: tgt_stats.rows,
-            source_checksum: 0,
-            target_checksum: 0,
-            source_sha256: src_sha,
-            target_sha256: tgt_sha,
-            missing_rows: src_stats.rows.saturating_sub(tgt_stats.rows),
-            extra_rows: tgt_stats.rows.saturating_sub(src_stats.rows),
-            sample_missing_digests: Vec::new(),
-            sample_extra_digests: Vec::new(),
-            constraint_violations: Vec::new(),
-            matched,
-        });
+        table_telemetry.push(tel);
+        recon_tables.push(rec);
     }
     let reconcile_ms = t_rec.elapsed().as_millis();
-    assert!(
-        all_matched,
-        "streaming multiset SHA-256 reconciliation failed"
-    );
+    if let Err(msg) = ensure_reconciliation_passed(&table_telemetry) {
+        eprintln!("RECONCILIATION_MISMATCH: {msg}");
+        let _ = session.logout();
+        adapter.engine().shutdown_and_wait().await;
+        drop(psql);
+        std::process::exit(EXIT_RECONCILE_MISMATCH);
+    }
+    let all_matched = true;
+
+    // 3b. Optional corrupted-target negative probe (mutates 1 target cell, asserts fail-closed, restores).
+    let corrupted_target_probe_verified = if cli.verify_corrupted_target_probe {
+        let src_rooms = src_rooms_stats.expect("saved pi3_rooms source stats");
+        Some(run_corrupted_target_probe(&mut session, &src_rooms, cli.read_chunk_size).await)
+    } else {
+        None
+    };
 
     // 4. Negative constraint probes + standalone sequence nextval check.
     let t_con = Instant::now();
@@ -1802,13 +2654,23 @@ async fn main() {
         sequences: seq_reports.clone(),
     };
     let t_cut = Instant::now();
-    let (cutover_rollback_verified, cutover_final_state) = if cli.run_cutover_drill {
-        let (ok, st) =
-            run_cutover_and_rollback_drill(&cli, &mut session, &current_bounds, &recon_report)
-                .await;
-        (Some(ok), Some(st))
+    let (
+        cutover_rollback_verified,
+        cutover_final_state,
+        pre_cutover_backup_verified,
+        post_rollback_reconciliation_passed,
+    ) = if cli.run_cutover_drill {
+        let (ok, st, bak_ok, post_ok) = run_cutover_and_rollback_drill(
+            &cli,
+            &mut psql,
+            &mut session,
+            &current_bounds,
+            &recon_report,
+        )
+        .await;
+        (Some(ok), Some(st), Some(bak_ok), Some(post_ok))
     } else {
-        (None, None)
+        (None, None, None, None)
     };
     let cutover_rollback_ms = t_cut.elapsed().as_millis();
 
@@ -1825,9 +2687,18 @@ async fn main() {
         actual_total_rows,
         batch_size: cli.batch_size,
         read_chunk_size: cli.read_chunk_size,
+        max_frame_bytes: cli.max_frame_bytes,
+        max_frame_bytes_is_default,
+        chunked_live_checkpoint_verified: true,
+        checkpoint_chunk_files: ckpt_stats.chunk_files,
+        checkpoint_index_files: ckpt_stats.index_files,
+        max_checkpoint_file_bytes: ckpt_stats.max_file_bytes,
         resumed_from_checkpoint,
         resumed_from_table,
         resumed_from_last_id,
+        strict_snapshot_check: cli.strict_snapshot_check,
+        snapshot_id_matched_on_resume,
+        source_digests_matched_on_resume,
         snapshot_isolation_level: iso,
         pg_snapshot_id: snap_id,
         schema_fingerprint_sha256: fp,
@@ -1843,8 +2714,11 @@ async fn main() {
         final_rss_kib,
         target_disk_bytes,
         constraints_negative_checks_passed: true,
+        corrupted_target_probe_verified,
         sequences_verified: seq_reports,
         cutover_rollback_verified,
+        pre_cutover_backup_verified,
+        post_rollback_reconciliation_passed,
         cutover_final_state,
         tables: table_telemetry,
         passed: all_matched,
