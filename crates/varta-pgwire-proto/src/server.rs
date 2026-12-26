@@ -1,15 +1,42 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 
 use crate::codec::{
     read_frontend_message, read_startup_packet, write_backend_message, BackendMessage, ColumnDesc,
     FrontendMessage, PgTypeOid, PgWireError, StartupPacket, TxStatus, DEFAULT_MAX_PACKET_BYTES,
 };
+
+/// Default upper bound on concurrent sessions tracked by [`CancelRegistry`].
+/// Exceeds `AdapterBudgets::default().max_sessions` (256) while preventing unbounded growth.
+pub const DEFAULT_MAX_CANCEL_ENTRIES: usize = 1024;
+const MAX_KEY_ALLOC_ATTEMPTS: usize = 64;
+
+#[inline]
+fn constant_time_eq_i32(a: i32, b: i32) -> bool {
+    let ab = a.to_be_bytes();
+    let bb = b.to_be_bytes();
+    let mut diff = 0u8;
+    for i in 0..4 {
+        diff |= ab[i] ^ bb[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn generate_cancel_key_pair() -> Result<(i32, i32), PgWireError> {
+    let mut buf = [0u8; 8];
+    varta_engine_adapter::try_fill_os_random(&mut buf)
+        .map_err(|_| PgWireError::Internal("failed to generate cancel token".to_string()))?;
+    // Keep `pid` within positive `i32` range (PGWire clients treat backend PID as positive);
+    // `0` is skipped by the caller's retry loop.
+    let pid = (u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) & 0x7FFF_FFFF) as i32;
+    let secret = i32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    Ok((pid, secret))
+}
 
 #[derive(Debug, Clone)]
 pub struct PgServerConfig {
@@ -32,31 +59,212 @@ impl Default for PgServerConfig {
     }
 }
 
-#[derive(Debug, Default)]
+struct CancelEntry {
+    generation: u64,
+    secret: i32,
+    flag: Arc<AtomicBool>,
+    active_handle: Option<varta_engine_adapter::CancelHandle>,
+}
+
+impl fmt::Debug for CancelEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelEntry")
+            .field("generation", &self.generation)
+            .field("secret", &"[REDACTED]")
+            .field("cancelled", &self.flag.load(Ordering::Relaxed))
+            .field("has_active_handle", &self.active_handle.is_some())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+struct CancelState {
+    next_generation: u64,
+    sessions: HashMap<i32, CancelEntry>,
+}
+
+/// Bounded registry mapping PGWire backend PIDs to CSPRNG-authenticated cancel handles.
+///
+/// Uses a single synchronous [`std::sync::Mutex`] that is never held across `.await`, enabling
+/// deterministic RAII unregistration on disconnect, error, panic unwind, or task abort.
 pub struct CancelRegistry {
-    next_pid: AtomicI32,
-    sessions: Mutex<HashMap<(i32, i32), Arc<AtomicBool>>>,
-    active_handles: std::sync::Mutex<HashMap<(i32, i32), varta_engine_adapter::CancelHandle>>,
+    max_entries: usize,
+    state: Mutex<CancelState>,
+}
+
+impl fmt::Debug for CancelRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active_sessions = self.state.lock().map(|g| g.sessions.len()).unwrap_or(0);
+        f.debug_struct("CancelRegistry")
+            .field("max_entries", &self.max_entries)
+            .field("active_sessions", &active_sessions)
+            .finish()
+    }
+}
+
+impl Default for CancelRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII guard that removes its `(pid, generation, secret)` entry from [`CancelRegistry`] on drop.
+///
+/// Matching both monotonic `generation` and constant-time `secret` prevents a stale guard drop
+/// from removing a newly registered session that reused the same `pid` (or even `(pid, secret)`).
+pub struct CancelGuard {
+    registry: Arc<CancelRegistry>,
+    pid: i32,
+    generation: u64,
+    secret: i32,
+    cancel_flag: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl fmt::Debug for CancelGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelGuard")
+            .field("pid", &self.pid)
+            .field("generation", &self.generation)
+            .field("secret", &"[REDACTED]")
+            .field("cancelled", &self.cancel_flag.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl CancelGuard {
+    pub fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub fn secret(&self) -> i32 {
+        self.secret
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel_flag
+    }
+
+    pub fn set_active_handle(&self, handle: varta_engine_adapter::CancelHandle) {
+        self.registry
+            .set_active_handle_for_gen(self.pid, self.generation, self.secret, handle);
+    }
+
+    pub fn clear_active_handle(&self) {
+        self.registry
+            .clear_active_handle_for_gen(self.pid, self.generation, self.secret);
+    }
+
+    pub fn unregister(mut self) {
+        self.disarmed = true;
+        self.registry
+            .unregister_for_gen(self.pid, self.generation, self.secret);
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.registry
+                .unregister_for_gen(self.pid, self.generation, self.secret);
+        }
+    }
 }
 
 impl CancelRegistry {
     pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CANCEL_ENTRIES)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            next_pid: AtomicI32::new(1000),
-            sessions: Mutex::new(HashMap::new()),
-            active_handles: std::sync::Mutex::new(HashMap::new()),
+            max_entries,
+            state: Mutex::new(CancelState {
+                next_generation: 0,
+                sessions: HashMap::new(),
+            }),
         }
     }
 
-    pub async fn register(&self) -> (i32, i32, Arc<AtomicBool>) {
-        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
-        let secret = pid.wrapping_mul(31337) ^ 0x5A5A_1234;
-        let flag = Arc::new(AtomicBool::new(false));
-        self.sessions
-            .lock()
-            .await
-            .insert((pid, secret), Arc::clone(&flag));
-        (pid, secret, flag)
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().map(|g| g.sessions.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn register(self: &Arc<Self>) -> Result<CancelGuard, PgWireError> {
+        self.register_with_rng(generate_cancel_key_pair)
+    }
+
+    pub(crate) fn register_with_rng(
+        self: &Arc<Self>,
+        mut rng: impl FnMut() -> Result<(i32, i32), PgWireError>,
+    ) -> Result<CancelGuard, PgWireError> {
+        // Fast-path capacity check before drawing from the OS CSPRNG.
+        {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| PgWireError::Internal("cancel registry lock poisoned".to_string()))?;
+            if guard.sessions.len() >= self.max_entries {
+                return Err(PgWireError::CapacityExceeded {
+                    max: self.max_entries,
+                });
+            }
+        }
+
+        for _ in 0..MAX_KEY_ALLOC_ATTEMPTS {
+            let (pid, secret) = rng()?;
+            if pid <= 0 || secret == 0 {
+                continue;
+            }
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| PgWireError::Internal("cancel registry lock poisoned".to_string()))?;
+            if guard.sessions.len() >= self.max_entries {
+                return Err(PgWireError::CapacityExceeded {
+                    max: self.max_entries,
+                });
+            }
+            if guard.sessions.contains_key(&pid) {
+                continue;
+            }
+            guard.next_generation = guard.next_generation.wrapping_add(1).max(1);
+            let generation = guard.next_generation;
+            let flag = Arc::new(AtomicBool::new(false));
+            guard.sessions.insert(
+                pid,
+                CancelEntry {
+                    generation,
+                    secret,
+                    flag: Arc::clone(&flag),
+                    active_handle: None,
+                },
+            );
+            return Ok(CancelGuard {
+                registry: Arc::clone(self),
+                pid,
+                generation,
+                secret,
+                cancel_flag: flag,
+                disarmed: false,
+            });
+        }
+
+        Err(PgWireError::Internal(
+            "failed to allocate unique cancel key".to_string(),
+        ))
     }
 
     pub fn set_active_handle(
@@ -65,56 +273,177 @@ impl CancelRegistry {
         secret: i32,
         handle: varta_engine_adapter::CancelHandle,
     ) {
-        if let Ok(mut guard) = self.active_handles.lock() {
-            guard.insert((pid, secret), handle);
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(entry) = guard.sessions.get_mut(&pid) {
+                if constant_time_eq_i32(entry.secret, secret) {
+                    entry.active_handle = Some(handle);
+                }
+            }
         }
     }
 
     pub fn clear_active_handle(&self, pid: i32, secret: i32) {
-        if let Ok(mut guard) = self.active_handles.lock() {
-            guard.remove(&(pid, secret));
-        }
-    }
-
-    pub async fn cancel(&self, pid: i32, secret: i32) -> bool {
-        let found = if let Some(flag) = self.sessions.lock().await.get(&(pid, secret)) {
-            flag.store(true, Ordering::SeqCst);
-            true
-        } else {
-            false
-        };
-        if found {
-            if let Ok(guard) = self.active_handles.lock() {
-                if let Some(handle) = guard.get(&(pid, secret)) {
-                    handle.cancel();
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(entry) = guard.sessions.get_mut(&pid) {
+                if constant_time_eq_i32(entry.secret, secret) {
+                    entry.active_handle = None;
                 }
             }
         }
-        found
+    }
+
+    pub(crate) fn set_active_handle_for_gen(
+        &self,
+        pid: i32,
+        generation: u64,
+        secret: i32,
+        handle: varta_engine_adapter::CancelHandle,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(entry) = guard.sessions.get_mut(&pid) {
+                let gen_ok = entry.generation == generation;
+                let sec_ok = constant_time_eq_i32(entry.secret, secret);
+                if std::hint::black_box(u8::from(gen_ok) & u8::from(sec_ok)) == 1 {
+                    entry.active_handle = Some(handle);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_active_handle_for_gen(&self, pid: i32, generation: u64, secret: i32) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.sessions.get_mut(&pid) {
+            let gen_ok = entry.generation == generation;
+            let sec_ok = constant_time_eq_i32(entry.secret, secret);
+            if std::hint::black_box(u8::from(gen_ok) & u8::from(sec_ok)) == 1 {
+                entry.active_handle = None;
+            }
+        }
+    }
+
+    fn unregister_for_gen(&self, pid: i32, generation: u64, secret: i32) {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let should_remove = match guard.sessions.get(&pid) {
+            Some(entry) => {
+                let gen_ok = entry.generation == generation;
+                let sec_ok = constant_time_eq_i32(entry.secret, secret);
+                std::hint::black_box(u8::from(gen_ok) & u8::from(sec_ok)) == 1
+            }
+            None => false,
+        };
+        if should_remove {
+            guard.sessions.remove(&pid);
+        }
+    }
+
+    /// Attempts to cancel the session identified by `(pid, secret)`.
+    ///
+    /// Performs constant-time secret comparison (including a dummy compare when `pid` is absent),
+    /// releases the mutex before signalling the flag or active query handle, and never leaks
+    /// secret material or existence over the wire (callers return silent EOF per PGWire v3).
+    pub async fn cancel(&self, pid: i32, secret: i32) -> bool {
+        let (flag_to_set, handle_to_cancel) = {
+            let guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            let (exists, stored_secret, flag, handle) = match guard.sessions.get(&pid) {
+                Some(entry) => (
+                    true,
+                    entry.secret,
+                    Some(Arc::clone(&entry.flag)),
+                    entry.active_handle.clone(),
+                ),
+                None => (false, 0, None, None),
+            };
+            let matched = std::hint::black_box(
+                u8::from(exists) & u8::from(constant_time_eq_i32(stored_secret, secret)),
+            );
+            if matched == 1 {
+                (flag, handle)
+            } else {
+                (None, None)
+            }
+        };
+
+        if let Some(flag) = flag_to_set {
+            flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = handle_to_cancel {
+                handle.cancel();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn unregister(&self, pid: i32, secret: i32) {
-        self.sessions.lock().await.remove(&(pid, secret));
-        self.clear_active_handle(pid, secret);
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let should_remove = match guard.sessions.get(&pid) {
+            Some(entry) => constant_time_eq_i32(entry.secret, secret),
+            None => false,
+        };
+        if should_remove {
+            guard.sessions.remove(&pid);
+        }
     }
 
     /// Signals cancellation on all active PGWire sessions and running adapter queries.
     ///
     /// Used during bounded graceful shutdown (deadline expiry or repeated shutdown signal).
     pub async fn cancel_all(&self) -> usize {
-        let flags: Vec<Arc<AtomicBool>> = self.sessions.lock().await.values().cloned().collect();
+        let (flags, handles) = {
+            let guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let flags: Vec<Arc<AtomicBool>> = guard
+                .sessions
+                .values()
+                .map(|e| Arc::clone(&e.flag))
+                .collect();
+            let handles: Vec<varta_engine_adapter::CancelHandle> = guard
+                .sessions
+                .values()
+                .filter_map(|e| e.active_handle.clone())
+                .collect();
+            (flags, handles)
+        };
         for flag in &flags {
             flag.store(true, Ordering::SeqCst);
         }
-        let handles: Vec<varta_engine_adapter::CancelHandle> = self
-            .active_handles
-            .lock()
-            .map(|guard| guard.values().cloned().collect())
-            .unwrap_or_default();
         for handle in &handles {
             handle.cancel();
         }
         flags.len().max(handles.len())
+    }
+
+    /// Drains and cancels all remaining entries during listener shutdown.
+    pub fn clear(&self) -> usize {
+        let entries: Vec<CancelEntry> = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.sessions.drain().map(|(_, entry)| entry).collect()
+        };
+        let count = entries.len();
+        for entry in entries {
+            entry.flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = entry.active_handle {
+                handle.cancel();
+            }
+        }
+        count
     }
 }
 
@@ -457,7 +786,38 @@ pub async fn serve_connection(
         }
     }
 
-    let (pid, secret, cancel_flag) = cancels.register().await;
+    let cancel_guard = match cancels.register() {
+        Ok(guard) => guard,
+        Err(PgWireError::CapacityExceeded { .. }) => {
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: "53300".to_string(),
+                    message: "too many connections".to_string(),
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        Err(err) => {
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: "XX000".to_string(),
+                    message: "internal session initialization error".to_string(),
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Err(err);
+        }
+    };
+    let pid = cancel_guard.pid();
+    let secret = cancel_guard.secret();
+    let cancel_flag = Arc::clone(cancel_guard.cancel_flag());
     write_backend_message(&mut stream, &BackendMessage::AuthenticationOk).await?;
     for (name, value) in [
         ("server_version", "16.0-varta-proto"),
@@ -486,10 +846,7 @@ pub async fn serve_connection(
         let msg = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
             Ok(m) => m,
             Err(PgWireError::Closed) => break,
-            Err(e) => {
-                cancels.unregister(pid, secret).await;
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
 
         match msg {
@@ -648,7 +1005,7 @@ pub async fn serve_connection(
         }
     }
 
-    cancels.unregister(pid, secret).await;
+    drop(cancel_guard);
     Ok(())
 }
 

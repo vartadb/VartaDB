@@ -22,6 +22,10 @@ pub enum PgWireError {
     Malformed(String),
     #[error("connection closed")]
     Closed,
+    #[error("cancel registry capacity exceeded (max {max})")]
+    CapacityExceeded { max: usize },
+    #[error("internal error: {0}")]
+    Internal(String),
 }
 
 /// PostgreSQL Type OIDs.

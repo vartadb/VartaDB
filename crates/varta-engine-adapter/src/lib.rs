@@ -30,8 +30,8 @@ pub use varta_core::{
 };
 pub use varta_query::{Params, QueryOutput};
 pub use varta_security::{
-    AuthToken, ChainedAuditEntry, Credentials, EncryptionKey, Permission, Principal, SecretString,
-    TenantQuota,
+    try_fill_os_random, AuthToken, ChainedAuditEntry, Credentials, EncryptionKey, Permission,
+    Principal, SecretString, TenantQuota,
 };
 pub use varta_storage::DiskConfig;
 pub use varta_txn::{IsolationLevel, TxnId};

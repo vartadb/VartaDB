@@ -15,7 +15,7 @@ pub use catalog::{
     CatalogUserEntry, SecurityCatalogSnapshot, SECURITY_CATALOG_AAD,
     SECURITY_CATALOG_FORMAT_VERSION, SECURITY_CATALOG_MAGIC,
 };
-pub use crypto::{AeadCipher, EncryptionKey, KEY_LEN, NONCE_LEN};
+pub use crypto::{try_fill_os_random, AeadCipher, EncryptionKey, KEY_LEN, NONCE_LEN};
 pub use enterprise::{
     decode_audit_segment_bytes, sha256_hex, AuditConfig, AuditDurabilityMode, AuditStats,
     AuditSyncPolicy, ChainedAuditEntry, ChainedAuditLog, KeyHierarchy, MaskRule, MtlsIdentityMap,
@@ -65,6 +65,17 @@ mod tests {
             cipher.open(&nonce, &ct, aad).unwrap_err().code,
             ErrorCode::Corruption
         );
+    }
+
+    #[test]
+    fn try_fill_os_random_returns_distinct_nonzero_bytes() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        try_fill_os_random(&mut a).expect("os random a");
+        try_fill_os_random(&mut b).expect("os random b");
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(b, [0u8; 32]);
+        assert_ne!(a, b);
     }
 
     #[cfg(unix)]

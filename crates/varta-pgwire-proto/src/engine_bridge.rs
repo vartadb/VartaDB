@@ -1306,6 +1306,7 @@ async fn admit_pg_query(
 struct PgCancelCtx {
     cancels: Arc<CancelRegistry>,
     pid: i32,
+    generation: u64,
     secret: i32,
     cancel_flag: Arc<AtomicBool>,
 }
@@ -1313,12 +1314,14 @@ struct PgCancelCtx {
 struct ActiveCancelGuard {
     cancels: Arc<CancelRegistry>,
     pid: i32,
+    generation: u64,
     secret: i32,
 }
 
 impl Drop for ActiveCancelGuard {
     fn drop(&mut self) {
-        self.cancels.clear_active_handle(self.pid, self.secret);
+        self.cancels
+            .clear_active_handle_for_gen(self.pid, self.generation, self.secret);
     }
 }
 
@@ -1455,10 +1458,45 @@ async fn handle_pg_engine_conn(
         session.set_default_read_only(ro);
     }
 
-    let (pid, secret, cancel_flag) = cancels.register().await;
+    let cancel_guard = match cancels.register() {
+        Ok(guard) => guard,
+        Err(PgWireError::CapacityExceeded { .. }) => {
+            let _ = session.logout();
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: "53300".to_string(),
+                    message: "too many connections".to_string(),
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        Err(err) => {
+            let _ = session.logout();
+            write_backend_message(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".to_string(),
+                    sqlstate: "XX000".to_string(),
+                    message: "internal session initialization error".to_string(),
+                },
+            )
+            .await?;
+            stream.flush().await?;
+            return Err(err);
+        }
+    };
+    let pid = cancel_guard.pid();
+    let generation = cancel_guard.generation();
+    let secret = cancel_guard.secret();
+    let cancel_flag = Arc::clone(cancel_guard.cancel_flag());
     let cancel_ctx = PgCancelCtx {
         cancels: Arc::clone(&cancels),
         pid,
+        generation,
         secret,
         cancel_flag: Arc::clone(&cancel_flag),
     };
@@ -1497,7 +1535,8 @@ async fn handle_pg_engine_conn(
                 break;
             }
             Err(e) => {
-                cancels.unregister(pid, secret).await;
+                drop(cancel_guard);
+                let _ = session.logout();
                 return Err(e);
             }
         };
@@ -1711,14 +1750,16 @@ async fn handle_pg_engine_conn(
                                         if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
                                             cancel_handle.cancel();
                                         }
-                                        cancel_ctx.cancels.set_active_handle(
+                                        cancel_ctx.cancels.set_active_handle_for_gen(
                                             cancel_ctx.pid,
+                                            cancel_ctx.generation,
                                             cancel_ctx.secret,
                                             cancel_handle.clone(),
                                         );
                                         let _guard = ActiveCancelGuard {
                                             cancels: Arc::clone(&cancel_ctx.cancels),
                                             pid: cancel_ctx.pid,
+                                            generation: cancel_ctx.generation,
                                             secret: cancel_ctx.secret,
                                         };
                                         match session
@@ -1866,7 +1907,7 @@ async fn handle_pg_engine_conn(
         }
     }
 
-    cancels.unregister(pid, secret).await;
+    drop(cancel_guard);
     let _ = session.logout();
     Ok(())
 }
@@ -2224,12 +2265,16 @@ async fn execute_sql_statement(
     if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
         cancel_handle.cancel();
     }
-    cancel_ctx
-        .cancels
-        .set_active_handle(cancel_ctx.pid, cancel_ctx.secret, cancel_handle.clone());
+    cancel_ctx.cancels.set_active_handle_for_gen(
+        cancel_ctx.pid,
+        cancel_ctx.generation,
+        cancel_ctx.secret,
+        cancel_handle.clone(),
+    );
     let _cancel_guard = ActiveCancelGuard {
         cancels: Arc::clone(&cancel_ctx.cancels),
         pid: cancel_ctx.pid,
+        generation: cancel_ctx.generation,
         secret: cancel_ctx.secret,
     };
 
@@ -2423,12 +2468,16 @@ async fn execute_sql_rows_only(
     if cancel_ctx.cancel_flag.swap(false, Ordering::SeqCst) {
         cancel_handle.cancel();
     }
-    cancel_ctx
-        .cancels
-        .set_active_handle(cancel_ctx.pid, cancel_ctx.secret, cancel_handle.clone());
+    cancel_ctx.cancels.set_active_handle_for_gen(
+        cancel_ctx.pid,
+        cancel_ctx.generation,
+        cancel_ctx.secret,
+        cancel_handle.clone(),
+    );
     let _cancel_guard = ActiveCancelGuard {
         cancels: Arc::clone(&cancel_ctx.cancels),
         pid: cancel_ctx.pid,
+        generation: cancel_ctx.generation,
         secret: cancel_ctx.secret,
     };
 
@@ -2575,6 +2624,8 @@ impl PgWireServerHandle {
                 cancelled_queries: 0,
             })
         } else {
+            let _ = self.cancels.clear();
+
             PgWireShutdownReport {
                 drained_connections: 0,
                 forced_connections: 0,
@@ -2689,6 +2740,8 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
                 }
             }
         }
+
+        let _ = cancels_srv.clear();
 
         PgWireShutdownReport {
             drained_connections,
@@ -4127,6 +4180,231 @@ mod tests {
             .iter()
             .any(|(t, b)| *t == b'E' && String::from_utf8_lossy(b).contains("23505")));
 
+        handle.abort();
+    }
+
+    async fn connect_and_startup_with_password(
+        addr: SocketAddr,
+        user: &str,
+        db: &str,
+        password: &str,
+    ) -> (TcpStream, i32, i32) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut stream, user, db).await;
+        let (tag, body) = read_backend_msg(&mut stream).await;
+        assert_eq!(tag, b'R');
+        assert_eq!(&body[..4], &3i32.to_be_bytes());
+        let mut pw_payload = password.as_bytes().to_vec();
+        pw_payload.push(0);
+        let pw_len = (pw_payload.len() + 4) as i32;
+        stream.write_all(b"p").await.expect("pw tag");
+        stream
+            .write_all(&pw_len.to_be_bytes())
+            .await
+            .expect("pw len");
+        stream.write_all(&pw_payload).await.expect("pw payload");
+        stream.flush().await.expect("pw flush");
+
+        let (ok_tag, _) = read_backend_msg(&mut stream).await;
+        assert_eq!(ok_tag, b'R');
+        let mut pid = 0;
+        let mut secret = 0;
+        loop {
+            let (t, p) = read_backend_msg(&mut stream).await;
+            if t == b'K' {
+                pid = i32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+                secret = i32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+            } else if t == b'Z' {
+                break;
+            }
+        }
+        (stream, pid, secret)
+    }
+
+    async fn send_engine_cancel_packet(addr: SocketAddr, pid: i32, secret: i32) -> usize {
+        let mut cancel_stream = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut cancel_pkt = Vec::new();
+        cancel_pkt.extend_from_slice(&16i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&80_877_102i32.to_be_bytes());
+        cancel_pkt.extend_from_slice(&pid.to_be_bytes());
+        cancel_pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel_stream.write_all(&cancel_pkt).await.expect("write");
+        cancel_stream.flush().await.expect("flush");
+        let mut buf = [0u8; 8];
+        cancel_stream.read(&mut buf).await.unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn b05_pgwire_engine_bridge_cross_tenant_cancel_isolation_and_shutdown() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use varta_engine_adapter::{AdapterBudgets, Permission};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x51; 32]),
+        )
+        .await
+        .expect("open");
+        let owner_pw = SecretString::new("owner-pw-123".to_string());
+        let tenant_a_pw = SecretString::new("tenant-a-pw-123".to_string());
+        let tenant_b_pw = SecretString::new("tenant-b-pw-123".to_string());
+        adapter
+            .bootstrap_owner("owner", &owner_pw)
+            .expect("bootstrap");
+
+        let owner_creds = Credentials {
+            username: "owner".to_string(),
+            password: owner_pw.clone(),
+        };
+        let owner_sess = adapter
+            .open_session(owner_creds.clone(), Some("default"), None)
+            .await
+            .expect("owner session");
+        let mut a_grants = BTreeMap::new();
+        a_grants.insert(
+            "tenant_a_items".to_string(),
+            BTreeSet::from([Permission::Read]),
+        );
+        let mut b_grants = BTreeMap::new();
+        b_grants.insert(
+            "tenant_b_items".to_string(),
+            BTreeSet::from([Permission::Read]),
+        );
+        owner_sess
+            .create_user("tenant_a", &tenant_a_pw, a_grants)
+            .expect("create tenant_a");
+        owner_sess
+            .create_user("tenant_b", &tenant_b_pw, b_grants)
+            .expect("create tenant_b");
+        let _ = owner_sess.logout();
+
+        let cfg = PgServerConfig {
+            require_password: Some("engine-auth-enabled".to_string()),
+            ..PgServerConfig::default()
+        };
+        let mut pg = spawn_bound_loopback_server_with_adapter_graceful(
+            "127.0.0.1:0".parse().expect("addr"),
+            cfg,
+            adapter.clone(),
+            owner_creds,
+        )
+        .await
+        .expect("spawn graceful");
+        assert_eq!(
+            adapter.budgets().max_sessions,
+            AdapterBudgets::default().max_sessions
+        );
+
+        let (mut sa, pid_a, secret_a) = connect_and_startup_with_password(
+            pg.local_addr,
+            "tenant_a",
+            "default",
+            "tenant-a-pw-123",
+        )
+        .await;
+        let (mut sb, pid_b, secret_b) = connect_and_startup_with_password(
+            pg.local_addr,
+            "tenant_b",
+            "default",
+            "tenant-b-pw-123",
+        )
+        .await;
+        assert_ne!(pid_a, pid_b);
+        assert_ne!(secret_a, pid_a.wrapping_mul(31337) ^ 0x5A5A_1234);
+        assert_ne!(secret_b, pid_b.wrapping_mul(31337) ^ 0x5A5A_1234);
+        assert!(!format!("{:?}", pg.cancels).contains(&secret_a.to_string()));
+        assert!(!format!("{:?}", pg.cancels).contains(&secret_b.to_string()));
+
+        // Cross-tenant cancels and legacy formula must silently fail.
+        assert_eq!(
+            send_engine_cancel_packet(pg.local_addr, pid_b, secret_a).await,
+            0
+        );
+        assert_eq!(
+            send_engine_cancel_packet(pg.local_addr, pid_a, secret_b).await,
+            0
+        );
+        assert_eq!(
+            send_engine_cancel_packet(
+                pg.local_addr,
+                pid_b,
+                pid_b.wrapping_mul(31337) ^ 0x5A5A_1234
+            )
+            .await,
+            0
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        send_query(&mut sa, "SELECT 1;").await;
+        assert_eq!(read_backend_msg(&mut sa).await.0, b'T');
+        assert_eq!(read_backend_msg(&mut sa).await.0, b'D');
+        assert_eq!(read_backend_msg(&mut sa).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut sa).await.0, b'Z');
+
+        // Valid cancel for tenant A affects only tenant A.
+        assert_eq!(
+            send_engine_cancel_packet(pg.local_addr, pid_a, secret_a).await,
+            0
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        send_query(&mut sa, "SELECT 1;").await;
+        let (tag_a, body_a) = read_backend_msg(&mut sa).await;
+        assert_eq!(tag_a, b'E');
+        assert!(String::from_utf8_lossy(&body_a).contains("57014"));
+        assert_eq!(read_backend_msg(&mut sa).await.0, b'Z');
+
+        // Tenant B remains unaffected.
+        send_query(&mut sb, "SELECT 1;").await;
+        assert_eq!(read_backend_msg(&mut sb).await.0, b'T');
+        assert_eq!(read_backend_msg(&mut sb).await.0, b'D');
+        assert_eq!(read_backend_msg(&mut sb).await.0, b'C');
+        assert_eq!(read_backend_msg(&mut sb).await.0, b'Z');
+
+        // Graceful shutdown with open sessions drains/clears CancelRegistry completely.
+        let cancels_ref = Arc::clone(&pg.cancels);
+        assert_eq!(cancels_ref.len(), 2);
+        let _report = pg.shutdown_and_wait(Duration::from_millis(150)).await;
+        assert!(cancels_ref.is_empty());
+        drop(sa);
+        drop(sb);
+    }
+
+    #[tokio::test]
+    async fn b05_pgwire_engine_bridge_capacity_overflow_returns_53300_without_session_leak() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x52; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-cap-pass".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter.clone(), creds)
+                .await
+                .expect("spawn");
+
+        let mut fillers = Vec::with_capacity(crate::DEFAULT_MAX_CANCEL_ENTRIES);
+        for _ in 0..crate::DEFAULT_MAX_CANCEL_ENTRIES {
+            fillers.push(cancels.register().expect("filler"));
+        }
+
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        send_startup(&mut s, "owner", "default").await;
+        let (tag, body) = read_backend_msg(&mut s).await;
+        assert_eq!(tag, b'E');
+        assert!(String::from_utf8_lossy(&body).contains("53300"));
+        assert_eq!(adapter.active_session_count(), 0);
+        drop(fillers);
+        assert!(cancels.is_empty());
         handle.abort();
     }
 }
