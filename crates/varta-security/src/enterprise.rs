@@ -282,6 +282,15 @@ impl TenantManager {
             .map(|e| e.usage)
             .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))
     }
+
+    /// Returns a deterministic snapshot of all registered tenant quotas (`ADR-0039`).
+    pub fn snapshot_quotas(&self) -> Result<BTreeMap<String, TenantQuota>> {
+        let guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        Ok(guard.iter().map(|(k, v)| (k.clone(), v.quota)).collect())
+    }
 }
 
 /// RAII guard releasing a tenant's active query slot on drop.

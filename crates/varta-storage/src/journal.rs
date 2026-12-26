@@ -279,6 +279,39 @@ pub struct DiskJournal {
     failpoint: AtomicU8,
 }
 
+/// Validates that `name` is a single normal path component with no separators, traversal,
+/// absolute prefix, drive prefix, or NUL bytes.
+fn validate_single_component_name<'a>(name: &'a str, label: &str) -> Result<&'a str> {
+    if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+        return Err(VartaError::corruption(format!(
+            "invalid {label} '{name}': must be a single filename component"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(VartaError::corruption(format!(
+            "invalid {label} '{name}': must be a single filename component"
+        ))),
+    }
+}
+
+/// Rejects leaf symlinks so crafted links inside a data directory cannot escape confinement.
+fn reject_leaf_symlink(path: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(VartaError::corruption(format!(
+            "{label} '{}' must not be a symlink",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(VartaError::storage_error(format!(
+            "failed inspecting {label} '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
 impl DiskJournal {
     /// Opens or initializes a durable data directory, enforcing exclusive locking,
     /// encryption compatibility, checkpoint loading, and WAL replay.
@@ -401,6 +434,7 @@ impl DiskJournal {
                 let name = fname.to_string_lossy();
                 let is_orphan_artifact = name == WAL_FILE
                     || name == "wal.tmp"
+                    || name == "wal.log.reclaim.tmp"
                     || name == "manifest.tmp"
                     || name == "security_catalog.vdb"
                     || name == "security_catalog.initialized"
@@ -440,7 +474,10 @@ impl DiskJournal {
                 )?;
                 Some(state)
             } else {
-                let ckpt_path = dir.join(ckpt_name);
+                let safe_ckpt =
+                    validate_single_component_name(ckpt_name, "manifest checkpoint_file")?;
+                let ckpt_path = dir.join(safe_ckpt);
+                reject_leaf_symlink(&ckpt_path, "checkpoint file")?;
                 let f = File::open(&ckpt_path).map_err(|e| {
                     VartaError::corruption(format!(
                         "missing referenced checkpoint '{}': {e}",
@@ -478,7 +515,9 @@ impl DiskJournal {
         };
 
         // Open and replay WAL strictly after checkpoint_seq.
-        let wal_path = dir.join(&manifest.wal_file);
+        let safe_wal = validate_single_component_name(&manifest.wal_file, "manifest wal_file")?;
+        let wal_path = dir.join(safe_wal);
+        reject_leaf_symlink(&wal_path, "WAL file")?;
         let mut wal_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -796,6 +835,7 @@ impl DiskJournal {
         ckpt_name: String,
     ) -> Result<()> {
         self.ensure_v1_checkpoint_allowed()?;
+        let _ = validate_single_component_name(&ckpt_name, "checkpoint_file")?;
         if self.current_failpoint() == Failpoint::BeforeManifestReplace {
             return Err(VartaError::storage_error(
                 "injected failpoint: BeforeManifestReplace",

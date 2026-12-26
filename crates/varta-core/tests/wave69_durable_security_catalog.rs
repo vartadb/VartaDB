@@ -289,6 +289,9 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
     reopened
         .register_tenant("tenant_b", TenantQuota::default())
         .unwrap();
+    // Wave 70: `register_tenant` now persists `tenant_quotas` inside `VDBSECC2` (+2 generations).
+    let gen_after_tenant_reg = reopened.security_catalog_generation();
+    assert_eq!(gen_after_tenant_reg, gen_after_setup + 2);
     assert!(reopened.is_protected_collection("orders_a").unwrap());
 
     // 1. Alice (tenant_a, non-exempt) sees only her row with all 3 MaskRules enforced.
@@ -411,7 +414,7 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
         })
         .unwrap();
     let oidc_sess = reopened.authenticate_oidc(&jwt, now_unix()).await.unwrap();
-    assert_eq!(reopened.security_catalog_generation(), gen_after_setup);
+    assert_eq!(reopened.security_catalog_generation(), gen_after_tenant_reg);
     assert_eq!(
         oidc_sess
             .query("secrets_b", Params::new())
@@ -446,7 +449,7 @@ async fn w69_restart_parity_all_six_maps_cross_tenant_and_no_login_write_amp() {
             .code,
         ErrorCode::Forbidden
     );
-    assert_eq!(reopened.security_catalog_generation(), gen_after_setup);
+    assert_eq!(reopened.security_catalog_generation(), gen_after_tenant_reg);
 
     reopened.shutdown_and_wait().await;
     let _ = fs::remove_dir_all(&root);

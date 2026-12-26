@@ -598,6 +598,7 @@ pub fn read_live_checkpoint_index(
         || frame_seq != expected_seq
         || idx.seq != expected_seq
         || idx.generation != expected_generation
+        || !(MIN_LIVE_CKPT_CHUNK_BYTES..=MAX_LIVE_CKPT_CHUNK_BYTES).contains(&idx.chunk_size_bytes)
         || idx.chunks.len() > MAX_LIVE_CKPT_CHUNKS
     {
         return Err(VartaError::corruption(

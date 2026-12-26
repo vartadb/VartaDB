@@ -579,9 +579,12 @@ pub fn stream_wal_archive(
         .map_err(|e| VartaError::storage_error(format!("failed publishing WAL archive: {e}")))?;
     tmp_guard.disarm();
     if let Some(parent) = dest_wal.parent() {
-        if !parent.as_os_str().is_empty() {
-            crate::platform::sync_dir(parent)?;
-        }
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(sync_parent)?;
     }
     Ok(copied)
 }
@@ -664,9 +667,12 @@ pub fn stream_pitr_wal_restore(
         .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
     tmp_guard.disarm();
     if let Some(parent) = dest_wal.parent() {
-        if !parent.as_os_str().is_empty() {
-            crate::platform::sync_dir(parent)?;
-        }
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(sync_parent)?;
     }
     Ok(last_seq)
 }

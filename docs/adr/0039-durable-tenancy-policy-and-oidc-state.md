@@ -1,6 +1,6 @@
 # ADR-0039: Durable Tenancy, Row/Field Policy & OIDC State (`VDBSECC2`)
 
-- **Status:** Implemented on isolated branch `p3/wave69-durable-security-catalog` (branched from RC7 `476eb387c7fbdc2d787e8382665303c2d78bd0f3`; compile/test verification pending MacBook build slot release; Owner review required before integration)
+- **Status:** Integrated into RC7 Option 2 branch `p3/wave70-alpha2-rc7-full-security` (originally implemented on `p3/wave69-durable-security-catalog` from `476eb387c7fbdc2d787e8382665303c2d78bd0f3`; live `tenant_quotas` auto-persistence added in Wave 70 to close `B-03` completely)
 - **Date:** 2026-12-26
 - **Directive:** `OD-P3-W69-001` (Track F), grounded in `WAVE68_Q2_DURABLE_TENANCY_AND_WAL_ARCHIVAL_DESIGN.md`
 - **Related ADRs:** [ADR-0027](0027-durable-security-catalog.md), [ADR-0036](0036-security-preserving-pitr.md)
@@ -47,7 +47,7 @@ magic(8) = b"VDBSECC2" || format_version_u32_le(4) = 2 || nonce(24) || XChaCha20
   - `tenancy: PersistedTenancyState` (`tenant_by_user`, `roles_by_user`, `collection_tenants`)
   - `row_policies: BTreeMap<String, PersistedRowFieldPolicy>` (strict `deny_unknown_fields`, snake_case `PersistedMaskRule`)
   - `oidc: Option<PersistedOidcState>` (`issuer`, `audience`, optional `hmac_secret_b64: Option<ZeroizingString>`, optional reserved `jwks_trust_anchor`, `role_grants`)
-  - `tenant_quotas: BTreeMap<String, PersistedTenantQuota>` (reserved optional extension slot, empty in initial `VDBSECC2` writes so future quota persistence avoids a `VDBSECC3` format bump)
+  - `tenant_quotas: BTreeMap<String, PersistedTenantQuota>` (persisted live starting in Wave 70 RC7 Option 2 via `TenantManager::snapshot_quotas()` and write-before-commit `Engine::register_tenant`)
 - All maps and sets use `BTreeMap`/`BTreeSet` for deterministic canonical JSON serialization.
 - Plaintext buffers and decoded secret bytes are zeroized promptly after sealing or loading.
 - Hard DoS bounds enforced before allocation and after decode (`MAX_SECURITY_CATALOG_PLAINTEXT_BYTES = 16 MiB`, `MAX_SECURITY_CATALOG_MAP_ENTRIES = 100_000`, per-user/policy/OIDC role caps), failing closed with `ErrorCode::ResourceLimit`.
@@ -94,6 +94,6 @@ magic(8) = b"VDBSECC2" || format_version_u32_le(4) = 2 || nonce(24) || XChaCha20
 
 ## Follow-Up / Known Limitations
 
-- `tenant_mgr` live `TenantQuota` persistence is reserved via `SecurityCatalogSnapshotV2.tenant_quotas` but not yet populated automatically in initial `VDBSECC2` writes.
+- `tenant_mgr` live `TenantQuota` persistence is **implemented in Wave 70 (RC7 Option 2)**: `register_tenant` validates non-empty `tenant_id`, persists `tenant_quotas` in `VDBSECC2` before committing in-memory state, and `Engine::open` restores all persisted quotas (covering live restart, `restore_backup`, and `restore_pitr`). Runtime *usage* counters remain ephemeral and start at zero after restart.
 - Mirroring `security_catalog_version` inside live `Manifest` (protecting against simultaneous deletion of `security_catalog.initialized` plus rollback of `security_catalog.vdb` by a disk-level attacker) is deferred to a future `Manifest` format revision.
 - Continuous WAL archival and cross-checkpoint PITR are tracked separately under reserved `ADR-0040`.

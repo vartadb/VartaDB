@@ -60,9 +60,9 @@ use varta_security::{
     read_security_catalog_marker, AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats,
     AuditSyncPolicy, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
     OidcConfig, OidcVerifier, Permission, PersistedOidcState, PersistedRowFieldPolicy,
-    PersistedTenancyState, Principal, RowFieldPolicy, SecretString, SecurityCatalogExtendedState,
-    SecurityConfig, SecurityManager, TenantManager, TenantQueryGuard, TenantQuota,
-    SECURITY_CATALOG_V1_MARKER_BYTES, SECURITY_CATALOG_V2_FORMAT_VERSION,
+    PersistedTenancyState, PersistedTenantQuota, Principal, RowFieldPolicy, SecretString,
+    SecurityCatalogExtendedState, SecurityConfig, SecurityManager, TenantManager, TenantQueryGuard,
+    TenantQuota, SECURITY_CATALOG_V1_MARKER_BYTES, SECURITY_CATALOG_V2_FORMAT_VERSION,
     SECURITY_CATALOG_V2_MARKER_BYTES,
 };
 pub use varta_sql::SqlDialect;
@@ -1041,6 +1041,10 @@ impl Engine {
             .into_iter()
             .map(|(k, v)| (k, RowFieldPolicy::from(v)))
             .collect();
+        let init_tenant_mgr = TenantManager::new();
+        for (tenant_id, quota) in loaded_ext.tenant_quotas {
+            init_tenant_mgr.register_tenant(tenant_id, TenantQuota::from(quota))?;
+        }
         let chained_audit = match shared_audit {
             Some(a) => a,
             None => {
@@ -1116,7 +1120,7 @@ impl Engine {
                     idempotency,
                     idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
-                    tenant_mgr: TenantManager::new(),
+                    tenant_mgr: init_tenant_mgr,
                     tenant_by_user: Mutex::new(init_tenant_by_user),
                     roles_by_user: Mutex::new(init_roles_by_user),
                     collection_tenants: Mutex::new(init_collection_tenants),
@@ -1573,7 +1577,7 @@ impl Engine {
                     idempotency,
                     idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
-                    tenant_mgr: TenantManager::new(),
+                    tenant_mgr: init_tenant_mgr,
                     tenant_by_user: Mutex::new(init_tenant_by_user),
                     roles_by_user: Mutex::new(init_roles_by_user),
                     collection_tenants: Mutex::new(init_collection_tenants),
@@ -1748,6 +1752,13 @@ impl Engine {
                 }
             }
         };
+        let tenant_quotas: BTreeMap<String, PersistedTenantQuota> = self
+            .inner
+            .tenant_mgr
+            .snapshot_quotas()?
+            .into_iter()
+            .map(|(k, v)| (k, PersistedTenantQuota::from(v)))
+            .collect();
         Ok(SecurityCatalogExtendedState {
             tenancy: PersistedTenancyState {
                 tenant_by_user,
@@ -1756,7 +1767,7 @@ impl Engine {
             },
             row_policies,
             oidc,
-            tenant_quotas: BTreeMap::new(),
+            tenant_quotas,
         })
     }
 
@@ -1870,8 +1881,26 @@ impl Engine {
         })
     }
 
-    /// Registers a tenant and its resource quota (`M12-02`, `S05`).
+    /// Registers a tenant and its resource quota (`M12-02`, `S05`, `ADR-0039`).
+    ///
+    /// Persists `VDBSECC2` before committing in-memory quota state when durable security catalog
+    /// is enabled.
     pub fn register_tenant(&self, tenant_id: &str, quota: TenantQuota) -> Result<()> {
+        if tenant_id.trim().is_empty() {
+            return Err(VartaError::invalid_query("tenant_id must not be empty"));
+        }
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            extended
+                .tenant_quotas
+                .insert(tenant_id.to_string(), PersistedTenantQuota::from(quota));
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
         self.inner.tenant_mgr.register_tenant(tenant_id, quota)
     }
 
