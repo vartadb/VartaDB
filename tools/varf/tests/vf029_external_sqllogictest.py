@@ -62,6 +62,15 @@ class SumInsertTracker:
         self.unknown_insert = False
 
     def record_insert(self, sql: str, succeeded: bool) -> None:
+        # Handle multi-statement SQLLogicTest blocks (e.g. `INSERT INTO t1 VALUES(-1,'true');\nDROP INDEX t1i1;`)
+        # by splitting on `;` outside single-quoted string literals and evaluating each statement independently.
+        for stmt in re.split(r";(?=(?:[^']*'[^']*')*[^']*$)", sql):
+            stmt = stmt.strip()
+            if not stmt:
+                continue
+            self._record_single_insert(stmt, succeeded)
+
+    def _record_single_insert(self, sql: str, succeeded: bool) -> None:
         m = INSERT_VALUES_RE.match(sql)
         if not m:
             if self.target_table in sql.lower() and sql.lstrip().upper().startswith("INSERT"):

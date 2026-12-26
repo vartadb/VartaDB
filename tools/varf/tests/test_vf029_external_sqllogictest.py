@@ -31,8 +31,9 @@ class SumInsertTrackerTests(unittest.TestCase):
         # Both 1<<63 and -1 rejected (pre-bf3cf75 / RC4 behavior)
         t.record_insert("INSERT INTO t1 VALUES(1<<63,'true');", succeeded=False)
         t.record_insert("INSERT INTO t1 VALUES(1<<63,'true');", succeeded=False)
-        t.record_insert("INSERT INTO t1 VALUES(-1,'true');", succeeded=False)
+        t.record_insert("INSERT INTO t1 VALUES(-1,'true');\nDROP INDEX t1i1;", succeeded=False)
         self.assertEqual(t.accepted_int_sum, 5)
+        self.assertIn("-1", t.rejected_inserts)
         self.assertTrue(
             t.is_exact_residual_sum_x("SELECT sum(x) FROM t1", [], ["5"], ["5.000"])
         )
@@ -54,10 +55,11 @@ class SumInsertTrackerTests(unittest.TestCase):
             t.is_exact_residual_sum_x("SELECT sum(x) FROM t1", ["9.000"], ["5"], ["5.000"])
         )
 
-        # 1<<63 rejected, -1 succeeded (RC6 fb89284d6d behavior: 1+0+2+2+(-1)=4)
+        # 1<<63 rejected, verbatim multi-stmt `-1` + `DROP INDEX t1i1;` block succeeded (RC6 fb89284d6d: 1+0+2+2+(-1)=4)
         t.record_insert("INSERT INTO t1 VALUES(1<<63,'true');", succeeded=False)
         t.record_insert("INSERT INTO t1 VALUES(1<<63,'true');", succeeded=False)
-        t.record_insert("INSERT INTO t1 VALUES(-1,'true');", succeeded=True)
+        t.record_insert("INSERT INTO t1 VALUES(-1,'true');\nDROP INDEX t1i1;", succeeded=True)
+        self.assertFalse(t.unknown_insert)
         self.assertEqual(t.accepted_int_sum, 4)
         self.assertTrue(
             t.is_exact_residual_sum_x("SELECT sum(x) FROM t1", [], ["4"], ["4.000"])
@@ -105,12 +107,13 @@ class SumInsertTrackerTests(unittest.TestCase):
             t.is_exact_residual_sum_x("SELECT sum(x) FROM t1", ["12.000"], ["5"], ["5.000"])
         )
 
-        # Explicit column list and non-target table ignored properly
+        # Explicit column list, quoted semicolon, and non-target table ignored properly
         t_cols = slt.SumInsertTracker()
         t_cols.record_insert("INSERT INTO other VALUES(99,'x')", succeeded=True)
-        t_cols.record_insert("INSERT INTO t1 (y, x) VALUES('a', 7)", succeeded=True)
+        t_cols.record_insert("INSERT INTO t1 (y, x) VALUES('a;b', 7)", succeeded=True)
         t_cols.record_insert("INSERT INTO t1 (y, x) VALUES('b', -2)", succeeded=True)
         t_cols.record_insert("INSERT INTO t1 (y, x) VALUES('c', 4.0)", succeeded=False)
+        self.assertFalse(t_cols.unknown_insert)
         self.assertEqual(t_cols.accepted_int_sum, 5)
         self.assertTrue(
             t_cols.is_exact_residual_sum_x("SELECT sum(x) FROM t1", [], ["5"], ["5.000"])
