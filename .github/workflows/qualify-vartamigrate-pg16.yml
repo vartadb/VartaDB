@@ -1,4 +1,4 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 68 Track C Prod-Oriented Qualification)
+name: Qualify VartaMigrate Live PostgreSQL 16 on RC7 (Wave 69 Track E)
 
 permissions:
   contents: read
@@ -6,14 +6,13 @@ permissions:
 on:
   push:
     branches:
-      - p3/wave67-vartamigrate-hardening
-      - p3/wave68-vartamigrate-prod-qual
+      - p3/wave69-vartamigrate-on-rc7
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref or SHA to qualify"
         required: false
-        default: "p3/wave68-vartamigrate-prod-qual"
+        default: "p3/wave69-vartamigrate-on-rc7"
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,6 +60,16 @@ jobs:
           cargo test --locked -p varta-txn
           cargo test --locked -p varta-query --lib
           cargo test --locked -p varta-migrate
+
+      - name: RC6/RC7 security regression check (varta-core PITR/backup/RC6 matrix + varta-pgwire-proto lib)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/vartamigrate-pg16
+          {
+            cargo test --locked -p varta-core --test wave68_backup_pitr_hardening --test wave66_rc6_security_recovery_matrix --test wave65_pitr_security_correctness
+            cargo test --locked -p varta-pgwire-proto --lib
+          } 2>&1 | tee artifacts/vartamigrate-pg16/rc6_rc7_security_regression.log
 
       - name: Load synthetic staging schema into PG16 & run report-only compatibility check
         env:
