@@ -49,7 +49,14 @@ jobs:
         id: select
         run: |
           set -euo pipefail
-          REQ="${{ github.event.inputs.target || 'all' }}"
+          REQ="${{ github.event.inputs.target || '' }}"
+          if [ -z "$REQ" ]; then
+            if [ "${{ github.ref_name }}" = "p3/wave71-security-catalog-fuzz" ]; then
+              REQ="fuzz_sec_marker_and_upgrade"
+            else
+              REQ="all"
+            fi
+          fi
           case "$REQ" in
             all)
               TARGETS='["fuzz_security_catalog_v2","fuzz_sec_marker_and_upgrade","fuzz_manifest_paths_and_pitr_sec"]'

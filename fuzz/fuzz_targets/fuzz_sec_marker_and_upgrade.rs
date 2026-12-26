@@ -142,7 +142,7 @@ fn fuzz_marker_parsing(payload: &[u8]) {
         Ok(1) => assert!(expected_v1, "parse_security_catalog_marker accepted non-v1 bytes"),
         Ok(2) => assert!(expected_v2, "parse_security_catalog_marker accepted non-v2 bytes"),
         Ok(other) => panic!("parse_security_catalog_marker returned invalid version {other}"),
-        Err(e) => {
+        Err(ref e) => {
             assert_eq!(e.code, ErrorCode::Corruption);
             assert!(
                 !expected_v1 && !expected_v2,
