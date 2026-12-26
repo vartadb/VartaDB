@@ -726,10 +726,38 @@ mod tests {
         let residual_explain = residual_plan.explain_string();
         assert!(
             residual_explain.contains("IndexRangeScan(")
-                && residual_explain.contains("limit=None")
-                && residual_explain.contains("Sort("),
+                && residual_explain.contains("sort=None, limit=None")
+                && residual_explain.contains("stages=3"),
             "residual filter must disable premature IndexRangeScan limit pushdown: '{residual_explain}'"
         );
+        match &residual_plan {
+            PhysicalPlan::Pipeline { input, stages, .. } => {
+                assert!(
+                    matches!(
+                        input.as_ref(),
+                        PhysicalPlan::IndexRangeScan {
+                            residual_filter: Some(_),
+                            sort: None,
+                            limit: None,
+                            ..
+                        }
+                    ),
+                    "expected IndexRangeScan with residual_filter=Some(_), sort=None, limit=None: {input:?}"
+                );
+                assert!(
+                    matches!(
+                        stages.as_slice(),
+                        [
+                            crate::planner::PhysicalStage::Sort(_),
+                            crate::planner::PhysicalStage::Project(_),
+                            crate::planner::PhysicalStage::Limit(5),
+                        ]
+                    ),
+                    "expected [Sort, Project, Limit(5)] stages, got {stages:?}"
+                );
+            }
+            other => unreachable!("expected Pipeline plan, got {other:?}"),
+        }
         let mut rtx = mgr.begin().expect("rtx");
         let (out, stats) = execute_in_txn_with_stats(
             &mut rtx,
