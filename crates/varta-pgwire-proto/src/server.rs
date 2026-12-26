@@ -342,6 +342,47 @@ impl CancelRegistry {
         }
     }
 
+    /// Synchronously cancels a generation-fenced session entry without holding the mutex while
+    /// invoking [`varta_engine_adapter::CancelHandle::cancel`]. Safe to invoke from
+    /// [`varta_core::SessionTerminationHook`].
+    pub(crate) fn cancel_for_gen_sync(&self, pid: i32, generation: u64, secret: i32) -> bool {
+        let (flag_to_set, handle_to_cancel) = {
+            let guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+            let (exists, stored_gen, stored_secret, flag, handle) = match guard.sessions.get(&pid) {
+                Some(entry) => (
+                    true,
+                    entry.generation,
+                    entry.secret,
+                    Some(Arc::clone(&entry.flag)),
+                    entry.active_handle.clone(),
+                ),
+                None => (false, 0, 0, None, None),
+            };
+            let gen_ok = stored_gen == generation;
+            let sec_ok = constant_time_eq_i32(stored_secret, secret);
+            let matched =
+                std::hint::black_box(u8::from(exists) & u8::from(gen_ok) & u8::from(sec_ok));
+            if matched == 1 {
+                (flag, handle)
+            } else {
+                (None, None)
+            }
+        };
+
+        if let Some(flag) = flag_to_set {
+            flag.store(true, Ordering::SeqCst);
+            if let Some(handle) = handle_to_cancel {
+                handle.cancel();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Attempts to cancel the session identified by `(pid, secret)`.
     ///
     /// Performs constant-time secret comparison (including a dummy compare when `pid` is absent),

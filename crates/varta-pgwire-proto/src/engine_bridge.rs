@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use varta_core::{AdmissionPermit, MemoryReservation, WorkloadClass};
 use varta_engine_adapter::{
-    AdapterError, AdapterPositionalResult, AdapterSession, AdapterType, CancelHandle, Credentials,
-    ExperimentalEngineAdapter, IsolationLevel, Params, SecretString, TxState, Value,
+    AdapterError, AdapterPositionalResult, AdapterSession, AdapterSessionOptions, AdapterType,
+    CancelHandle, Credentials, ExperimentalEngineAdapter, IsolationLevel, Params, SecretString,
+    SessionProtocol, SessionTerminationHook, TerminationReason, TxState, Value,
 };
 use varta_types::{Decimal, ErrorCode, FieldType, FiniteF64, Timestamp, VartaError};
 
@@ -1333,6 +1334,68 @@ fn tx_state_to_pg(state: TxState) -> TxStatus {
     }
 }
 
+/// Non-blocking termination bridge from `SessionRegistry` to PGWire's `CancelRegistry` and
+/// idle-connection reader loop. Never acquires `SessionRegistry` or `ActiveQueryRegistry` locks
+/// and never blocks or `.await`s inside `on_terminate`.
+struct PgTerminateSignal {
+    terminated: AtomicBool,
+    cancels: Arc<CancelRegistry>,
+    slot: std::sync::Mutex<Option<(i32, u64, i32)>>,
+    notify: Notify,
+}
+
+impl PgTerminateSignal {
+    fn new(cancels: Arc<CancelRegistry>) -> Self {
+        Self {
+            terminated: AtomicBool::new(false),
+            cancels,
+            slot: std::sync::Mutex::new(None),
+            notify: Notify::new(),
+        }
+    }
+
+    fn attach_cancel_slot(&self, pid: i32, generation: u64, secret: i32) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some((pid, generation, secret));
+        }
+        if self.terminated.load(Ordering::SeqCst) {
+            self.cancels.cancel_for_gen_sync(pid, generation, secret);
+        }
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+impl SessionTerminationHook for PgTerminateSignal {
+    fn on_terminate(&self, _reason: TerminationReason) {
+        self.terminated.store(true, Ordering::SeqCst);
+        let slot = self.slot.lock().ok().and_then(|g| *g);
+        if let Some((pid, generation, secret)) = slot {
+            self.cancels.cancel_for_gen_sync(pid, generation, secret);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+async fn send_admin_terminated(stream: &mut TcpStream) {
+    let _ = write_backend_message(
+        stream,
+        &BackendMessage::ErrorResponse {
+            severity: "FATAL".to_string(),
+            sqlstate: "57P01".to_string(),
+            message: "terminating connection due to administrator command".to_string(),
+        },
+    )
+    .await;
+    let _ = stream.flush().await;
+}
+
 async fn handle_pg_engine_conn(
     mut stream: TcpStream,
     config: PgServerConfig,
@@ -1342,6 +1405,8 @@ async fn handle_pg_engine_conn(
 ) -> Result<(), PgWireError> {
     let mut database = None;
     let mut username = None;
+    let mut application_name = None;
+    let peer_addr_redacted = stream.peer_addr().ok().map(|a| a.ip().to_string());
     let startup_tx_defaults;
 
     loop {
@@ -1361,6 +1426,8 @@ async fn handle_pg_engine_conn(
                         database = Some(v);
                     } else if k == "user" && !v.is_empty() {
                         username = Some(v);
+                    } else if k == "application_name" && !v.is_empty() {
+                        application_name = Some(v);
                     }
                 }
                 break;
@@ -1424,7 +1491,25 @@ async fn handle_pg_engine_conn(
         }
     };
 
-    let mut session = match adapter.open_session(creds, database.as_deref(), None).await {
+    let auth_method = if config.require_password.is_some() {
+        "password"
+    } else {
+        "trust_loopback"
+    };
+    let terminate_signal = Arc::new(PgTerminateSignal::new(Arc::clone(&cancels)));
+    let session_opts = AdapterSessionOptions {
+        protocol: SessionProtocol::PgWire,
+        auth_method: auth_method.to_string(),
+        peer_addr_redacted,
+        application_name,
+        tls_active: false,
+        terminate_hook: Some(Arc::clone(&terminate_signal) as Arc<dyn SessionTerminationHook>),
+    };
+
+    let mut session = match adapter
+        .open_session_with_options(creds, database.as_deref(), None, session_opts)
+        .await
+    {
         Ok(s) => s,
         Err(err) => {
             // Track D SQLSTATE contract: use 28P01 (invalid_password) for rejected
@@ -1492,6 +1577,13 @@ async fn handle_pg_engine_conn(
     let pid = cancel_guard.pid();
     let generation = cancel_guard.generation();
     let secret = cancel_guard.secret();
+    terminate_signal.attach_cancel_slot(pid, generation, secret);
+    if terminate_signal.is_terminated() || session.is_terminated() {
+        drop(cancel_guard);
+        let _ = session.logout();
+        send_admin_terminated(&mut stream).await;
+        return Ok(());
+    }
     let cancel_flag = Arc::clone(cancel_guard.cancel_flag());
     let cancel_ctx = PgCancelCtx {
         cancels: Arc::clone(&cancels),
@@ -1529,17 +1621,32 @@ async fn handle_pg_engine_conn(
     let mut skip_until_sync = false;
 
     loop {
-        let msg = match read_frontend_message(&mut stream, config.max_packet_bytes).await {
-            Ok(m) => m,
-            Err(PgWireError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+        if terminate_signal.is_terminated() || session.is_terminated() {
+            send_admin_terminated(&mut stream).await;
+            break;
+        }
+        let msg = tokio::select! {
+            biased;
+            _ = terminate_signal.notified() => {
+                send_admin_terminated(&mut stream).await;
                 break;
             }
-            Err(e) => {
-                drop(cancel_guard);
-                let _ = session.logout();
-                return Err(e);
+            res = read_frontend_message(&mut stream, config.max_packet_bytes) => match res {
+                Ok(m) => m,
+                Err(PgWireError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break;
+                }
+                Err(e) => {
+                    drop(cancel_guard);
+                    let _ = session.logout();
+                    return Err(e);
+                }
             }
         };
+        if terminate_signal.is_terminated() || session.is_terminated() {
+            send_admin_terminated(&mut stream).await;
+            break;
+        }
         if skip_until_sync {
             match &msg {
                 FrontendMessage::Parse { .. }
@@ -2653,6 +2760,7 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
     let addr = listener.local_addr()?;
     let cancels = Arc::new(CancelRegistry::new());
     let cancels_srv = Arc::clone(&cancels);
+    let adapter_srv = adapter.clone();
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (force_tx, mut force_rx) = watch::channel(false);
@@ -2704,7 +2812,8 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
             }
             if *force_rx.borrow() {
                 drained_cleanly = false;
-                cancelled_queries = cancels_srv.cancel_all().await;
+                let drained_sessions = adapter_srv.session_registry().drain_all();
+                cancelled_queries = cancels_srv.cancel_all().await.max(drained_sessions);
                 forced_connections = conns.len();
                 conns.abort_all();
                 while conns.join_next().await.is_some() {}
@@ -2723,7 +2832,8 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
                 _ = force_rx.changed() => {
                     if *force_rx.borrow() {
                         drained_cleanly = false;
-                        cancelled_queries = cancels_srv.cancel_all().await;
+                        let drained_sessions = adapter_srv.session_registry().drain_all();
+                        cancelled_queries = cancels_srv.cancel_all().await.max(drained_sessions);
                         forced_connections = conns.len();
                         conns.abort_all();
                         while conns.join_next().await.is_some() {}
@@ -2732,7 +2842,8 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
                 }
                 _ = &mut sleep_fut => {
                     drained_cleanly = false;
-                    cancelled_queries = cancels_srv.cancel_all().await;
+                    let drained_sessions = adapter_srv.session_registry().drain_all();
+                    cancelled_queries = cancels_srv.cancel_all().await.max(drained_sessions);
                     forced_connections = conns.len();
                     conns.abort_all();
                     while conns.join_next().await.is_some() {}
@@ -2741,6 +2852,7 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
             }
         }
 
+        let _ = adapter_srv.session_registry().drain_all();
         let _ = cancels_srv.clear();
 
         PgWireShutdownReport {
@@ -4406,5 +4518,115 @@ mod tests {
         drop(fillers);
         assert!(cancels.is_empty());
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn adr0038_pgwire_session_registry_idle_terminate_57p01_and_capacity_53300() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let engine = varta_core::Engine::open(varta_core::EngineConfig {
+            durability: varta_core::DurabilityMode::Disk {
+                data_dir: tmp.path().to_path_buf(),
+                disk_config: varta_engine_adapter::DiskConfig {
+                    encryption_key: Some(EncryptionKey::from_bytes([0x61; 32])),
+                    ..varta_engine_adapter::DiskConfig::default()
+                },
+            },
+            ..varta_core::EngineConfig::default()
+        })
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-sr-secret-pass".to_string());
+        engine.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let aq = Arc::new(varta_engine_adapter::ActiveQueryRegistry::default());
+        let sr = Arc::new(
+            varta_engine_adapter::SessionRegistry::with_active_query_registry(
+                varta_engine_adapter::SessionRegistryConfig {
+                    max_total_sessions: 1,
+                    max_sessions_per_tenant: 1,
+                    max_sessions_per_protocol: 1,
+                    max_preview_chars: 128,
+                },
+                Arc::clone(&aq),
+            ),
+        );
+        let adapter = ExperimentalEngineAdapter::from_engine_with_registries(
+            engine,
+            varta_engine_adapter::AdapterBudgets {
+                max_sessions: 8,
+                ..varta_engine_adapter::AdapterBudgets::default()
+            },
+            Arc::clone(&aq),
+            Arc::clone(&sr),
+        );
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let mut pg = spawn_bound_loopback_server_with_adapter_graceful(
+            "127.0.0.1:0".parse().expect("addr"),
+            PgServerConfig::default(),
+            adapter.clone(),
+            creds,
+        )
+        .await
+        .expect("spawn");
+
+        // 1. First client connects and registers in SessionRegistry as PgWire.
+        let (mut s1, _pid1, _sec1) = connect_and_startup(pg.local_addr, "owner", "default").await;
+        assert_eq!(sr.len(), 1);
+        assert_eq!(pg.cancels.len(), 1);
+        assert_eq!(adapter.active_session_count(), 1);
+        let admin = varta_core::SessionCallerContext::new("default", "owner", true);
+        let listed = sr.list_sessions(&admin).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].protocol, SessionProtocol::PgWire);
+        let sess_id = listed[0].session_id.clone();
+        let json = listed[0].to_json_value().to_string();
+        assert!(!json.contains("pg-sr-secret-pass"));
+
+        // 2. Second client rejected with SQLSTATE 53300 and zero leaks.
+        let mut s2 = TcpStream::connect(pg.local_addr).await.expect("connect s2");
+        send_startup(&mut s2, "owner", "default").await;
+        let (tag2, body2) = read_backend_msg(&mut s2).await;
+        assert_eq!(tag2, b'E');
+        assert!(String::from_utf8_lossy(&body2).contains("53300"));
+        assert_eq!(sr.len(), 1);
+        assert_eq!(pg.cancels.len(), 1);
+        assert_eq!(adapter.active_session_count(), 1);
+
+        // 3. Terminating the idle PGWire session immediately emits FATAL 57P01 and cleans up.
+        let outcome = sr
+            .terminate_session(&admin, &sess_id, TerminationReason::AdminRequested)
+            .expect("terminate");
+        assert!(matches!(
+            outcome,
+            varta_engine_adapter::TerminateSessionOutcome::TerminateRequested { .. }
+        ));
+        let (term_tag, term_body) =
+            tokio::time::timeout(Duration::from_secs(2), read_backend_msg(&mut s1))
+                .await
+                .expect("idle session must receive 57P01 promptly");
+        assert_eq!(term_tag, b'E');
+        let term_text = String::from_utf8_lossy(&term_body);
+        assert!(term_text.contains("57P01"), "body={term_text}");
+        assert!(term_text.contains("FATAL"), "body={term_text}");
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(sr.is_empty());
+        assert!(pg.cancels.is_empty());
+        assert!(aq.is_empty());
+        assert_eq!(adapter.active_session_count(), 0);
+
+        // 4. Graceful shutdown drains SessionRegistry & rejects subsequent PGWire startup with 53300.
+        let (s3, _, _) = connect_and_startup(pg.local_addr, "owner", "default").await;
+        assert_eq!(sr.len(), 1);
+        let _report = pg.shutdown_and_wait(Duration::from_millis(150)).await;
+        assert!(sr.is_draining());
+        assert!(sr.is_empty());
+        assert!(pg.cancels.is_empty());
+        assert!(aq.is_empty());
+        assert_eq!(adapter.active_session_count(), 0);
+        drop(s3);
     }
 }

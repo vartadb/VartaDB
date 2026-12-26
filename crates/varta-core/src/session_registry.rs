@@ -1952,7 +1952,7 @@ mod tests {
                     .with_terminate_hook(Arc::new(move |_reason| {
                         // Proves SessionRegistry mutex is NOT held while invoking the hook
                         // (re-entering reg.len() would deadlock under a held std::sync::Mutex).
-                        assert!(reg_for_hook.len() >= 1);
+                        assert!(!reg_for_hook.is_empty());
                         hook_a_hits_cb.fetch_add(1, Ordering::Relaxed);
                     })),
             )
@@ -2120,6 +2120,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic)]
     fn sr_neg_raii_drop_panic_prune_and_stale_guard_fencing() {
         let reg = SessionRegistry::new(16);
 

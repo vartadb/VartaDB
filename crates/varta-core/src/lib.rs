@@ -1950,6 +1950,17 @@ impl Engine {
         Ok(())
     }
 
+    /// Returns the explicitly assigned tenant ID for `username`, if any.
+    pub fn assigned_tenant(&self, username: &str) -> Result<Option<String>> {
+        Ok(self
+            .inner
+            .tenant_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("tenant_by_user lock poisoned"))?
+            .get(username)
+            .cloned())
+    }
+
     /// Assigns a collection to a tenant (`default` if unassigned) (`S05`, `ADR-0039`).
     ///
     /// Persists `VDBSECC2` before committing in-memory maps when durable security catalog is enabled.
@@ -2324,9 +2335,26 @@ impl Engine {
         req_id: &str,
         outcome: &str,
     ) {
+        self.record_admin_audit_for_tenant(
+            actor, "default", action, target, decision, req_id, outcome,
+        );
+    }
+
+    /// Appends a chained audit entry scoped to an explicit tenant ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_admin_audit_for_tenant(
+        &self,
+        actor: &str,
+        tenant_id: &str,
+        action: &str,
+        target: Option<&str>,
+        decision: &str,
+        req_id: &str,
+        outcome: &str,
+    ) {
         let _ = self.inner.chained_audit.append(
             actor,
-            "default",
+            tenant_id,
             action,
             target.map(ToString::to_string),
             decision,

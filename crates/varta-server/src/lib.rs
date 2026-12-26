@@ -29,7 +29,9 @@ use uuid::Uuid;
 use varta_core::{
     parse_vql_contract_def, parse_vql_guarded_mutation, AdmissionPermit, CancelToken, CdcOp,
     ContractAccess, Engine, LivenessConfig, LivenessState, MemoryReservation, PressureLevel,
-    RegisteredContractInfo, WorkloadClass,
+    RegisteredContractInfo, SessionCallerContext, SessionGuard, SessionId, SessionProtocol,
+    SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
+    TerminateSessionOutcome, TerminationReason, WorkloadClass,
 };
 use varta_protocol::{
     decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
@@ -87,6 +89,7 @@ struct AppState {
     limits: Limits,
     backup_root_dir: Option<PathBuf>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
     draining: Arc<AtomicBool>,
 }
 
@@ -146,12 +149,18 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
             }
         }
     }
+    let active_queries = Arc::new(varta_core::ActiveQueryRegistry::default());
+    let session_registry = Arc::new(SessionRegistry::with_active_query_registry(
+        SessionRegistryConfig::default(),
+        Arc::clone(&active_queries),
+    ));
     AppState {
         engine,
         databases: Arc::new(RwLock::new(map)),
         limits,
         backup_root_dir,
-        active_queries: Arc::new(varta_core::ActiveQueryRegistry::default()),
+        active_queries,
+        session_registry,
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -169,6 +178,23 @@ pub fn build_router_with_backup_root(
     backup_root_dir: Option<PathBuf>,
 ) -> Router {
     let state = init_app_state(engine, limits, backup_root_dir);
+    build_router_from_state(state, max_body_bytes)
+}
+
+/// Builds the [`axum::Router`] sharing caller-supplied [`varta_core::ActiveQueryRegistry`] and
+/// [`SessionRegistry`] instances (e.g., for unified cross-protocol session management or bounded
+/// capacity testing).
+pub fn build_router_with_registries(
+    engine: Engine,
+    limits: Limits,
+    max_body_bytes: usize,
+    backup_root_dir: Option<PathBuf>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
+) -> Router {
+    let mut state = init_app_state(engine, limits, backup_root_dir);
+    state.active_queries = active_queries;
+    state.session_registry = session_registry;
     build_router_from_state(state, max_body_bytes)
 }
 
@@ -212,6 +238,11 @@ fn build_router_from_state(state: AppState, max_body_bytes: usize) -> Router {
             axum::routing::put(admin_update_user_grants),
         )
         .route("/v1/admin/audit", get(admin_audit))
+        .route("/v1/admin/sessions", get(admin_list_sessions))
+        .route(
+            "/v1/admin/sessions/{id}/terminate",
+            post(admin_terminate_session),
+        )
         .route("/v1/admin/backup", post(admin_backup))
         .route("/v1/admin/restore", post(admin_restore))
         .route("/v1/admin/checkpoint", post(admin_checkpoint))
@@ -259,12 +290,14 @@ pub struct ServerShutdownReport {
 pub struct ServerForceCancel {
     force_tx: watch::Sender<bool>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
 }
 
 impl ServerForceCancel {
-    /// Cooperatively cancels active HTTP queries and signals transport tasks to abort.
+    /// Cooperatively cancels active HTTP sessions/queries and signals transport tasks to abort.
     pub fn trigger(&self) -> usize {
-        let cancelled = self.active_queries.cancel_all();
+        let drained = self.session_registry.drain_all();
+        let cancelled = self.active_queries.cancel_all().max(drained);
         let _ = self.force_tx.send(true);
         cancelled
     }
@@ -276,6 +309,7 @@ pub struct ServerHandle {
     pub local_addr: SocketAddr,
     draining: Arc<AtomicBool>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
     shutdown_tx: watch::Sender<bool>,
     force_tx: watch::Sender<bool>,
     deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -304,7 +338,13 @@ impl ServerHandle {
         ServerForceCancel {
             force_tx: self.force_tx.clone(),
             active_queries: Arc::clone(&self.active_queries),
+            session_registry: Arc::clone(&self.session_registry),
         }
+    }
+
+    /// Returns a handle to the server's unified [`SessionRegistry`].
+    pub fn session_registry(&self) -> &Arc<SessionRegistry> {
+        &self.session_registry
     }
 
     /// Stops accepting new HTTP connections and drains in-flight connections up to
@@ -412,6 +452,8 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
     let draining = Arc::clone(&state.draining);
     let active_queries = Arc::clone(&state.active_queries);
     let active_queries_srv = Arc::clone(&active_queries);
+    let session_registry = Arc::clone(&state.session_registry);
+    let session_registry_srv = Arc::clone(&session_registry);
     let primary_engine_handle = engine.clone();
     let app = build_router_from_state(state, config.max_body_bytes);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -514,7 +556,8 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
             }
             if *force_rx.borrow() {
                 drained_cleanly = false;
-                cancelled_queries = active_queries_srv.cancel_all();
+                let drained = session_registry_srv.drain_all();
+                cancelled_queries = active_queries_srv.cancel_all().max(drained);
                 forced_connections += conns.len();
                 conns.abort_all();
                 while conns.join_next().await.is_some() {}
@@ -536,7 +579,8 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
                 _ = force_rx.changed() => {
                     if *force_rx.borrow() {
                         drained_cleanly = false;
-                        cancelled_queries = active_queries_srv.cancel_all();
+                        let drained = session_registry_srv.drain_all();
+                        cancelled_queries = active_queries_srv.cancel_all().max(drained);
                         forced_connections += conns.len();
                         conns.abort_all();
                         while conns.join_next().await.is_some() {}
@@ -545,7 +589,8 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
                 }
                 _ = &mut sleep_fut => {
                     drained_cleanly = false;
-                    cancelled_queries = active_queries_srv.cancel_all();
+                    let drained = session_registry_srv.drain_all();
+                    cancelled_queries = active_queries_srv.cancel_all().max(drained);
                     forced_connections += conns.len();
                     conns.abort_all();
                     while conns.join_next().await.is_some() {}
@@ -553,6 +598,8 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
                 }
             }
         }
+
+        let _ = session_registry_srv.drain_all();
 
         ServerShutdownReport {
             drained_connections,
@@ -567,6 +614,7 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         local_addr,
         draining,
         active_queries,
+        session_registry,
         shutdown_tx,
         force_tx,
         deadline_tx,
@@ -683,6 +731,7 @@ impl IntoResponse for ApiError {
             | ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         });
 
+        let sqlstate = self.err.pg_sqlstate().to_string();
         let message = match self.err.code {
             ErrorCode::Internal | ErrorCode::StorageError | ErrorCode::Corruption => {
                 error!(
@@ -698,7 +747,7 @@ impl IntoResponse for ApiError {
 
         let body = Json(ErrorResponse {
             code: self.err.code,
-            sqlstate: Some(self.err.code.sqlstate().to_string()),
+            sqlstate: Some(sqlstate),
             message,
             request_id: self.request_id,
         });
@@ -937,6 +986,8 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
         serializable_isolation: true,
         query_cancel: true,
+        // Kept honestly UNSUPPORTED until live Studio Phase 6 E2E passes (ADR-0038).
+        sessions_management: "UNSUPPORTED".to_string(),
     })
 }
 
@@ -1328,7 +1379,7 @@ async fn query(
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<(HeaderMap, Json<QueryResponse>), ApiError> {
-    if state.draining.load(Ordering::Acquire) {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
         return Err(api_draining());
     }
     let (db_name, db_engine) = state.resolve_database(&headers)?;
@@ -1345,13 +1396,23 @@ async fn query(
         .get("x-varta-query-id")
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
-    let actor_tenant = resolve_verified_tenant(&headers, &db_name, session.principal())?;
+    let caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
+    let (session_id, session_guard) = register_http_session(
+        &state,
+        &headers,
+        &caller,
+        &db_name,
+        "bearer",
+        SessionState::Idle,
+        cancel_token.clone(),
+    )?;
     let (query_id, _reg_guard) = state
         .active_queries
         .register(
             requested_qid,
             db_name,
-            actor_tenant,
+            caller.tenant_id,
             session.principal().username.clone(),
             match req.language {
                 QueryLanguage::VartaQl => "vartaql",
@@ -1360,6 +1421,14 @@ async fn query(
             cancel_token.clone(),
         )
         .map_err(api_err)?;
+    session_guard
+        .set_active_query(
+            Some(query_id.clone()),
+            Some(&req.vql),
+            Some(cancel_token.clone()),
+        )
+        .map_err(api_err)?;
+    let _clear_active = ClearActiveQueryOnDrop(&session_guard);
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
@@ -1387,7 +1456,54 @@ async fn query(
     if let Ok(val) = axum::http::HeaderValue::from_str(&query_id) {
         resp_headers.insert("x-varta-query-id", val);
     }
+    if let Ok(val) = axum::http::HeaderValue::from_str(session_id.as_str()) {
+        resp_headers.insert("x-varta-session-id", val);
+    }
     Ok((resp_headers, Json(encode_query_output(out))))
+}
+
+struct ClearActiveQueryOnDrop<'a>(&'a SessionGuard);
+
+impl Drop for ClearActiveQueryOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_active_query(None, None, None);
+    }
+}
+
+fn register_http_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller: &SessionCallerContext,
+    db_name: &str,
+    auth_method: &str,
+    initial_state: SessionState,
+    cancel_token: CancelToken,
+) -> std::result::Result<(SessionId, SessionGuard), ApiError> {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
+        return Err(api_draining());
+    }
+    let mut reg = SessionRegistration::new(
+        SessionProtocol::Http,
+        caller.tenant_id.clone(),
+        db_name.to_string(),
+        caller.username.clone(),
+    )
+    .with_auth_method(auth_method)
+    .with_initial_state(initial_state)
+    .with_cancel_token(cancel_token);
+    if let Some(ua) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        reg = reg.with_application_name(ua);
+    }
+    state.session_registry.register(reg).map_err(|err| {
+        if state.session_registry.is_draining() {
+            api_draining()
+        } else {
+            api_err(err)
+        }
+    })
 }
 
 async fn list_active_queries(
@@ -1397,12 +1513,11 @@ async fn list_active_queries(
     let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
-    let principal = session.principal();
-    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
-    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
     let list = state
         .active_queries
-        .list_for_actor(&actor_tenant, &principal.username, is_admin)
+        .list_for_actor(&caller.tenant_id, &caller.username, caller.is_admin)
         .map_err(api_err)?;
     let items: Vec<serde_json::Value> = list
         .into_iter()
@@ -1430,12 +1545,16 @@ async fn cancel_query(
     let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
-    let principal = session.principal();
-    let actor_tenant = resolve_verified_tenant(&headers, &db_name, principal)?;
-    let is_admin = principal.has_permission(Permission::Admin, "*");
+    let caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
     let outcome = state
         .active_queries
-        .cancel_query(&query_id, &actor_tenant, &principal.username, is_admin)
+        .cancel_query(
+            &query_id,
+            &caller.tenant_id,
+            &caller.username,
+            caller.is_admin,
+        )
         .map_err(api_err)?;
     Ok(Json(serde_json::json!({
         "query_id": query_id,
@@ -1443,26 +1562,37 @@ async fn cancel_query(
     })))
 }
 
-/// Validates optional `X-Varta-Tenant` against authenticated principal authorization.
-/// Unprivileged callers cannot spoof another tenant identity via request header.
-fn resolve_verified_tenant(
+/// Resolves the authoritative tenant and admin context for session & active-query APIs.
+/// Assigned users are pinned strictly to `Engine::assigned_tenant`; mismatched
+/// `X-Varta-Tenant` headers always fail closed with `403 Forbidden` (no spoofing even by admins).
+fn resolve_session_caller_context(
     headers: &HeaderMap,
     db_name: &str,
+    db_engine: &Engine,
     principal: &varta_security::Principal,
-) -> std::result::Result<String, ApiError> {
+) -> std::result::Result<SessionCallerContext, ApiError> {
+    let assigned = db_engine
+        .assigned_tenant(&principal.username)
+        .map_err(api_err)?;
+    let authoritative_tenant = assigned.unwrap_or_else(|| db_name.to_string());
     let requested = headers
         .get("x-varta-tenant")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match requested {
-        None => Ok(db_name.to_string()),
-        Some(t) if t == db_name => Ok(t.to_string()),
-        Some(t) if principal.has_permission(Permission::Admin, "*") => Ok(t.to_string()),
-        Some(_) => Err(api_err(VartaError::forbidden(
-            "X-Varta-Tenant does not match authorized database scope",
-        ))),
+    if let Some(t) = requested {
+        if t != authoritative_tenant {
+            return Err(api_err(VartaError::forbidden(
+                "X-Varta-Tenant does not match authorized tenant scope",
+            )));
+        }
     }
+    let is_admin = principal.has_permission(Permission::Admin, "*");
+    Ok(SessionCallerContext::new(
+        authoritative_tenant,
+        principal.username.clone(),
+        is_admin,
+    ))
 }
 
 async fn begin_txn(
@@ -1470,7 +1600,7 @@ async fn begin_txn(
     headers: HeaderMap,
     body: Option<Json<BeginTxnRequest>>,
 ) -> std::result::Result<Json<BeginTxnResponse>, ApiError> {
-    if state.draining.load(Ordering::Acquire) {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
         return Err(api_draining());
     }
     let (_db_name, db_engine) = state.resolve_database(&headers)?;
@@ -1510,7 +1640,10 @@ async fn txn_query(
     Path(id): Path<String>,
     Json(req): Json<QueryRequest>,
 ) -> std::result::Result<Json<QueryResponse>, ApiError> {
-    let (_db_name, db_engine) = state.resolve_database(&headers)?;
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
+        return Err(api_draining());
+    }
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let txn_id: TxnId = serde_json::from_value(serde_json::Value::String(id))
@@ -1522,6 +1655,35 @@ async fn txn_query(
     let (_permit, _mem_res) = admit_and_reserve(&db_engine, workload, mem_bytes).await?;
 
     let cancel_token = CancelToken::new();
+    let caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
+    let (_session_id, session_guard) = register_http_session(
+        &state,
+        &headers,
+        &caller,
+        &db_name,
+        "bearer",
+        SessionState::InTransaction,
+        cancel_token.clone(),
+    )?;
+    let (query_id, _reg_guard) = state
+        .active_queries
+        .register(
+            None,
+            db_name,
+            caller.tenant_id,
+            session.principal().username.clone(),
+            match req.language {
+                QueryLanguage::VartaQl => "vartaql",
+                QueryLanguage::Sql => "sql",
+            },
+            cancel_token.clone(),
+        )
+        .map_err(api_err)?;
+    session_guard
+        .set_active_query(Some(query_id), Some(&req.vql), Some(cancel_token.clone()))
+        .map_err(api_err)?;
+    let _clear_active = ClearActiveQueryOnDrop(&session_guard);
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
@@ -1846,6 +2008,148 @@ async fn admin_audit(
         chain_valid,
         entries: dto_entries,
     }))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AdminSessionsQuery {
+    database: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TerminateSessionBody {
+    expected_generation: Option<u64>,
+}
+
+/// Internal/experimental engine-side admin session enumeration endpoint (`ADR-0038`).
+/// Strictly scoped to `caller.tenant_id`; `/v1/capabilities.sessions_management` remains
+/// `"UNSUPPORTED"` until live Studio Phase 6 E2E passes.
+async fn admin_list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminSessionsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let mut caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
+    if let Some(ref db_filter) = query.database {
+        let trimmed = db_filter.trim();
+        if trimmed != "default" {
+            Engine::validate_database_name(trimmed).map_err(api_err)?;
+        }
+        caller = caller.with_database(trimmed);
+    } else if db_name != "default" {
+        caller = caller.with_database(&db_name);
+    }
+    let req_id = Uuid::new_v4().to_string();
+    let sessions = match state.session_registry.list_sessions(&caller) {
+        Ok(list) => list,
+        Err(err) => {
+            db_engine.record_admin_audit_for_tenant(
+                &caller.username,
+                &caller.tenant_id,
+                "list_sessions",
+                caller.database.as_deref(),
+                "deny",
+                &req_id,
+                err.code.as_str(),
+            );
+            return Err(api_err(err));
+        }
+    };
+    db_engine.record_admin_audit_for_tenant(
+        &caller.username,
+        &caller.tenant_id,
+        "list_sessions",
+        caller.database.as_deref(),
+        "allow",
+        &req_id,
+        "ok",
+    );
+    let items: Vec<serde_json::Value> = sessions.into_iter().map(|s| s.to_json_value()).collect();
+    Ok(Json(serde_json::json!({
+        "experimental": true,
+        "sessions_management": "UNSUPPORTED",
+        "sessions": items,
+    })))
+}
+
+/// Internal/experimental engine-side session termination endpoint (`ADR-0038`).
+/// Allows same-tenant admins and same-tenant session owners; cross-tenant targets return
+/// non-disclosing `404 Not Found` (`"session not found"`).
+async fn admin_terminate_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    body: axum::body::Bytes,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let (db_name, db_engine) = state.resolve_database(&headers)?;
+    let token = extract_bearer(&headers)?;
+    let session = db_engine.authenticate_token(token).map_err(api_err)?;
+    let caller =
+        resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
+    let session_id = SessionId::parse_opaque(&raw_id).map_err(api_err)?;
+    let expected_generation = if body.is_empty() {
+        None
+    } else {
+        let parsed: TerminateSessionBody = serde_json::from_slice(&body)
+            .map_err(|_| api_err(VartaError::invalid_query("invalid terminate request body")))?;
+        parsed.expected_generation
+    };
+    let reason = if caller.is_admin {
+        TerminationReason::AdminRequested
+    } else {
+        TerminationReason::SelfRequested
+    };
+    let req_id = Uuid::new_v4().to_string();
+    let outcome = match state.session_registry.terminate_session_fenced(
+        &caller,
+        &session_id,
+        expected_generation,
+        reason,
+    ) {
+        Ok(out) => out,
+        Err(err) => {
+            db_engine.record_admin_audit_for_tenant(
+                &caller.username,
+                &caller.tenant_id,
+                "terminate_session",
+                Some(session_id.as_str()),
+                "deny",
+                &req_id,
+                err.code.as_str(),
+            );
+            return Err(api_err(err));
+        }
+    };
+    let (status, generation, cancelled_query_id) = match outcome {
+        TerminateSessionOutcome::TerminateRequested {
+            generation,
+            cancelled_query_id,
+            ..
+        } => ("terminate_requested", generation, cancelled_query_id),
+        TerminateSessionOutcome::AlreadyTerminating { generation, .. } => {
+            ("already_terminating", generation, None)
+        }
+    };
+    db_engine.record_admin_audit_for_tenant(
+        &caller.username,
+        &caller.tenant_id,
+        "terminate_session",
+        Some(session_id.as_str()),
+        "allow",
+        &req_id,
+        status,
+    );
+    Ok(Json(serde_json::json!({
+        "experimental": true,
+        "sessions_management": "UNSUPPORTED",
+        "session_id": session_id.as_str(),
+        "generation": generation,
+        "status": status,
+        "cancelled_query_id": cancelled_query_id,
+    })))
 }
 
 fn validate_safe_backup_label(label: &str, kind: &str) -> std::result::Result<(), ApiError> {

@@ -24,9 +24,11 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use varta_core::{
-    resolve_language_version, DurabilityMode, Engine, EngineConfig, PositionalRows, QueryLanguage,
-    Session, SqlDialect, DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION,
-    SQL_COMPATIBILITY_PROFILE,
+    resolve_language_version, ActiveQueryGuard, ActiveQueryRegistry, DurabilityMode, Engine,
+    EngineConfig, PositionalRows, QueryLanguage, Session, SessionGuard, SessionId, SessionMetadata,
+    SessionProtocol, SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
+    SessionTerminationHook, SqlDialect, TerminateSessionOutcome, TerminationReason,
+    DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
 };
 pub use varta_query::{Params, QueryOutput};
 pub use varta_security::{
@@ -61,7 +63,7 @@ pub enum AdapterError {
     NoActiveTransaction,
     #[error("[26000] unknown prepared statement '{0}'")]
     UnknownPreparedStatement(String),
-    #[error("[28000] session limit exceeded (max {0})")]
+    #[error("[53300] session limit exceeded (max {0})")]
     SessionLimitExceeded(usize),
 }
 
@@ -75,7 +77,7 @@ impl AdapterError {
             Self::TransactionAlreadyActive => "25001",
             Self::NoActiveTransaction => "25P01",
             Self::UnknownPreparedStatement(_) => "26000",
-            Self::SessionLimitExceeded(_) => "28000",
+            Self::SessionLimitExceeded(_) => "53300",
         }
     }
 
@@ -289,21 +291,85 @@ pub struct PreparedStatement {
     pub language_version: Option<String>,
 }
 
+/// Metadata and cooperative termination options for opening an [`AdapterSession`].
+#[derive(Clone)]
+pub struct AdapterSessionOptions {
+    pub protocol: SessionProtocol,
+    pub auth_method: String,
+    pub peer_addr_redacted: Option<String>,
+    pub application_name: Option<String>,
+    pub tls_active: bool,
+    pub terminate_hook: Option<Arc<dyn SessionTerminationHook>>,
+}
+
+impl std::fmt::Debug for AdapterSessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdapterSessionOptions")
+            .field("protocol", &self.protocol)
+            .field("auth_method", &self.auth_method)
+            .field("peer_addr_redacted", &self.peer_addr_redacted)
+            .field("application_name", &self.application_name)
+            .field("tls_active", &self.tls_active)
+            .field("has_terminate_hook", &self.terminate_hook.is_some())
+            .field("credentials", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Default for AdapterSessionOptions {
+    fn default() -> Self {
+        Self {
+            protocol: SessionProtocol::Bridge,
+            auth_method: "password".to_string(),
+            peer_addr_redacted: None,
+            application_name: None,
+            tls_active: false,
+            terminate_hook: None,
+        }
+    }
+}
+
 /// Experimental engine adapter wrapping [`varta_core::Engine`].
 ///
 /// Enforces native authentication, tenant/database selection, session budgets,
-/// and delegates all query and transaction execution to `varta-core`.
+/// unified [`SessionRegistry`] lifecycle tracking (`ADR-0038`), shared
+/// [`ActiveQueryRegistry`] binding, and delegates all query and transaction execution
+/// to `varta-core`.
 #[derive(Debug, Clone)]
 pub struct ExperimentalEngineAdapter {
     primary_engine: Engine,
     databases: Arc<Mutex<BTreeMap<String, Engine>>>,
     budgets: AdapterBudgets,
     active_sessions: Arc<AtomicUsize>,
+    active_queries: Arc<ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
 }
 
 impl ExperimentalEngineAdapter {
     /// Wraps an already-opened [`Engine`] instance without reopening or re-locking its data directory.
     pub fn from_engine(engine: Engine, budgets: AdapterBudgets) -> Self {
+        let active_queries = Arc::new(ActiveQueryRegistry::default());
+        let cap = budgets.max_sessions.max(1);
+        let session_registry = Arc::new(SessionRegistry::with_active_query_registry(
+            SessionRegistryConfig {
+                max_total_sessions: cap,
+                max_sessions_per_tenant: cap,
+                max_sessions_per_protocol: cap,
+                ..SessionRegistryConfig::default()
+            },
+            Arc::clone(&active_queries),
+        ));
+        Self::from_engine_with_registries(engine, budgets, active_queries, session_registry)
+    }
+
+    /// Wraps an already-opened [`Engine`] sharing caller-supplied [`ActiveQueryRegistry`] and
+    /// [`SessionRegistry`] instances across multiple protocol listeners (e.g., HTTP + PGWire).
+    pub fn from_engine_with_registries(
+        engine: Engine,
+        budgets: AdapterBudgets,
+        active_queries: Arc<ActiveQueryRegistry>,
+        session_registry: Arc<SessionRegistry>,
+    ) -> Self {
         let mut dbs = BTreeMap::new();
         dbs.insert("default".to_string(), engine.clone());
         Self {
@@ -311,6 +377,8 @@ impl ExperimentalEngineAdapter {
             databases: Arc::new(Mutex::new(dbs)),
             budgets,
             active_sessions: Arc::new(AtomicUsize::new(0)),
+            active_queries,
+            session_registry,
         }
     }
 
@@ -346,6 +414,16 @@ impl ExperimentalEngineAdapter {
     /// Returns the underlying primary [`Engine`] reference.
     pub fn engine(&self) -> &Engine {
         &self.primary_engine
+    }
+
+    /// Returns the shared [`ActiveQueryRegistry`] bound to this adapter.
+    pub fn active_queries(&self) -> &Arc<ActiveQueryRegistry> {
+        &self.active_queries
+    }
+
+    /// Returns the shared [`SessionRegistry`] bound to this adapter (`ADR-0038`).
+    pub fn session_registry(&self) -> &Arc<SessionRegistry> {
+        &self.session_registry
     }
 
     /// Returns the configured [`AdapterBudgets`].
@@ -402,6 +480,19 @@ impl ExperimentalEngineAdapter {
         database: Option<&str>,
         tenant_id: Option<String>,
     ) -> Result<AdapterSession, AdapterError> {
+        self.open_session_with_options(creds, database, tenant_id, AdapterSessionOptions::default())
+            .await
+    }
+
+    /// Authenticates credentials and opens an [`AdapterSession`] with explicit protocol metadata
+    /// and cooperative termination hook registered in [`SessionRegistry`].
+    pub async fn open_session_with_options(
+        &self,
+        creds: Credentials,
+        database: Option<&str>,
+        tenant_id: Option<String>,
+        options: AdapterSessionOptions,
+    ) -> Result<AdapterSession, AdapterError> {
         let cur = self.active_sessions.fetch_add(1, Ordering::SeqCst);
         if cur >= self.budgets.max_sessions {
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);
@@ -428,24 +519,7 @@ impl ExperimentalEngineAdapter {
             }
         };
 
-        Ok(AdapterSession {
-            session_id: Uuid::new_v4().to_string(),
-            engine,
-            session,
-            database: db_name,
-            tenant_id,
-            budgets: self.budgets,
-            active_txn: None,
-            active_txn_isolation: None,
-            active_txn_read_only: false,
-            active_txn_has_query: false,
-            default_isolation: None,
-            default_read_only: false,
-            tx_state: TxState::Idle,
-            prepared: BTreeMap::new(),
-            active_sessions: Arc::clone(&self.active_sessions),
-            closed: false,
-        })
+        self.register_adapter_session(engine, session, db_name, tenant_id, options)
     }
 
     /// Authenticates an existing bearer [`AuthToken`] into an [`AdapterSession`].
@@ -454,6 +528,22 @@ impl ExperimentalEngineAdapter {
         token: AuthToken,
         database: Option<&str>,
         tenant_id: Option<String>,
+    ) -> Result<AdapterSession, AdapterError> {
+        let opts = AdapterSessionOptions {
+            auth_method: "bearer".to_string(),
+            ..AdapterSessionOptions::default()
+        };
+        self.open_session_with_token_and_options(token, database, tenant_id, opts)
+            .await
+    }
+
+    /// Authenticates an existing bearer [`AuthToken`] with explicit session registry metadata.
+    pub async fn open_session_with_token_and_options(
+        &self,
+        token: AuthToken,
+        database: Option<&str>,
+        tenant_id: Option<String>,
+        options: AdapterSessionOptions,
     ) -> Result<AdapterSession, AdapterError> {
         let cur = self.active_sessions.fetch_add(1, Ordering::SeqCst);
         if cur >= self.budgets.max_sessions {
@@ -480,12 +570,60 @@ impl ExperimentalEngineAdapter {
             }
         };
 
+        self.register_adapter_session(engine, session, db_name, tenant_id, options)
+    }
+
+    fn register_adapter_session(
+        &self,
+        engine: Engine,
+        session: Session,
+        db_name: String,
+        tenant_id: Option<String>,
+        options: AdapterSessionOptions,
+    ) -> Result<AdapterSession, AdapterError> {
+        let effective_tenant = match tenant_id {
+            Some(t) => t,
+            None => engine
+                .assigned_tenant(&session.principal().username)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| db_name.clone()),
+        };
+
+        let mut reg = SessionRegistration::new(
+            options.protocol,
+            effective_tenant.clone(),
+            db_name.clone(),
+            session.principal().username.clone(),
+        )
+        .with_auth_method(options.auth_method)
+        .with_tls_active(options.tls_active);
+        if let Some(peer) = options.peer_addr_redacted {
+            reg = reg.with_peer_addr_redacted(peer);
+        }
+        if let Some(app) = options.application_name {
+            reg = reg.with_application_name(app);
+        }
+        if let Some(hook) = options.terminate_hook {
+            reg = reg.with_terminate_hook(hook);
+        }
+
+        let (session_id, session_guard) = match self.session_registry.register(reg) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = session.logout();
+                self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+                return Err(err.into());
+            }
+        };
+
         Ok(AdapterSession {
-            session_id: Uuid::new_v4().to_string(),
+            session_id: session_id.as_str().to_string(),
+            typed_session_id: session_id,
             engine,
             session,
             database: db_name,
-            tenant_id,
+            tenant_id: Some(effective_tenant),
             budgets: self.budgets,
             active_txn: None,
             active_txn_isolation: None,
@@ -496,6 +634,8 @@ impl ExperimentalEngineAdapter {
             tx_state: TxState::Idle,
             prepared: BTreeMap::new(),
             active_sessions: Arc::clone(&self.active_sessions),
+            active_queries: Arc::clone(&self.active_queries),
+            session_guard: Some(session_guard),
             closed: false,
         })
     }
@@ -549,6 +689,7 @@ impl ExperimentalEngineAdapter {
     /// holding its mutex across `.await` so no detached blocking worker retains an
     /// `Arc<EngineInner>` holding a storage directory lock after `drop(self)`. Idempotent.
     pub async fn shutdown_and_wait(&self) {
+        let _ = self.session_registry.drain_all();
         self.primary_engine.shutdown_and_wait().await;
         let dbs: Vec<Engine> = self
             .databases
@@ -585,6 +726,7 @@ impl ExperimentalEngineAdapter {
 #[derive(Debug)]
 pub struct AdapterSession {
     session_id: String,
+    typed_session_id: SessionId,
     engine: Engine,
     session: Session,
     database: String,
@@ -599,11 +741,27 @@ pub struct AdapterSession {
     tx_state: TxState,
     prepared: BTreeMap<String, PreparedStatement>,
     active_sessions: Arc<AtomicUsize>,
+    active_queries: Arc<ActiveQueryRegistry>,
+    session_guard: Option<SessionGuard>,
     closed: bool,
+}
+
+struct ActiveQueryBinding<'a> {
+    session_guard: Option<&'a SessionGuard>,
+    _active_query_guard: ActiveQueryGuard,
+}
+
+impl Drop for ActiveQueryBinding<'_> {
+    fn drop(&mut self) {
+        if let Some(sg) = self.session_guard {
+            let _ = sg.set_active_query(None, None, None);
+        }
+    }
 }
 
 impl Drop for AdapterSession {
     fn drop(&mut self) {
+        let _ = self.session_guard.take();
         if !self.closed {
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);
             self.closed = true;
@@ -614,6 +772,60 @@ impl Drop for AdapterSession {
 impl AdapterSession {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    /// Returns the opaque generation-fenced [`SessionId`] registered in [`SessionRegistry`].
+    pub fn typed_session_id(&self) -> &SessionId {
+        &self.typed_session_id
+    }
+
+    /// Returns `true` if cooperative session termination has been requested.
+    pub fn is_terminated(&self) -> bool {
+        self.session_guard
+            .as_ref()
+            .is_some_and(SessionGuard::is_terminated)
+    }
+
+    /// Returns the recorded [`TerminationReason`] when session termination was requested.
+    pub fn termination_reason(&self) -> Option<TerminationReason> {
+        self.session_guard
+            .as_ref()
+            .and_then(SessionGuard::terminate_reason)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_active_query<'a>(
+        active_queries: &ActiveQueryRegistry,
+        session_guard: Option<&'a SessionGuard>,
+        database: &str,
+        tenant_id: &str,
+        username: &str,
+        language: QueryLanguage,
+        raw_query: &str,
+        cancel_token: &varta_core::CancelToken,
+    ) -> Result<ActiveQueryBinding<'a>, AdapterError> {
+        if session_guard.is_some_and(SessionGuard::is_terminated) {
+            return Err(AdapterError::Cancelled);
+        }
+        let lang_label = match language {
+            QueryLanguage::VartaQl => "vartaql",
+            QueryLanguage::Sql => "sql",
+        };
+        let (query_id, aq_guard) = active_queries.register(
+            None,
+            database,
+            tenant_id,
+            username,
+            lang_label,
+            cancel_token.clone(),
+        )?;
+        if let Some(sg) = session_guard {
+            sg.set_active_query(Some(query_id), Some(raw_query), Some(cancel_token.clone()))?;
+        }
+        Ok(ActiveQueryBinding {
+            session_guard,
+            _active_query_guard: aq_guard,
+        })
     }
 
     pub fn principal(&self) -> &Principal {
@@ -782,6 +994,9 @@ impl AdapterSession {
         self.active_txn_read_only = eff_ro;
         self.active_txn_has_query = false;
         self.tx_state = TxState::InTransaction;
+        if let Some(ref sg) = self.session_guard {
+            let _ = sg.set_in_transaction(true);
+        }
         Ok(txn_id)
     }
 
@@ -797,6 +1012,9 @@ impl AdapterSession {
                 self.active_txn_read_only = false;
                 self.active_txn_has_query = false;
                 self.tx_state = TxState::Idle;
+                if let Some(ref sg) = self.session_guard {
+                    let _ = sg.set_in_transaction(false);
+                }
                 Ok(0)
             }
             TxState::InTransaction => {
@@ -811,6 +1029,9 @@ impl AdapterSession {
                 // `Ok` and `Err` (e.g. SQLSTATE 40001), so the session must return to `Idle`.
                 let res = self.session.commit_managed(txn_id).await;
                 self.tx_state = TxState::Idle;
+                if let Some(ref sg) = self.session_guard {
+                    let _ = sg.set_in_transaction(false);
+                }
                 let seq = res?;
                 Ok(seq)
             }
@@ -828,6 +1049,9 @@ impl AdapterSession {
         self.active_txn_has_query = false;
         let res = self.session.rollback_managed(txn_id);
         self.tx_state = TxState::Idle;
+        if let Some(ref sg) = self.session_guard {
+            let _ = sg.set_in_transaction(false);
+        }
         Ok(res?)
     }
 
@@ -910,29 +1134,55 @@ impl AdapterSession {
         if self.active_txn.is_some() {
             self.active_txn_has_query = true;
         }
-        let fut = async {
-            match self.active_txn {
-                Some(txn_id) => {
-                    self.session
-                        .query_managed_with_sql_dialect(txn_id, sql, params, sql_dialect)
-                        .await
+        let cancel_token = varta_core::CancelToken::new();
+        let tenant = self.tenant_id.as_deref().unwrap_or(&self.database);
+        let raw_result = {
+            let _query_binding = Self::bind_active_query(
+                &self.active_queries,
+                self.session_guard.as_ref(),
+                &self.database,
+                tenant,
+                &self.session.principal().username,
+                QueryLanguage::Sql,
+                sql,
+                &cancel_token,
+            )?;
+            let fut = async {
+                match self.active_txn {
+                    Some(txn_id) => {
+                        self.session
+                            .query_managed_with_sql_dialect_cancel(
+                                txn_id,
+                                sql,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.session
+                            .query_with_sql_dialect_cancel(
+                                sql,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
                 }
-                None => {
-                    self.session
-                        .query_with_sql_dialect(sql, params, sql_dialect)
-                        .await
+            };
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                    cancel_token.cancel();
+                    return Err(AdapterError::BudgetExceeded(format!(
+                        "query timeout {:?} exceeded",
+                        self.budgets.query_timeout
+                    )));
                 }
+                res = fut => res,
             }
-        };
-        let raw_result = tokio::select! {
-            biased;
-            _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                return Err(AdapterError::BudgetExceeded(format!(
-                    "query timeout {:?} exceeded",
-                    self.budgets.query_timeout
-                )));
-            }
-            res = fut => res,
         };
         match raw_result {
             Ok(out) => self.normalize_output(out),
@@ -957,18 +1207,37 @@ impl AdapterSession {
         if self.tx_state == TxState::Aborted {
             return Err(AdapterError::TransactionAborted);
         }
-        let fut = self
-            .session
-            .query_with_language_version(sql, params, QueryLanguage::Sql, None);
-        let raw_result = tokio::select! {
-            biased;
-            _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                return Err(AdapterError::BudgetExceeded(format!(
-                    "query timeout {:?} exceeded",
-                    self.budgets.query_timeout
-                )));
+        let cancel_token = varta_core::CancelToken::new();
+        let tenant = self.tenant_id.as_deref().unwrap_or(&self.database);
+        let raw_result = {
+            let _query_binding = Self::bind_active_query(
+                &self.active_queries,
+                self.session_guard.as_ref(),
+                &self.database,
+                tenant,
+                &self.session.principal().username,
+                QueryLanguage::Sql,
+                sql,
+                &cancel_token,
+            )?;
+            let fut = self.session.query_with_language_version_cancel(
+                sql,
+                params,
+                QueryLanguage::Sql,
+                None,
+                Some(&cancel_token),
+            );
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                    cancel_token.cancel();
+                    return Err(AdapterError::BudgetExceeded(format!(
+                        "query timeout {:?} exceeded",
+                        self.budgets.query_timeout
+                    )));
+                }
+                res = fut => res,
             }
-            res = fut => res,
         };
         self.normalize_output(raw_result?)
     }
@@ -1026,90 +1295,103 @@ impl AdapterSession {
         }
 
         let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
-        let fut = async {
-            if language == QueryLanguage::Sql && sql_dialect != SqlDialect::Native {
-                match self.active_txn {
-                    Some(txn_id) => {
-                        self.session
-                            .query_managed_with_sql_dialect_cancel(
-                                txn_id,
-                                input,
-                                params,
-                                sql_dialect,
-                                Some(&cancel_token),
-                            )
-                            .await
+        let tenant = self.tenant_id.as_deref().unwrap_or(&self.database);
+        let raw_result = {
+            let _query_binding = Self::bind_active_query(
+                &self.active_queries,
+                self.session_guard.as_ref(),
+                &self.database,
+                tenant,
+                &self.session.principal().username,
+                language,
+                input,
+                &cancel_token,
+            )?;
+            let fut = async {
+                if language == QueryLanguage::Sql && sql_dialect != SqlDialect::Native {
+                    match self.active_txn {
+                        Some(txn_id) => {
+                            self.session
+                                .query_managed_with_sql_dialect_cancel(
+                                    txn_id,
+                                    input,
+                                    params,
+                                    sql_dialect,
+                                    Some(&cancel_token),
+                                )
+                                .await
+                        }
+                        None => {
+                            self.session
+                                .query_with_sql_dialect_cancel(
+                                    input,
+                                    params,
+                                    sql_dialect,
+                                    Some(&cancel_token),
+                                )
+                                .await
+                        }
                     }
-                    None => {
-                        self.session
-                            .query_with_sql_dialect_cancel(
-                                input,
-                                params,
-                                sql_dialect,
-                                Some(&cancel_token),
-                            )
-                            .await
+                } else {
+                    match self.active_txn {
+                        Some(txn_id) => {
+                            self.session
+                                .query_managed_with_language_version_cancel(
+                                    txn_id,
+                                    input,
+                                    params,
+                                    language,
+                                    language_version,
+                                    Some(&cancel_token),
+                                )
+                                .await
+                        }
+                        None => {
+                            self.session
+                                .query_with_language_version_cancel(
+                                    input,
+                                    params,
+                                    language,
+                                    language_version,
+                                    Some(&cancel_token),
+                                )
+                                .await
+                        }
                     }
                 }
-            } else {
-                match self.active_txn {
-                    Some(txn_id) => {
-                        self.session
-                            .query_managed_with_language_version_cancel(
-                                txn_id,
-                                input,
-                                params,
-                                language,
-                                language_version,
-                                Some(&cancel_token),
-                            )
-                            .await
-                    }
-                    None => {
-                        self.session
-                            .query_with_language_version_cancel(
-                                input,
-                                params,
-                                language,
-                                language_version,
-                                Some(&cancel_token),
-                            )
-                            .await
-                    }
-                }
-            }
-        };
+            };
 
-        let raw_result = match cancel {
-            Some(c) => {
-                let mut rx = c.subscribe();
-                tokio::select! {
-                    biased;
-                    _ = rx.changed() => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::Cancelled);
+            match cancel {
+                Some(c) => {
+                    let mut rx = c.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::BudgetExceeded(format!(
+                                "query timeout {:?} exceeded",
+                                self.budgets.query_timeout
+                            )));
+                        }
+                        res = fut => res,
                     }
-                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::BudgetExceeded(format!(
-                            "query timeout {:?} exceeded",
-                            self.budgets.query_timeout
-                        )));
-                    }
-                    res = fut => res,
                 }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::BudgetExceeded(format!(
-                            "query timeout {:?} exceeded",
-                            self.budgets.query_timeout
-                        )));
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::BudgetExceeded(format!(
+                                "query timeout {:?} exceeded",
+                                self.budgets.query_timeout
+                            )));
+                        }
+                        res = fut => res,
                     }
-                    res = fut => res,
                 }
             }
         };
@@ -1169,62 +1451,75 @@ impl AdapterSession {
         }
 
         let cancel_token = cancel.map(|c| c.token().clone()).unwrap_or_default();
-        let fut = async {
-            match self.active_txn {
-                Some(txn_id) => {
-                    self.session
-                        .query_managed_positional_with_sql_dialect_cancel(
-                            txn_id,
-                            input,
-                            params,
-                            sql_dialect,
-                            Some(&cancel_token),
-                        )
-                        .await
+        let tenant = self.tenant_id.as_deref().unwrap_or(&self.database);
+        let raw_result = {
+            let _query_binding = Self::bind_active_query(
+                &self.active_queries,
+                self.session_guard.as_ref(),
+                &self.database,
+                tenant,
+                &self.session.principal().username,
+                QueryLanguage::Sql,
+                input,
+                &cancel_token,
+            )?;
+            let fut = async {
+                match self.active_txn {
+                    Some(txn_id) => {
+                        self.session
+                            .query_managed_positional_with_sql_dialect_cancel(
+                                txn_id,
+                                input,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.session
+                            .query_positional_with_sql_dialect_cancel(
+                                input,
+                                params,
+                                sql_dialect,
+                                Some(&cancel_token),
+                            )
+                            .await
+                    }
+                }
+            };
+
+            match cancel {
+                Some(c) => {
+                    let mut rx = c.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::BudgetExceeded(format!(
+                                "query timeout {:?} exceeded",
+                                self.budgets.query_timeout
+                            )));
+                        }
+                        res = fut => res,
+                    }
                 }
                 None => {
-                    self.session
-                        .query_positional_with_sql_dialect_cancel(
-                            input,
-                            params,
-                            sql_dialect,
-                            Some(&cancel_token),
-                        )
-                        .await
-                }
-            }
-        };
-
-        let raw_result = match cancel {
-            Some(c) => {
-                let mut rx = c.subscribe();
-                tokio::select! {
-                    biased;
-                    _ = rx.changed() => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::Cancelled);
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep(self.budgets.query_timeout) => {
+                            cancel_token.cancel();
+                            return Err(AdapterError::BudgetExceeded(format!(
+                                "query timeout {:?} exceeded",
+                                self.budgets.query_timeout
+                            )));
+                        }
+                        res = fut => res,
                     }
-                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::BudgetExceeded(format!(
-                            "query timeout {:?} exceeded",
-                            self.budgets.query_timeout
-                        )));
-                    }
-                    res = fut => res,
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep(self.budgets.query_timeout) => {
-                        cancel_token.cancel();
-                        return Err(AdapterError::BudgetExceeded(format!(
-                            "query timeout {:?} exceeded",
-                            self.budgets.query_timeout
-                        )));
-                    }
-                    res = fut => res,
                 }
             }
         };
@@ -1348,6 +1643,9 @@ impl AdapterSession {
         self.active_txn_read_only = false;
         self.active_txn_has_query = false;
         self.tx_state = TxState::Idle;
+        if let Some(sg) = self.session_guard.take() {
+            sg.close(TerminationReason::SelfRequested);
+        }
         if !self.closed {
             self.active_sessions.fetch_sub(1, Ordering::SeqCst);
             self.closed = true;
@@ -1763,5 +2061,212 @@ mod tests {
         drop(_sec_reopen);
         reopened.shutdown_and_wait().await;
         drop(reopened);
+    }
+
+    #[tokio::test]
+    async fn session_registry_adapter_lifecycle_capacity_redaction_and_drain() {
+        let engine = Engine::open(EngineConfig::default()).await.expect("open");
+        let owner_pw = SecretString::new("OwnerPass123!".to_string());
+        engine.bootstrap_owner("owner", &owner_pw).expect("owner");
+        engine
+            .register_tenant("tenant_a", TenantQuota::default())
+            .expect("ta");
+        engine
+            .register_tenant("tenant_b", TenantQuota::default())
+            .expect("tb");
+        let mut grants = BTreeMap::new();
+        let mut rw = BTreeSet::new();
+        rw.insert(Permission::Read);
+        rw.insert(Permission::Write);
+        rw.insert(Permission::Ddl);
+        grants.insert("*".to_string(), rw);
+        let owner = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .expect("auth owner");
+        owner
+            .create_user(
+                "alice".to_string(),
+                &SecretString::new("AliceSecret99!".to_string()),
+                grants.clone(),
+            )
+            .expect("alice");
+        owner
+            .create_user(
+                "bob".to_string(),
+                &SecretString::new("BobSecret99!".to_string()),
+                grants,
+            )
+            .expect("bob");
+        engine
+            .assign_user_tenant_and_roles("alice", "tenant_a", BTreeSet::new())
+            .expect("assign alice");
+        engine
+            .assign_user_tenant_and_roles("bob", "tenant_b", BTreeSet::new())
+            .expect("assign bob");
+        drop(owner);
+
+        let aq = Arc::new(ActiveQueryRegistry::default());
+        let sr = Arc::new(SessionRegistry::with_active_query_registry(
+            SessionRegistryConfig {
+                max_total_sessions: 2,
+                max_sessions_per_tenant: 2,
+                max_sessions_per_protocol: 2,
+                max_preview_chars: 128,
+            },
+            Arc::clone(&aq),
+        ));
+        let adapter = ExperimentalEngineAdapter::from_engine_with_registries(
+            engine,
+            AdapterBudgets {
+                max_sessions: 8,
+                ..AdapterBudgets::default()
+            },
+            Arc::clone(&aq),
+            Arc::clone(&sr),
+        );
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_clone = Arc::clone(&hook_fired);
+        let mut alice_sess = adapter
+            .open_session_with_options(
+                Credentials {
+                    username: "alice".to_string(),
+                    password: SecretString::new("AliceSecret99!".to_string()),
+                },
+                None,
+                None,
+                AdapterSessionOptions {
+                    protocol: SessionProtocol::PgWire,
+                    auth_method: "password".to_string(),
+                    peer_addr_redacted: Some("127.0.0.1".to_string()),
+                    application_name: Some("adapter-test\napp".to_string()),
+                    tls_active: false,
+                    terminate_hook: Some(Arc::new(move |_reason| {
+                        hook_fired_clone.store(true, Ordering::SeqCst);
+                    })),
+                },
+            )
+            .await
+            .expect("alice session");
+        assert!(alice_sess.session_id().starts_with("sess_"));
+        assert_eq!(alice_sess.current_tenant(), Some("tenant_a"));
+
+        let bob_sess = adapter
+            .open_session(
+                Credentials {
+                    username: "bob".to_string(),
+                    password: SecretString::new("BobSecret99!".to_string()),
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("bob session");
+        assert_eq!(bob_sess.current_tenant(), Some("tenant_b"));
+        assert_eq!(sr.len(), 2);
+        assert_eq!(adapter.active_session_count(), 2);
+
+        // Exceeding SessionRegistry cap fails closed with SQLSTATE 53300 and leaks nothing.
+        let cap_err = adapter
+            .open_session(
+                Credentials {
+                    username: "owner".to_string(),
+                    password: owner_pw.clone(),
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("capacity exceeded");
+        assert_eq!(cap_err.error_code(), ErrorCode::ResourceLimit);
+        assert_eq!(cap_err.sqlstate(), "53300");
+        assert_eq!(sr.len(), 2);
+        assert_eq!(adapter.active_session_count(), 2);
+
+        // Admin in tenant_a sees only tenant_a; zero secrets in debug/json.
+        let admin_a = varta_core::SessionCallerContext::new("tenant_a", "admin_a", true);
+        let listed = sr.list_sessions(&admin_a).expect("list tenant_a");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].username, "alice");
+        assert_eq!(listed[0].protocol, SessionProtocol::PgWire);
+        assert_eq!(
+            listed[0].application_name.as_deref(),
+            Some("adapter-testapp")
+        );
+        let json = listed[0].to_json_value().to_string();
+        assert!(!json.contains("AliceSecret99!"));
+
+        // Cross-tenant admin cannot terminate alice's session (non-disclosing NotFound).
+        let admin_b = varta_core::SessionCallerContext::new("tenant_b", "admin_b", true);
+        let xerr = sr
+            .terminate_session(
+                &admin_b,
+                alice_sess.typed_session_id(),
+                TerminationReason::AdminRequested,
+            )
+            .expect_err("cross-tenant must fail");
+        assert_eq!(xerr.code, ErrorCode::NotFound);
+        assert!(!alice_sess.is_terminated());
+
+        // Same-tenant admin terminates alice -> hook fires, subsequent query fails Cancelled.
+        let outcome = sr
+            .terminate_session(
+                &admin_a,
+                alice_sess.typed_session_id(),
+                TerminationReason::AdminRequested,
+            )
+            .expect("terminate alice");
+        assert!(matches!(
+            outcome,
+            TerminateSessionOutcome::TerminateRequested { .. }
+        ));
+        assert!(hook_fired.load(Ordering::SeqCst));
+        assert!(alice_sess.is_terminated());
+        assert_eq!(
+            alice_sess.termination_reason(),
+            Some(TerminationReason::AdminRequested)
+        );
+        let qerr = alice_sess
+            .execute_sql("SELECT 1;", Params::new())
+            .await
+            .expect_err("terminated session must reject query");
+        assert_eq!(qerr.error_code(), ErrorCode::Cancelled);
+
+        // Dropping sessions cleans up SessionRegistry, ActiveQueryRegistry, and counter.
+        drop(alice_sess);
+        assert_eq!(sr.len(), 1);
+        assert_eq!(adapter.active_session_count(), 1);
+        assert!(aq.is_empty());
+
+        // drain_all marks draining, terminates remaining session, and rejects new admissions.
+        let drained = sr.drain_all();
+        assert_eq!(drained, 1);
+        assert!(bob_sess.is_terminated());
+        assert_eq!(
+            bob_sess.termination_reason(),
+            Some(TerminationReason::ServerShutdown)
+        );
+        let drain_err = adapter
+            .open_session(
+                Credentials {
+                    username: "owner".to_string(),
+                    password: owner_pw,
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("draining must reject");
+        assert_eq!(drain_err.error_code(), ErrorCode::ResourceLimit);
+        assert_eq!(drain_err.sqlstate(), "53300");
+
+        drop(bob_sess);
+        assert!(sr.is_empty());
+        assert_eq!(adapter.active_session_count(), 0);
+        assert!(aq.is_empty());
     }
 }
