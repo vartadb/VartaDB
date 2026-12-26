@@ -1019,12 +1019,48 @@ fn seed_synthetic_pg16(conninfo: &str, total_rows: usize) {
         clicks = split.clicks
     );
     let _ = run_psql_oneshot(conninfo, &sql);
-    // Run VACUUM ANALYZE in its own autocommit statement (outside an implicit txn block)
-    // so n_ins_since_vacuum / n_mod_since_analyze are cleared before interrupted/resumed
-    // runs capture pg_current_snapshot(), preventing spurious autovacuum XID drift.
-    let _ = run_psql_oneshot(
-        conninfo,
-        "VACUUM ANALYZE public.pi3_rooms, public.pi3_bookings, public.beebly_links, public.beebly_clicks;",
+    // Run VACUUM (FREEZE, ANALYZE) in its own autocommit statement (outside any txn block)
+    // to freeze seeded tuples and catalog rows and clear n_ins_since_vacuum / n_mod_since_analyze
+    // in this synthetic CI DB. Keep autovacuum=on so snapshot-drift tests remain realistic.
+    let _ = run_psql_oneshot(conninfo, "VACUUM (FREEZE, ANALYZE);");
+    // Wait until cluster-wide autovacuum workers finish and pg_current_snapshot() remains stable
+    // for 2s (CI harness stabilization only; --strict-snapshot-check itself is unchanged).
+    // Production PG16 migrations must NOT rely on VACUUM ANALYZE or snapshot equality alone —
+    // use a write freeze, held pg_export_snapshot(), or logical replication slot.
+    let settle_t0 = Instant::now();
+    let max_settle = Duration::from_secs(60);
+    let mut stable_since: Option<Instant> = None;
+    let mut last_snap = String::new();
+    let settled_snap = loop {
+        let workers: i64 = run_psql_oneshot(
+            conninfo,
+            "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';",
+        )
+        .trim()
+        .parse()
+        .expect("parse autovacuum worker count");
+        let cur_snap = run_psql_oneshot(conninfo, "SELECT pg_current_snapshot()::text;")
+            .trim()
+            .to_string();
+        if workers == 0 && cur_snap == last_snap {
+            let since = *stable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                break cur_snap;
+            }
+        } else {
+            last_snap = cur_snap;
+            stable_since = None;
+        }
+        assert!(
+            settle_t0.elapsed() < max_settle,
+            "PG16 cluster failed to quiesce within {}s (autovacuum_workers={workers}, last_snap={last_snap})",
+            max_settle.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    println!(
+        "SEED_QUIESCENT snapshot={settled_snap} autovacuum_workers=0 settle_ms={}",
+        settle_t0.elapsed().as_millis()
     );
     println!(
         "SEED_PASS total_rows={} rooms={} bookings={} links={} clicks={} elapsed_ms={}",
