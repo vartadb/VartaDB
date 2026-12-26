@@ -686,9 +686,10 @@ impl MvccStore {
             for id in coll.live_ids_at(latest_seq) {
                 if let Some(doc) = coll.visible_at(&id, latest_seq) {
                     let tuple = index_key_tuple_for_doc(doc, &field_refs)?;
+                    // Match PG16 default UNIQUE NULLS DISTINCT semantics (any NULL/Missing makes tuple distinct).
                     if !tuple
                         .iter()
-                        .all(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
+                        .any(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
                         && !seen.insert(tuple)
                     {
                         return Err(VartaError::already_exists(format!(

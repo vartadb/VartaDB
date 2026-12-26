@@ -889,7 +889,11 @@ impl TransactionManager {
                 let tuple = index_key_tuple_for_doc(&doc, &field_refs)?;
                 let mut excl = BTreeSet::new();
                 excl.insert(id.clone());
-                if coll.has_other_with_tuple(idx_name, &field_refs, &tuple, &excl, 0) {
+                if !tuple
+                    .iter()
+                    .any(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
+                    && coll.has_other_with_tuple(idx_name, &field_refs, &tuple, &excl, 0)
+                {
                     return Err(VartaError::conflict(format!(
                         "unique constraint violation during checkpoint recovery on '{collection}.{idx_name}'"
                     )));
@@ -2053,10 +2057,11 @@ impl Transaction {
                 for (idx_name, idx_def) in &coll_def.indexes {
                     let fields = idx_def.index_fields();
                     let tuple = index_key_tuple_for_doc(doc, &fields)?;
+                    // Match PG16 default UNIQUE NULLS DISTINCT semantics (any NULL/Missing makes tuple distinct).
                     if idx_def.unique
                         && !tuple
                             .iter()
-                            .all(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
+                            .any(|k| matches!(k, IndexKey::Missing | IndexKey::Null))
                     {
                         let seen = seen_unique_tuples
                             .entry((coll_name.clone(), idx_name.clone()))

@@ -1,4 +1,4 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 65 + Wave 67 ADDENDUM-001 Hardening)
+name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 68 Track C Prod-Oriented Qualification)
 
 permissions:
   contents: read
@@ -7,12 +7,13 @@ on:
   push:
     branches:
       - p3/wave67-vartamigrate-hardening
+      - p3/wave68-vartamigrate-prod-qual
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref or SHA to qualify"
         required: false
-        default: "p3/wave67-vartamigrate-hardening"
+        default: "p3/wave68-vartamigrate-prod-qual"
 
 env:
   CARGO_TERM_COLOR: always
@@ -163,7 +164,9 @@ jobs:
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
           # Control 2: Existing-row mutation (id <= last_id) during interrupted migration fails closed (exit 3).
           "$BIN" \
@@ -181,6 +184,19 @@ jobs:
             --read-chunk-size 10000 \
             --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
           grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
+          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed.
+          "$BIN" \
+            --verify-snapshot-semantics \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
+          # Wave 68: Head-to-head PG16 vs VartaDB SQL semantics parity (UNIQUE NULL, composite/self FK, same-txn parent+child).
+          "$BIN" \
+            --verify-sql-semantics \
+            --output-dir "$OUT_DIR/sql_semantics" | tee "$OUT_DIR/sql_semantics.log"
+          grep -q "SQL_SEMANTICS_PG16_PARITY_PASS" "$OUT_DIR/sql_semantics.log"
           # Existing row-insert drift + repeatable-read isolation drill.
           "$BIN" \
             --verify-mutation-detection \
@@ -199,9 +215,9 @@ jobs:
           path: artifacts/vartamigrate-pg16/
 
   vartamigrate-pg16-scale-1m:
-    name: Synthetic PG16 -> VartaDB 1M Scale, Resume, Constraints & Cutover E2E
+    name: Synthetic PG16 -> VartaDB 1M Scale, Resume, Controls 2 & 3, Constraints & Cutover E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:16
@@ -274,8 +290,34 @@ jobs:
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          # Wave 68: Control 2 at 1M rows (default 16 MiB frame limit, strict snapshot + digest check).
+          "$BIN" \
+            --verify-existing-row-mutation \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
+          # Wave 68: Control 3 at 1M rows (equal-row-count non-PK mutation caught via MultisetDigest).
+          "$BIN" \
+            --verify-equal-rowcount-mutation \
+            --rows 1000000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
+          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed at 1M rows.
+          "$BIN" \
+            --verify-snapshot-semantics \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
           "$BIN" \
             --verify-mutation-detection \
             --rows 1000000 \
