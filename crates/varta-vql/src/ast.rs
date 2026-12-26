@@ -207,7 +207,7 @@ pub enum Expr {
     IsMissing(String),
 }
 
-/// Binary arithmetic operators (`LS10`).
+/// Binary operators (`LS10`, Wave 64 native PostgreSQL JSONB operators).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryOp {
     Add,
@@ -215,9 +215,13 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    JsonGet,
+    JsonGetText,
+    JsonContains,
+    JsonKeyExists,
 }
 
-/// Target scalar types for explicit `cast(<expr> as <type>)` (`LS10`, `SQLC03`).
+/// Target scalar/document types for explicit `cast(<expr> as <type>)` (`LS10`, `SQLC03`, Wave 64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastType {
     Int,
@@ -228,6 +232,7 @@ pub enum CastType {
     Date,
     Timestamp,
     Bytes,
+    Jsonb,
 }
 
 /// Built-in P2/SQLC03 scalar functions (`LS10`, `SQLC03`).
