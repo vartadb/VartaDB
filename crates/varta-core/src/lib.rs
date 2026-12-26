@@ -9,6 +9,7 @@ pub mod guarded_mutations;
 mod info_schema;
 pub mod liveness;
 pub mod query_registry;
+pub mod session_registry;
 pub mod varta_undo;
 
 pub use cdc::{
@@ -32,6 +33,12 @@ pub use guarded_mutations::{
 pub use liveness::{EngineLivenessSnapshot, LivenessConfig, LivenessState};
 pub use query_registry::{
     ActiveQueryGuard, ActiveQueryInfo, ActiveQueryRegistry, CancelOutcome, QueryLifecycleState,
+};
+pub use session_registry::{
+    redact_query_preview, SessionCallerContext, SessionGuard, SessionId, SessionMetadata,
+    SessionProtocol, SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
+    SessionTerminationHook, TerminateSessionOutcome, TerminationReason, DEFAULT_MAX_PREVIEW_CHARS,
+    DEFAULT_MAX_SESSIONS_PER_PROTOCOL, DEFAULT_MAX_SESSIONS_PER_TENANT, DEFAULT_MAX_TOTAL_SESSIONS,
 };
 pub use varta_observability_proto::MetricRegistry;
 pub use varta_query::{CancelToken, PositionalRows};
