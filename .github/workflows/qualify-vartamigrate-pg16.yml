@@ -1,4 +1,4 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 Vertical Slice (Wave 65 Track G)
+name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 65 + Wave 67 Scale)
 
 permissions:
   contents: read
@@ -7,12 +7,13 @@ on:
   push:
     branches:
       - p3/wave65-vartamigrate-pg-live
+      - p3/wave67-vartamigrate-scale
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref or SHA to qualify"
         required: false
-        default: "p3/wave65-vartamigrate-pg-live"
+        default: "p3/wave67-vartamigrate-scale"
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,9 +21,9 @@ env:
 
 jobs:
   vartamigrate-pg16-live:
-    name: Synthetic PG16 -> VartaDB Migration, Resume & Compatibility E2E
+    name: Synthetic PG16 -> VartaDB Small + Negative + 100k Scale E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     services:
       postgres:
         image: postgres:16
@@ -95,6 +96,7 @@ jobs:
             --checkpoint "$CKPT" \
             --batch-size 2 | tee artifacts/vartamigrate-pg16/resumed.log
           grep -q "VARTAMIGRATE_LIVE_PASS" artifacts/vartamigrate-pg16/resumed.log
+          rm -rf "$TARGET_DIR" "$CKPT"
 
       - name: Negative test — unsupported PG16 schema fails closed
         env:
@@ -113,9 +115,141 @@ jobs:
           test "$NEG_RC" -eq 2
           grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
 
-      - name: Upload VartaMigrate PG16 qualification artifacts
+      - name: Wave 67 Track E — 100k synthetic PI3/beeb.ly scale, resume, mutation & cutover drill
+        env:
+          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_100k"
+        run: |
+          set -euo pipefail
+          OUT_DIR="artifacts/vartamigrate-pg16/scale-100k"
+          TARGET_DIR="/tmp/varta-mig-scale-100k-target"
+          CKPT="/tmp/varta-mig-scale-100k-ckpt.json"
+          mkdir -p "$OUT_DIR"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE scale_100k;"
+          cargo build --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --seed-only --rows 100000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          set +e
+          "$BIN" \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --fail-on-batch beebly_clicks:2 > "$OUT_DIR/interrupted.log" 2>&1
+          FAIL_RC=$?
+          set -e
+          test "$FAIL_RC" -ne 0
+          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          "$BIN" \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          "$BIN" \
+            --verify-mutation-detection \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload VartaMigrate PG16 (Small + 100k) qualification artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vartamigrate-pg16-evidence
+          name: vartamigrate-pg16-evidence-100k
           path: artifacts/vartamigrate-pg16/
+
+  vartamigrate-pg16-scale-1m:
+    name: Synthetic PG16 -> VartaDB 1M Scale, Resume, Constraints & Cutover E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: scale_1m
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d scale_1m"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Wave 67 Track E — 1M synthetic PI3/beeb.ly scale, resume, mutation & cutover drill
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_1m"
+        run: |
+          set -euo pipefail
+          OUT_DIR="artifacts/vartamigrate-pg16-1m"
+          TARGET_DIR="/tmp/varta-mig-scale-1m-target"
+          CKPT="/tmp/varta-mig-scale-1m-ckpt.json"
+          mkdir -p "$OUT_DIR"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          cargo build --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --seed-only --rows 1000000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          set +e
+          "$BIN" \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --fail-on-batch beebly_clicks:5 > "$OUT_DIR/interrupted.log" 2>&1
+          FAIL_RC=$?
+          set -e
+          test "$FAIL_RC" -ne 0
+          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          "$BIN" \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          "$BIN" \
+            --verify-mutation-detection \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload VartaMigrate PG16 1M qualification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-pg16-evidence-1m
+          path: artifacts/vartamigrate-pg16-1m/
