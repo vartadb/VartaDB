@@ -326,6 +326,8 @@ enum RunMode {
     VerifyMutationDetection,
     VerifyExistingRowMutation,
     VerifyEqualRowcountMutation,
+    VerifySnapshotSemantics,
+    VerifySqlSemantics,
 }
 
 fn print_usage() {
@@ -336,6 +338,8 @@ fn print_usage() {
            --verify-mutation-detection       Prove snapshot isolation + row-insert drift detection\n\
            --verify-existing-row-mutation    Interrupt -> mutate id<=last_id -> assert resume exits 3\n\
            --verify-equal-rowcount-mutation  Mutate 1 non-PK cell (same count/bounds) -> assert digest fails closed\n\
+           --verify-snapshot-semantics       Prove equal-snapshot digest-only catch + unrelated XID activity fail-closed\n\
+           --verify-sql-semantics            Compare PG16 vs VartaDB on composite UNIQUE NULL, composite/self FKs, same-txn parent+child\n\
          Options:\n\
            --rows <N|100k|1m>                Total synthetic rows (default: 100000, min: 100)\n\
            --output-dir <PATH>               Report/log output directory\n\
@@ -387,6 +391,8 @@ fn parse_args() -> CliArgs {
             "--verify-mutation-detection" => mode = RunMode::VerifyMutationDetection,
             "--verify-existing-row-mutation" => mode = RunMode::VerifyExistingRowMutation,
             "--verify-equal-rowcount-mutation" => mode = RunMode::VerifyEqualRowcountMutation,
+            "--verify-snapshot-semantics" => mode = RunMode::VerifySnapshotSemantics,
+            "--verify-sql-semantics" => mode = RunMode::VerifySqlSemantics,
             "--rows" => {
                 rows = parse_row_count(&next_arg(&args, &mut i, "--rows"));
             }
@@ -581,7 +587,36 @@ fn run_psql_oneshot(conninfo: &str, sql: &str) -> String {
     String::from_utf8(out.stdout).expect("utf8 output")
 }
 
-/// Constant-memory (`O(1)`, 96 bytes) order-independent, duplicate-sensitive multiset digest.
+fn run_psql_with_status(conninfo: &str, sql: &str) -> (bool, String, String) {
+    let mut cmd = Command::new("psql");
+    if !conninfo.is_empty() {
+        cmd.arg(conninfo);
+    }
+    let mut child = cmd
+        .arg("-X")
+        .arg("-Atq")
+        .arg("-v")
+        .arg("ON_ERROR_STOP=1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn psql");
+    {
+        let mut stdin = child.stdin.take().expect("psql stdin");
+        writeln!(stdin, "\\set VERBOSITY verbose").expect("write verbosity");
+        writeln!(stdin, "{sql}").expect("write sql");
+        stdin.flush().expect("flush psql stdin");
+    }
+    let out = child.wait_with_output().expect("wait psql output");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Constant-memory (`O(1)`, 104 bytes) order-independent, duplicate-sensitive multiset digest.
 ///
 /// Uses two independent domain-separated 256-bit wrapping sums plus a 256-bit XOR and row count,
 /// finalized through SHA-256. Identical duplicate rows double in `sum1`/`sum2` and increment
@@ -767,6 +802,21 @@ struct ScaleCheckpoint {
     source_digests: BTreeMap<String, TableSourceDigest>,
     tables: BTreeMap<String, ScaleTableProgress>,
     standalone_sequence_migrated: bool,
+    #[serde(default)]
+    prior_load_elapsed_ms: u128,
+    #[serde(default)]
+    prior_rows_migrated: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PostRollbackSequenceCheck {
+    sequence_name: String,
+    expected_next: i64,
+    first_nextval: i64,
+    second_nextval: i64,
+    increment_by: i64,
+    pg_source_last_value: Option<i64>,
+    matched: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -815,13 +865,21 @@ struct ScaleTelemetryReport {
     pg_snapshot_id: String,
     schema_fingerprint_sha256: String,
     migrate_ms: u128,
+    prior_load_elapsed_ms: u128,
+    prior_rows_migrated: usize,
+    full_dataset_end_to_end_load_ms: u128,
+    full_dataset_end_to_end_load_rows: usize,
+    full_dataset_end_to_end_load_rows_per_sec: f64,
+    resumed_migration_ms: u128,
+    resumed_migration_rows: usize,
+    resumed_migration_rows_per_sec: f64,
     index_seq_ms: u128,
     reconcile_ms: u128,
+    reconciliation_ms: u128,
     constraints_ms: u128,
     cutover_rollback_ms: u128,
     total_ms: u128,
-    migrate_rows_per_sec: f64,
-    reconcile_rows_per_sec: f64,
+    reconciliation_rows_per_sec: f64,
     peak_rss_kib: Option<u64>,
     final_rss_kib: Option<u64>,
     target_disk_bytes: u64,
@@ -831,6 +889,8 @@ struct ScaleTelemetryReport {
     cutover_rollback_verified: Option<bool>,
     pre_cutover_backup_verified: Option<bool>,
     post_rollback_reconciliation_passed: Option<bool>,
+    post_rollback_sequences_verified: Option<bool>,
+    post_rollback_sequence_checks: Vec<PostRollbackSequenceCheck>,
     cutover_final_state: Option<String>,
     tables: Vec<TableTelemetry>,
     passed: bool,
@@ -1494,6 +1554,730 @@ fn verify_equal_rowcount_mutation(cli: &CliArgs, conninfo: &str) {
     );
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SnapshotSemanticsReport {
+    equal_snap_exit_code: Option<i32>,
+    equal_snap_id_matched: bool,
+    equal_snap_digest_mismatch: bool,
+    equal_snap_bounds_unchanged: bool,
+    equal_snap_restored_digest_matched: bool,
+    equal_snap_stderr: String,
+    unrelated_activity_exit_code: Option<i32>,
+    unrelated_activity_behavior: &'static str,
+    unrelated_activity_snapshot_mismatch: bool,
+    unrelated_activity_bounds_mismatch: bool,
+    unrelated_activity_digest_mismatch: bool,
+    unrelated_activity_stderr: String,
+    notes: &'static str,
+    passed: bool,
+}
+
+fn verify_snapshot_semantics(cli: &CliArgs, conninfo: &str) {
+    let exe = std::env::current_exe().expect("current executable path");
+    let drill_dir = cli.output_dir.join("snapshot_semantics_drill");
+    let _ = std::fs::remove_dir_all(&drill_dir);
+    let split = compute_row_split(cli.rows);
+    let fail_batch_index = if split.clicks / cli.batch_size >= 2 {
+        2
+    } else {
+        1
+    };
+    assert!(
+        split.clicks > cli.batch_size,
+        "--rows {} with --batch-size {} leaves too few beebly_clicks rows for snapshot semantics drill",
+        cli.rows,
+        cli.batch_size
+    );
+
+    // Part A: Mutate a migrated table AND force saved pg_snapshot_id == current post-mutation snapshot ID.
+    // Proves resume does NOT rely solely on pg_current_snapshot() equality: source_digest_mismatch still exits 3.
+    let eq_dir = drill_dir.join("equal_snap");
+    let eq_int_dir = eq_dir.join("interrupted");
+    let eq_res_dir = eq_dir.join("resumed");
+    let eq_tgt_dir = eq_dir.join("target");
+    let eq_ckpt_path = eq_dir.join("ckpt.json");
+    let eq_mut_ckpt_path = eq_dir.join("ckpt_equal_snap.json");
+    std::fs::create_dir_all(&eq_int_dir).expect("create eq_int_dir");
+    std::fs::create_dir_all(&eq_res_dir).expect("create eq_res_dir");
+
+    let mut cmd_a1 = Command::new(&exe);
+    cmd_a1.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        eq_int_dir.to_str().expect("utf8 eq_int_dir"),
+        "--target-dir",
+        eq_tgt_dir.to_str().expect("utf8 eq_tgt_dir"),
+        "--checkpoint",
+        eq_ckpt_path.to_str().expect("utf8 eq_ckpt_path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+        "--fail-on-batch",
+        &format!("beebly_clicks:{fail_batch_index}"),
+    ]);
+    if !conninfo.is_empty() {
+        cmd_a1.env("PG_CONNINFO", conninfo);
+    }
+    let out_a1 = cmd_a1.output().expect("spawn eq interrupt child");
+    assert_eq!(
+        out_a1.status.code(),
+        Some(EXIT_SIMULATED_FAULT),
+        "eq interrupt failed: {}",
+        String::from_utf8_lossy(&out_a1.stderr)
+    );
+    let (ckpt_a, loaded_a) = load_or_new_checkpoint(&eq_ckpt_path);
+    assert!(loaded_a, "eq checkpoint missing");
+    let saved_digest = ckpt_a
+        .source_digests
+        .get("beebly_clicks")
+        .expect("saved beebly_clicks digest")
+        .clone();
+
+    let mut read_sess = PsqlSession::open(conninfo, true);
+    let orig_raw = read_sess.query_raw(
+        "SELECT CASE WHEN referrer IS NULL THEN 'N' ELSE 'T:' || referrer END \
+         FROM public.beebly_clicks WHERE id = 1;",
+    );
+    let orig_encoded = orig_raw.trim_end_matches(['\r', '\n']).to_string();
+    let (restore_sql, mutated_val) = if orig_encoded == "N" {
+        ("NULL".to_string(), "w68-equal-snap-mutated")
+    } else if let Some(orig_text) = orig_encoded.strip_prefix("T:") {
+        let next = if orig_text == "w68-equal-snap-mutated" {
+            "w68-equal-snap-mutated-alt"
+        } else {
+            "w68-equal-snap-mutated"
+        };
+        (quote_pg_literal(orig_text), next)
+    } else {
+        panic!("unexpected encoded referrer for id=1: {orig_encoded:?}");
+    };
+    drop(read_sess);
+
+    run_psql_oneshot(
+        conninfo,
+        &format!(
+            "UPDATE public.beebly_clicks SET referrer = {} WHERE id = 1;",
+            quote_pg_literal(mutated_val)
+        ),
+    );
+    let mut snap_sess = PsqlSession::open(conninfo, true);
+    let post_mut_snap_id = snap_sess
+        .query_raw("SELECT pg_current_snapshot()::text;")
+        .trim()
+        .to_string();
+    drop(snap_sess);
+
+    // Copy checkpoint with pg_snapshot_id set to post-mutation snapshot ID while retaining pre-mutation source_digests.
+    let mut ckpt_eq = ckpt_a;
+    ckpt_eq.pg_snapshot_id = Some(post_mut_snap_id);
+    atomic_write_json_fsync(&eq_mut_ckpt_path, &ckpt_eq).expect("write ckpt_equal_snap.json");
+
+    let mut cmd_a2 = Command::new(&exe);
+    cmd_a2.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        eq_res_dir.to_str().expect("utf8 eq_res_dir"),
+        "--target-dir",
+        eq_tgt_dir.to_str().expect("utf8 eq_tgt_dir"),
+        "--checkpoint",
+        eq_mut_ckpt_path.to_str().expect("utf8 eq_mut_ckpt_path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+    ]);
+    if !conninfo.is_empty() {
+        cmd_a2.env("PG_CONNINFO", conninfo);
+    }
+    let out_a2 = cmd_a2.output().expect("spawn eq resume child");
+    let stderr_a2 = String::from_utf8_lossy(&out_a2.stderr).into_owned();
+    let rc_a2 = out_a2.status.code();
+
+    // Always restore beebly_clicks.id = 1 before assertions.
+    run_psql_oneshot(
+        conninfo,
+        &format!("UPDATE public.beebly_clicks SET referrer = {restore_sql} WHERE id = 1;"),
+    );
+    let mut verify_sess = PsqlSession::open(conninfo, true);
+    let restored_stats = stream_pg_table_stats(
+        &mut verify_sess,
+        table_spec_by_name("beebly_clicks"),
+        cli.read_chunk_size,
+    );
+    drop(verify_sess);
+    let equal_snap_restored_digest_matched =
+        stats_to_source_digest(&restored_stats) == saved_digest;
+    if !cli.keep_target {
+        let _ = std::fs::remove_dir_all(&eq_tgt_dir);
+    }
+
+    let equal_snap_id_matched = !stderr_a2.contains("snapshot_mismatch");
+    let equal_snap_digest_mismatch =
+        stderr_a2.contains("source_digest_mismatch") && stderr_a2.contains("table=beebly_clicks");
+    let equal_snap_bounds_unchanged = !stderr_a2.contains("bounds_mismatch");
+
+    // Part B: Concurrent unrelated PG16 write on a non-migrated table (advances global XID without touching migrated tables).
+    let unrel_dir = drill_dir.join("unrelated_activity");
+    let unrel_int_dir = unrel_dir.join("interrupted");
+    let unrel_res_dir = unrel_dir.join("resumed");
+    let unrel_tgt_dir = unrel_dir.join("target");
+    let unrel_ckpt_path = unrel_dir.join("ckpt.json");
+    std::fs::create_dir_all(&unrel_int_dir).expect("create unrel_int_dir");
+    std::fs::create_dir_all(&unrel_res_dir).expect("create unrel_res_dir");
+
+    run_psql_oneshot(
+        conninfo,
+        "DROP TABLE IF EXISTS public.w68_unrelated_heartbeat;\n\
+         CREATE TABLE public.w68_unrelated_heartbeat (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL);",
+    );
+
+    let mut cmd_b1 = Command::new(&exe);
+    cmd_b1.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        unrel_int_dir.to_str().expect("utf8 unrel_int_dir"),
+        "--target-dir",
+        unrel_tgt_dir.to_str().expect("utf8 unrel_tgt_dir"),
+        "--checkpoint",
+        unrel_ckpt_path.to_str().expect("utf8 unrel_ckpt_path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+        "--fail-on-batch",
+        &format!("beebly_clicks:{fail_batch_index}"),
+    ]);
+    if !conninfo.is_empty() {
+        cmd_b1.env("PG_CONNINFO", conninfo);
+    }
+    let out_b1 = cmd_b1.output().expect("spawn unrel interrupt child");
+    assert_eq!(
+        out_b1.status.code(),
+        Some(EXIT_SIMULATED_FAULT),
+        "unrel interrupt failed: {}",
+        String::from_utf8_lossy(&out_b1.stderr)
+    );
+
+    // Advance global PG16 XID by mutating ONLY the unrelated non-migrated table.
+    run_psql_oneshot(
+        conninfo,
+        "INSERT INTO public.w68_unrelated_heartbeat (note) VALUES ('xid-advance-probe');",
+    );
+
+    let mut cmd_b2 = Command::new(&exe);
+    cmd_b2.args([
+        "--rows",
+        &cli.rows.to_string(),
+        "--output-dir",
+        unrel_res_dir.to_str().expect("utf8 unrel_res_dir"),
+        "--target-dir",
+        unrel_tgt_dir.to_str().expect("utf8 unrel_tgt_dir"),
+        "--checkpoint",
+        unrel_ckpt_path.to_str().expect("utf8 unrel_ckpt_path"),
+        "--batch-size",
+        &cli.batch_size.to_string(),
+        "--read-chunk-size",
+        &cli.read_chunk_size.to_string(),
+        "--max-frame-bytes",
+        &cli.max_frame_bytes.to_string(),
+        "--strict-snapshot-check",
+    ]);
+    if !conninfo.is_empty() {
+        cmd_b2.env("PG_CONNINFO", conninfo);
+    }
+    let out_b2 = cmd_b2.output().expect("spawn unrel resume child");
+    let stderr_b2 = String::from_utf8_lossy(&out_b2.stderr).into_owned();
+    let rc_b2 = out_b2.status.code();
+
+    // Always clean up synthetic unrelated table and temp target.
+    run_psql_oneshot(
+        conninfo,
+        "DROP TABLE IF EXISTS public.w68_unrelated_heartbeat;",
+    );
+    if !cli.keep_target {
+        let _ = std::fs::remove_dir_all(&unrel_tgt_dir);
+    }
+
+    let unrelated_snapshot_mismatch = stderr_b2.contains("snapshot_mismatch");
+    let unrelated_bounds_mismatch = stderr_b2.contains("bounds_mismatch");
+    let unrelated_digest_mismatch = stderr_b2.contains("source_digest_mismatch");
+
+    let passed = rc_a2 == Some(EXIT_SOURCE_MUTATION)
+        && stderr_a2.contains("SOURCE_MUTATION_DETECTED")
+        && equal_snap_id_matched
+        && equal_snap_digest_mismatch
+        && equal_snap_bounds_unchanged
+        && equal_snap_restored_digest_matched
+        && rc_b2 == Some(EXIT_SOURCE_MUTATION)
+        && stderr_b2.contains("SOURCE_MUTATION_DETECTED")
+        && unrelated_snapshot_mismatch
+        && !unrelated_bounds_mismatch
+        && !unrelated_digest_mismatch;
+
+    let report = SnapshotSemanticsReport {
+        equal_snap_exit_code: rc_a2,
+        equal_snap_id_matched,
+        equal_snap_digest_mismatch,
+        equal_snap_bounds_unchanged,
+        equal_snap_restored_digest_matched,
+        equal_snap_stderr: stderr_a2.trim().to_string(),
+        unrelated_activity_exit_code: rc_b2,
+        unrelated_activity_behavior: "conservative_cluster_wide_fail_closed",
+        unrelated_activity_snapshot_mismatch: unrelated_snapshot_mismatch,
+        unrelated_activity_bounds_mismatch: unrelated_bounds_mismatch,
+        unrelated_activity_digest_mismatch: unrelated_digest_mismatch,
+        unrelated_activity_stderr: stderr_b2.trim().to_string(),
+        notes: "strict_snapshot_check checks pg_current_snapshot(), table bounds, and full per-table multiset SHA-256 independently. Migrated-table mutations fail closed with source_digest_mismatch even when pg_current_snapshot() matches identically. Unrelated XID-advancing commits on non-migrated tables conservatively fail closed with exit 3 (snapshot_mismatch only; bounds and digests unchanged).",
+        passed,
+    };
+    atomic_write_json_fsync(
+        &cli.output_dir.join("snapshot_semantics_report.json"),
+        &report,
+    )
+    .expect("write snapshot_semantics_report.json");
+    assert!(
+        passed,
+        "snapshot semantics drill failed: {}",
+        serde_json::to_string(&report).expect("serialize snapshot semantics report")
+    );
+    println!(
+        "SNAPSHOT_SEMANTICS_PASS equal_snap_exit_code={EXIT_SOURCE_MUTATION} \
+         equal_snap_id_matched=true equal_snap_digest_mismatch=true \
+         equal_snap_restored_digest_matched=true unrelated_exit_code={EXIT_SOURCE_MUTATION} \
+         unrelated_behavior=conservative_cluster_wide_fail_closed \
+         unrelated_snapshot_mismatch=true unrelated_bounds_mismatch=false \
+         unrelated_digest_mismatch=false"
+    );
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SqlSemanticsParityReport {
+    composite_unique_nulls_distinct_pg16_ok: bool,
+    composite_unique_nulls_distinct_varta_ok: bool,
+    composite_unique_non_null_dup_rejected_pg16: bool,
+    composite_unique_non_null_dup_rejected_varta: bool,
+    composite_fk_valid_and_match_simple_nulls_pg16_ok: bool,
+    composite_fk_valid_and_match_simple_nulls_varta_ok: bool,
+    composite_fk_orphan_rejected_pg16: bool,
+    composite_fk_orphan_rejected_varta: bool,
+    same_txn_parent_child_commit_and_rollback_pg16_ok: bool,
+    same_txn_parent_child_commit_and_rollback_varta_ok: bool,
+    self_ref_fk_root_child_orphan_pg16_ok: bool,
+    self_ref_fk_root_child_orphan_varta_ok: bool,
+    self_ref_fk_without_check_allows_self_ref_pg16: bool,
+    self_ref_fk_without_check_allows_self_ref_varta: bool,
+    self_ref_fk_with_check_rejects_self_ref_pg16: bool,
+    self_ref_fk_with_check_rejects_self_ref_varta: bool,
+    self_ref_delete_referenced_parent_rejected_pg16: bool,
+    self_ref_delete_referenced_parent_rejected_varta: bool,
+    passed: bool,
+}
+
+async fn verify_sql_semantics(cli: &CliArgs, conninfo: &str) {
+    let cleanup_pg_sql = "DROP TABLE IF EXISTS public.w68_memberships, public.w68_tenants, \
+        public.w68_employees_no_self, public.w68_employees, public.w68_uq_null_probe CASCADE;";
+    let _ = run_psql_oneshot(conninfo, cleanup_pg_sql);
+
+    let varta_dir = cli.output_dir.join("sql_semantics_varta_db");
+    let _ = std::fs::remove_dir_all(&varta_dir);
+    std::fs::create_dir_all(&varta_dir).expect("create sql_semantics_varta_db");
+
+    let cfg = open_scale_adapter(&varta_dir, cli.max_frame_bytes);
+    let adapter = ExperimentalEngineAdapter::open(cfg, AdapterBudgets::default())
+        .await
+        .expect("open varta-core for sql semantics");
+    let pass = SecretString::new("w68-sql-sem-pass".to_string());
+    adapter
+        .bootstrap_owner("tester", &pass)
+        .expect("bootstrap tester");
+    let mut sess = adapter
+        .open_session(
+            Credentials {
+                username: "tester".to_string(),
+                password: pass,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("open tester session");
+
+    // 1. Composite UNIQUE (a, b) with NULLs: PG16 vs VartaDB.
+    run_psql_oneshot(
+        conninfo,
+        "CREATE TABLE public.w68_uq_null_probe (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, UNIQUE (a, b));",
+    );
+    let (pg_uq_ok, pg_uq_cnt, pg_uq_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (1, 1, NULL);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (2, 1, NULL);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (3, NULL, NULL);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (4, NULL, NULL);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (5, NULL, 9);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (6, NULL, 9);\n\
+         INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (7, 1, 2);\n\
+         SELECT count(*) FROM public.w68_uq_null_probe;",
+    );
+    assert!(
+        pg_uq_ok,
+        "PG16 composite UNIQUE NULL inserts failed: {pg_uq_err}"
+    );
+    let composite_unique_nulls_distinct_pg16_ok = pg_uq_cnt.trim() == "7";
+    let (pg_dup_ok, _, pg_dup_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_uq_null_probe (id, a, b) VALUES (8, 1, 2);",
+    );
+    let composite_unique_non_null_dup_rejected_pg16 = !pg_dup_ok && pg_dup_err.contains("23505");
+
+    sess.execute_sql(
+        "CREATE TABLE w68_uq_null_probe (_id TEXT PRIMARY KEY, id BIGINT NOT NULL, a BIGINT, b BIGINT, UNIQUE (a, b));",
+        Params::new(),
+    )
+    .await
+    .expect("create varta w68_uq_null_probe");
+    let mut v_uq_ok = true;
+    for stmt in [
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r1', 1, 1, NULL);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r2', 2, 1, NULL);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r3', 3, NULL, NULL);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r4', 4, NULL, NULL);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r5', 5, NULL, 9);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r6', 6, NULL, 9);",
+        "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r7', 7, 1, 2);",
+    ] {
+        if sess.execute_sql(stmt, Params::new()).await.is_err() {
+            v_uq_ok = false;
+        }
+    }
+    let v_uq_rows = match sess
+        .execute_sql("SELECT id FROM w68_uq_null_probe;", Params::new())
+        .await
+        .expect("select w68_uq_null_probe")
+    {
+        AdapterQueryResult::Rows { rows, .. } => rows.len(),
+        other => panic!("unexpected rows result: {other:?}"),
+    };
+    let composite_unique_nulls_distinct_varta_ok = v_uq_ok && v_uq_rows == 7;
+    let v_dup_err = sess
+        .execute_sql(
+            "INSERT INTO w68_uq_null_probe (_id, id, a, b) VALUES ('r8', 8, 1, 2);",
+            Params::new(),
+        )
+        .await
+        .err();
+    let composite_unique_non_null_dup_rejected_varta =
+        v_dup_err.is_some_and(|e| e.error_code() == ErrorCode::AlreadyExists);
+
+    // 2. Composite FK (MATCH SIMPLE) & same-transaction parent+child insert/rollback.
+    run_psql_oneshot(
+        conninfo,
+        "CREATE TABLE public.w68_tenants (tenant_id BIGINT NOT NULL, region TEXT NOT NULL, UNIQUE (tenant_id, region));\n\
+         CREATE TABLE public.w68_memberships (id BIGINT PRIMARY KEY, tenant_id BIGINT, region TEXT, \
+           FOREIGN KEY (tenant_id, region) REFERENCES public.w68_tenants (tenant_id, region));\n\
+         INSERT INTO public.w68_tenants (tenant_id, region) VALUES (1, 'ap'), (2, 'us');",
+    );
+    let (pg_fk_ok, _, pg_fk_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (10, 1, 'ap');\n\
+         INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (11, 1, NULL);\n\
+         INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (12, NULL, 'ap');\n\
+         INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (13, NULL, NULL);",
+    );
+    assert!(
+        pg_fk_ok,
+        "PG16 composite FK valid/NULL inserts failed: {pg_fk_err}"
+    );
+    let (pg_fk_bad_ok, _, pg_fk_bad_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (14, 1, 'eu');",
+    );
+    let composite_fk_orphan_rejected_pg16 = !pg_fk_bad_ok && pg_fk_bad_err.contains("23503");
+
+    let (pg_stxn_ok, _, pg_stxn_err) = run_psql_with_status(
+        conninfo,
+        "BEGIN;\n\
+         INSERT INTO public.w68_tenants (tenant_id, region) VALUES (3, 'jp');\n\
+         INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (20, 3, 'jp');\n\
+         COMMIT;",
+    );
+    let (pg_stxn_bad_ok, _, _) = run_psql_with_status(
+        conninfo,
+        "BEGIN;\n\
+         INSERT INTO public.w68_tenants (tenant_id, region) VALUES (4, 'uk');\n\
+         INSERT INTO public.w68_memberships (id, tenant_id, region) VALUES (21, 4, 'bad');\n\
+         COMMIT;",
+    );
+    let pg_uk_count = run_psql_oneshot(
+        conninfo,
+        "SELECT count(*) FROM public.w68_tenants WHERE tenant_id = 4;",
+    );
+    let same_txn_parent_child_commit_and_rollback_pg16_ok =
+        pg_stxn_ok && pg_stxn_err.is_empty() && !pg_stxn_bad_ok && pg_uk_count.trim() == "0";
+
+    sess.execute_sql(
+        "CREATE TABLE w68_tenants (_id TEXT PRIMARY KEY, tenant_id BIGINT NOT NULL, region TEXT NOT NULL, UNIQUE (tenant_id, region));",
+        Params::new(),
+    )
+    .await
+    .expect("create varta w68_tenants");
+    sess.execute_sql(
+        "CREATE TABLE w68_memberships (_id TEXT PRIMARY KEY, id BIGINT NOT NULL, tenant_id BIGINT, region TEXT, \
+           FOREIGN KEY (tenant_id, region) REFERENCES w68_tenants (tenant_id, region));",
+        Params::new(),
+    )
+    .await
+    .expect("create varta w68_memberships");
+    sess.execute_sql(
+        "INSERT INTO w68_tenants (_id, tenant_id, region) VALUES ('t1', 1, 'ap');",
+        Params::new(),
+    )
+    .await
+    .expect("insert t1");
+    sess.execute_sql(
+        "INSERT INTO w68_tenants (_id, tenant_id, region) VALUES ('t2', 2, 'us');",
+        Params::new(),
+    )
+    .await
+    .expect("insert t2");
+    let mut v_fk_ok = true;
+    for stmt in [
+        "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m10', 10, 1, 'ap');",
+        "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m11', 11, 1, NULL);",
+        "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m12', 12, NULL, 'ap');",
+        "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m13', 13, NULL, NULL);",
+    ] {
+        if sess.execute_sql(stmt, Params::new()).await.is_err() {
+            v_fk_ok = false;
+        }
+    }
+    let composite_fk_orphan_rejected_varta = sess
+        .execute_sql(
+            "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m14', 14, 1, 'eu');",
+            Params::new(),
+        )
+        .await
+        .is_err();
+
+    sess.begin(None).expect("begin varta stxn ok");
+    sess.execute_sql(
+        "INSERT INTO w68_tenants (_id, tenant_id, region) VALUES ('t3', 3, 'jp');",
+        Params::new(),
+    )
+    .await
+    .expect("insert t3");
+    sess.execute_sql(
+        "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m20', 20, 3, 'jp');",
+        Params::new(),
+    )
+    .await
+    .expect("insert m20");
+    let v_stxn_ok = sess.commit().await.is_ok();
+
+    sess.begin(None).expect("begin varta stxn bad");
+    let _ = sess
+        .execute_sql(
+            "INSERT INTO w68_tenants (_id, tenant_id, region) VALUES ('t4', 4, 'uk');",
+            Params::new(),
+        )
+        .await;
+    let _ = sess
+        .execute_sql(
+            "INSERT INTO w68_memberships (_id, id, tenant_id, region) VALUES ('m21', 21, 4, 'bad');",
+            Params::new(),
+        )
+        .await;
+    let v_stxn_bad_res = sess.commit().await;
+    if v_stxn_bad_res.is_err() {
+        let _ = sess.rollback();
+    }
+    let v_uk_rows = match sess
+        .execute_sql(
+            "SELECT tenant_id FROM w68_tenants WHERE tenant_id = 4;",
+            Params::new(),
+        )
+        .await
+        .expect("check rolled back t4")
+    {
+        AdapterQueryResult::Rows { rows, .. } => rows.len(),
+        other => panic!("unexpected rows result: {other:?}"),
+    };
+    let same_txn_parent_child_commit_and_rollback_varta_ok =
+        v_stxn_ok && v_stxn_bad_res.is_err() && v_uk_rows == 0;
+
+    // 3. Self-referential FK (without and with CHECK (manager_id <> id)) & delete protection.
+    run_psql_oneshot(
+        conninfo,
+        "CREATE TABLE public.w68_employees (id BIGINT PRIMARY KEY, manager_id BIGINT REFERENCES public.w68_employees (id));\n\
+         CREATE TABLE public.w68_employees_no_self (id BIGINT PRIMARY KEY, manager_id BIGINT REFERENCES public.w68_employees_no_self (id), CHECK (manager_id <> id));",
+    );
+    let (pg_emp_ok, _, pg_emp_err) = run_psql_with_status(
+        conninfo,
+        "BEGIN;\n\
+         INSERT INTO public.w68_employees (id, manager_id) VALUES (1, NULL);\n\
+         INSERT INTO public.w68_employees (id, manager_id) VALUES (2, 1);\n\
+         COMMIT;",
+    );
+    assert!(pg_emp_ok, "PG16 self-ref root+child failed: {pg_emp_err}");
+    let (pg_emp_orphan_ok, _, pg_emp_orphan_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_employees (id, manager_id) VALUES (99, 999);",
+    );
+    let self_ref_fk_root_child_orphan_pg16_ok =
+        pg_emp_ok && !pg_emp_orphan_ok && pg_emp_orphan_err.contains("23503");
+    let (pg_self_ok, _, _) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_employees (id, manager_id) VALUES (3, 3);",
+    );
+    let (pg_chk_root_ok, _, _) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_employees_no_self (id, manager_id) VALUES (1, NULL);",
+    );
+    let (pg_chk_self_ok, _, pg_chk_self_err) = run_psql_with_status(
+        conninfo,
+        "INSERT INTO public.w68_employees_no_self (id, manager_id) VALUES (3, 3);",
+    );
+    let self_ref_fk_with_check_rejects_self_ref_pg16 =
+        pg_chk_root_ok && !pg_chk_self_ok && pg_chk_self_err.contains("23514");
+    let (pg_del_mgr_ok, _, pg_del_mgr_err) =
+        run_psql_with_status(conninfo, "DELETE FROM public.w68_employees WHERE id = 1;");
+    let self_ref_delete_referenced_parent_rejected_pg16 =
+        !pg_del_mgr_ok && pg_del_mgr_err.contains("23503");
+
+    sess.execute_sql(
+        "CREATE TABLE w68_employees (_id TEXT PRIMARY KEY, id BIGINT NOT NULL, manager_id BIGINT, UNIQUE (id), FOREIGN KEY (manager_id) REFERENCES w68_employees (id));",
+        Params::new(),
+    )
+    .await
+    .expect("create varta w68_employees");
+    sess.execute_sql(
+        "CREATE TABLE w68_employees_no_self (_id TEXT PRIMARY KEY, id BIGINT NOT NULL, manager_id BIGINT, UNIQUE (id), FOREIGN KEY (manager_id) REFERENCES w68_employees_no_self (id), CHECK (manager_id <> id));",
+        Params::new(),
+    )
+    .await
+    .expect("create varta w68_employees_no_self");
+    sess.begin(None).expect("begin emp txn");
+    sess.execute_sql(
+        "INSERT INTO w68_employees (_id, id, manager_id) VALUES ('e1', 1, NULL);",
+        Params::new(),
+    )
+    .await
+    .expect("insert e1");
+    sess.execute_sql(
+        "INSERT INTO w68_employees (_id, id, manager_id) VALUES ('e2', 2, 1);",
+        Params::new(),
+    )
+    .await
+    .expect("insert e2");
+    let v_emp_ok = sess.commit().await.is_ok();
+    let v_emp_orphan_rejected = sess
+        .execute_sql(
+            "INSERT INTO w68_employees (_id, id, manager_id) VALUES ('e99', 99, 999);",
+            Params::new(),
+        )
+        .await
+        .is_err();
+    let self_ref_fk_root_child_orphan_varta_ok = v_emp_ok && v_emp_orphan_rejected;
+    let self_ref_fk_without_check_allows_self_ref_varta = sess
+        .execute_sql(
+            "INSERT INTO w68_employees (_id, id, manager_id) VALUES ('e3', 3, 3);",
+            Params::new(),
+        )
+        .await
+        .is_ok();
+    let v_chk_root_ok = sess
+        .execute_sql(
+            "INSERT INTO w68_employees_no_self (_id, id, manager_id) VALUES ('e1', 1, NULL);",
+            Params::new(),
+        )
+        .await
+        .is_ok();
+    let v_chk_self_rejected = sess
+        .execute_sql(
+            "INSERT INTO w68_employees_no_self (_id, id, manager_id) VALUES ('e3', 3, 3);",
+            Params::new(),
+        )
+        .await
+        .is_err();
+    let self_ref_fk_with_check_rejects_self_ref_varta = v_chk_root_ok && v_chk_self_rejected;
+    let self_ref_delete_referenced_parent_rejected_varta = sess
+        .execute_sql("DELETE FROM w68_employees WHERE id = 1;", Params::new())
+        .await
+        .is_err();
+
+    let _ = sess.logout();
+    adapter.engine().shutdown_and_wait().await;
+    let _ = run_psql_oneshot(conninfo, cleanup_pg_sql);
+    if !cli.keep_target {
+        let _ = std::fs::remove_dir_all(&varta_dir);
+    }
+
+    let passed = composite_unique_nulls_distinct_pg16_ok
+        && composite_unique_nulls_distinct_varta_ok
+        && composite_unique_non_null_dup_rejected_pg16
+        && composite_unique_non_null_dup_rejected_varta
+        && pg_fk_ok
+        && v_fk_ok
+        && composite_fk_orphan_rejected_pg16
+        && composite_fk_orphan_rejected_varta
+        && same_txn_parent_child_commit_and_rollback_pg16_ok
+        && same_txn_parent_child_commit_and_rollback_varta_ok
+        && self_ref_fk_root_child_orphan_pg16_ok
+        && self_ref_fk_root_child_orphan_varta_ok
+        && pg_self_ok
+        && self_ref_fk_without_check_allows_self_ref_varta
+        && self_ref_fk_with_check_rejects_self_ref_pg16
+        && self_ref_fk_with_check_rejects_self_ref_varta
+        && self_ref_delete_referenced_parent_rejected_pg16
+        && self_ref_delete_referenced_parent_rejected_varta;
+
+    let report = SqlSemanticsParityReport {
+        composite_unique_nulls_distinct_pg16_ok,
+        composite_unique_nulls_distinct_varta_ok,
+        composite_unique_non_null_dup_rejected_pg16,
+        composite_unique_non_null_dup_rejected_varta,
+        composite_fk_valid_and_match_simple_nulls_pg16_ok: pg_fk_ok,
+        composite_fk_valid_and_match_simple_nulls_varta_ok: v_fk_ok,
+        composite_fk_orphan_rejected_pg16,
+        composite_fk_orphan_rejected_varta,
+        same_txn_parent_child_commit_and_rollback_pg16_ok,
+        same_txn_parent_child_commit_and_rollback_varta_ok,
+        self_ref_fk_root_child_orphan_pg16_ok,
+        self_ref_fk_root_child_orphan_varta_ok,
+        self_ref_fk_without_check_allows_self_ref_pg16: pg_self_ok,
+        self_ref_fk_without_check_allows_self_ref_varta,
+        self_ref_fk_with_check_rejects_self_ref_pg16,
+        self_ref_fk_with_check_rejects_self_ref_varta,
+        self_ref_delete_referenced_parent_rejected_pg16,
+        self_ref_delete_referenced_parent_rejected_varta,
+        passed,
+    };
+    atomic_write_json_fsync(&cli.output_dir.join("sql_semantics_report.json"), &report)
+        .expect("write sql_semantics_report.json");
+    assert!(
+        passed,
+        "SQL semantics parity check failed: {}",
+        serde_json::to_string(&report).expect("serialize sql semantics report")
+    );
+    println!(
+        "SQL_SEMANTICS_PG16_PARITY_PASS composite_unique_nulls_distinct=true \
+         composite_fk_match_simple=true same_txn_parent_child=true \
+         self_ref_fk=true self_ref_check_parity=true delete_protection=true"
+    );
+}
+
 #[allow(clippy::field_reassign_with_default)]
 fn open_scale_adapter(target_dir: &Path, max_frame_bytes: usize) -> EngineConfig {
     assert_eq!(
@@ -1612,15 +2396,138 @@ async fn insert_batch(session: &mut AdapterSession, spec: &TableSpec, rows: &[Js
     max_id
 }
 
-fn pg_standalone_seq_last(psql: &mut PsqlSession) -> i64 {
-    let seq_lit = quote_pg_literal(STANDALONE_SEQ_NAME);
+fn query_pg_sequence_last(psql: &mut PsqlSession, seq_name: &str) -> Option<i64> {
+    let seq_lit = quote_pg_literal(seq_name);
     let raw = psql.query_raw(&format!(
         "SELECT COALESCE(last_value::text, '') FROM pg_sequences \
          WHERE schemaname = 'public' AND sequencename = {seq_lit};"
     ));
-    raw.trim()
-        .parse::<i64>()
-        .expect("standalone sequence last_value")
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.parse::<i64>().expect("sequence last_value"))
+}
+
+fn pg_standalone_seq_last(psql: &mut PsqlSession) -> i64 {
+    query_pg_sequence_last(psql, STANDALONE_SEQ_NAME).expect("standalone sequence last_value")
+}
+
+async fn query_varta_nextval(session: &mut AdapterSession, seq_name: &str) -> i64 {
+    let res = session
+        .execute_sql(&format!("SELECT nextval('{seq_name}');"), Params::new())
+        .await
+        .unwrap_or_else(|e| panic!("nextval('{seq_name}') failed: {e}"));
+    match res {
+        AdapterQueryResult::Rows { rows, .. } => match rows[0].values().next() {
+            Some(Value::Int(v)) => *v,
+            other => panic!("unexpected nextval('{seq_name}') value: {other:?}"),
+        },
+        other => panic!("unexpected nextval('{seq_name}') output: {other:?}"),
+    }
+}
+
+fn build_fresh_post_sequences(
+    psql: &mut PsqlSession,
+    target_max_ids: &BTreeMap<String, Option<i64>>,
+) -> Vec<SequenceReconciliation> {
+    let mut out = Vec::with_capacity(TABLE_SPECS.len() + 1);
+    for spec in TABLE_SPECS {
+        let seq_name = format!("{}_id_seq", spec.name);
+        let pg_last = query_pg_sequence_last(psql, &seq_name);
+        let tgt_max = target_max_ids.get(spec.name).copied().flatten();
+        let high_water = pg_last.into_iter().chain(tgt_max).max();
+        let expected_next = high_water.unwrap_or(0) + 1;
+        out.push(SequenceReconciliation {
+            sequence_name: seq_name,
+            table: Some(spec.name.to_string()),
+            column: Some("id".to_string()),
+            expected_next,
+            increment_by: 1,
+            target_max_value: tgt_max,
+            migrated: true,
+            collision_free: tgt_max.is_none_or(|m| expected_next > m),
+        });
+    }
+    let pg_audit_last = pg_standalone_seq_last(psql);
+    out.push(SequenceReconciliation {
+        sequence_name: STANDALONE_SEQ_NAME.to_string(),
+        table: None,
+        column: None,
+        expected_next: pg_audit_last + 5,
+        increment_by: 5,
+        target_max_value: None,
+        migrated: true,
+        collision_free: true,
+    });
+    out
+}
+
+async fn verify_post_rollback_sequences(
+    psql: &mut PsqlSession,
+    session: &mut AdapterSession,
+    source_bounds: &BTreeMap<String, TableSnapshotBounds>,
+) -> Vec<PostRollbackSequenceCheck> {
+    let mut checks = Vec::with_capacity(TABLE_SPECS.len() + 1);
+    for spec in TABLE_SPECS {
+        let seq_name = format!("{}_id_seq", spec.name);
+        let expected_max = source_bounds[spec.name].max_id;
+        let expected_next = expected_max.unwrap_or(0) + 1;
+        let pg_last = query_pg_sequence_last(psql, &seq_name);
+        assert_eq!(
+            pg_last, expected_max,
+            "PG16 source sequence '{seq_name}' drifted during cutover/rollback"
+        );
+        let first = query_varta_nextval(session, &seq_name).await;
+        let second = query_varta_nextval(session, &seq_name).await;
+        let matched = first == expected_next && second == expected_next + 1;
+        assert!(
+            matched,
+            "post-rollback sequence '{seq_name}' continuation mismatch: expected {expected_next}->{}, got {first}->{second}",
+            expected_next + 1
+        );
+        // Restore sequence back to exact post-rollback continuation value after verification.
+        recreate_sequence(session, &seq_name, expected_next, 1).await;
+        checks.push(PostRollbackSequenceCheck {
+            sequence_name: seq_name,
+            expected_next,
+            first_nextval: first,
+            second_nextval: second,
+            increment_by: 1,
+            pg_source_last_value: pg_last,
+            matched,
+        });
+    }
+    let pg_audit_last = pg_standalone_seq_last(psql);
+    assert_eq!(
+        pg_audit_last,
+        STANDALONE_SEQ_EXPECTED_NEXT - 5,
+        "PG16 standalone sequence '{STANDALONE_SEQ_NAME}' drifted during cutover/rollback"
+    );
+    // verify_standalone_sequence already consumed STANDALONE_SEQ_EXPECTED_NEXT (5010),
+    // so live post-rollback continuation MUST advance cleanly to 5015 -> 5020 without reset.
+    let expected_audit_next = STANDALONE_SEQ_EXPECTED_NEXT + 5;
+    let first_audit = query_varta_nextval(session, STANDALONE_SEQ_NAME).await;
+    let second_audit = query_varta_nextval(session, STANDALONE_SEQ_NAME).await;
+    let audit_matched =
+        first_audit == expected_audit_next && second_audit == expected_audit_next + 5;
+    assert!(
+        audit_matched,
+        "post-rollback standalone sequence '{STANDALONE_SEQ_NAME}' mismatch: expected {expected_audit_next}->{}, got {first_audit}->{second_audit}",
+        expected_audit_next + 5
+    );
+    recreate_sequence(session, STANDALONE_SEQ_NAME, expected_audit_next, 5).await;
+    checks.push(PostRollbackSequenceCheck {
+        sequence_name: STANDALONE_SEQ_NAME.to_string(),
+        expected_next: expected_audit_next,
+        first_nextval: first_audit,
+        second_nextval: second_audit,
+        increment_by: 5,
+        pg_source_last_value: Some(pg_audit_last),
+        matched: audit_matched,
+    });
+    println!(
+        "POST_ROLLBACK_SEQUENCE_PASS sequences_checked={} all_matched=true audit_next={expected_audit_next}",
+        checks.len()
+    );
+    checks
 }
 
 async fn recreate_sequence(session: &mut AdapterSession, name: &str, start: i64, inc: i64) {
@@ -1643,6 +2550,7 @@ async fn recreate_sequence(session: &mut AdapterSession, name: &str, start: i64,
 #[derive(Debug, Clone, Default)]
 struct StreamStats {
     rows: usize,
+    max_id: Option<i64>,
     null_text_cells: u64,
     empty_text_cells: u64,
     digest: MultisetDigest,
@@ -1904,6 +2812,7 @@ async fn stream_varta_table_stats(
                 if *id > last_id {
                     last_id = *id;
                 }
+                stats.max_id = Some(stats.max_id.map_or(*id, |m| m.max(*id)));
             }
             let mut lr = LogicalRow::new();
             for col in spec.columns {
@@ -2085,7 +2994,7 @@ async fn run_cutover_and_rollback_drill(
     session: &mut AdapterSession,
     source_bounds: &BTreeMap<String, TableSnapshotBounds>,
     pre_recon: &ReconciliationReport,
-) -> (bool, String, bool, bool) {
+) -> (bool, String, bool, bool, Vec<PostRollbackSequenceCheck>) {
     let backup_dir = cli.output_dir.join("pre_cutover_backup");
     let manifest_path = cli.output_dir.join("cutover_manifest.json");
     let prepared = prepare_cutover(
@@ -2201,10 +3110,12 @@ async fn run_cutover_and_rollback_drill(
 
     // Build real live post-cutover reconciliation snapshot (PG16 untouched, +1 target row on 2 tables).
     let mut post_tables = Vec::new();
+    let mut post_target_max_ids = BTreeMap::new();
     let mut all_post_matched = true;
     for spec in TABLE_SPECS {
         let src_stats = stream_pg_table_stats(psql, spec, cli.read_chunk_size);
         let tgt_stats = stream_varta_table_stats(session, spec, cli.read_chunk_size).await;
+        post_target_max_ids.insert(spec.name.to_string(), tgt_stats.max_id);
         let (tel, rec) = reconcile_table_parity(spec.name, &src_stats, &tgt_stats, 0);
         if !tel.matched {
             all_post_matched = false;
@@ -2215,10 +3126,11 @@ async fn run_cutover_and_rollback_drill(
         !all_post_matched,
         "post-cutover target writes must diverge from untouched pre-cutover source"
     );
+    let post_sequences = build_fresh_post_sequences(psql, &post_target_max_ids);
     let post_recon = ReconciliationReport {
         passed: all_post_matched,
         tables: post_tables,
-        sequences: pre_recon.sequences.clone(),
+        sequences: post_sequences,
     };
 
     // Negative rollback check: tampered source checksum must fail closed.
@@ -2294,13 +3206,24 @@ async fn run_cutover_and_rollback_drill(
         "pre-cutover checkpoint backup altered during rollback"
     );
 
+    // Fresh runtime sequence continuation check across all 5 sequences after rollback.
+    let post_rollback_seq_checks =
+        verify_post_rollback_sequences(psql, session, source_bounds).await;
+
     println!(
         "CUTOVER_ROLLBACK_PASS final_state={:?} backup_verified=true \
-         negative_tampered_source_rejected=true post_rollback_reconciled=true tables_verified={}",
+         negative_tampered_source_rejected=true post_rollback_reconciled=true \
+         post_rollback_sequences_verified=true tables_verified={}",
         rolled.state,
         post_rollback_tables.len()
     );
-    (true, format!("{:?}", rolled.state), true, true)
+    (
+        true,
+        format!("{:?}", rolled.state),
+        true,
+        true,
+        post_rollback_seq_checks,
+    )
 }
 
 fn load_or_new_checkpoint(path: &Path) -> (ScaleCheckpoint, bool) {
@@ -2410,6 +3333,14 @@ async fn main() {
         }
         RunMode::VerifyEqualRowcountMutation => {
             verify_equal_rowcount_mutation(&cli, &conninfo);
+            return;
+        }
+        RunMode::VerifySnapshotSemantics => {
+            verify_snapshot_semantics(&cli, &conninfo);
+            return;
+        }
+        RunMode::VerifySqlSemantics => {
+            verify_sql_semantics(&cli, &conninfo).await;
             return;
         }
         RunMode::Migrate => {}
@@ -2534,6 +3465,14 @@ async fn main() {
         loop {
             if let Some((ftbl, fidx)) = cli.fail_on_batch.as_ref() {
                 if ftbl == spec.name && *fidx == prog.batches_done {
+                    ckpt.prior_load_elapsed_ms = ckpt
+                        .prior_load_elapsed_ms
+                        .saturating_add(t_mig.elapsed().as_millis());
+                    ckpt.prior_rows_migrated = ckpt
+                        .prior_rows_migrated
+                        .saturating_add(rows_migrated_this_run);
+                    atomic_write_json_fsync(&cli.checkpoint, &ckpt)
+                        .expect("save checkpoint elapsed time before simulated fault");
                     let _ckpt_seq = adapter
                         .engine()
                         .checkpoint()
@@ -2544,8 +3483,13 @@ async fn main() {
                     adapter.engine().shutdown_and_wait().await;
                     drop(psql);
                     eprintln!(
-                        "SimulatedFault table={} batch_index={} last_id={} max_frame_bytes={}",
-                        spec.name, prog.batches_done, prog.last_id, cli.max_frame_bytes
+                        "SimulatedFault table={} batch_index={} last_id={} prior_load_ms={} prior_rows={} max_frame_bytes={}",
+                        spec.name,
+                        prog.batches_done,
+                        prog.last_id,
+                        ckpt.prior_load_elapsed_ms,
+                        ckpt.prior_rows_migrated,
+                        cli.max_frame_bytes
                     );
                     let _ = std::io::stderr().flush();
                     std::process::exit(EXIT_SIMULATED_FAULT);
@@ -2729,8 +3673,10 @@ async fn main() {
         cutover_final_state,
         pre_cutover_backup_verified,
         post_rollback_reconciliation_passed,
+        post_rollback_sequences_verified,
+        post_rollback_sequence_checks,
     ) = if cli.run_cutover_drill {
-        let (ok, st, bak_ok, post_ok) = run_cutover_and_rollback_drill(
+        let (ok, st, bak_ok, post_ok, seq_checks) = run_cutover_and_rollback_drill(
             &cli,
             &mut psql,
             &mut session,
@@ -2738,18 +3684,47 @@ async fn main() {
             &recon_report,
         )
         .await;
-        (Some(ok), Some(st), Some(bak_ok), Some(post_ok))
+        (
+            Some(ok),
+            Some(st),
+            Some(bak_ok),
+            Some(post_ok),
+            Some(seq_checks.iter().all(|c| c.matched)),
+            seq_checks,
+        )
     } else {
-        (None, None, None, None)
+        (None, None, None, None, None, Vec::new())
     };
     let cutover_rollback_ms = t_cut.elapsed().as_millis();
 
     let total_ms = t_total.elapsed().as_millis();
-    let mig_rps = (rows_migrated_this_run as f64) / ((migrate_ms.max(1) as f64) / 1000.0);
-    let rec_rps = ((actual_total_rows * 2) as f64) / ((reconcile_ms.max(1) as f64) / 1000.0);
+    let resumed_migration_ms = migrate_ms;
+    let resumed_migration_rows = rows_migrated_this_run;
+    let resumed_migration_rows_per_sec =
+        (resumed_migration_rows as f64) / ((resumed_migration_ms.max(1) as f64) / 1000.0);
+    let full_dataset_end_to_end_load_ms = ckpt.prior_load_elapsed_ms.saturating_add(migrate_ms);
+    let full_dataset_end_to_end_load_rows = ckpt
+        .prior_rows_migrated
+        .saturating_add(rows_migrated_this_run);
+    let full_dataset_end_to_end_load_rows_per_sec = (full_dataset_end_to_end_load_rows as f64)
+        / ((full_dataset_end_to_end_load_ms.max(1) as f64) / 1000.0);
+    let reconciliation_ms = reconcile_ms;
+    let reconciliation_rows_per_sec =
+        ((actual_total_rows * 2) as f64) / ((reconciliation_ms.max(1) as f64) / 1000.0);
     let peak_rss_kib = read_proc_status_kib("VmHWM:");
     let final_rss_kib = read_proc_status_kib("VmRSS:");
     let target_disk_bytes = dir_bytes(&cli.target_dir);
+
+    println!(
+        "THROUGHPUT_SUMMARY full_dataset_rows={full_dataset_end_to_end_load_rows} \
+         full_dataset_end_to_end_load_ms={full_dataset_end_to_end_load_ms} \
+         full_dataset_end_to_end_load_rows_per_sec={full_dataset_end_to_end_load_rows_per_sec:.2} \
+         resumed_rows={resumed_migration_rows} \
+         resumed_migration_ms={resumed_migration_ms} \
+         resumed_migration_rows_per_sec={resumed_migration_rows_per_sec:.2} \
+         reconciliation_ms={reconciliation_ms} \
+         reconciliation_rows_per_sec={reconciliation_rows_per_sec:.2}"
+    );
 
     let report = ScaleTelemetryReport {
         schema_suite: "synthetic_pi3_and_beebly",
@@ -2773,13 +3748,21 @@ async fn main() {
         pg_snapshot_id: snap_id,
         schema_fingerprint_sha256: fp,
         migrate_ms,
+        prior_load_elapsed_ms: ckpt.prior_load_elapsed_ms,
+        prior_rows_migrated: ckpt.prior_rows_migrated,
+        full_dataset_end_to_end_load_ms,
+        full_dataset_end_to_end_load_rows,
+        full_dataset_end_to_end_load_rows_per_sec,
+        resumed_migration_ms,
+        resumed_migration_rows,
+        resumed_migration_rows_per_sec,
         index_seq_ms,
         reconcile_ms,
+        reconciliation_ms,
         constraints_ms,
         cutover_rollback_ms,
         total_ms,
-        migrate_rows_per_sec: mig_rps,
-        reconcile_rows_per_sec: rec_rps,
+        reconciliation_rows_per_sec,
         peak_rss_kib,
         final_rss_kib,
         target_disk_bytes,
@@ -2789,6 +3772,8 @@ async fn main() {
         cutover_rollback_verified,
         pre_cutover_backup_verified,
         post_rollback_reconciliation_passed,
+        post_rollback_sequences_verified,
+        post_rollback_sequence_checks,
         cutover_final_state,
         tables: table_telemetry,
         passed: all_matched,
