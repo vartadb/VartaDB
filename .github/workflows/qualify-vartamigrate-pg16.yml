@@ -1,4 +1,4 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 65 + Wave 67 Scale)
+name: Qualify VartaMigrate Live PostgreSQL 16 (Wave 65 + Wave 67 ADDENDUM-001 Hardening)
 
 permissions:
   contents: read
@@ -6,14 +6,13 @@ permissions:
 on:
   push:
     branches:
-      - p3/wave65-vartamigrate-pg-live
-      - p3/wave67-vartamigrate-scale
+      - p3/wave67-vartamigrate-hardening
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref or SHA to qualify"
         required: false
-        default: "p3/wave67-vartamigrate-scale"
+        default: "p3/wave67-vartamigrate-hardening"
 
 env:
   CARGO_TERM_COLOR: always
@@ -115,7 +114,7 @@ jobs:
           test "$NEG_RC" -eq 2
           grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
 
-      - name: Wave 67 Track E — 100k synthetic PI3/beeb.ly scale, resume, mutation & cutover drill
+      - name: Wave 67 Track E + ADDENDUM-001 — 100k default 16 MiB + all 6 hardening controls
         env:
           PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
           PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_100k"
@@ -132,6 +131,7 @@ jobs:
           cargo build --release -p varta-migrate --example migrate_pg_scale
           BIN="target/release/examples/migrate_pg_scale"
           "$BIN" --seed-only --rows 100000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          # Control 1 + 4: Default max_frame_bytes=16777216 (flag omitted to test default!) + strict snapshot check across interrupt->resume.
           set +e
           "$BIN" \
             --rows 100000 \
@@ -139,11 +139,14 @@ jobs:
             --target-dir "$TARGET_DIR" \
             --checkpoint "$CKPT" \
             --batch-size 1000 \
+            --strict-snapshot-check \
             --fail-on-batch beebly_clicks:2 > "$OUT_DIR/interrupted.log" 2>&1
           FAIL_RC=$?
           set -e
-          test "$FAIL_RC" -ne 0
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
           grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          # Controls 1, 4, 5, 6: Resume with strict snapshot parity, full checksum reconciliation, corrupted-target probe, and verified cutover/rollback.
           "$BIN" \
             --rows 100000 \
             --output-dir "$OUT_DIR/resumed" \
@@ -151,8 +154,31 @@ jobs:
             --checkpoint "$CKPT" \
             --batch-size 1000 \
             --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
             --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          # Control 2: Existing-row mutation (id <= last_id) during interrupted migration fails closed (exit 3).
+          "$BIN" \
+            --verify-existing-row-mutation \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
+          # Control 3: Equal-row-count non-PK mutation leaves COUNT/MIN/MAX unchanged and fails closed via MultisetDigest.
+          "$BIN" \
+            --verify-equal-rowcount-mutation \
+            --rows 100000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
+          # Existing row-insert drift + repeatable-read isolation drill.
           "$BIN" \
             --verify-mutation-detection \
             --rows 100000 \
@@ -202,7 +228,7 @@ jobs:
       - name: Install PostgreSQL 16 client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Wave 67 Track E — 1M synthetic PI3/beeb.ly scale, resume, mutation & cutover drill
+      - name: Wave 67 Track E + ADDENDUM-001 — 1M default 16 MiB scale, resume, probe & cutover drill
         env:
           PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_1m"
         run: |
@@ -224,10 +250,12 @@ jobs:
             --target-dir "$TARGET_DIR" \
             --checkpoint "$CKPT" \
             --batch-size 1000 \
+            --strict-snapshot-check \
             --fail-on-batch beebly_clicks:5 > "$OUT_DIR/interrupted.log" 2>&1
           FAIL_RC=$?
           set -e
-          test "$FAIL_RC" -ne 0
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
           grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
           "$BIN" \
             --rows 1000000 \
@@ -236,7 +264,13 @@ jobs:
             --checkpoint "$CKPT" \
             --batch-size 1000 \
             --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
             --run-cutover-drill | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
           "$BIN" \
             --verify-mutation-detection \
