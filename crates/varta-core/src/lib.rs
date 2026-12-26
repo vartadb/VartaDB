@@ -57,10 +57,13 @@ use varta_query::{
     PhysicalPlan, QueryAction, QueryAuthorizer, QueryOutput,
 };
 use varta_security::{
-    AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats, AuditSyncPolicy, AuthToken,
-    ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey, OidcVerifier, Permission,
-    Principal, RowFieldPolicy, SecretString, SecurityConfig, SecurityManager, TenantManager,
-    TenantQueryGuard, TenantQuota,
+    read_security_catalog_marker, AeadCipher, AuditConfig, AuditDurabilityMode, AuditStats,
+    AuditSyncPolicy, AuthToken, ChainedAuditEntry, ChainedAuditLog, Credentials, EncryptionKey,
+    OidcConfig, OidcVerifier, Permission, PersistedOidcState, PersistedRowFieldPolicy,
+    PersistedTenancyState, Principal, RowFieldPolicy, SecretString, SecurityCatalogExtendedState,
+    SecurityConfig, SecurityManager, TenantManager, TenantQueryGuard, TenantQuota,
+    SECURITY_CATALOG_V1_MARKER_BYTES, SECURITY_CATALOG_V2_FORMAT_VERSION,
+    SECURITY_CATALOG_V2_MARKER_BYTES,
 };
 pub use varta_sql::SqlDialect;
 use varta_sql::{parse_sql_to_ir, parse_sql_to_ir_with_dialect};
@@ -260,15 +263,25 @@ pub struct EngineConfig {
     pub cdc_config: Option<CdcConfig>,
     pub lifecycle_config: LifecycleConfig,
     pub governor_config: GovernorConfig,
-    /// When `true`, persists `SecurityManager` identities/RBAC/disabled state in an
-    /// AEAD-sealed `security_catalog.vdb` (`ADR-0027`). Existing databases with
+    /// When `true`, persists `SecurityManager` identities/RBAC/disabled state, tenancy mappings,
+    /// row/field policies, and OIDC config/role grants in an AEAD-sealed `VDBSECC2`
+    /// `security_catalog.vdb` (`ADR-0027`, `ADR-0039`). Existing databases with
     /// `security_catalog.vdb` or `security_catalog.initialized` always load fail-closed
     /// regardless of this flag.
     pub durable_security_catalog: bool,
+    /// When `true`, `VDBSECC2` persists OIDC `issuer`, `audience`, and `role_grants` while
+    /// omitting `hmac_secret` from disk (`ADR-0039`). Reopen/restore fails closed on OIDC login
+    /// until [`Engine::supply_oidc_hmac_secret`] or [`Engine::configure_oidc`] provides the secret.
+    pub oidc_secret_external_only: bool,
 }
 
 pub const SECURITY_CATALOG_FILE: &str = "security_catalog.vdb";
 pub const SECURITY_CATALOG_INIT_MARKER: &str = "security_catalog.initialized";
+const MAX_EPHEMERAL_OIDC_CLAIMS: usize = 65_536;
+
+fn path_exists_or_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -285,6 +298,7 @@ impl Default for EngineConfig {
             lifecycle_config: LifecycleConfig::default(),
             governor_config: GovernorConfig::default(),
             durable_security_catalog: false,
+            oidc_secret_external_only: false,
         }
     }
 }
@@ -586,6 +600,10 @@ struct EngineInner {
     config: EngineConfig,
     security: Arc<SecurityManager>,
     security_catalog_gen: std::sync::atomic::AtomicU64,
+    security_catalog_version: std::sync::atomic::AtomicU32,
+    /// Serializes `security_catalog.vdb` writes and monotonic generation updates (`ADR-0039`).
+    /// Lock order: acquire BEFORE any tenancy, policy, or OIDC state mutex.
+    security_catalog_write_lock: Mutex<()>,
     txn_mgr: TransactionManager,
     catalog: Mutex<Catalog>,
     journal: Option<Arc<Mutex<DiskJournal>>>,
@@ -606,6 +624,9 @@ struct EngineInner {
     chained_audit: Arc<ChainedAuditLog>,
     oidc_verifier: Mutex<Option<OidcVerifier>>,
     oidc_role_grants: Mutex<HashMap<String, BTreeMap<String, BTreeSet<Permission>>>>,
+    pending_oidc_metadata: Mutex<Option<(String, String)>>,
+    oidc_secret_loaded_externally: std::sync::atomic::AtomicBool,
+    ephemeral_oidc_claims: Mutex<HashMap<String, (String, BTreeSet<String>)>>,
     contract_registry: Mutex<contracts::ContractRegistry>,
     guarded_registry: Mutex<guarded_mutations::GuardedMutationRegistry>,
     undo_registry: Mutex<varta_undo::UndoRegistry>,
@@ -935,44 +956,91 @@ impl Engine {
             DurabilityMode::Memory => None,
         };
 
-        let (security, security_catalog_gen) = match shared_security {
-            Some(s) => (s, 0u64),
-            None => match &config.durability {
-                DurabilityMode::Disk {
-                    data_dir,
-                    disk_config,
-                } => {
-                    let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
-                    let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
-                    if cat_path.exists() {
-                        let Some(ref key) = disk_config.encryption_key else {
-                            return Err(VartaError::forbidden(
-                                "encryption key required to open encrypted security catalog",
+        let (security, security_catalog_gen, security_catalog_version, loaded_ext) =
+            match shared_security {
+                Some(s) => (s, 0u64, 0u32, SecurityCatalogExtendedState::default()),
+                None => match &config.durability {
+                    DurabilityMode::Disk {
+                        data_dir,
+                        disk_config,
+                    } => {
+                        let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
+                        let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
+                        let cat_present = path_exists_or_symlink(&cat_path);
+                        let marker_present = path_exists_or_symlink(&marker_path);
+                        if cat_present {
+                            let Some(ref key) = disk_config.encryption_key else {
+                                return Err(VartaError::forbidden(
+                                    "encryption key required to open encrypted security catalog",
+                                ));
+                            };
+                            let min_required_version = if marker_present {
+                                read_security_catalog_marker(&marker_path)?
+                            } else {
+                                1
+                            };
+                            let loaded = SecurityManager::load_encrypted_catalog_any(
+                                config.security_config.clone(),
+                                &cat_path,
+                                key,
+                                min_required_version,
+                            )?;
+                            if loaded.format_version == 1 {
+                                tracing::warn!(
+                                    target: "varta_audit",
+                                    event = "security_catalog_v1_no_policy_maps",
+                                    generation = loaded.generation,
+                                    "loaded legacy VDBSECC1 security catalog without tenancy/policy/OIDC maps; first mutation or upgrade_security_catalog_v2() will promote to VDBSECC2"
+                                );
+                            }
+                            (
+                                Arc::new(loaded.manager),
+                                loaded.generation,
+                                loaded.format_version,
+                                loaded.extended,
+                            )
+                        } else if marker_present {
+                            let _ = read_security_catalog_marker(&marker_path)?;
+                            return Err(VartaError::corruption(
+                                "security catalog missing after initialization; refusing fail-open restart",
                             ));
-                        };
-                        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
-                            config.security_config.clone(),
-                            &cat_path,
-                            key,
-                        )?;
-                        (Arc::new(mgr), gen)
-                    } else if marker_path.exists() {
-                        return Err(VartaError::corruption(
-                            "security catalog missing after initialization; refusing fail-open restart",
-                        ));
-                    } else {
-                        (
-                            Arc::new(SecurityManager::new(config.security_config.clone())),
-                            0u64,
-                        )
+                        } else {
+                            (
+                                Arc::new(SecurityManager::new(config.security_config.clone())),
+                                0u64,
+                                0u32,
+                                SecurityCatalogExtendedState::default(),
+                            )
+                        }
                     }
-                }
-                DurabilityMode::Memory => (
-                    Arc::new(SecurityManager::new(config.security_config.clone())),
-                    0u64,
-                ),
-            },
+                    DurabilityMode::Memory => (
+                        Arc::new(SecurityManager::new(config.security_config.clone())),
+                        0u64,
+                        0u32,
+                        SecurityCatalogExtendedState::default(),
+                    ),
+                },
+            };
+        let (init_oidc_verifier, init_pending_oidc, init_oidc_role_grants) = match loaded_ext.oidc {
+            Some(oidc_state) => {
+                let (verifier, pending) = oidc_state.to_verifier()?;
+                let grants: HashMap<String, BTreeMap<String, BTreeSet<Permission>>> =
+                    oidc_state.role_grants.into_iter().collect();
+                (verifier, pending, grants)
+            }
+            None => (None, None, HashMap::new()),
         };
+        let init_tenant_by_user: HashMap<String, String> =
+            loaded_ext.tenancy.tenant_by_user.into_iter().collect();
+        let init_roles_by_user: HashMap<String, BTreeSet<String>> =
+            loaded_ext.tenancy.roles_by_user.into_iter().collect();
+        let init_collection_tenants: HashMap<String, String> =
+            loaded_ext.tenancy.collection_tenants.into_iter().collect();
+        let init_row_policies: HashMap<String, RowFieldPolicy> = loaded_ext
+            .row_policies
+            .into_iter()
+            .map(|(k, v)| (k, RowFieldPolicy::from(v)))
+            .collect();
         let chained_audit = match shared_audit {
             Some(a) => a,
             None => {
@@ -1034,6 +1102,10 @@ impl Engine {
                     config,
                     security,
                     security_catalog_gen: std::sync::atomic::AtomicU64::new(security_catalog_gen),
+                    security_catalog_version: std::sync::atomic::AtomicU32::new(
+                        security_catalog_version,
+                    ),
+                    security_catalog_write_lock: Mutex::new(()),
                     txn_mgr,
                     catalog: Mutex::new(catalog),
                     journal: None,
@@ -1045,13 +1117,16 @@ impl Engine {
                     idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
                     tenant_mgr: TenantManager::new(),
-                    tenant_by_user: Mutex::new(HashMap::new()),
-                    roles_by_user: Mutex::new(HashMap::new()),
-                    collection_tenants: Mutex::new(HashMap::new()),
-                    row_policies: Mutex::new(HashMap::new()),
+                    tenant_by_user: Mutex::new(init_tenant_by_user),
+                    roles_by_user: Mutex::new(init_roles_by_user),
+                    collection_tenants: Mutex::new(init_collection_tenants),
+                    row_policies: Mutex::new(init_row_policies),
                     chained_audit: Arc::clone(&chained_audit),
-                    oidc_verifier: Mutex::new(None),
-                    oidc_role_grants: Mutex::new(HashMap::new()),
+                    oidc_verifier: Mutex::new(init_oidc_verifier),
+                    oidc_role_grants: Mutex::new(init_oidc_role_grants),
+                    pending_oidc_metadata: Mutex::new(init_pending_oidc),
+                    oidc_secret_loaded_externally: std::sync::atomic::AtomicBool::new(false),
+                    ephemeral_oidc_claims: Mutex::new(HashMap::new()),
                     contract_registry: Mutex::new(contracts::ContractRegistry::default()),
                     guarded_registry: Mutex::new(
                         guarded_mutations::GuardedMutationRegistry::default(),
@@ -1484,6 +1559,10 @@ impl Engine {
                     config,
                     security,
                     security_catalog_gen: std::sync::atomic::AtomicU64::new(security_catalog_gen),
+                    security_catalog_version: std::sync::atomic::AtomicU32::new(
+                        security_catalog_version,
+                    ),
+                    security_catalog_write_lock: Mutex::new(()),
                     txn_mgr,
                     catalog: Mutex::new(catalog),
                     journal: Some(journal_arc),
@@ -1495,13 +1574,16 @@ impl Engine {
                     idempotency_commit_gate: Mutex::new(()),
                     cdc_store,
                     tenant_mgr: TenantManager::new(),
-                    tenant_by_user: Mutex::new(HashMap::new()),
-                    roles_by_user: Mutex::new(HashMap::new()),
-                    collection_tenants: Mutex::new(HashMap::new()),
-                    row_policies: Mutex::new(HashMap::new()),
+                    tenant_by_user: Mutex::new(init_tenant_by_user),
+                    roles_by_user: Mutex::new(init_roles_by_user),
+                    collection_tenants: Mutex::new(init_collection_tenants),
+                    row_policies: Mutex::new(init_row_policies),
                     chained_audit: Arc::clone(&chained_audit),
-                    oidc_verifier: Mutex::new(None),
-                    oidc_role_grants: Mutex::new(HashMap::new()),
+                    oidc_verifier: Mutex::new(init_oidc_verifier),
+                    oidc_role_grants: Mutex::new(init_oidc_role_grants),
+                    pending_oidc_metadata: Mutex::new(init_pending_oidc),
+                    oidc_secret_loaded_externally: std::sync::atomic::AtomicBool::new(false),
+                    ephemeral_oidc_claims: Mutex::new(HashMap::new()),
                     contract_registry: Mutex::new(contracts::ContractRegistry::default()),
                     guarded_registry: Mutex::new(
                         guarded_mutations::GuardedMutationRegistry::default(),
@@ -1542,42 +1624,205 @@ impl Engine {
         Ok(principal)
     }
 
-    fn persist_security_catalog_if_enabled(&self) -> Result<()> {
+    /// Returns the loaded or persisted security catalog format version (`0` if unpersisted).
+    pub fn security_catalog_version(&self) -> u32 {
+        self.inner
+            .security_catalog_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Returns the loaded or persisted monotonic security catalog generation (`0` if unpersisted).
+    pub fn security_catalog_generation(&self) -> u64 {
+        self.inner
+            .security_catalog_gen
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Explicitly upgrades a legacy `VDBSECC1` (or enables a fresh durable) security catalog
+    /// to `VDBSECC2` atomically, returning the new persisted generation (`0` if not durable).
+    pub fn upgrade_security_catalog_v2(&self) -> Result<u64> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        let Some((data_dir, key_opt)) = self.security_catalog_disk_target() else {
+            return Ok(0);
+        };
+        let extended = self.snapshot_security_extended_locked()?;
+        self.persist_security_snapshot_locked(data_dir, key_opt, &extended)
+    }
+
+    fn security_catalog_disk_target(&self) -> Option<(&Path, Option<&EncryptionKey>)> {
         let DurabilityMode::Disk {
             data_dir,
             disk_config,
         } = &self.inner.config.durability
         else {
-            return Ok(());
+            return None;
         };
         let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
         let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
         if !self.inner.config.durable_security_catalog
-            && !cat_path.exists()
-            && !marker_path.exists()
+            && !path_exists_or_symlink(&cat_path)
+            && !path_exists_or_symlink(&marker_path)
         {
-            return Ok(());
+            return None;
         }
-        let Some(ref key) = disk_config.encryption_key else {
+        Some((data_dir.as_path(), disk_config.encryption_key.as_ref()))
+    }
+
+    fn snapshot_security_extended_locked(&self) -> Result<SecurityCatalogExtendedState> {
+        let tenant_by_user: BTreeMap<String, String> = self
+            .inner
+            .tenant_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("tenant_by_user lock poisoned"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let roles_by_user: BTreeMap<String, BTreeSet<String>> = self
+            .inner
+            .roles_by_user
+            .lock()
+            .map_err(|_| VartaError::internal("roles_by_user lock poisoned"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let collection_tenants: BTreeMap<String, String> = self
+            .inner
+            .collection_tenants
+            .lock()
+            .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let row_policies: BTreeMap<String, PersistedRowFieldPolicy> = self
+            .inner
+            .row_policies
+            .lock()
+            .map_err(|_| VartaError::internal("row_policies lock poisoned"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), PersistedRowFieldPolicy::from(v)))
+            .collect();
+        let role_grants: BTreeMap<String, BTreeMap<String, BTreeSet<Permission>>> = self
+            .inner
+            .oidc_role_grants
+            .lock()
+            .map_err(|_| VartaError::internal("oidc_role_grants lock poisoned"))?
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let external_only = self.inner.config.oidc_secret_external_only
+            || self
+                .inner
+                .oidc_secret_loaded_externally
+                .load(std::sync::atomic::Ordering::SeqCst);
+        let oidc = {
+            let verifier_opt = self
+                .inner
+                .oidc_verifier
+                .lock()
+                .map_err(|_| VartaError::internal("oidc_verifier lock poisoned"))?
+                .clone();
+            match verifier_opt {
+                Some(ref verifier) => Some(PersistedOidcState::from_verifier(
+                    verifier,
+                    role_grants,
+                    external_only,
+                )),
+                None => {
+                    let pending = self
+                        .inner
+                        .pending_oidc_metadata
+                        .lock()
+                        .map_err(|_| VartaError::internal("pending_oidc_metadata lock poisoned"))?
+                        .clone();
+                    pending.map(|(issuer, audience)| PersistedOidcState {
+                        issuer,
+                        audience,
+                        hmac_secret_b64: None,
+                        jwks_trust_anchor: None,
+                        role_grants,
+                    })
+                }
+            }
+        };
+        Ok(SecurityCatalogExtendedState {
+            tenancy: PersistedTenancyState {
+                tenant_by_user,
+                roles_by_user,
+                collection_tenants,
+            },
+            row_policies,
+            oidc,
+            tenant_quotas: BTreeMap::new(),
+        })
+    }
+
+    fn persist_security_snapshot_locked(
+        &self,
+        data_dir: &Path,
+        key_opt: Option<&EncryptionKey>,
+        extended: &SecurityCatalogExtendedState,
+    ) -> Result<u64> {
+        let Some(key) = key_opt else {
             return Err(VartaError::forbidden(
                 "durable security catalog requires disk encryption key",
             ));
         };
-        let next_gen = self
+        let cat_path = data_dir.join(SECURITY_CATALOG_FILE);
+        let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
+        let current_gen = self
             .inner
             .security_catalog_gen
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            .saturating_add(1);
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let current_ver = self
+            .inner
+            .security_catalog_version
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let next_gen = current_gen.saturating_add(1).max(1);
+        // Write VDBSECC2 catalog atomically BEFORE advancing the initialization marker to v2
+        // so a crash between the two never bricks reopen.
         self.inner
             .security
-            .save_encrypted_catalog(&cat_path, key, next_gen)?;
-        if !marker_path.exists() {
+            .save_encrypted_catalog_v2(&cat_path, key, next_gen, extended)?;
+        self.inner
+            .security_catalog_gen
+            .store(next_gen, std::sync::atomic::Ordering::SeqCst);
+        self.inner.security_catalog_version.store(
+            SECURITY_CATALOG_V2_FORMAT_VERSION,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let marker_needs_update = if !path_exists_or_symlink(&marker_path) {
+            true
+        } else if current_ver < SECURITY_CATALOG_V2_FORMAT_VERSION {
+            let _ = read_security_catalog_marker(&marker_path)?;
+            true
+        } else {
+            read_security_catalog_marker(&marker_path)? < SECURITY_CATALOG_V2_FORMAT_VERSION
+        };
+        if marker_needs_update {
             atomic_write_and_replace(
                 &data_dir.join("security_catalog.init.tmp"),
                 &marker_path,
-                b"VDBSECC1_INITIALIZED\n",
+                SECURITY_CATALOG_V2_MARKER_BYTES,
             )?;
         }
+        Ok(next_gen)
+    }
+
+    fn persist_security_catalog_if_enabled(&self) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        let Some((data_dir, key_opt)) = self.security_catalog_disk_target() else {
+            return Ok(());
+        };
+        let extended = self.snapshot_security_extended_locked()?;
+        let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
         Ok(())
     }
 
@@ -1630,13 +1875,32 @@ impl Engine {
         self.inner.tenant_mgr.register_tenant(tenant_id, quota)
     }
 
-    /// Assigns a user's tenant ID and policy roles (`S05`).
+    /// Assigns a user's tenant ID and policy roles (`S05`, `ADR-0039`).
+    ///
+    /// Persists `VDBSECC2` before committing in-memory maps when durable security catalog is enabled.
     pub fn assign_user_tenant_and_roles(
         &self,
         username: &str,
         tenant_id: &str,
         roles: BTreeSet<String>,
     ) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            extended
+                .tenancy
+                .tenant_by_user
+                .insert(username.to_string(), tenant_id.to_string());
+            extended
+                .tenancy
+                .roles_by_user
+                .insert(username.to_string(), roles.clone());
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
         self.inner
             .tenant_by_user
             .lock()
@@ -1647,16 +1911,64 @@ impl Engine {
             .lock()
             .map_err(|_| VartaError::internal("roles_by_user lock poisoned"))?
             .insert(username.to_string(), roles);
+        self.inner
+            .ephemeral_oidc_claims
+            .lock()
+            .map_err(|_| VartaError::internal("ephemeral_oidc_claims lock poisoned"))?
+            .remove(username);
         Ok(())
     }
 
-    /// Assigns a collection to a tenant (`default` if unassigned) (`S05`).
+    /// Assigns a collection to a tenant (`default` if unassigned) (`S05`, `ADR-0039`).
+    ///
+    /// Persists `VDBSECC2` before committing in-memory maps when durable security catalog is enabled.
     pub fn set_collection_tenant(&self, collection: &str, tenant_id: &str) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            extended
+                .tenancy
+                .collection_tenants
+                .insert(collection.to_string(), tenant_id.to_string());
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
         self.inner
             .collection_tenants
             .lock()
             .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
             .insert(collection.to_string(), tenant_id.to_string());
+        Ok(())
+    }
+
+    fn remove_collection_tenant_if_present(&self, collection: &str) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        let present = self
+            .inner
+            .collection_tenants
+            .lock()
+            .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
+            .contains_key(collection);
+        if !present {
+            return Ok(());
+        }
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            extended.tenancy.collection_tenants.remove(collection);
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
+        self.inner
+            .collection_tenants
+            .lock()
+            .map_err(|_| VartaError::internal("collection_tenants lock poisoned"))?
+            .remove(collection);
         Ok(())
     }
 
@@ -1707,11 +2019,25 @@ impl Engine {
         Ok(())
     }
 
-    /// Attaches a [`RowFieldPolicy`] to a collection (`M12-04`, `S05`).
+    /// Attaches a [`RowFieldPolicy`] to a collection (`M12-04`, `S05`, `ADR-0039`).
     ///
     /// Trusted embedded-host API; network/principal callers must use
-    /// [`Self::set_row_field_policy_as`].
+    /// [`Self::set_row_field_policy_as`]. Persists `VDBSECC2` before committing in-memory state
+    /// when durable security catalog is enabled.
     pub fn set_row_field_policy(&self, collection: &str, policy: RowFieldPolicy) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            extended.row_policies.insert(
+                collection.to_string(),
+                PersistedRowFieldPolicy::from(&policy),
+            );
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
         self.inner
             .row_policies
             .lock()
@@ -1720,12 +2046,35 @@ impl Engine {
         Ok(())
     }
 
-    /// Configures OIDC HS256 verification and role-to-RBAC-grant mapping (`M12-03`, `S05`).
+    /// Configures OIDC HS256 verification and role-to-RBAC-grant mapping (`M12-03`, `S05`, `ADR-0039`).
+    ///
+    /// Persists `VDBSECC2` before committing in-memory state when durable security catalog is
+    /// enabled. When `EngineConfig.oidc_secret_external_only` is `true`, omits `hmac_secret` from
+    /// disk while keeping `verifier` active in memory for the current process.
     pub fn configure_oidc(
         &self,
         verifier: OidcVerifier,
         role_grants: HashMap<String, BTreeMap<String, BTreeSet<Permission>>>,
     ) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        if let Some((data_dir, key_opt)) = self.security_catalog_disk_target() {
+            let mut extended = self.snapshot_security_extended_locked()?;
+            let grants_btree: BTreeMap<String, BTreeMap<String, BTreeSet<Permission>>> =
+                role_grants
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            extended.oidc = Some(PersistedOidcState::from_verifier(
+                &verifier,
+                grants_btree,
+                self.inner.config.oidc_secret_external_only,
+            ));
+            let _ = self.persist_security_snapshot_locked(data_dir, key_opt, &extended)?;
+        }
         *self
             .inner
             .oidc_verifier
@@ -1736,6 +2085,55 @@ impl Engine {
             .oidc_role_grants
             .lock()
             .map_err(|_| VartaError::internal("oidc_role_grants lock poisoned"))? = role_grants;
+        *self
+            .inner
+            .pending_oidc_metadata
+            .lock()
+            .map_err(|_| VartaError::internal("pending_oidc_metadata lock poisoned"))? = None;
+        self.inner
+            .oidc_secret_loaded_externally
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Supplies the external HS256 secret for a `VDBSECC2` catalog loaded with
+    /// `oidc_secret_external_only` (`ADR-0039`). Never persists the secret to disk.
+    pub fn supply_oidc_hmac_secret(&self, hmac_secret: EncryptionKey) -> Result<()> {
+        let _write_guard = self
+            .inner
+            .security_catalog_write_lock
+            .lock()
+            .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
+        let (issuer, audience) = {
+            let pending = self
+                .inner
+                .pending_oidc_metadata
+                .lock()
+                .map_err(|_| VartaError::internal("pending_oidc_metadata lock poisoned"))?;
+            pending.clone().ok_or_else(|| {
+                VartaError::not_found(
+                    "no pending external-only OIDC configuration awaiting HMAC secret",
+                )
+            })?
+        };
+        let verifier = OidcVerifier::new(OidcConfig {
+            issuer,
+            audience,
+            hmac_secret,
+        });
+        *self
+            .inner
+            .oidc_verifier
+            .lock()
+            .map_err(|_| VartaError::internal("oidc_verifier lock poisoned"))? = Some(verifier);
+        *self
+            .inner
+            .pending_oidc_metadata
+            .lock()
+            .map_err(|_| VartaError::internal("pending_oidc_metadata lock poisoned"))? = None;
+        self.inner
+            .oidc_secret_loaded_externally
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -1791,7 +2189,22 @@ impl Engine {
             }
         }
         let roles: BTreeSet<String> = claims.roles.iter().cloned().collect();
-        self.assign_user_tenant_and_roles(&claims.sub, &claims.tenant_id, roles)?;
+        // Bind federated claims strictly to ephemeral in-memory state (`ADR-0039`) so OIDC
+        // logins never trigger full `security_catalog.vdb` fsync write amplification and never
+        // overwrite persistent local-user assignments.
+        {
+            let mut eph = self
+                .inner
+                .ephemeral_oidc_claims
+                .lock()
+                .map_err(|_| VartaError::internal("ephemeral_oidc_claims lock poisoned"))?;
+            if !eph.contains_key(&claims.sub) && eph.len() >= MAX_EPHEMERAL_OIDC_CLAIMS {
+                return Err(VartaError::resource_limit(
+                    "ephemeral OIDC session claim cache capacity exceeded",
+                ));
+            }
+            eph.insert(claims.sub.clone(), (claims.tenant_id.clone(), roles));
+        }
         let principal = Principal {
             username: claims.sub.clone(),
             grants,
@@ -2326,21 +2739,35 @@ impl Engine {
     }
 
     fn user_tenant_and_roles(&self, principal: &Principal) -> Result<(String, BTreeSet<String>)> {
-        let tenant = self
+        let persistent_tenant = self
             .inner
             .tenant_by_user
             .lock()
             .map_err(|_| VartaError::internal("tenant_by_user lock poisoned"))?
             .get(&principal.username)
-            .cloned()
-            .unwrap_or_else(|| "default".to_string());
-        let mut roles = self
+            .cloned();
+        let persistent_roles = self
             .inner
             .roles_by_user
             .lock()
             .map_err(|_| VartaError::internal("roles_by_user lock poisoned"))?
             .get(&principal.username)
-            .cloned()
+            .cloned();
+        let eph = if persistent_tenant.is_none() || persistent_roles.is_none() {
+            self.inner
+                .ephemeral_oidc_claims
+                .lock()
+                .map_err(|_| VartaError::internal("ephemeral_oidc_claims lock poisoned"))?
+                .get(&principal.username)
+                .cloned()
+        } else {
+            None
+        };
+        let tenant = persistent_tenant
+            .or_else(|| eph.as_ref().map(|(t, _)| t.clone()))
+            .unwrap_or_else(|| "default".to_string());
+        let mut roles = persistent_roles
+            .or_else(|| eph.map(|(_, r)| r))
             .unwrap_or_default();
         if principal.has_permission(Permission::Admin, "*") {
             roles.insert("owner".to_string());
@@ -4360,9 +4787,8 @@ impl Session {
             .lock()
             .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
         cat.drop_collection(collection, true, &engine.inner.config.limits)?;
-        if let Ok(mut tenants) = engine.inner.collection_tenants.lock() {
-            tenants.remove(collection);
-        }
+        drop(cat);
+        engine.remove_collection_tenant_if_present(collection)?;
         Ok(true)
     }
 
@@ -5172,12 +5598,14 @@ impl Session {
             if let Some(ref src_dir) = engine.inner.data_dir {
                 let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
                 let src_marker = src_dir.join(SECURITY_CATALOG_INIT_MARKER);
-                if src_marker.exists() && !src_cat.exists() {
+                let src_cat_present = path_exists_or_symlink(&src_cat);
+                let src_marker_present = path_exists_or_symlink(&src_marker);
+                if src_marker_present && !src_cat_present {
                     return Err(VartaError::corruption(
                         "security catalog missing after initialization; refusing incomplete backup",
                     ));
                 }
-                if src_cat.exists() && backup_key.is_none() {
+                if src_cat_present && backup_key.is_none() {
                     return Err(VartaError::forbidden(
                         "backup encryption key is required to back up initialized security catalog",
                     ));
@@ -5300,8 +5728,10 @@ impl Session {
             if let Some(ref src_dir) = engine.inner.data_dir {
                 let src_cat = src_dir.join(SECURITY_CATALOG_FILE);
                 let src_marker = src_dir.join(SECURITY_CATALOG_INIT_MARKER);
-                if src_cat.exists() || src_marker.exists() {
-                    if !src_cat.exists() {
+                let src_cat_present = path_exists_or_symlink(&src_cat);
+                let src_marker_present = path_exists_or_symlink(&src_marker);
+                if src_cat_present || src_marker_present {
+                    if !src_cat_present {
                         return Err(VartaError::corruption(
                             "security catalog missing after initialization; refusing incomplete backup",
                         ));
@@ -5311,15 +5741,44 @@ impl Session {
                             "backup encryption key is required to back up initialized security catalog",
                         ));
                     };
+                    let _write_guard = engine
+                        .inner
+                        .security_catalog_write_lock
+                        .lock()
+                        .map_err(|_| VartaError::internal("security_catalog_write_lock poisoned"))?;
                     let gen = engine
                         .inner
                         .security_catalog_gen
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    engine.inner.security.save_encrypted_catalog(
-                        &dest.join(SECURITY_CATALOG_FILE),
-                        bk,
-                        gen,
-                    )?;
+                    let ver = engine
+                        .inner
+                        .security_catalog_version
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let extended = engine.snapshot_security_extended_locked()?;
+                    if ver >= SECURITY_CATALOG_V2_FORMAT_VERSION || extended.has_any_state() {
+                        engine.inner.security.save_encrypted_catalog_v2(
+                            &dest.join(SECURITY_CATALOG_FILE),
+                            bk,
+                            gen.max(1),
+                            &extended,
+                        )?;
+                        atomic_write_and_replace(
+                            &dest.join("security_catalog.init.tmp"),
+                            &dest.join(SECURITY_CATALOG_INIT_MARKER),
+                            SECURITY_CATALOG_V2_MARKER_BYTES,
+                        )?;
+                    } else {
+                        engine.inner.security.save_encrypted_catalog(
+                            &dest.join(SECURITY_CATALOG_FILE),
+                            bk,
+                            gen,
+                        )?;
+                        atomic_write_and_replace(
+                            &dest.join("security_catalog.init.tmp"),
+                            &dest.join(SECURITY_CATALOG_INIT_MARKER),
+                            SECURITY_CATALOG_V1_MARKER_BYTES,
+                        )?;
+                    }
                     has_security_catalog = true;
                 }
             }
@@ -5792,33 +6251,41 @@ pub fn restore_pitr(
     // Validate and load security metadata BEFORE creating target_dir or writing any file.
     let backup_sec_cat = backup_dir.join(SECURITY_CATALOG_FILE);
     let backup_sec_marker = backup_dir.join(SECURITY_CATALOG_INIT_MARKER);
-    if manifest_has_sec_cat && !backup_sec_cat.exists() {
+    let bak_cat_present = path_exists_or_symlink(&backup_sec_cat);
+    let bak_marker_present = path_exists_or_symlink(&backup_sec_marker);
+    if manifest_has_sec_cat && !bak_cat_present {
         return Err(VartaError::corruption(
             "backup manifest declares security catalog, but security_catalog.vdb is missing",
         ));
     }
-    if backup_sec_marker.exists() && !backup_sec_cat.exists() {
+    if bak_marker_present && !bak_cat_present {
         return Err(VartaError::corruption(
             "security catalog initialization marker present without security_catalog.vdb",
         ));
     }
-    if is_v2_manifest && !manifest_has_sec_cat && backup_sec_cat.exists() {
+    if is_v2_manifest && !manifest_has_sec_cat && bak_cat_present {
         return Err(VartaError::corruption(
             "unexpected undeclared security_catalog.vdb in v2 backup directory",
         ));
     }
-    let restored_sec_cat = if backup_sec_cat.exists() {
+    let restored_sec_cat = if bak_cat_present {
         let (Some(bk), Some(tk)) = (backup_key, target_key) else {
             return Err(VartaError::forbidden(
                 "backup and target encryption keys are required to restore encrypted security catalog",
             ));
         };
-        let (mgr, gen) = SecurityManager::load_encrypted_catalog(
+        let min_required_version = if bak_marker_present {
+            read_security_catalog_marker(&backup_sec_marker)?
+        } else {
+            1
+        };
+        let loaded = SecurityManager::load_encrypted_catalog_any(
             SecurityConfig::default(),
             &backup_sec_cat,
             bk,
+            min_required_version,
         )?;
-        Some((mgr, tk, gen))
+        Some((loaded, tk))
     } else {
         None
     };
@@ -5850,13 +6317,31 @@ pub fn restore_pitr(
     // Persist backup-time security catalog and marker before WAL/checkpoint files and
     // before manifest.vdb so a crash mid-restore can never expose restored data without
     // its security catalog.
-    if let Some((mgr, tk, gen)) = restored_sec_cat {
-        mgr.save_encrypted_catalog(&target_dir.join(SECURITY_CATALOG_FILE), tk, gen)?;
-        atomic_write_and_replace(
-            &target_dir.join("security_catalog.init.tmp"),
-            &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
-            b"VDBSECC1_INITIALIZED\n",
-        )?;
+    if let Some((loaded, tk)) = restored_sec_cat {
+        if loaded.format_version >= SECURITY_CATALOG_V2_FORMAT_VERSION {
+            loaded.manager.save_encrypted_catalog_v2(
+                &target_dir.join(SECURITY_CATALOG_FILE),
+                tk,
+                loaded.generation,
+                &loaded.extended,
+            )?;
+            atomic_write_and_replace(
+                &target_dir.join("security_catalog.init.tmp"),
+                &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+                SECURITY_CATALOG_V2_MARKER_BYTES,
+            )?;
+        } else {
+            loaded.manager.save_encrypted_catalog(
+                &target_dir.join(SECURITY_CATALOG_FILE),
+                tk,
+                loaded.generation,
+            )?;
+            atomic_write_and_replace(
+                &target_dir.join("security_catalog.init.tmp"),
+                &target_dir.join(SECURITY_CATALOG_INIT_MARKER),
+                SECURITY_CATALOG_V1_MARKER_BYTES,
+            )?;
+        }
     }
 
     if use_wal_pitr {

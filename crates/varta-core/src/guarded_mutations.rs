@@ -906,9 +906,27 @@ impl Engine {
             .row_policies
             .lock()
             .map_err(|_| VartaError::internal("row_policies lock poisoned"))?;
-        let has_policy = policies.get(collection).map(|p| format!("{p:?}"));
-        Ok(sha256_hex(
-            format!("{collection}:{has_policy:?}").as_bytes(),
-        ))
+        let policy_json = match policies.get(collection) {
+            Some(p) => {
+                let persisted = varta_security::PersistedRowFieldPolicy::from(p);
+                let bytes = serde_json::to_vec(&persisted)
+                    .map_err(|e| VartaError::internal(format!("serialize policy digest: {e}")))?;
+                Some(bytes)
+            }
+            None => None,
+        };
+        let mut input =
+            Vec::with_capacity(collection.len() + 16 + policy_json.as_ref().map_or(0, Vec::len));
+        input.extend_from_slice(collection.as_bytes());
+        input.push(b':');
+        match policy_json {
+            Some(bytes) => {
+                input.push(b'1');
+                input.push(b':');
+                input.extend_from_slice(&bytes);
+            }
+            None => input.push(b'0'),
+        }
+        Ok(sha256_hex(&input))
     }
 }
