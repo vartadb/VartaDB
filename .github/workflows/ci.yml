@@ -2,7 +2,7 @@ name: VartaDB CI
 
 on:
   push:
-    branches: [main, phase-2.5-validation, phase-2.6-validation, phase-3-dev]
+    branches: [main, phase-2.5-validation, phase-2.6-validation, phase-3-dev, p3/wave68-pr33-full-ci]
   pull_request:
     branches: [main, phase-2.5-validation, phase-2.6-validation, phase-3-dev]
 
