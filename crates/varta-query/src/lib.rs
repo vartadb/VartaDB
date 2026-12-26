@@ -354,4 +354,239 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sorted_limit_pushdown_and_post_limit_max_result_rows() {
+        use std::ops::Bound;
+        use varta_types::IndexKey;
+        use varta_vql::SortSpec;
+
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("items", None).expect("create");
+        mgr.create_index("items", "age", false).expect("index");
+        let mut tx = mgr.begin().expect("begin");
+        for i in 0..25i64 {
+            let mut m = BTreeMap::new();
+            m.insert("_id".to_string(), Value::String(format!("r_{i:02}")));
+            // Deliberate duplicate keys at minimum value to verify `_id` ascending tie-breaking.
+            m.insert("age".to_string(), Value::Int(if i < 6 { 5 } else { i }));
+            tx.insert(
+                "items",
+                Document::from_object(m, &Limits::default()).expect("doc"),
+            )
+            .expect("ins");
+        }
+        // Also insert an extra tie at max value for DESC tie-break check.
+        let mut m_tie = BTreeMap::new();
+        m_tie.insert("_id".to_string(), Value::String("r_24_a".to_string()));
+        m_tie.insert("age".to_string(), Value::Int(24));
+        tx.insert(
+            "items",
+            Document::from_object(m_tie, &Limits::default()).expect("doc"),
+        )
+        .expect("ins");
+        tx.commit().expect("commit");
+
+        let limits = ExecutionLimits {
+            max_result_rows: 5,
+            ..ExecutionLimits::default()
+        };
+
+        let mut rtx = mgr.begin().expect("rtx");
+        // 1. ASC pushdown with matching rows (26) > max_result_rows (5) succeeds and preserves ties.
+        let asc_plan = PhysicalPlan::IndexRangeScan {
+            collection: "items".to_string(),
+            field: "age".to_string(),
+            lower: Bound::Excluded(IndexKey::Int(0)),
+            upper: Bound::Unbounded,
+            residual_filter: None,
+            select: Some(vec!["_id".to_string(), "age".to_string()]),
+            sort: Some(SortSpec {
+                field: "age".to_string(),
+                desc: false,
+            }),
+            limit: Some(5),
+        };
+        let asc_out =
+            execute_in_txn(&mut rtx, &asc_plan, &limits, &CancelToken::new()).expect("asc");
+        let asc_ids: Vec<&str> = match &asc_out {
+            QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(*total_rows, 5);
+                chunks[0]
+                    .iter()
+                    .map(|r| match r.get("_id") {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(asc_ids, vec!["r_00", "r_01", "r_02", "r_03", "r_04"]);
+
+        // 2. DESC sort with matching rows (26) > max_result_rows (5) enforces max_result_rows post-limit
+        //    and preserves ascending `_id` tie-breaking ("r_24" before "r_24_a").
+        let desc_plan = PhysicalPlan::IndexRangeScan {
+            collection: "items".to_string(),
+            field: "age".to_string(),
+            lower: Bound::Excluded(IndexKey::Int(0)),
+            upper: Bound::Unbounded,
+            residual_filter: None,
+            select: Some(vec!["_id".to_string(), "age".to_string()]),
+            sort: Some(SortSpec {
+                field: "age".to_string(),
+                desc: true,
+            }),
+            limit: Some(5),
+        };
+        let desc_out =
+            execute_in_txn(&mut rtx, &desc_plan, &limits, &CancelToken::new()).expect("desc");
+        let desc_ids: Vec<&str> = match &desc_out {
+            QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(*total_rows, 5);
+                chunks[0]
+                    .iter()
+                    .map(|r| match r.get("_id") {
+                        Some(Value::String(s)) => s.as_str(),
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(desc_ids, vec!["r_24", "r_24_a", "r_23", "r_22", "r_21"]);
+
+        // 3. Negative: limit > max_result_rows with > max_result_rows matching rows still fails closed.
+        let too_large = PhysicalPlan::IndexRangeScan {
+            collection: "items".to_string(),
+            field: "age".to_string(),
+            lower: Bound::Excluded(IndexKey::Int(0)),
+            upper: Bound::Unbounded,
+            residual_filter: None,
+            select: None,
+            sort: Some(SortSpec {
+                field: "age".to_string(),
+                desc: false,
+            }),
+            limit: Some(10),
+        };
+        assert_eq!(
+            execute_in_txn(&mut rtx, &too_large, &limits, &CancelToken::new())
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+
+        // 4. Negative: max_sort_memory_bytes still fails closed when spill is disabled.
+        let tiny_sort_limits = ExecutionLimits {
+            max_result_rows: 5,
+            max_sort_memory_bytes: 32,
+            spill_dir: None,
+            ..ExecutionLimits::default()
+        };
+        assert_eq!(
+            execute_in_txn(&mut rtx, &desc_plan, &tiny_sort_limits, &CancelToken::new())
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceLimit
+        );
+    }
+
+    #[test]
+    fn sql_sort_project_limit_pushes_down_to_index_range_scan() {
+        use varta_ir::{IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, SemanticMode};
+        use varta_vql::{Comparator, Expr, LimitSpec};
+
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("items", None).expect("create");
+        mgr.create_index("items", "id", true).expect("index");
+        let mut cat = Catalog::new();
+        cat.create_collection("items", None, &Limits::default())
+            .expect("cat");
+        cat.create_index("items", "id", true, &Limits::default())
+            .expect("cat idx");
+        let mut tx = mgr.begin().expect("begin");
+        for i in 1..=20i64 {
+            let mut m = BTreeMap::new();
+            m.insert("_id".to_string(), Value::String(format!("pk:{i}")));
+            m.insert("id".to_string(), Value::Int(i));
+            m.insert("label".to_string(), Value::String(format!("lbl-{i}")));
+            tx.insert(
+                "items",
+                Document::from_object(m, &Limits::default()).expect("doc"),
+            )
+            .expect("ins");
+        }
+        tx.commit().expect("commit");
+
+        // Exact IR stage order produced by varta-sql for:
+        // SELECT id, label FROM items WHERE id > $1 ORDER BY id ASC LIMIT 5
+        let ir = IrStatement::Query(IrQuery {
+            collection: "items".to_string(),
+            alias: None,
+            mode: SemanticMode::Sql,
+            ctes: Vec::new(),
+            subqueries: Vec::new(),
+            derived_from: None,
+            stages: vec![
+                IrStage::Filter(Expr::Compare {
+                    field: "id".to_string(),
+                    op: Comparator::Gt,
+                    value: varta_vql::ValueExpr::Param("1".to_string()),
+                }),
+                IrStage::Sort(vec![IrOrderKey {
+                    field: "id".to_string(),
+                    descending: false,
+                    nulls_first: None,
+                }]),
+                IrStage::Project(vec![
+                    IrProjection {
+                        output_name: "id".to_string(),
+                        path: "id".to_string(),
+                        expr: None,
+                    },
+                    IrProjection {
+                        output_name: "label".to_string(),
+                        path: "label".to_string(),
+                        expr: None,
+                    },
+                ]),
+                IrStage::Limit(LimitSpec::Literal(5)),
+            ],
+        });
+        let mut params = Params::new();
+        params.insert("1".to_string(), Value::Int(10));
+        let plan = plan_ir_statement(&ir, &cat, &params, &Limits::default(), &AllowAllAuthorizer)
+            .expect("plan");
+        let explain = plan.explain_string();
+        assert!(
+            explain.contains("IndexRangeScan(") && explain.contains("limit=Some(5)"),
+            "expected pushed-down IndexRangeScan limit in '{explain}'"
+        );
+        assert!(
+            !explain.contains("Sort(") && !explain.contains("Limit("),
+            "expected Sort and Limit eliminated from Pipeline in '{explain}'"
+        );
+
+        let limits = ExecutionLimits {
+            max_result_rows: 5,
+            ..ExecutionLimits::default()
+        };
+        let mut rtx = mgr.begin().expect("rtx");
+        let out = execute_in_txn(&mut rtx, &plan, &limits, &CancelToken::new()).expect("exec");
+        let ids: Vec<i64> = match out {
+            QueryOutput::Rows { chunks, total_rows } => {
+                assert_eq!(total_rows, 5);
+                chunks[0]
+                    .iter()
+                    .map(|r| match r.get("id") {
+                        Some(Value::Int(v)) => *v,
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(ids, vec![11, 12, 13, 14, 15]);
+    }
 }

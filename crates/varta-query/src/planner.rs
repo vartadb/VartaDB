@@ -1669,8 +1669,10 @@ fn plan_ir_query_with_ctes(
         }
     };
 
-    // Push down ordered `.sort(field asc[, _id asc]).take(N)` directly into `IndexRangeScan`
-    // when `residual_filter` is already completely satisfied by the lower-bounded index range.
+    // Push down ordered `.sort(field asc[, _id asc]).take(N)` (VartaQL: `[Sort, Limit]`) and
+    // SQL `SELECT <cols> ... WHERE field > x ORDER BY field ASC LIMIT N` (`[Sort, Project, Limit]`)
+    // directly into `IndexRangeScan` when `residual_filter` is satisfied by the lower-bounded range.
+    let mut skip_limit_at: Option<usize> = None;
     if let PhysicalPlan::IndexRangeScan {
         field,
         lower,
@@ -1694,6 +1696,22 @@ fn plan_ir_query_with_ctes(
                     *limit = Some(bound_n);
                     stage_idx += 2;
                 }
+            } else if let (
+                Some(IrStage::Sort(keys)),
+                Some(IrStage::Project(_)),
+                Some(IrStage::Limit(spec)),
+            ) = (
+                q.stages.get(stage_idx),
+                q.stages.get(stage_idx + 1),
+                q.stages.get(stage_idx + 2),
+            ) {
+                if is_matching_index_asc_sort(keys, field) {
+                    let bound_n = bind_limit_spec(spec, params)?;
+                    *residual_filter = None;
+                    *limit = Some(bound_n);
+                    skip_limit_at = Some(stage_idx + 2);
+                    stage_idx += 1;
+                }
             }
         }
     }
@@ -1702,6 +1720,10 @@ fn plan_ir_query_with_ctes(
     let mut has_joined = false;
     let mut has_projected_or_grouped = false;
     while stage_idx < q.stages.len() {
+        if skip_limit_at == Some(stage_idx) {
+            stage_idx += 1;
+            continue;
+        }
         match &q.stages[stage_idx] {
             IrStage::Filter(expr) => {
                 if !has_joined && !has_projected_or_grouped {

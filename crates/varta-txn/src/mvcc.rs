@@ -132,8 +132,8 @@ impl MvccCollection {
                         }
                     }
                 }
+                return false;
             }
-            return false;
         }
         if fields.len() == 1 {
             if let Some(key_map) = self.indexes.get(fields[0]) {
