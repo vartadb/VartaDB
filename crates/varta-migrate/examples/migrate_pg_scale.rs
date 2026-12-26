@@ -497,7 +497,11 @@ fn run_psql_oneshot(conninfo: &str, sql: &str) -> String {
         .arg(sql)
         .output()
         .expect("failed to execute psql");
-    assert!(out.status.success(), "psql failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "psql failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8(out.stdout).expect("utf8 output")
 }
 
@@ -626,7 +630,11 @@ fn run_digest_self_checks() {
     let d_zero_hex = d_zero.finalize_hex();
     d_zero.add_row(&r_null);
     d_zero.add_row(&r_null);
-    assert_ne!(d_zero.finalize_hex(), d_zero_hex, "duplicate rows must never cancel out");
+    assert_ne!(
+        d_zero.finalize_hex(),
+        d_zero_hex,
+        "duplicate rows must never cancel out"
+    );
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -907,7 +915,10 @@ fn verify_mutation_detection(conninfo: &str, expected_rows: usize) {
              SELECT setval(pg_get_serial_sequence('public.beebly_clicks', 'id'), {max_orig});"
         ),
     );
-    assert!(drift_detected, "source mutation detection failed to flag synthetic row insert");
+    assert!(
+        drift_detected,
+        "source mutation detection failed to flag synthetic row insert"
+    );
     println!(
         "MUTATION_DETECTION_PASS snapshot_isolated=true drift_detected=true sentinel_id={sentinel_id}"
     );
@@ -1046,7 +1057,10 @@ async fn insert_batch(session: &mut AdapterSession, spec: &TableSpec, rows: &[Js
             max_id = id;
         }
         let mut params = Params::new();
-        params.insert("1".to_string(), Value::String(format!("pk:{}:{id}", spec.name)));
+        params.insert(
+            "1".to_string(),
+            Value::String(format!("pk:{}:{id}", spec.name)),
+        );
         for (idx, col) in spec.columns.iter().enumerate() {
             let jv = obj.get(col.name).unwrap_or(&JsonValue::Null);
             let val = json_to_value(jv, col.kind);
@@ -1199,7 +1213,10 @@ async fn run_negative_constraint_probes(session: &mut AdapterSession) {
     p_uq.insert("1".to_string(), Value::String("probe-uq".to_string()));
     p_uq.insert("2".to_string(), Value::Int(999_999_901));
     p_uq.insert("3".to_string(), Value::String("syn-00000001".to_string()));
-    p_uq.insert("4".to_string(), Value::String("https://probe.example".to_string()));
+    p_uq.insert(
+        "4".to_string(),
+        Value::String("https://probe.example".to_string()),
+    );
     p_uq.insert("5".to_string(), Value::Bool(true));
     p_uq.insert("6".to_string(), Value::Int(1));
     p_uq.insert(
@@ -1322,7 +1339,10 @@ async fn run_negative_constraint_probes(session: &mut AdapterSession) {
 
 async fn verify_standalone_sequence(session: &mut AdapterSession) {
     let res = session
-        .execute_sql(&format!("SELECT nextval('{STANDALONE_SEQ_NAME}');"), Params::new())
+        .execute_sql(
+            &format!("SELECT nextval('{STANDALONE_SEQ_NAME}');"),
+            Params::new(),
+        )
         .await
         .expect("nextval standalone seq");
     match res {
@@ -1364,7 +1384,10 @@ async fn run_cutover_and_rollback_drill(
     // Post-cutover identity inserts on pi3_rooms & beebly_links (omit id & _id).
     let expected_room_id = source_bounds["pi3_rooms"].max_id.unwrap_or(0) + 1;
     let mut pr = Params::new();
-    pr.insert("1".to_string(), Value::String("ROOM-POST-CUTOVER".to_string()));
+    pr.insert(
+        "1".to_string(),
+        Value::String("ROOM-POST-CUTOVER".to_string()),
+    );
     pr.insert("2".to_string(), Value::String("Post Cutover".to_string()));
     pr.insert("3".to_string(), Value::Int(1));
     pr.insert("4".to_string(), Value::Int(12));
@@ -1399,8 +1422,14 @@ async fn run_cutover_and_rollback_drill(
 
     let expected_link_id = source_bounds["beebly_links"].max_id.unwrap_or(0) + 1;
     let mut pl = Params::new();
-    pl.insert("1".to_string(), Value::String("syn-post-cutover".to_string()));
-    pl.insert("2".to_string(), Value::String("https://synthetic.example/post".to_string()));
+    pl.insert(
+        "1".to_string(),
+        Value::String("syn-post-cutover".to_string()),
+    );
+    pl.insert(
+        "2".to_string(),
+        Value::String("https://synthetic.example/post".to_string()),
+    );
     pl.insert("3".to_string(), Value::Bool(true));
     pl.insert("4".to_string(), Value::Int(100));
     pl.insert(
@@ -1417,7 +1446,10 @@ async fn run_cutover_and_rollback_drill(
         .await
         .expect("post-cutover beebly_links identity insert");
     let l_out = session
-        .execute_sql("SELECT id FROM beebly_links WHERE slug = 'syn-post-cutover';", Params::new())
+        .execute_sql(
+            "SELECT id FROM beebly_links WHERE slug = 'syn-post-cutover';",
+            Params::new(),
+        )
         .await
         .expect("read post-cutover link");
     match l_out {
@@ -1456,10 +1488,16 @@ async fn run_cutover_and_rollback_drill(
     )
     .expect("execute_rollback");
     assert_eq!(rolled.state, CutoverState::RolledBack);
-    assert_eq!(rolled.active_write_endpoint, "pg://synthetic-pg16.local/scale");
+    assert_eq!(
+        rolled.active_write_endpoint,
+        "pg://synthetic-pg16.local/scale"
+    );
     assert!(rolled.source_verified_untouched_on_rollback);
     assert_eq!(rolled.post_cutover_delta_tables.get("pi3_rooms"), Some(&1));
-    assert_eq!(rolled.post_cutover_delta_tables.get("beebly_links"), Some(&1));
+    assert_eq!(
+        rolled.post_cutover_delta_tables.get("beebly_links"),
+        Some(&1)
+    );
     (true, format!("{:?}", rolled.state))
 }
 
@@ -1521,7 +1559,10 @@ async fn main() {
     let t_total = Instant::now();
     std::fs::create_dir_all(&cli.target_dir).expect("create target dir");
     let mut psql = PsqlSession::open(&conninfo, true);
-    let iso = psql.query_raw("SHOW transaction_isolation;").trim().to_string();
+    let iso = psql
+        .query_raw("SHOW transaction_isolation;")
+        .trim()
+        .to_string();
     assert_eq!(iso, "repeatable read", "expected repeatable read snapshot");
     let snap_id = psql
         .query_raw("SELECT pg_current_snapshot()::text;")
@@ -1535,7 +1576,10 @@ async fn main() {
     let mut resumed_from_table: Option<String> = None;
     let mut resumed_from_last_id: Option<i64> = None;
     if resumed_from_checkpoint {
-        assert_eq!(ckpt.schema_fingerprint_sha256, fp, "checkpoint schema fingerprint mismatch");
+        assert_eq!(
+            ckpt.schema_fingerprint_sha256, fp,
+            "checkpoint schema fingerprint mismatch"
+        );
         if let Err(msg) = check_snapshot_bounds_match(&ckpt.source_bounds, &current_bounds) {
             eprintln!("SOURCE_MUTATION_DETECTED: {msg}");
             std::process::exit(EXIT_SOURCE_MUTATION);
@@ -1740,7 +1784,10 @@ async fn main() {
         });
     }
     let reconcile_ms = t_rec.elapsed().as_millis();
-    assert!(all_matched, "streaming multiset SHA-256 reconciliation failed");
+    assert!(
+        all_matched,
+        "streaming multiset SHA-256 reconciliation failed"
+    );
 
     // 4. Negative constraint probes + standalone sequence nextval check.
     let t_con = Instant::now();
