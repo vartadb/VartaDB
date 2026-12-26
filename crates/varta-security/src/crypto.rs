@@ -15,6 +15,16 @@ pub const KEY_LEN: usize = 32;
 /// Size in bytes of a 192-bit XChaCha20-Poly1305 nonce.
 pub const NONCE_LEN: usize = 24;
 
+/// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG.
+///
+/// Fails closed with `ErrorCode::Internal` if the OS CSPRNG reports an error; never falls
+/// back to a deterministic or non-cryptographic PRNG.
+pub fn try_fill_os_random(buf: &mut [u8]) -> Result<()> {
+    OsRng
+        .try_fill_bytes(buf)
+        .map_err(|_| VartaError::internal("OS CSPRNG unavailable"))
+}
+
 /// Zeroizing 256-bit master encryption key.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EncryptionKey {
