@@ -50,6 +50,7 @@ fn make_entry(seq: u64, note: &str) -> WalEntry {
     WalEntry {
         seq,
         txn_id,
+        commit_seq: None,
         ops: vec![StorageOp::put_document("wal_matrix", &doc).unwrap()],
     }
 }

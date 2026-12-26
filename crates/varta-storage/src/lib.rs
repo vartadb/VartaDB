@@ -14,10 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 pub use backup_stream::{
-    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
-    write_backup_manifest_v2, BackupChunkMeta, BackupManifestV2, BackupStreamSummary,
-    ChunkedBackupReader, ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
-    MAGIC_BACKUP_CHUNK, MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES, MIN_BACKUP_CHUNK_BYTES,
+    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore,
+    stream_pitr_wal_restore_by_commit_seq, stream_wal_archive, write_backup_manifest_v2,
+    BackupChunkMeta, BackupManifestV2, BackupStreamSummary, ChunkedBackupReader,
+    ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES, MAGIC_BACKUP_CHUNK,
+    MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES, MIN_BACKUP_CHUNK_BYTES,
 };
 
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};

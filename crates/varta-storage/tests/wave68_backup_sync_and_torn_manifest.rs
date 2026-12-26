@@ -149,6 +149,7 @@ fn w68_torn_live_manifest_v1_and_v2_encrypted_and_plain_fail_closed() {
             j.append_commit(&WalEntry {
                 seq: 1,
                 txn_id: [1u8; 16],
+                commit_seq: None,
                 ops: Vec::new(),
             })
             .unwrap();
@@ -161,6 +162,7 @@ fn w68_torn_live_manifest_v1_and_v2_encrypted_and_plain_fail_closed() {
             j.append_commit(&WalEntry {
                 seq: 1,
                 txn_id: [2u8; 16],
+                commit_seq: None,
                 ops: Vec::new(),
             })
             .unwrap();

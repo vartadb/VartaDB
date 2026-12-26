@@ -618,6 +618,7 @@ mod sigkill_mid_restore {
             let entry = WalEntry {
                 seq,
                 txn_id: (seq as u128).to_be_bytes(),
+                commit_seq: None,
                 ops: vec![op],
             };
             let payload = serde_json::to_vec(&entry).unwrap();

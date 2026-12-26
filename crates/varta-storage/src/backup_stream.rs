@@ -18,6 +18,7 @@ use crate::format::{
     decode_frame, decode_frame_with_version, encode_frame, encode_frame_with_version, FrameRead,
     MAGIC_MANIFEST, MAGIC_WAL,
 };
+use crate::journal::{StorageOp, WalEntry};
 
 /// Magic bytes for chunked backup frames.
 pub const MAGIC_BACKUP_CHUNK: [u8; 4] = *b"VDBK";
@@ -675,4 +676,149 @@ pub fn stream_pitr_wal_restore(
         crate::platform::sync_dir(sync_parent)?;
     }
     Ok(last_seq)
+}
+
+fn wal_entry_has_dml_op(entry: &WalEntry) -> bool {
+    entry.ops.iter().any(|op| {
+        matches!(
+            op,
+            StorageOp::PutRecord { .. }
+                | StorageOp::DeleteRecord { .. }
+                | StorageOp::BranchPutRecord { .. }
+                | StorageOp::BranchDeleteRecord { .. }
+                | StorageOp::IdempotencyMarker { .. }
+        )
+    })
+}
+
+/// Streams PITR WAL frames up to and including logical DML `target_commit_seq`
+/// (`EngineMetrics::latest_commit_seq`) directly to `dest_wal` without buffering in RAM.
+///
+/// Unlike [`stream_pitr_wal_restore`] (which indexes 1-based WAL frame numbers), this
+/// function matches `WalEntry::commit_seq`, ensuring DDL and sequence frames never shift
+/// the recovery target or silently truncate committed transactions (`W71-PITR-SEQ-DRIFT`).
+///
+/// Fails closed if:
+/// - any frame contains a WAL sequence gap, duplicate, torn tail, or corrupt payload,
+/// - any frame containing DML lacks `commit_seq` (legacy pre-RC8 WAL format),
+/// - `commit_seq` values are zero or non-strictly-monotonic, or
+/// - `target_commit_seq` is not reached by the archive.
+pub fn stream_pitr_wal_restore_by_commit_seq(
+    wal_archive: &Path,
+    dest_wal: &Path,
+    target_commit_seq: u64,
+    backup_cipher: Option<&AeadCipher>,
+    target_cipher: Option<&AeadCipher>,
+    max_wal_frame_bytes: usize,
+) -> Result<u64> {
+    let in_file = File::open(wal_archive)
+        .map_err(|e| VartaError::storage_error(format!("failed opening WAL archive: {e}")))?;
+    let mut reader = BufReader::new(in_file);
+    let tmp_path = dest_wal.with_extension("tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let out_file = File::create(&tmp_path).map_err(|e| {
+        VartaError::storage_error(format!("failed creating restored WAL temp file: {e}"))
+    })?;
+    let mut writer = BufWriter::new(out_file);
+
+    let mut expected_seq = 1u64;
+    let mut prev_commit_seq = 0u64;
+    let mut highest_commit_seq = 0u64;
+    let mut reached_target = target_commit_seq == 0;
+    let mut matched_target = target_commit_seq == 0;
+
+    loop {
+        match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)? {
+            FrameRead::Ok { seq, payload } => {
+                if seq != expected_seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL archive sequence gap, duplicate, or missing segment: expected {expected_seq}, got {seq}"
+                    )));
+                }
+                let entry: WalEntry = serde_json::from_slice(&payload).map_err(|e| {
+                    VartaError::corruption(format!("corrupt WAL entry JSON at frame {seq}: {e}"))
+                })?;
+                if entry.seq != seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL entry seq mismatch at frame {seq}: payload seq {}",
+                        entry.seq
+                    )));
+                }
+                let write_frame = match entry.commit_seq {
+                    Some(cs) => {
+                        if cs == 0 || cs <= prev_commit_seq {
+                            return Err(VartaError::corruption(format!(
+                                "WAL archive commit_seq must be strictly monotonic and >= 1 (frame {seq}: {cs} after {prev_commit_seq})"
+                            )));
+                        }
+                        prev_commit_seq = cs;
+                        highest_commit_seq = cs;
+                        if cs == target_commit_seq {
+                            matched_target = true;
+                            reached_target = true;
+                            true
+                        } else if cs < target_commit_seq {
+                            true
+                        } else {
+                            reached_target = true;
+                            false
+                        }
+                    }
+                    None => {
+                        if wal_entry_has_dml_op(&entry) {
+                            return Err(VartaError::unsupported(format!(
+                                "WAL frame {seq} contains DML without commit_seq metadata (legacy WAL format); use restore_pitr_to_wal_seq"
+                            )));
+                        }
+                        !reached_target
+                    }
+                };
+                if write_frame {
+                    let frame =
+                        encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, target_cipher)?;
+                    writer.write_all(&frame).map_err(|e| {
+                        VartaError::storage_error(format!("failed writing restored WAL: {e}"))
+                    })?;
+                }
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| VartaError::corruption("WAL archive sequence overflow"))?;
+            }
+            FrameRead::Eof => break,
+            FrameRead::TornTrailingWrite => {
+                return Err(VartaError::corruption(
+                    "WAL archive contains truncated or torn trailing frame",
+                ));
+            }
+        }
+    }
+
+    if !matched_target {
+        return Err(VartaError::not_found(format!(
+            "target_commit_seq {target_commit_seq} is unreachable in WAL archive (highest commit_seq is {highest_commit_seq})"
+        )));
+    }
+
+    writer
+        .flush()
+        .map_err(|e| VartaError::storage_error(format!("failed flushing restored WAL: {e}")))?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| VartaError::storage_error(format!("failed finalizing restored WAL: {e}")))?;
+    inner
+        .sync_all()
+        .map_err(|e| VartaError::storage_error(format!("failed syncing restored WAL: {e}")))?;
+    drop(inner);
+    fs::rename(&tmp_path, dest_wal)
+        .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
+    tmp_guard.disarm();
+    if let Some(parent) = dest_wal.parent() {
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(sync_parent)?;
+    }
+    Ok(target_commit_seq)
 }

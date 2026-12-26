@@ -48,6 +48,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
         let entry1 = WalEntry {
             seq: 1,
             txn_id: *Uuid::new_v4().as_bytes(),
+            commit_seq: None,
             ops: vec![
                 StorageOp::CreateCollection {
                     name: "vault".to_string(),
@@ -95,6 +96,7 @@ fn encrypted_wal_and_checkpoint_hide_plaintext_sentinel() {
         let entry2 = WalEntry {
             seq: 2,
             txn_id: *Uuid::new_v4().as_bytes(),
+            commit_seq: None,
             ops: vec![StorageOp::put_document("vault", &doc2).expect("op2")],
         };
         journal.append_commit(&entry2).expect("append 2");
@@ -201,6 +203,7 @@ fn torn_trailing_wal_write_is_truncated_cleanly() {
             .append_commit(&WalEntry {
                 seq: 1,
                 txn_id: *Uuid::new_v4().as_bytes(),
+                commit_seq: None,
                 ops: vec![StorageOp::CreateCollection {
                     name: "c".to_string(),
                     schema: None,
@@ -231,6 +234,7 @@ fn torn_trailing_wal_write_is_truncated_cleanly() {
         .append_commit(&WalEntry {
             seq: 2,
             txn_id: *Uuid::new_v4().as_bytes(),
+            commit_seq: None,
             ops: vec![StorageOp::put_document("c", &make_doc("k1", "ok")).expect("op")],
         })
         .expect("append seq 2 after torn truncation");
@@ -252,6 +256,7 @@ fn interior_corruption_fails_closed() {
             .append_commit(&WalEntry {
                 seq: 1,
                 txn_id: *Uuid::new_v4().as_bytes(),
+                commit_seq: None,
                 ops: vec![StorageOp::CreateCollection {
                     name: "c".to_string(),
                     schema: None,
@@ -298,6 +303,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
             .append_commit(&WalEntry {
                 seq: 1,
                 txn_id: *Uuid::new_v4().as_bytes(),
+                commit_seq: None,
                 ops: vec![StorageOp::CreateCollection {
                     name: "c".to_string(),
                     schema: None,
@@ -311,6 +317,7 @@ fn failpoints_and_disk_full_preserve_committed_state() {
                 .append_commit(&WalEntry {
                     seq: 2,
                     txn_id: *Uuid::new_v4().as_bytes(),
+                    commit_seq: None,
                     ops: vec![],
                 })
                 .unwrap_err()

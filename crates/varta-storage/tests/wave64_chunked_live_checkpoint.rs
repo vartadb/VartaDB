@@ -104,6 +104,7 @@ fn wave64_chunked_live_checkpoint_matrix_ordering_generation_and_failpoints() {
         let entry = varta_storage::WalEntry {
             seq: 11,
             txn_id: [1u8; 16],
+            commit_seq: None,
             ops: vec![StorageOp::IdempotencyMarker {
                 request_id: "tail-11".to_string(),
                 commit_seq: 11,

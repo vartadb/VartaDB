@@ -187,6 +187,10 @@ impl StorageOp {
 pub struct WalEntry {
     pub seq: u64,
     pub txn_id: [u8; 16],
+    /// Logical DML transaction commit sequence (`EngineMetrics::latest_commit_seq`).
+    /// `None` for DDL/sequence frames and legacy pre-`W71-PITR-SEQ-DRIFT` WAL entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_seq: Option<u64>,
     pub ops: Vec<StorageOp>,
 }
 
