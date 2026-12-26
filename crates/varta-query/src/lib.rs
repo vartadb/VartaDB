@@ -589,4 +589,398 @@ mod tests {
         };
         assert_eq!(ids, vec![11, 12, 13, 14, 15]);
     }
+
+    #[test]
+    fn ordered_limit_pushdown_hardening_residual_mvcc_cursor_and_limits() {
+        use varta_ir::{IrOrderKey, IrProjection, IrQuery, IrStage, IrStatement, SemanticMode};
+        use varta_vql::{Comparator, Expr, LimitSpec, ValueExpr};
+
+        let make_select_gt_and_status = |status_val: &str| {
+            IrStatement::Query(IrQuery {
+                collection: "events".to_string(),
+                alias: None,
+                mode: SemanticMode::Sql,
+                ctes: Vec::new(),
+                subqueries: Vec::new(),
+                derived_from: None,
+                stages: vec![
+                    IrStage::Filter(Expr::And(vec![
+                        Expr::Compare {
+                            field: "id".to_string(),
+                            op: Comparator::Gt,
+                            value: ValueExpr::Param("1".to_string()),
+                        },
+                        Expr::Compare {
+                            field: "status".to_string(),
+                            op: Comparator::Eq,
+                            value: ValueExpr::Literal(Value::String(status_val.to_string())),
+                        },
+                    ])),
+                    IrStage::Sort(vec![IrOrderKey {
+                        field: "id".to_string(),
+                        descending: false,
+                        nulls_first: None,
+                    }]),
+                    IrStage::Project(vec![
+                        IrProjection {
+                            output_name: "id".to_string(),
+                            path: "id".to_string(),
+                            expr: None,
+                        },
+                        IrProjection {
+                            output_name: "status".to_string(),
+                            path: "status".to_string(),
+                            expr: None,
+                        },
+                    ]),
+                    IrStage::Limit(LimitSpec::Literal(5)),
+                ],
+            })
+        };
+
+        let make_page_query = |collection: &str, lim: usize| {
+            IrStatement::Query(IrQuery {
+                collection: collection.to_string(),
+                alias: None,
+                mode: SemanticMode::Sql,
+                ctes: Vec::new(),
+                subqueries: Vec::new(),
+                derived_from: None,
+                stages: vec![
+                    IrStage::Filter(Expr::Compare {
+                        field: "id".to_string(),
+                        op: Comparator::Gt,
+                        value: ValueExpr::Param("1".to_string()),
+                    }),
+                    IrStage::Sort(vec![IrOrderKey {
+                        field: "id".to_string(),
+                        descending: false,
+                        nulls_first: None,
+                    }]),
+                    IrStage::Project(vec![IrProjection {
+                        output_name: "id".to_string(),
+                        path: "id".to_string(),
+                        expr: None,
+                    }]),
+                    IrStage::Limit(LimitSpec::Literal(lim)),
+                ],
+            })
+        };
+
+        let extract_ids = |out: QueryOutput| -> Vec<i64> {
+            match out {
+                QueryOutput::Rows { chunks, total_rows } => {
+                    let ids: Vec<i64> = chunks
+                        .into_iter()
+                        .flatten()
+                        .map(|r| match r.get("id") {
+                            Some(Value::Int(v)) => *v,
+                            _ => unreachable!("expected Int id"),
+                        })
+                        .collect();
+                    assert_eq!(ids.len(), total_rows);
+                    ids
+                }
+                _ => unreachable!("expected Rows output"),
+            }
+        };
+
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("events", None).expect("create");
+        mgr.create_index("events", "id", true).expect("index");
+        let mut cat = Catalog::new();
+        cat.create_collection("events", None, &Limits::default())
+            .expect("cat");
+        cat.create_index("events", "id", true, &Limits::default())
+            .expect("cat idx");
+
+        let mut tx = mgr.begin().expect("begin");
+        for i in 1..=30i64 {
+            let mut m = BTreeMap::new();
+            m.insert("_id".to_string(), Value::String(format!("ev:{i}")));
+            m.insert("id".to_string(), Value::Int(i));
+            m.insert(
+                "status".to_string(),
+                Value::String(if i % 3 == 0 { "active" } else { "inactive" }.to_string()),
+            );
+            tx.insert(
+                "events",
+                Document::from_object(m, &Limits::default()).expect("doc"),
+            )
+            .expect("ins");
+        }
+        tx.commit().expect("commit");
+
+        // 1. Residual filter MUST NOT be dropped or bypass filter via premature LIMIT pushdown.
+        let residual_ir = make_select_gt_and_status("active");
+        let mut params = Params::new();
+        params.insert("1".to_string(), Value::Int(5));
+        let residual_plan = plan_ir_statement(
+            &residual_ir,
+            &cat,
+            &params,
+            &Limits::default(),
+            &AllowAllAuthorizer,
+        )
+        .expect("plan residual");
+        let residual_explain = residual_plan.explain_string();
+        assert!(
+            residual_explain.contains("IndexRangeScan(")
+                && residual_explain.contains("limit=None")
+                && residual_explain.contains("Sort("),
+            "residual filter must disable premature IndexRangeScan limit pushdown: '{residual_explain}'"
+        );
+        let mut rtx = mgr.begin().expect("rtx");
+        let (out, stats) = execute_in_txn_with_stats(
+            &mut rtx,
+            &residual_plan,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("exec residual");
+        assert_eq!(extract_ids(out), vec![6, 9, 12, 15, 18]);
+        assert!(
+            stats.scanned_rows > 5,
+            "expected residual filter scan to inspect >5 rows, got {}",
+            stats.scanned_rows
+        );
+        rtx.rollback();
+
+        // 2. MVCC visibility: uncommitted, aborted, and committed delete/insert isolation + RYOW.
+        let mut rtx_snap = mgr.begin().expect("rtx_snap");
+
+        let mut tx_uncommitted = mgr.begin().expect("tx_uncommitted");
+        // Update ev:7 (inactive -> active) in an uncommitted txn to verify isolation and RYOW.
+        tx_uncommitted
+            .update(
+                "events",
+                &varta_types::RecordId::new("ev:7", &Limits::default()).expect("rid7"),
+                BTreeMap::from([("status".to_string(), Value::String("active".to_string()))]),
+            )
+            .expect("uncommitted update");
+
+        let mut tx_aborted = mgr.begin().expect("tx_aborted");
+        tx_aborted
+            .update(
+                "events",
+                &varta_types::RecordId::new("ev:8", &Limits::default()).expect("rid8"),
+                BTreeMap::from([("status".to_string(), Value::String("active".to_string()))]),
+            )
+            .expect("aborted update");
+        tx_aborted.rollback();
+
+        let mut tx_del = mgr.begin().expect("tx_del");
+        tx_del
+            .delete(
+                "events",
+                &varta_types::RecordId::new("ev:6", &Limits::default()).expect("rid6"),
+            )
+            .expect("delete id=6");
+        let mut ins_11 = BTreeMap::new();
+        ins_11.insert("_id".to_string(), Value::String("ev:11_new".to_string()));
+        ins_11.insert("id".to_string(), Value::Int(11));
+        ins_11.insert("status".to_string(), Value::String("active".to_string()));
+        tx_del
+            .delete(
+                "events",
+                &varta_types::RecordId::new("ev:11", &Limits::default()).expect("rid11"),
+            )
+            .expect("delete old id=11");
+        tx_del
+            .insert(
+                "events",
+                Document::from_object(ins_11, &Limits::default()).expect("ins11"),
+            )
+            .expect("insert active id=11");
+        tx_del.commit().expect("commit del+ins");
+
+        // Snapshot opened before mutations sees original rows [6, 9, 12, 15, 18].
+        let snap_out = execute_in_txn(
+            &mut rtx_snap,
+            &residual_plan,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("snap exec");
+        assert_eq!(extract_ids(snap_out), vec![6, 9, 12, 15, 18]);
+        rtx_snap.rollback();
+
+        // RYOW in uncommitted txn sees its own active id=7 (and snapshot prior to tx_del).
+        let ryow_out = execute_in_txn(
+            &mut tx_uncommitted,
+            &residual_plan,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("ryow exec");
+        assert_eq!(extract_ids(ryow_out), vec![6, 7, 9, 12, 15]);
+        tx_uncommitted.rollback();
+
+        // Fresh reader excludes uncommitted id=7, aborted id=8, and deleted id=6; includes committed id=11.
+        let mut rtx_after = mgr.begin().expect("rtx_after");
+        let after_out = execute_in_txn(
+            &mut rtx_after,
+            &residual_plan,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("after exec");
+        assert_eq!(extract_ids(after_out), vec![9, 11, 12, 15, 18]);
+        rtx_after.rollback();
+
+        // 3. Multi-page cursor pagination with gaps + LIMIT 0.
+        mgr.create_collection("gap_items", None)
+            .expect("gap create");
+        mgr.create_index("gap_items", "id", true).expect("gap idx");
+        cat.create_collection("gap_items", None, &Limits::default())
+            .expect("gap cat");
+        cat.create_index("gap_items", "id", true, &Limits::default())
+            .expect("gap cat idx");
+        let sparse_ids = [2i64, 5, 6, 11, 17, 19, 25, 40, 41, 42, 100, 105];
+        let mut gtx = mgr.begin().expect("gtx");
+        for id in sparse_ids {
+            let mut m = BTreeMap::new();
+            m.insert("_id".to_string(), Value::String(format!("g:{id}")));
+            m.insert("id".to_string(), Value::Int(id));
+            gtx.insert(
+                "gap_items",
+                Document::from_object(m, &Limits::default()).expect("gdoc"),
+            )
+            .expect("gins");
+        }
+        gtx.commit().expect("gcommit");
+
+        let page_ir = make_page_query("gap_items", 5);
+        let mut cursor = 0i64;
+        let mut pages = Vec::new();
+        let mut rgtx = mgr.begin().expect("rgtx");
+        loop {
+            let mut p = Params::new();
+            p.insert("1".to_string(), Value::Int(cursor));
+            let plan =
+                plan_ir_statement(&page_ir, &cat, &p, &Limits::default(), &AllowAllAuthorizer)
+                    .expect("plan page");
+            let (out, stats) = execute_in_txn_with_stats(
+                &mut rgtx,
+                &plan,
+                &ExecutionLimits {
+                    max_result_rows: 5,
+                    max_scanned_rows: Some(5),
+                    ..ExecutionLimits::default()
+                },
+                &CancelToken::new(),
+            )
+            .expect("exec page");
+            let ids = extract_ids(out);
+            assert!(stats.scanned_rows <= 5);
+            if ids.is_empty() {
+                break;
+            }
+            cursor = *ids.last().expect("non-empty page");
+            pages.push(ids);
+        }
+        assert_eq!(
+            pages,
+            vec![
+                vec![2, 5, 6, 11, 17],
+                vec![19, 25, 40, 41, 42],
+                vec![100, 105],
+            ]
+        );
+
+        let zero_ir = make_page_query("gap_items", 0);
+        let mut p0 = Params::new();
+        p0.insert("1".to_string(), Value::Int(0));
+        let zero_plan =
+            plan_ir_statement(&zero_ir, &cat, &p0, &Limits::default(), &AllowAllAuthorizer)
+                .expect("plan zero");
+        let zero_out = execute_in_txn(
+            &mut rgtx,
+            &zero_plan,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+        )
+        .expect("exec zero");
+        assert!(extract_ids(zero_out).is_empty());
+
+        // 4. Strict resource limits: max_result_rows, max_scanned_rows, max_sort_memory_bytes (no spill).
+        let six_ir = make_page_query("gap_items", 6);
+        let six_plan =
+            plan_ir_statement(&six_ir, &cat, &p0, &Limits::default(), &AllowAllAuthorizer)
+                .expect("plan six");
+        assert_eq!(
+            execute_in_txn(
+                &mut rgtx,
+                &six_plan,
+                &ExecutionLimits {
+                    max_result_rows: 5,
+                    ..ExecutionLimits::default()
+                },
+                &CancelToken::new(),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+
+        let five_plan =
+            plan_ir_statement(&page_ir, &cat, &p0, &Limits::default(), &AllowAllAuthorizer)
+                .expect("plan five");
+        assert_eq!(
+            execute_in_txn(
+                &mut rgtx,
+                &five_plan,
+                &ExecutionLimits {
+                    max_result_rows: 5,
+                    max_scanned_rows: Some(4),
+                    ..ExecutionLimits::default()
+                },
+                &CancelToken::new(),
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::ResourceLimit
+        );
+        rgtx.rollback();
+
+        let mut rtx_lim = mgr.begin().expect("rtx_lim");
+        // Residual filter scans > 5 rows to return 5 active rows -> max_scanned_rows=5 fails closed.
+        let scan_err = execute_in_txn(
+            &mut rtx_lim,
+            &residual_plan,
+            &ExecutionLimits {
+                max_result_rows: 100,
+                max_scanned_rows: Some(5),
+                ..ExecutionLimits::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(scan_err.code, ErrorCode::ResourceLimit);
+        assert!(
+            scan_err.message.contains("max_scanned_rows"),
+            "unexpected scan limit error: {}",
+            scan_err.message
+        );
+        // Residual filter materializes sort buffer -> tiny max_sort_memory_bytes without spill fails closed.
+        let sort_err = execute_in_txn(
+            &mut rtx_lim,
+            &residual_plan,
+            &ExecutionLimits {
+                max_result_rows: 100,
+                max_sort_memory_bytes: 32,
+                spill_dir: None,
+                ..ExecutionLimits::default()
+            },
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(sort_err.code, ErrorCode::ResourceLimit);
+        assert!(
+            sort_err.message.contains("sort") || sort_err.message.contains("max_sort_memory_bytes"),
+            "unexpected sort limit error: {}",
+            sort_err.message
+        );
+        rtx_lim.rollback();
+    }
 }
