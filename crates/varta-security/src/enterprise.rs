@@ -282,6 +282,15 @@ impl TenantManager {
             .map(|e| e.usage)
             .ok_or_else(|| VartaError::not_found(format!("tenant '{tenant_id}' not found")))
     }
+
+    /// Returns a deterministic snapshot of all registered tenant quotas (`ADR-0039`).
+    pub fn snapshot_quotas(&self) -> Result<BTreeMap<String, TenantQuota>> {
+        let guard = self
+            .tenants
+            .lock()
+            .map_err(|_| VartaError::internal("tenant manager lock poisoned"))?;
+        Ok(guard.iter().map(|(k, v)| (k.clone(), v.quota)).collect())
+    }
 }
 
 /// RAII guard releasing a tenant's active query slot on drop.
@@ -339,11 +348,21 @@ impl MtlsIdentityMap {
 }
 
 /// OIDC token verifier configuration (`M12-03`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OidcConfig {
     pub issuer: String,
     pub audience: String,
     pub hmac_secret: EncryptionKey,
+}
+
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("issuer", &self.issuer)
+            .field("audience", &self.audience)
+            .field("hmac_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Verified OIDC JWT claims.
@@ -368,6 +387,11 @@ impl OidcVerifier {
     /// Creates an [`OidcVerifier`].
     pub fn new(config: OidcConfig) -> Self {
         Self { config }
+    }
+
+    /// Returns a reference to the underlying [`OidcConfig`] (secret redacted in `Debug`).
+    pub fn config(&self) -> &OidcConfig {
+        &self.config
     }
 
     /// Signs and encodes a compact HS256 JWT for testing and service-to-service flows.

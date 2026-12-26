@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
 use varta_types::{
-    parse_prefixed_bytes, Date, Decimal, Document, FiniteF64, Result, RoundingMode, Timestamp,
-    Value, VartaError,
+    parse_prefixed_bytes, Date, Decimal, Document, FieldMap, FiniteF64, Result, RoundingMode,
+    Timestamp, Value, VartaError,
 };
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
 
@@ -100,7 +100,7 @@ pub fn doc_get_path(doc: &Document, path: &str) -> Option<Value> {
     if path == "_id" {
         return Some(Value::String(doc.id.as_str().to_string()));
     }
-    row_get_path(&doc.fields, path).cloned()
+    field_map_get_path(&doc.fields, path).cloned()
 }
 
 /// Evaluates a [`BoundExpr`] against a [`Document`] using Kleene three-valued logic (`T/F/U`).
@@ -185,6 +185,22 @@ pub fn eval_value_expr_with_ctx(
         expr,
         run_subquery,
     )
+}
+
+/// Resolves a dotted field path against a compact [`FieldMap`] (`address.city`).
+pub fn field_map_get_path<'a>(row: &'a FieldMap, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut cur = row.get(first)?;
+    for seg in parts {
+        match cur {
+            Value::Object(map) => {
+                cur = map.get(seg)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur)
 }
 
 /// Resolves a dotted field path against a row map (`address.city`).
@@ -1003,6 +1019,66 @@ fn eval_scalar_call(
                     other.field_type()
                 ))),
             }
+        }
+        ScalarFunc::FormatType => {
+            let [oid_arg, typmod_arg] = evaluated.as_slice() else {
+                return Err(VartaError::invalid_query(
+                    "format_type() expects 2 arguments",
+                ));
+            };
+            let oid = match oid_arg {
+                None | Some(Value::Null) => return Ok(Some(Value::Null)),
+                Some(Value::Int(n)) => *n,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "format_type() expects integer OID as argument 1, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            let typmod = match typmod_arg {
+                None | Some(Value::Null) => -1,
+                Some(Value::Int(n)) => *n,
+                Some(other) => {
+                    return Err(VartaError::type_error(format!(
+                        "format_type() expects integer typmod as argument 2, got {:?}",
+                        other.field_type()
+                    )));
+                }
+            };
+            let formatted = match oid {
+                16 => "boolean".to_string(),
+                17 => "bytea".to_string(),
+                20 => "bigint".to_string(),
+                21 => "smallint".to_string(),
+                23 => "integer".to_string(),
+                25 => "text".to_string(),
+                700 => "real".to_string(),
+                701 => "double precision".to_string(),
+                1009 => "text[]".to_string(),
+                1042 => {
+                    if typmod >= 4 {
+                        format!("character({})", typmod - 4)
+                    } else {
+                        "character".to_string()
+                    }
+                }
+                1043 => {
+                    if typmod >= 4 {
+                        format!("character varying({})", typmod - 4)
+                    } else {
+                        "character varying".to_string()
+                    }
+                }
+                1082 => "date".to_string(),
+                1114 => "timestamp without time zone".to_string(),
+                1184 => "timestamp with time zone".to_string(),
+                1700 => "numeric".to_string(),
+                2950 => "uuid".to_string(),
+                3802 => "jsonb".to_string(),
+                _ => "???".to_string(),
+            };
+            Ok(Some(Value::String(formatted)))
         }
     }
 }

@@ -2,19 +2,38 @@
 
 #![forbid(unsafe_code)]
 
+pub mod backup_stream;
 pub mod format;
 pub mod group_commit;
 pub mod journal;
+pub mod live_ckpt_stream;
 pub mod platform;
 pub mod segment;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
+pub use backup_stream::{
+    peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore, stream_wal_archive,
+    write_backup_manifest_v2, BackupChunkMeta, BackupManifestV2, BackupStreamSummary,
+    ChunkedBackupReader, ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES,
+    MAGIC_BACKUP_CHUNK, MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES, MIN_BACKUP_CHUNK_BYTES,
+};
+
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};
 pub use journal::{
-    CheckpointBranch, CheckpointCollection, CheckpointState, CheckpointVersionEntry, DiskConfig,
-    DiskJournal, Failpoint, Manifest, RecoveredJournalState, StorageOp, WalEntry,
+    write_checkpoint_artifact, CheckpointBranch, CheckpointCollection, CheckpointState,
+    CheckpointVersionEntry, DiskConfig, DiskJournal, Failpoint, Manifest, RecoveredJournalMeta,
+    RecoveredJournalState, StorageOp, WalEntry,
+};
+pub use live_ckpt_stream::{
+    cleanup_orphan_live_checkpoints, live_ckpt_index_name, peek_live_manifest_version,
+    read_chunked_live_checkpoint, read_chunked_live_checkpoint_stream, read_live_checkpoint_index,
+    stream_decode_checkpoint_json, validate_checkpoint_json_seq_streaming,
+    write_chunked_live_checkpoint, write_chunked_live_checkpoint_with, LiveCheckpointChunkWriter,
+    LiveCheckpointIndex, LiveChunkMeta, StreamedCheckpointMeta, DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+    MAGIC_LIVE_CKPT_CHUNK, MAGIC_LIVE_CKPT_INDEX, MAX_LIVE_CKPT_CHUNKS, MAX_LIVE_CKPT_CHUNK_BYTES,
+    MIN_LIVE_CKPT_CHUNK_BYTES,
 };
 pub use platform::DirectoryLock;
 pub use segment::{

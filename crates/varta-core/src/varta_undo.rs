@@ -138,7 +138,7 @@ fn redact_doc_fields(
     actor_roles: &BTreeSet<String>,
 ) -> Option<BTreeMap<String, Value>> {
     let d = doc?;
-    let mut fields = d.fields.clone();
+    let mut fields = d.fields.to_btree_map();
     if let Some(p) = policy {
         if !p.apply_to_row(&mut fields, actor, actor_roles) {
             return None;
@@ -522,6 +522,7 @@ impl Engine {
                             .lock()
                             .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
                         let coll_def = cat.get_collection(&rec.collection)?;
+                        let before_obj = before_doc.fields.to_btree_map();
                         if let Some(ref schema) = coll_def.schema {
                             schema.validate_document(before_doc)?;
                             for check_raw in &schema.check_expressions {
@@ -534,7 +535,7 @@ impl Engine {
                                     &varta_query::Params::new(),
                                     &self.inner.config.limits,
                                 )?;
-                                if !eval_row_check(&before_doc.fields, &bound)? {
+                                if !eval_row_check(&before_obj, &bound)? {
                                     tx.rollback();
                                     return Err(VartaError::constraint_violation(format!(
                                         "CHECK constraint violated during undo on '{}'",
@@ -545,7 +546,7 @@ impl Engine {
                         }
                     }
                     if rec.after_doc.is_some() {
-                        let mut patch = before_doc.fields.clone();
+                        let mut patch = before_doc.fields.to_btree_map();
                         patch.remove("_id");
                         if let Err(e) = tx.update(&rec.collection, &rec.id, patch) {
                             tx.rollback();
@@ -561,6 +562,7 @@ impl Engine {
                 }
             }
 
+            let _gate = self.checkpoint_write_read_guard()?;
             // Enforce TD02 VartaRules atomically before commit (never bypass!).
             if let Err(e) = self.enforce_rules_before_commit(principal, &mut tx) {
                 tx.rollback();
