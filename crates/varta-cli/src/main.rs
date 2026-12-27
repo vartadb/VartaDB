@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, BufRead, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 mod repl;
 
@@ -75,6 +76,10 @@ enum Commands {
         /// Bounded graceful shutdown drain timeout in seconds (1..=300) for HTTP and PGWire.
         #[arg(long, default_value_t = 10)]
         shutdown_timeout_secs: u64,
+        /// Optional maximum concurrent sessions across HTTP and PGWire (1..=65536).
+        /// Preserves existing engine and adapter defaults when omitted.
+        #[arg(long)]
+        max_sessions: Option<usize>,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     /// Execute a single VartaQL/SQL query or script file against a running VartaDB server.
@@ -350,6 +355,7 @@ async fn main() -> std::process::ExitCode {
             pgwire_bind,
             durable_security_catalog,
             shutdown_timeout_secs,
+            max_sessions,
         } => {
             async {
                 if !(1..=300).contains(&shutdown_timeout_secs) {
@@ -357,6 +363,29 @@ async fn main() -> std::process::ExitCode {
                         "--shutdown-timeout-secs must be between 1 and 300, got {shutdown_timeout_secs}"
                     )));
                 }
+                let (session_cfg, pg_max_sessions) = match max_sessions {
+                    None => (
+                        varta_core::SessionRegistryConfig::default(),
+                        varta_engine_adapter::AdapterBudgets::default().max_sessions,
+                    ),
+                    Some(total) => {
+                        if !(1..=65_536).contains(&total) {
+                            return Err(CliExit::usage(format!(
+                                "--max-sessions must be between 1 and 65536, got {total}"
+                            )));
+                        }
+                        let cfg = varta_core::SessionRegistryConfig {
+                            max_total_sessions: total,
+                            max_sessions_per_tenant: varta_core::DEFAULT_MAX_SESSIONS_PER_TENANT
+                                .min(total),
+                            max_sessions_per_protocol:
+                                varta_core::DEFAULT_MAX_SESSIONS_PER_PROTOCOL.min(total),
+                            ..varta_core::SessionRegistryConfig::default()
+                        };
+                        let pg_cap = cfg.max_sessions_per_protocol.min(cfg.max_total_sessions);
+                        (cfg, pg_cap)
+                    }
+                };
                 let drain_timeout = std::time::Duration::from_secs(shutdown_timeout_secs);
                 let key = EncryptionKey::load_from_file(&key_file).map_err(|e| e.to_string())?;
                 let engine = Engine::open(EngineConfig {
@@ -396,6 +425,15 @@ async fn main() -> std::process::ExitCode {
                     });
                 }
 
+                // Construct ONE shared ActiveQueryRegistry + SessionRegistry across HTTP and PGWire.
+                let active_queries = Arc::new(varta_core::ActiveQueryRegistry::default());
+                let session_registry = Arc::new(
+                    varta_core::SessionRegistry::with_active_query_registry(
+                        session_cfg,
+                        Arc::clone(&active_queries),
+                    ),
+                );
+
                 let mut pgwire_handle = if let Some(pg_bind) = pgwire_bind {
                     if !pg_bind.ip().is_loopback() {
                         return Err(CliExit::from(format!(
@@ -405,10 +443,17 @@ async fn main() -> std::process::ExitCode {
                     let creds = bootstrapped_creds.ok_or_else(|| {
                         "--pgwire-bind requires --owner-user and --owner-password-file".to_string()
                     })?;
-                    let adapter = varta_engine_adapter::ExperimentalEngineAdapter::from_engine(
-                        engine.clone(),
-                        varta_engine_adapter::AdapterBudgets::default(),
-                    );
+                    let pg_budgets = varta_engine_adapter::AdapterBudgets {
+                        max_sessions: pg_max_sessions,
+                        ..varta_engine_adapter::AdapterBudgets::default()
+                    };
+                    let adapter =
+                        varta_engine_adapter::ExperimentalEngineAdapter::from_engine_with_registries(
+                            engine.clone(),
+                            pg_budgets,
+                            Arc::clone(&active_queries),
+                            Arc::clone(&session_registry),
+                        );
                     let pg_cfg = varta_pgwire_proto::PgServerConfig {
                         require_password: Some(creds.password.expose().to_string()),
                         ..varta_pgwire_proto::PgServerConfig::default()
@@ -419,6 +464,8 @@ async fn main() -> std::process::ExitCode {
                         )
                         .await
                         .map_err(|e| format!("failed to start PGWire listener: {e}"))?;
+                    // Coordinate shared SessionRegistry drain after BOTH listeners finish draining.
+                    pg_srv.set_drain_session_registry_on_exit(false);
                     println!(
                         "VartaDB PGWire (experimental, loopback) listening on {}",
                         pg_srv.local_addr
@@ -437,7 +484,7 @@ async fn main() -> std::process::ExitCode {
                     .map(|p| fs::read(p).map_err(|e| format!("read tls_key: {e}")))
                     .transpose()?;
 
-                let mut handle = varta_server::start_server(
+                let mut handle = match varta_server::start_server(
                     engine,
                     varta_server::ServerConfig {
                         bind_addr: bind,
@@ -445,11 +492,23 @@ async fn main() -> std::process::ExitCode {
                         tls_key_pem,
                         allow_insecure_loopback_plaintext,
                         backup_root_dir,
+                        shared_query_registry: Some(Arc::clone(&active_queries)),
+                        shared_session_registry: Some(Arc::clone(&session_registry)),
+                        drain_session_registry_on_exit: false,
                         ..varta_server::ServerConfig::default()
                     },
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        if let Some(pg) = pgwire_handle.as_mut() {
+                            let _ = pg.shutdown_and_wait(std::time::Duration::from_secs(1)).await;
+                        }
+                        let _ = session_registry.drain_all();
+                        return Err(CliExit::from(e.to_string()));
+                    }
+                };
 
                 println!("VartaDB listening on {}", handle.local_addr);
                 let mut signals = ShutdownSignals::install()?;
@@ -492,6 +551,8 @@ async fn main() -> std::process::ExitCode {
                     None => (None, handle.drain_listeners_and_wait(drain_timeout).await),
                 };
                 second_sig_watcher.abort();
+                // Drain the shared SessionRegistry only after all listeners finish draining.
+                let _ = session_registry.drain_all();
 
                 // Shut down secondary databases and primary engine once listeners are closed.
                 let engines_shutdown = handle.shutdown_engines().await;

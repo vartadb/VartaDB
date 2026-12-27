@@ -2698,6 +2698,7 @@ impl PgWireForceCancel {
 pub struct PgWireServerHandle {
     pub local_addr: SocketAddr,
     pub cancels: Arc<CancelRegistry>,
+    drain_session_registry_on_exit: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     force_tx: watch::Sender<bool>,
     deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
@@ -2705,6 +2706,14 @@ pub struct PgWireServerHandle {
 }
 
 impl PgWireServerHandle {
+    /// Controls whether clean PGWire listener exit invokes `session_registry.drain_all()`.
+    /// Defaults to `true` for standalone listeners; set to `false` when coordinated with
+    /// sibling listeners (e.g., HTTP) sharing the same [`varta_engine_adapter::SessionRegistry`].
+    pub fn set_drain_session_registry_on_exit(&self, drain: bool) {
+        self.drain_session_registry_on_exit
+            .store(drain, Ordering::Release);
+    }
+
     /// Immediately instructs the listener to stop accepting new connections and release the socket.
     pub fn begin_shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
@@ -2760,6 +2769,8 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
     let addr = listener.local_addr()?;
     let cancels = Arc::new(CancelRegistry::new());
     let cancels_srv = Arc::clone(&cancels);
+    let drain_session_registry_on_exit = Arc::new(AtomicBool::new(true));
+    let drain_sr_on_exit_srv = Arc::clone(&drain_session_registry_on_exit);
     let adapter_srv = adapter.clone();
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -2852,7 +2863,9 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
             }
         }
 
-        let _ = adapter_srv.session_registry().drain_all();
+        if drain_sr_on_exit_srv.load(Ordering::Acquire) {
+            let _ = adapter_srv.session_registry().drain_all();
+        }
         let _ = cancels_srv.clear();
 
         PgWireShutdownReport {
@@ -2866,6 +2879,7 @@ pub async fn spawn_bound_loopback_server_with_adapter_graceful(
     Ok(PgWireServerHandle {
         local_addr: addr,
         cancels,
+        drain_session_registry_on_exit,
         shutdown_tx,
         force_tx,
         deadline_tx,
