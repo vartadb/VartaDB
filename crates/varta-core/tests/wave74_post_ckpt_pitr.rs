@@ -614,7 +614,7 @@ async fn w74_legacy_v1_and_v2_without_floor_strictly_require_seq_1() {
     let root = temp_dir("legacy_floor");
     let bak_key = EncryptionKey::generate();
     let rst_key = EncryptionKey::generate();
-    let cipher = AeadCipher::new(&bak_key);
+    let _cipher = AeadCipher::new(&bak_key);
 
     let frame1 = (
         1u64,
