@@ -1,4 +1,4 @@
-name: Wave 64 Live Synthetic App Qualification (PG16 vs VartaDB Track I+J)
+name: Wave 64 Live Synthetic App Qualification (PG16 vs VartaDB)
 
 on:
   workflow_dispatch:
@@ -12,14 +12,14 @@ on:
 
 concurrency:
   group: w64-live-apps-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 defaults:
   run:
-    shell: bash
+    shell: bash -euo pipefail {0}
 
 jobs:
   live-app-qual:
@@ -42,15 +42,18 @@ jobs:
           --health-retries 10
 
     steps:
-      - name: Checkout frozen W64 Go test harness (byte-identical to 703d68a1d8)
+      - name: Checkout frozen W64 Go test harness (byte-identical except W71-G6B-01 rename)
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Checkout target VartaDB Engine (RC5 9e0d268418)
+      - name: Checkout target VartaDB Engine (RC5 9e0d268418 default)
         uses: actions/checkout@v4
         with:
           repository: vartadb/VartaDB
           ref: ${{ github.event.inputs.engine_sha || '9e0d26841849961071562740aaf33c8d57d161a4' }}
           path: engine
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -69,13 +72,13 @@ jobs:
 
       - name: Build target vartadb release binary
         run: |
-          set -euo pipefail
           mkdir -p artifacts/w64-live-apps
           cargo build --locked --release --manifest-path engine/Cargo.toml -p varta-cli
           sha256sum engine/target/release/vartadb | tee artifacts/w64-live-apps/BINARY_SHA256.txt
           {
             echo "test_harness_sha=$(git rev-parse HEAD)"
             echo "engine_sha=$(git -C engine rev-parse HEAD)"
+            echo "cargo_lock_sha256=$(sha256sum engine/Cargo.lock | awk '{print $1}')"
             echo "workflow_ref=${GITHUB_REF}"
             go version
             rustc --version
@@ -83,16 +86,18 @@ jobs:
 
       - name: Prepare and vet Go test module
         run: |
-          set -euo pipefail
           cd tests/live_apps_w64
           go mod tidy
-          gofmt -w .
+          UNFORMATTED="$(gofmt -l .)"
+          if [ -n "$UNFORMATTED" ]; then
+            echo "ERROR: unformatted Go files detected: ${UNFORMATTED}" >&2
+            exit 1
+          fi
           go vet ./...
           go list -m github.com/jackc/pgx/v5 gorm.io/driver/postgres gorm.io/gorm | tee -a ../../artifacts/w64-live-apps/PROVENANCE.txt
 
       - name: Run 9-workload suite against live PostgreSQL 16 + live VartaDB (with SIGTERM restart)
         run: |
-          set -euo pipefail
           OUT="$PWD/artifacts/w64-live-apps"
           PG_PASS="W64PgEphemeral#2026!"
           VDB_OWNER_PASS="W64OwnerEph#2026!"
@@ -101,11 +106,24 @@ jobs:
 
           LAB="$(mktemp -d)"
           SRV_PID=""
-          cleanup() {
+          stop_vartadb() {
+            local phase_label="$1"
+            local stop_rc=0
             if [ -n "${SRV_PID:-}" ] && kill -0 "$SRV_PID" 2>/dev/null; then
-              kill -TERM "$SRV_PID" 2>/dev/null || true
-              wait "$SRV_PID" 2>/dev/null || true
+              kill -TERM "$SRV_PID"
+              wait "$SRV_PID" || stop_rc=$?
+              SRV_PID=""
+            elif [ -n "${SRV_PID:-}" ]; then
+              wait "$SRV_PID" || stop_rc=$?
+              SRV_PID=""
+            else
+              return 0
             fi
+            echo "vartadb_${phase_label}_sigterm_exit_code=${stop_rc}" | tee -a "$OUT/PROVENANCE.txt"
+            return "$stop_rc"
+          }
+          cleanup() {
+            stop_vartadb "trap" || true
             rm -rf "$LAB"
           }
           trap cleanup EXIT
@@ -198,10 +216,7 @@ jobs:
 
           # --- 4. Graceful SIGTERM stop & restart VartaDB ---
           SIGTERM_RC=0
-          kill -TERM "$SRV_PID"
-          wait "$SRV_PID" || SIGTERM_RC=$?
-          SRV_PID=""
-          echo "vartadb_sigterm_exit_code=$SIGTERM_RC" | tee -a "$OUT/PROVENANCE.txt"
+          stop_vartadb "phase1" || SIGTERM_RC=$?
 
           start_vartadb "$OUT/vartadb_server_phase2.log"
 
@@ -220,11 +235,15 @@ jobs:
           go test -C tests/live_apps_w64 -v -count=1 -run TestW64_08_PoolAndRestartRecovery_PostRestart -timeout 2m ./... 2>&1 | tee "$OUT/go_vartadb_phase2_restart.log" || VDB_P2_RC=$?
           echo "vartadb_phase2_exit_code=$VDB_P2_RC" | tee -a "$OUT/PROVENANCE.txt"
 
-          # --- 6. Log redaction control across BOTH server logs ---
+          # Stop VartaDB cleanly before redaction scan, gap-report verification, and hashing.
+          PHASE2_SIGTERM_RC=0
+          stop_vartadb "phase2" || PHASE2_SIGTERM_RC=$?
+
+          # --- 6. Log redaction control across finalized server logs ---
           LEAKED=0
           for secret_name in PG_PASS VDB_OWNER_PASS VDB_VIEWER_PASS VDB_PERSIST_PASS; do
             val="${!secret_name}"
-            if grep -qF "$val" "$OUT/vartadb_server_phase1.log" "$OUT/vartadb_server_phase2.log"; then
+            if grep -qF -- "$val" "$OUT/vartadb_server_phase1.log" "$OUT/vartadb_server_phase2.log"; then
               echo "ERROR: plaintext secret $secret_name leaked in VartaDB server logs!" >&2
               LEAKED=1
             fi
@@ -235,38 +254,81 @@ jobs:
             echo "server_log_secrets_redacted=true" | tee -a "$OUT/PROVENANCE.txt"
           fi
 
-          # --- 7. Merge and print structured JSON gap report to stdout ---
-          OUT_DIR="$OUT" python3 - <<'PYEOF' | tee "$OUT/GAP_REPORT_COMBINED.json"
-          import json, os, pathlib
+          # --- 7. Merge, validate (fail closed), and print structured JSON gap report ---
+          # BEGIN_GAP_REPORT_VALIDATOR
+          validate_and_merge_gap_reports() {
+            OUT_DIR="$1" python3 - <<'PYEOF'
+          import json, os, pathlib, sys
 
           out_dir = pathlib.Path(os.environ["OUT_DIR"])
-          files = [
+          required_files = [
               "postgres_gap_report.json",
               "vartadb_phase1_gap_report.json",
               "vartadb_phase2_gap_report.json",
           ]
           reports = []
           summary = {}
-          for fname in files:
+          errors = []
+
+          for fname in required_files:
               p = out_dir / fname
-              if p.exists():
-                  data = json.loads(p.read_text())
-                  reports.append(data)
-                  key = f"{data['engine']}:{data['phase']}"
-                  summary[key] = data.get("counts", {})
-              else:
+              if not p.is_file():
+                  errors.append(f"{fname}: missing")
                   reports.append({"file": fname, "error": "missing"})
+                  continue
+              raw = p.read_text(encoding="utf-8")
+              if not raw.strip():
+                  errors.append(f"{fname}: empty")
+                  reports.append({"file": fname, "error": "empty"})
+                  continue
+              try:
+                  data = json.loads(raw)
+              except json.JSONDecodeError as exc:
+                  errors.append(f"{fname}: invalid JSON ({exc})")
+                  reports.append({"file": fname, "error": "invalid_json"})
+                  continue
+              if not isinstance(data, dict):
+                  errors.append(f"{fname}: expected JSON object")
+                  reports.append({"file": fname, "error": "invalid_shape"})
+                  continue
+              if "error" in data:
+                  errors.append(f"{fname}: contains error field ({data['error']!r})")
+              missing_keys = [k for k in ("engine", "phase", "counts", "entries") if k not in data]
+              if missing_keys:
+                  errors.append(f"{fname}: missing required keys {missing_keys}")
+                  reports.append({"file": fname, "error": "missing_keys"})
+                  continue
+              if not isinstance(data["entries"], list) or len(data["entries"]) == 0:
+                  errors.append(f"{fname}: entries must be a non-empty list")
+              if not isinstance(data["counts"], dict):
+                  errors.append(f"{fname}: counts must be an object")
+              reports.append(data)
+              key = f"{data['engine']}:{data['phase']}"
+              summary[key] = data["counts"]
 
           combined = {
               "schema_version": "w64-live-apps-gap-report/v1",
+              "validation_status": "FAIL" if errors else "PASS",
+              "validation_errors": errors,
               "summary": summary,
               "reports": reports,
           }
           print(json.dumps(combined, indent=2))
+          if errors:
+              print("ERROR: gap report validation failed:", "; ".join(errors), file=sys.stderr)
+              sys.exit(1)
           PYEOF
+          }
+          # END_GAP_REPORT_VALIDATOR
 
-          if [ "$PG_RC" -ne 0 ] || [ "$VDB_P1_RC" -ne 0 ] || [ "$VDB_P2_RC" -ne 0 ] || [ "$SIGTERM_RC" -ne 0 ] || [ "$LEAKED" -ne 0 ]; then
-            echo "One or more required checks failed (PG_RC=$PG_RC VDB_P1_RC=$VDB_P1_RC VDB_P2_RC=$VDB_P2_RC SIGTERM_RC=$SIGTERM_RC LEAKED=$LEAKED)" >&2
+          GAP_REPORT_RC=0
+          validate_and_merge_gap_reports "$OUT" | tee "$OUT/GAP_REPORT_COMBINED.json" || GAP_REPORT_RC=$?
+          echo "gap_report_validation_exit_code=$GAP_REPORT_RC" | tee -a "$OUT/PROVENANCE.txt"
+
+          (cd "$OUT" && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+          if [ "$PG_RC" -ne 0 ] || [ "$VDB_P1_RC" -ne 0 ] || [ "$VDB_P2_RC" -ne 0 ] || [ "$SIGTERM_RC" -ne 0 ] || [ "$PHASE2_SIGTERM_RC" -ne 0 ] || [ "$LEAKED" -ne 0 ] || [ "$GAP_REPORT_RC" -ne 0 ]; then
+            echo "One or more required checks failed (PG_RC=$PG_RC VDB_P1_RC=$VDB_P1_RC VDB_P2_RC=$VDB_P2_RC SIGTERM_RC=$SIGTERM_RC PHASE2_SIGTERM_RC=$PHASE2_SIGTERM_RC LEAKED=$LEAKED GAP_REPORT_RC=$GAP_REPORT_RC)" >&2
             exit 1
           fi
 
