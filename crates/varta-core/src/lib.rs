@@ -4789,26 +4789,19 @@ impl Session {
                         cols.clone(),
                         true,
                     )?;
-                    if cols.len() == 1 {
-                        Self::persist_ddl_ops(
-                            engine,
-                            vec![StorageOp::CreateIndex {
-                                collection: collection.clone(),
-                                field: cols[0].clone(),
-                                unique: true,
-                            }],
-                        )?;
-                    } else {
-                        Self::persist_ddl_ops(
-                            engine,
-                            vec![StorageOp::CreateCompositeIndex {
-                                collection: collection.clone(),
-                                name: idx_name.clone(),
-                                fields: cols.clone(),
-                                unique: true,
-                            }],
-                        )?;
-                    }
+                    // Always persist under `idx_name` (matching live `build_index_online` and
+                    // `catalog.create_composite_index` above) so single-column PK/UNIQUE indexes
+                    // do not collide with a subsequent `CREATE [UNIQUE] INDEX` whose legacy
+                    // `StorageOp::CreateIndex` uses the column name (`W73-WAL-UNIQUE-IDX-REPLAY-01`).
+                    Self::persist_ddl_ops(
+                        engine,
+                        vec![StorageOp::CreateCompositeIndex {
+                            collection: collection.clone(),
+                            name: idx_name.clone(),
+                            fields: cols.clone(),
+                            unique: true,
+                        }],
+                    )?;
                     let mut cat = engine
                         .inner
                         .catalog
