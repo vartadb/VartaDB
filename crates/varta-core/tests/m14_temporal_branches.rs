@@ -345,7 +345,14 @@ async fn m14_branch_index_and_fk_consistency() {
 
 #[tokio::test]
 async fn m14_rbac_tenant_isolation_and_historical_masking() {
-    let (eng, owner_sess) = open_authed(EngineConfig::default()).await;
+    let cfg = EngineConfig {
+        txn_config: TxnConfig {
+            temporal_retention_seqs: 16,
+            ..TxnConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let (eng, owner_sess) = open_authed(cfg).await;
     owner_sess
         .query_with_language(
             "CREATE TABLE secrets_tbl (id BIGINT PRIMARY KEY, ssn TEXT NOT NULL);",

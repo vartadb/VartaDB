@@ -389,6 +389,7 @@ impl<'a> Parser<'a> {
                         left_field,
                         right_field,
                         join_type,
+                        extra_on: None,
                     }));
                 }
                 "group_by" if self.dialect == VartaqlDialect::V0_4 => {

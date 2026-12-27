@@ -1,0 +1,24 @@
+[package]
+name = "vartalab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Track J VartaLab Compatibility Farm: 9 reproducible synthetic application profiles against real varta-core and varta-cache-proto"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+varta-cache-proto = { path = "../varta-cache-proto" }
+varta-engine-adapter = { path = "../varta-engine-adapter" }
+
+[dev-dependencies]
+tempfile = "3.27"

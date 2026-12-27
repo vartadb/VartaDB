@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::error::{Result, VartaError};
+use crate::field_map::FieldMap;
 use crate::limits::Limits;
 
 /// A finite 64-bit IEEE-754 floating-point number (`NaN` and `±Infinity` are forbidden).
@@ -85,10 +86,51 @@ impl RoundingMode {
 
 /// Fixed-point base-10 decimal value (`mantissa * 10^(-scale)`), normalized so trailing
 /// fractional zeros are stripped (`1.50 == 1.5`). Maximum total precision and scale is 38 digits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Stored as little-endian bytes (`align = 1`, `size = 17`) so [`Value`] and [`IndexKey`]
+/// remain 32 bytes (`align = 8`) instead of 48 bytes (`align = 16`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Decimal {
+    mantissa_le: [u8; 16],
+    scale: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DecimalSerde {
     mantissa: i128,
     scale: u8,
+}
+
+impl fmt::Debug for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decimal")
+            .field("mantissa", &self.mantissa())
+            .field("scale", &self.scale)
+            .finish()
+    }
+}
+
+impl Serialize for Decimal {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        DecimalSerde {
+            mantissa: self.mantissa(),
+            scale: self.scale,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = DecimalSerde::deserialize(deserializer)?;
+        Ok(Self::from_raw(raw.mantissa, raw.scale))
+    }
 }
 
 impl Decimal {
@@ -99,6 +141,14 @@ impl Decimal {
     /// Maximum absolute unscaled mantissa (`10^38 - 1`, 38 nines).
     pub const MAX_ABS_MANTISSA: u128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
 
+    #[inline]
+    fn from_raw(mantissa: i128, scale: u8) -> Self {
+        Self {
+            mantissa_le: mantissa.to_le_bytes(),
+            scale,
+        }
+    }
+
     /// Constructs a normalized [`Decimal`] from `mantissa` and `scale`.
     pub fn new(mut mantissa: i128, mut scale: u8) -> Result<Self> {
         if mantissa == 0 {
@@ -108,10 +158,7 @@ impl Decimal {
                     Self::MAX_SCALE
                 )));
             }
-            return Ok(Self {
-                mantissa: 0,
-                scale: 0,
-            });
+            return Ok(Self::from_raw(0, 0));
         }
         while scale > 0 && mantissa % 10 == 0 {
             mantissa /= 10;
@@ -129,7 +176,7 @@ impl Decimal {
                 Self::MAX_PRECISION
             )));
         }
-        Ok(Self { mantissa, scale })
+        Ok(Self::from_raw(mantissa, scale))
     }
 
     /// Parses a base-10 decimal string (e.g., `"123.45"`, `"-0.50"`, `"42"`).
@@ -166,10 +213,7 @@ impl Decimal {
         }
         let trimmed_int = int_part.trim_start_matches('0');
         if trimmed_int.is_empty() && trimmed_frac.is_empty() {
-            return Ok(Self {
-                mantissa: 0,
-                scale: 0,
-            });
+            return Ok(Self::from_raw(0, 0));
         }
         let mut combined = String::with_capacity(trimmed_int.len() + trimmed_frac.len());
         combined.push_str(trimmed_int);
@@ -194,11 +238,13 @@ impl Decimal {
     }
 
     /// Returns the normalized mantissa.
+    #[inline]
     pub fn mantissa(self) -> i128 {
-        self.mantissa
+        i128::from_le_bytes(self.mantissa_le)
     }
 
     /// Returns the normalized scale (`0..=38`).
+    #[inline]
     pub fn scale(self) -> u8 {
         self.scale
     }
@@ -206,8 +252,8 @@ impl Decimal {
     /// Exact checked decimal addition (`NUMERIC_OVERFLOW` if result exceeds 38 digits).
     pub fn checked_add(self, rhs: Self) -> Result<Self> {
         let target_scale = self.scale.max(rhs.scale);
-        let a = scale_i128(self.mantissa, target_scale - self.scale)?;
-        let b = scale_i128(rhs.mantissa, target_scale - rhs.scale)?;
+        let a = scale_i128(self.mantissa(), target_scale - self.scale)?;
+        let b = scale_i128(rhs.mantissa(), target_scale - rhs.scale)?;
         let sum = a
             .checked_add(b)
             .ok_or_else(|| VartaError::numeric_overflow("decimal addition overflow"))?;
@@ -217,7 +263,7 @@ impl Decimal {
     /// Exact checked decimal subtraction (`NUMERIC_OVERFLOW` if result exceeds 38 digits).
     pub fn checked_sub(self, rhs: Self) -> Result<Self> {
         let neg_rhs = Self::new(
-            rhs.mantissa
+            rhs.mantissa()
                 .checked_neg()
                 .ok_or_else(|| VartaError::numeric_overflow("decimal negation overflow"))?,
             rhs.scale,
@@ -227,17 +273,13 @@ impl Decimal {
 
     /// Exact checked decimal multiplication (`NUMERIC_OVERFLOW` if result exceeds 38 digits).
     pub fn checked_mul(self, rhs: Self) -> Result<Self> {
-        if self.mantissa == 0 || rhs.mantissa == 0 {
-            return Ok(Self {
-                mantissa: 0,
-                scale: 0,
-            });
+        let lhs_m = self.mantissa();
+        let rhs_m = rhs.mantissa();
+        if lhs_m == 0 || rhs_m == 0 {
+            return Ok(Self::from_raw(0, 0));
         }
-        let neg = (self.mantissa < 0) ^ (rhs.mantissa < 0);
-        let prod = self
-            .mantissa
-            .unsigned_abs()
-            .checked_mul(rhs.mantissa.unsigned_abs());
+        let neg = (lhs_m < 0) ^ (rhs_m < 0);
+        let prod = lhs_m.unsigned_abs().checked_mul(rhs_m.unsigned_abs());
         let Some(mut abs_mant) = prod else {
             return Err(VartaError::numeric_overflow(
                 "decimal multiplication overflow",
@@ -262,7 +304,9 @@ impl Decimal {
 
     /// Exact checked decimal division to `target_scale` under explicit [`RoundingMode`].
     pub fn checked_div(self, rhs: Self, target_scale: u8, mode: RoundingMode) -> Result<Self> {
-        if rhs.mantissa == 0 {
+        let lhs_m = self.mantissa();
+        let rhs_m = rhs.mantissa();
+        if rhs_m == 0 {
             return Err(VartaError::numeric_overflow("decimal division by zero"));
         }
         if target_scale > Self::MAX_SCALE {
@@ -271,15 +315,12 @@ impl Decimal {
                 Self::MAX_SCALE
             )));
         }
-        if self.mantissa == 0 {
-            return Ok(Self {
-                mantissa: 0,
-                scale: 0,
-            });
+        if lhs_m == 0 {
+            return Ok(Self::from_raw(0, 0));
         }
-        let neg = (self.mantissa < 0) ^ (rhs.mantissa < 0);
-        let mut num = u384_from_u128(self.mantissa.unsigned_abs());
-        let mut den = u384_from_u128(rhs.mantissa.unsigned_abs());
+        let neg = (lhs_m < 0) ^ (rhs_m < 0);
+        let mut num = u384_from_u128(lhs_m.unsigned_abs());
+        let mut den = u384_from_u128(rhs_m.unsigned_abs());
         let scale_shift = i32::from(target_scale) + i32::from(rhs.scale) - i32::from(self.scale);
         if scale_shift >= 0 {
             num = u384_mul_pow10(num, scale_shift as u32)?;
@@ -326,8 +367,9 @@ impl Decimal {
         let div = 10u128
             .checked_pow(drop_digits)
             .ok_or_else(|| VartaError::numeric_overflow("decimal scale power overflow"))?;
-        let neg = self.mantissa < 0;
-        let abs = self.mantissa.unsigned_abs();
+        let m = self.mantissa();
+        let neg = m < 0;
+        let abs = m.unsigned_abs();
         let q = abs / div;
         let rem = abs % div;
         let inc = round_increment_words(q, u384_from_u128(rem), u384_from_u128(div), neg, mode);
@@ -475,11 +517,12 @@ fn u384_div_rem(num: [u64; 6], den: [u64; 6]) -> ([u64; 6], [u64; 6]) {
 
 impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = self.mantissa();
         if self.scale == 0 {
-            return write!(f, "{}", self.mantissa);
+            return write!(f, "{m}");
         }
-        let neg = self.mantissa < 0;
-        let abs_str = self.mantissa.unsigned_abs().to_string();
+        let neg = m < 0;
+        let abs_str = m.unsigned_abs().to_string();
         let scale = usize::from(self.scale);
         if neg {
             f.write_str("-")?;
@@ -505,8 +548,10 @@ impl PartialOrd for Decimal {
 
 impl Ord for Decimal {
     fn cmp(&self, other: &Self) -> Ordering {
+        let sm = self.mantissa();
+        let om = other.mantissa();
         if self.scale == other.scale {
-            return self.mantissa.cmp(&other.mantissa);
+            return sm.cmp(&om);
         }
         let max_scale = self.scale.max(other.scale);
         let a_shift = u32::from(max_scale - self.scale);
@@ -514,10 +559,8 @@ impl Ord for Decimal {
         if let (Some(a_pow), Some(b_pow)) =
             (10i128.checked_pow(a_shift), 10i128.checked_pow(b_shift))
         {
-            if let (Some(a_scaled), Some(b_scaled)) = (
-                self.mantissa.checked_mul(a_pow),
-                other.mantissa.checked_mul(b_pow),
-            ) {
+            if let (Some(a_scaled), Some(b_scaled)) = (sm.checked_mul(a_pow), om.checked_mul(b_pow))
+            {
                 return a_scaled.cmp(&b_scaled);
             }
         }
@@ -779,7 +822,8 @@ pub fn cmp_numeric(a: &Value, b: &Value) -> Result<Ordering> {
 
 fn cmp_decimal_f64(d: Decimal, f: FiniteF64) -> Ordering {
     let fv = f.get();
-    if d.mantissa == 0 {
+    let dm = d.mantissa();
+    if dm == 0 {
         return if fv > 0.0 {
             Ordering::Less
         } else if fv < 0.0 {
@@ -788,7 +832,7 @@ fn cmp_decimal_f64(d: Decimal, f: FiniteF64) -> Ordering {
             Ordering::Equal
         };
     }
-    let d_neg = d.mantissa < 0;
+    let d_neg = dm < 0;
     let f_neg = fv < 0.0;
     if d_neg != f_neg {
         return if d_neg {
@@ -816,7 +860,7 @@ fn cmp_decimal_f64_abs(d: Decimal, abs_f: f64) -> Ordering {
         return Ordering::Less;
     }
     let pow_scale = 10u128.pow(u32::from(d.scale));
-    let d_abs = d.mantissa.unsigned_abs();
+    let d_abs = d.mantissa().unsigned_abs();
     let d_int = d_abs / pow_scale;
     let d_frac = d_abs % pow_scale;
 
@@ -1161,7 +1205,7 @@ pub struct Document {
     /// Immutable unique primary key (`_id`).
     pub id: RecordId,
     /// User-defined fields (never includes `_id` or reserved `_`-prefixed system keys).
-    pub fields: BTreeMap<String, Value>,
+    pub fields: FieldMap,
 }
 
 impl Document {
@@ -1184,7 +1228,10 @@ impl Document {
             }
         }
 
-        let doc = Self { id, fields: map };
+        let doc = Self {
+            id,
+            fields: FieldMap::from_btree_map(map),
+        };
         doc.validate(limits)?;
         Ok(doc)
     }
@@ -1223,7 +1270,7 @@ impl Document {
 
     /// Converts the document back into a full object map including `_id`.
     pub fn to_object(&self) -> BTreeMap<String, Value> {
-        let mut out = self.fields.clone();
+        let mut out = self.fields.to_btree_map();
         out.insert(
             "_id".to_string(),
             Value::String(self.id.as_str().to_string()),
