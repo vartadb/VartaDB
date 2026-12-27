@@ -329,6 +329,9 @@ async fn m14_r02_failpoint_before_manifest_replace_preserves_prior_state() {
                 branches: Vec::new(),
                 min_retained_seq: 0,
                 rules: Vec::new(),
+                sequences: Vec::new(),
+                idempotency_markers: Vec::new(),
+                idempotency_fingerprints: Vec::new(),
             })
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::StorageError);
@@ -684,6 +687,9 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
             branches: Vec::new(),
             min_retained_seq: 0,
             rules: Vec::new(),
+            sequences: Vec::new(),
+            idempotency_markers: Vec::new(),
+            idempotency_fingerprints: Vec::new(),
         })
         .unwrap();
     }
@@ -715,6 +721,9 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&Value::Int(42)));
+        drop(sess);
+        eng.shutdown_and_wait().await;
+        drop(eng);
     }
 
     // 2. Legacy checkpoint WITH branches but missing version_history MUST fail closed
@@ -734,11 +743,103 @@ async fn m14_legacy_checkpoint_without_version_history_safety() {
             }],
             min_retained_seq: 0,
             rules: Vec::new(),
+            sequences: Vec::new(),
+            idempotency_markers: Vec::new(),
+            idempotency_fingerprints: Vec::new(),
         })
         .unwrap();
     }
     let err = Engine::open(cfg).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Corruption);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn m14_engine_drop_flushes_buffered_audit_before_lock_release() {
+    let dir = temp_dir("m14_drop_audit_flush");
+    let key = EncryptionKey::from_bytes([0x47u8; 32]);
+    let pass = SecretString::new("M14DropFlush#2026!");
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        audit_config: Some(AuditConfig {
+            max_in_memory_entries: 64,
+            max_in_memory_bytes: 128 * 1024,
+            durability: AuditDurabilityMode::DurableSegments,
+            segment_dir: Some(dir.join("audit")),
+            encryption_key: Some(key),
+            max_segment_bytes: 256 * 1024,
+            max_retained_segments: 16,
+            sync_policy: AuditSyncPolicy::SyncWritesAndSecurity,
+        }),
+        ..EngineConfig::default()
+    };
+
+    let expected_audit_count;
+    {
+        let eng = Engine::open(cfg.clone()).await.unwrap();
+        eng.bootstrap_owner("owner", &pass).unwrap();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pass.clone(),
+            })
+            .await
+            .unwrap();
+        sess.query_with_language(
+            "CREATE TABLE t_flush (id BIGINT PRIMARY KEY, v BIGINT NOT NULL);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        sess.create_branch("b_flush", None).unwrap();
+        // Trailing allow/query event stays buffered under SyncWritesAndSecurity unless flushed
+        // before DirectoryLock is released on cross-thread drop.
+        sess.query_on_branch(
+            "b_flush",
+            "INSERT INTO t_flush (id, v) VALUES (1, 10);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+        expected_audit_count = eng.audit_chain_entries().unwrap().len();
+        assert!(expected_audit_count >= 3);
+        drop(sess);
+        let dropper = std::thread::spawn(move || {
+            drop(eng);
+        });
+        // Spin on Engine::open concurrently with cross-thread drop so we acquire DirectoryLock
+        // immediately upon release (before joining `dropper`).
+        let eng2 = {
+            let mut attempts = 0usize;
+            loop {
+                match Engine::open(cfg.clone()).await {
+                    Ok(e) => break e,
+                    Err(e) if attempts < 500 && e.to_string().to_lowercase().contains("lock") => {
+                        attempts += 1;
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => panic!("unexpected reopen error after {attempts} retries: {e}"),
+                }
+            }
+        };
+        assert_eq!(
+            eng2.audit_chain_entries().unwrap().len(),
+            expected_audit_count
+        );
+        eng2.verify_durable_audit_chain().unwrap();
+        eng2.shutdown_and_wait().await;
+        drop(eng2);
+        dropper.join().unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

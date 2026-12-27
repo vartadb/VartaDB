@@ -3,14 +3,18 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod field_map;
 pub mod json;
 pub mod limits;
 pub mod value;
 
 pub use error::{ErrorCode, Result, VartaError};
+pub use field_map::{
+    FieldKey, FieldMap, COMPACT_SHRINK_THRESHOLD, COMPACT_SPILL_THRESHOLD, INLINE_KEY_MAX_BYTES,
+};
 pub use json::{
-    from_canonical_json_str, parse_prefixed_bytes, to_canonical_json, to_canonical_json_string,
-    JS_MAX_SAFE_INT, JS_MIN_SAFE_INT,
+    document_to_canonical_json_string, from_canonical_json_str, parse_prefixed_bytes,
+    to_canonical_json, to_canonical_json_string, JS_MAX_SAFE_INT, JS_MIN_SAFE_INT,
 };
 pub use limits::Limits;
 pub use value::{
@@ -349,6 +353,91 @@ mod tests {
         check_type_gate(FieldType::Int, p1_gates).unwrap();
         check_type_gate(FieldType::Decimal, TypeFeatureGates::default()).unwrap();
         check_type_gate(FieldType::Timestamp, TypeFeatureGates::default()).unwrap();
+    }
+
+    #[test]
+    fn document_canonical_json_matches_to_object_parity() {
+        let limits = Limits::default();
+        let mut nested = BTreeMap::new();
+        nested.insert("x".to_string(), Value::Bool(true));
+        nested.insert("y".to_string(), Value::Null);
+
+        let mut map = BTreeMap::new();
+        // Include keys both lexicographically < "_id" ("0", "A") and > "_id" ("amount", "z").
+        map.insert("0".to_string(), Value::Int(i64::MIN));
+        map.insert("A".to_string(), Value::String("upper".to_string()));
+        map.insert("_id".to_string(), Value::String("d0000001".to_string()));
+        map.insert("amount".to_string(), Value::Int(42));
+        map.insert("big".to_string(), Value::Int(i64::MAX));
+        map.insert(
+            "dec".to_string(),
+            Value::Decimal(Decimal::parse("12.340").unwrap()),
+        );
+        map.insert("f".to_string(), Value::Float(FiniteF64::new(3.25).unwrap()));
+        map.insert("nested".to_string(), Value::Object(nested));
+        map.insert("raw".to_string(), Value::Bytes(vec![0, 1, 2, 255]));
+        map.insert(
+            "tags".to_string(),
+            Value::Array(vec![Value::String("a".to_string()), Value::Int(7)]),
+        );
+        map.insert(
+            "ts".to_string(),
+            Value::Timestamp(Timestamp::from_nanos(1_700_000_000_000)),
+        );
+        map.insert("z".to_string(), Value::Bool(false));
+
+        let doc = Document::from_object(map, &limits).expect("valid doc");
+        let direct = document_to_canonical_json_string(&doc).expect("direct");
+        let via_object =
+            to_canonical_json_string(&Value::Object(doc.to_object())).expect("via_object");
+        assert_eq!(direct, via_object);
+
+        let roundtrip = from_canonical_json_str(&direct, &limits).expect("decode");
+        assert_eq!(roundtrip, Value::Object(doc.to_object()));
+
+        // Also test when all user keys are < "_id" so "_id" is emitted last.
+        let mut only_before = BTreeMap::new();
+        only_before.insert("_id".to_string(), Value::String("last".to_string()));
+        only_before.insert("A".to_string(), Value::Int(1));
+        only_before.insert("B".to_string(), Value::Int(2));
+        let doc_last = Document::from_object(only_before, &limits).expect("valid doc");
+        assert_eq!(
+            document_to_canonical_json_string(&doc_last).expect("direct"),
+            to_canonical_json_string(&Value::Object(doc_last.to_object())).expect("via_object")
+        );
+    }
+
+    #[test]
+    fn document_fieldmap_decimal_serde_and_layout_parity() {
+        let d = Decimal::parse("-12345.67890123456789").unwrap();
+        let raw = serde_json::to_string(&d).unwrap();
+        assert_eq!(
+            raw,
+            format!(r#"{{"mantissa":{},"scale":{}}}"#, d.mantissa(), d.scale())
+        );
+        let decoded: Decimal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, d);
+
+        assert_eq!(std::mem::size_of::<Decimal>(), 17);
+        assert_eq!(std::mem::align_of::<Decimal>(), 1);
+        assert_eq!(std::mem::size_of::<Value>(), 32);
+        assert_eq!(std::mem::size_of::<IndexKey>(), 32);
+        assert_eq!(std::mem::size_of::<FieldKey>(), 24);
+        assert_eq!(std::mem::size_of::<FieldMap>(), 16);
+        assert_eq!(std::mem::size_of::<Document>(), 40);
+
+        let limits = Limits::default();
+        let mut map = BTreeMap::new();
+        map.insert("_id".to_string(), Value::String("doc-1".to_string()));
+        map.insert("bucket".to_string(), Value::Int(7));
+        map.insert("amount".to_string(), Value::Decimal(d));
+        let doc = Document::from_object(map.clone(), &limits).unwrap();
+        assert!(doc.fields.is_compact());
+        assert_eq!(doc.to_object(), map);
+        assert_eq!(
+            document_to_canonical_json_string(&doc).unwrap(),
+            to_canonical_json_string(&Value::Object(map)).unwrap()
+        );
     }
 
     proptest! {

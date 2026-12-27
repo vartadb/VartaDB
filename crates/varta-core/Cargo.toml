@@ -17,6 +17,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 varta-catalog = { path = "../varta-catalog" }
 varta-ir = { path = "../varta-ir" }
+varta-observability-proto = { path = "../varta-observability-proto" }
 varta-query = { path = "../varta-query" }
 varta-security = { path = "../varta-security" }
 varta-sql = { path = "../varta-sql" }

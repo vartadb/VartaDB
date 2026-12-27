@@ -32,9 +32,9 @@ pub enum FrameRead {
     TornTrailingWrite,
 }
 
-/// Computes standard IEEE CRC-32 checksum without external dependencies.
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+/// Incrementally updates a running IEEE CRC-32 state (initialized with `0xffff_ffff`)
+/// without requiring contiguous caller buffers.
+pub fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
         crc ^= u32::from(byte);
         for _ in 0..8 {
@@ -42,7 +42,12 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0xedb8_8320 & mask);
         }
     }
-    !crc
+    crc
+}
+
+/// Computes standard IEEE CRC-32 checksum without external dependencies.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_ieee_update(0xffff_ffffu32, data)
 }
 
 /// Encodes a versioned, checksummed (and optionally AEAD-encrypted) binary frame (v1).
@@ -79,7 +84,8 @@ pub fn encode_frame_with_version(
         )));
     }
 
-    let (flags, nonce, payload) = match cipher {
+    let owned_ct: Vec<u8>;
+    let (flags, nonce, payload): (u8, [u8; NONCE_LEN], &[u8]) = match cipher {
         Some(c) => {
             // Ciphertext length is plaintext.len() + 16-byte Poly1305 tag.
             let ct_len = plaintext.len().saturating_add(16);
@@ -88,9 +94,10 @@ pub fn encode_frame_with_version(
             })?;
             let aad = build_aad(magic, version, FLAG_ENCRYPTED, seq, ct_len_u32);
             let (nonce, ct) = c.seal(plaintext, &aad)?;
-            (FLAG_ENCRYPTED, nonce, ct)
+            owned_ct = ct;
+            (FLAG_ENCRYPTED, nonce, owned_ct.as_slice())
         }
-        None => (0u8, [0u8; NONCE_LEN], plaintext.to_vec()),
+        None => (0u8, [0u8; NONCE_LEN], plaintext),
     };
 
     let payload_len = u32::try_from(payload.len())
@@ -105,16 +112,14 @@ pub fn encode_frame_with_version(
     out.extend_from_slice(&payload_len.to_le_bytes());
     out.extend_from_slice(&nonce);
 
-    // Compute CRC32 over header prefix (0..20), nonce (20..44), and payload.
+    // Compute streaming CRC32 over header prefix (0..20), nonce (20..44), and payload
+    // without allocating a duplicate full-frame scratch buffer.
     let crc = {
-        let mut buf = Vec::with_capacity(20 + NONCE_LEN + payload.len());
-        buf.extend_from_slice(&out[0..20]);
-        buf.extend_from_slice(&nonce);
-        buf.extend_from_slice(&payload);
-        crc32_ieee(&buf)
+        let state = crc32_ieee_update(0xffff_ffffu32, &out[0..44]);
+        !crc32_ieee_update(state, payload)
     };
     out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(payload);
     Ok(out)
 }
 
@@ -193,13 +198,11 @@ pub fn decode_frame_with_version<R: Read>(
         ExactRead::Full => {}
     }
 
-    // Verify CRC32 integrity first.
+    // Verify CRC32 integrity first using streaming updates (zero extra frame-sized allocation).
     let actual_crc = {
-        let mut buf = Vec::with_capacity(20 + NONCE_LEN + payload.len());
-        buf.extend_from_slice(&header[0..20]);
-        buf.extend_from_slice(&nonce);
-        buf.extend_from_slice(&payload);
-        crc32_ieee(&buf)
+        let state = crc32_ieee_update(0xffff_ffffu32, &header[0..20]);
+        let state = crc32_ieee_update(state, &nonce);
+        !crc32_ieee_update(state, &payload)
     };
     if actual_crc != expected_crc {
         return Err(VartaError::corruption(
@@ -264,4 +267,90 @@ fn read_exact_or_torn<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<ExactRe
         }
     }
     Ok(ExactRead::Full)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::io::Cursor;
+
+    use varta_security::EncryptionKey;
+
+    use super::*;
+
+    #[test]
+    fn crc32_ieee_update_matches_contiguous_and_frame_roundtrip_tamper_rejected() {
+        let a = b"VDBW\x02\x00\x01\x00";
+        let b = b"nonce-bytes-123456789012";
+        let c = b"payload-data-for-streaming-crc32-parity";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(a);
+        combined.extend_from_slice(b);
+        combined.extend_from_slice(c);
+        let st = crc32_ieee_update(0xffff_ffffu32, a);
+        let st = crc32_ieee_update(st, b);
+        let streaming = !crc32_ieee_update(st, c);
+        assert_eq!(streaming, crc32_ieee(&combined));
+
+        let payload = vec![0x5Au8; 64 * 1024 + 17];
+        // Unencrypted round-trip.
+        let raw = encode_frame_with_version(
+            MAGIC_CHECKPOINT,
+            FORMAT_VERSION_V2,
+            9,
+            &payload,
+            128 * 1024,
+            None,
+        )
+        .expect("encode unencrypted");
+        let decoded = decode_frame_with_version(
+            &mut Cursor::new(&raw),
+            MAGIC_CHECKPOINT,
+            FORMAT_VERSION_V2,
+            128 * 1024,
+            None,
+        )
+        .expect("decode unencrypted");
+        assert_eq!(
+            decoded,
+            FrameRead::Ok {
+                seq: 9,
+                payload: payload.clone()
+            }
+        );
+
+        // Encrypted round-trip + 1-bit tamper rejection.
+        let key = EncryptionKey::generate();
+        let cipher = AeadCipher::new(&key);
+        let mut enc = encode_frame_with_version(
+            MAGIC_CHECKPOINT,
+            FORMAT_VERSION_V2,
+            10,
+            &payload,
+            128 * 1024,
+            Some(&cipher),
+        )
+        .expect("encode encrypted");
+        let dec_enc = decode_frame_with_version(
+            &mut Cursor::new(&enc),
+            MAGIC_CHECKPOINT,
+            FORMAT_VERSION_V2,
+            128 * 1024,
+            Some(&cipher),
+        )
+        .expect("decode encrypted");
+        assert_eq!(dec_enc, FrameRead::Ok { seq: 10, payload });
+
+        let last = enc.len() - 1;
+        enc[last] ^= 0x01;
+        let err = decode_frame_with_version(
+            &mut Cursor::new(&enc),
+            MAGIC_CHECKPOINT,
+            FORMAT_VERSION_V2,
+            128 * 1024,
+            Some(&cipher),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, varta_types::ErrorCode::Corruption);
+    }
 }

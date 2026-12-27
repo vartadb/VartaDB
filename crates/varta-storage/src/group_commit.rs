@@ -49,6 +49,7 @@ pub struct GroupCommitStats {
 struct PendingCommit {
     ticket_id: u64,
     txn_id: [u8; 16],
+    commit_seq: Option<u64>,
     ops: Vec<StorageOp>,
 }
 
@@ -161,6 +162,17 @@ impl GroupCommitter {
     /// Enqueues a transaction's operations into the group commit pipeline and blocks
     /// until its batch is durably flushed and `fsync`ed.
     pub fn append_and_sync(&self, txn_id: [u8; 16], ops: Vec<StorageOp>) -> Result<u64> {
+        self.append_commit_and_sync(txn_id, None, ops)
+    }
+
+    /// Enqueues a transaction's operations with an optional logical `commit_seq` tag
+    /// (`Some(seq)` for DML commits, `None` for DDL/sequence frames) and blocks until synced.
+    pub fn append_commit_and_sync(
+        &self,
+        txn_id: [u8; 16],
+        commit_seq: Option<u64>,
+        ops: Vec<StorageOp>,
+    ) -> Result<u64> {
         let mut guard = self
             .state
             .lock()
@@ -177,6 +189,7 @@ impl GroupCommitter {
         guard.pending.push(PendingCommit {
             ticket_id,
             txn_id,
+            commit_seq,
             ops,
         });
         self.cv.notify_all();
@@ -301,6 +314,7 @@ impl GroupCommitter {
             let entry = WalEntry {
                 seq,
                 txn_id: item.txn_id,
+                commit_seq: item.commit_seq,
                 ops: item.ops.clone(),
             };
             let plaintext = serde_json::to_vec(&entry)
