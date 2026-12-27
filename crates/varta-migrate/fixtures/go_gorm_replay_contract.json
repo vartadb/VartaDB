@@ -1,0 +1,192 @@
+{
+  "contract_version": "wave72.trackk.go_gorm_replay.v1",
+  "data_classification": "100_PERCENT_SYNTHETIC_ANONYMIZED",
+  "proprietary_repo_access": false,
+  "proprietary_compatibility_claimed": false,
+  "production_migration_authorization": "NOT_AUTHORIZED",
+  "sessions_management": "UNSUPPORTED",
+  "shadow_mismatch_threshold_pct": 0.0,
+  "backup_and_pitr_gate": {
+    "backup_format": "VDBK_V2_ENCRYPTED_CHUNKED",
+    "pitr_api": "restore_pitr_to_commit_seq",
+    "requires_pre_cutover_seq": true,
+    "requires_post_cutover_txn_disposition": true,
+    "requires_rollback_target_commit_seq": true,
+    "negative_controls": [
+      "wrong_backup_key_fails_closed",
+      "future_target_commit_seq_fails_closed",
+      "tampered_manifest_sha256_fails_closed",
+      "tampered_source_sha256_fails_closed",
+      "post_checkpoint_reclaimed_wal_fails_closed"
+    ]
+  },
+  "profiles": {
+    "pi3": {
+      "schema_fixture": "fixtures/synthetic_pi3_profile.sql",
+      "tables": [
+        "syn_sites",
+        "syn_displays",
+        "syn_schedules",
+        "pi3_rooms",
+        "pi3_bookings"
+      ],
+      "identity_sequences": [
+        "syn_sites_id_seq",
+        "syn_displays_id_seq",
+        "syn_schedules_id_seq",
+        "pi3_rooms_id_seq",
+        "pi3_bookings_id_seq"
+      ],
+      "standalone_sequences": [],
+      "interrupt_resume_target": "pi3_bookings",
+      "equal_rowcount_mutation_target": {
+        "table": "pi3_bookings",
+        "column": "attendees"
+      },
+      "corrupted_target_probe_target": {
+        "table": "pi3_rooms",
+        "column": "capacity"
+      },
+      "go_gorm_scenarios": [
+        {
+          "id": "W64_01",
+          "name": "DigitalSignageScheduling",
+          "tables": ["syn_sites", "syn_displays", "syn_schedules"],
+          "assertions": [
+            "topological_insert_root_then_child_site",
+            "self_ref_fk_rejects_self_parent_check",
+            "composite_unique_site_id_slot_code_enforced",
+            "utc_timestamp_roundtrip_exact"
+          ]
+        },
+        {
+          "id": "W64_02",
+          "name": "DeviceHeartbeatTelemetry",
+          "tables": ["syn_displays"],
+          "assertions": [
+            "null_vs_empty_last_heartbeat_label_preserved",
+            "latest_heartbeat_ordered_cursor_scan_parity",
+            "retries_40001_recorded"
+          ]
+        },
+        {
+          "id": "W64_03",
+          "name": "ContentPlaylistAssignment",
+          "tables": ["syn_displays", "syn_schedules"],
+          "assertions": [
+            "fk_violation_sqlstate_23503_on_unknown_display_id",
+            "nullable_display_id_allowed_match_simple"
+          ]
+        },
+        {
+          "id": "W64_04",
+          "name": "RoomBookingOverlap",
+          "tables": ["pi3_rooms", "pi3_bookings"],
+          "isolation": "SERIALIZABLE",
+          "concurrency_clients": [8, 16, 32, 64],
+          "assertions": [
+            "exactly_one_winner_per_overlap_slot",
+            "losers_receive_sqlstate_40001_and_retry",
+            "unique_booking_ref_enforced_23505",
+            "check_attendees_gt_0_enforced_23514"
+          ]
+        }
+      ],
+      "shadow_queries": [
+        "pi3_room_availability_cursor",
+        "pi3_schedule_listings_by_site",
+        "pi3_display_heartbeat_null_vs_empty",
+        "pi3_confirmed_bookings_utc"
+      ]
+    },
+    "beebly": {
+      "schema_fixture": "fixtures/synthetic_beebly_profile.sql",
+      "tables": [
+        "syn_workspaces",
+        "syn_memberships",
+        "beebly_links",
+        "beebly_clicks"
+      ],
+      "identity_sequences": [
+        "syn_workspaces_id_seq",
+        "syn_memberships_id_seq",
+        "beebly_links_id_seq",
+        "beebly_clicks_id_seq"
+      ],
+      "standalone_sequences": [
+        "beebly_audit_seq"
+      ],
+      "interrupt_resume_target": "beebly_clicks",
+      "equal_rowcount_mutation_target": {
+        "table": "beebly_clicks",
+        "column": "latency_ms"
+      },
+      "corrupted_target_probe_target": {
+        "table": "beebly_links",
+        "column": "click_limit"
+      },
+      "compatibility_caveats": {
+        "timestamptz_ddl_in_varta_sql": "0A000_UNSUPPORTED_NORMALIZED_TO_UTC_TIMESTAMP_BY_VARTAMIGRATE",
+        "pg_native_create_role_grant_rls": "0A000_UNSUPPORTED_USE_NATIVE_VARTADB_RBAC_TENANCY",
+        "w64_06_hot_counter_retries": "RECORD_40001_RETRY_RATE_AND_P50_P95_P99_LATENCY"
+      },
+      "go_gorm_scenarios": [
+        {
+          "id": "W64_05",
+          "name": "UniqueURLSlug",
+          "tables": ["beebly_links"],
+          "assertions": [
+            "create_unique_index_enforced",
+            "duplicate_slug_returns_sqlstate_23505"
+          ]
+        },
+        {
+          "id": "W64_06",
+          "name": "RedirectAnalyticsCounters",
+          "tables": ["beebly_links", "beebly_clicks"],
+          "assertions": [
+            "sum_clicks_exact_match_after_concurrent_increments",
+            "record_40001_retry_rate_and_p99",
+            "check_latency_ms_nonneg_enforced_23514"
+          ]
+        },
+        {
+          "id": "W64_07",
+          "name": "TenantIsolationNativeRbac",
+          "tables": ["syn_workspaces", "syn_memberships"],
+          "assertions": [
+            "cross_tenant_access_denied_sqlstate_42501",
+            "zero_cross_tenant_rows_returned",
+            "composite_fk_match_simple_partial_null_parity",
+            "composite_unique_nulls_distinct_parity",
+            "pg_native_rls_not_assumed_supported"
+          ]
+        },
+        {
+          "id": "W64_08",
+          "name": "ConnectionPoolAndSigtermRestart",
+          "tables": ["beebly_links", "beebly_clicks"],
+          "assertions": [
+            "durable_writes_survive_sigterm_restart",
+            "beebly_audit_seq_nextval_continues_without_collision"
+          ]
+        },
+        {
+          "id": "W64_09",
+          "name": "GormAutoMigrateIdempotency",
+          "tables": ["syn_workspaces", "syn_memberships", "beebly_links", "beebly_clicks"],
+          "assertions": [
+            "idempotent_re_run_after_migration",
+            "explicit_timestamptz_caveat_preserved_honestly"
+          ]
+        }
+      ],
+      "shadow_queries": [
+        "beebly_slug_lookup_exact",
+        "beebly_click_counter_totals",
+        "beebly_memberships_match_simple_null_vs_empty",
+        "beebly_clicks_cursor_pagination"
+      ]
+    }
+  }
+}
