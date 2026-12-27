@@ -513,6 +513,7 @@ async fn build_multi_ckpt_post_ckpt_fixture(root: &Path) -> PostCkptFixture {
 
     drop(owner);
     eng.shutdown_and_wait().await;
+    drop(eng);
 
     // Confirm live manifest reached generation 3 before backup.
     let live_dcfg = DiskConfig {
