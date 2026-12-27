@@ -5,13 +5,16 @@
 
 pub mod engine_bridge;
 pub mod pipeline;
+pub mod profiles;
 pub mod report;
 pub mod schema;
+pub mod shadow;
 
 pub use engine_bridge::{
-    build_varta_create_table_sql_with_metadata, migrate_source_to_engine,
-    migrate_source_to_engine_full, migrate_source_to_engine_resumable,
-    reconcile_source_against_engine,
+    build_varta_create_table_sql_with_metadata, execute_rollback_with_pitr,
+    migrate_source_to_engine, migrate_source_to_engine_full, migrate_source_to_engine_resumable,
+    prepare_cutover_with_vdbk_backup, reconcile_source_against_engine, PitrCutoverConfig,
+    PitrRollbackConfig, PitrRollbackResult,
 };
 
 pub use pipeline::{
@@ -22,9 +25,25 @@ pub use pipeline::{
     SyntheticPgSource, TableProgress, TableReconciliation, VartaTargetSink,
 };
 
+pub use profiles::{
+    assess_profile_compatibility, build_beebly_synthetic_source, build_pi3_synthetic_source,
+    build_profile_synthetic_source, capture_source_table_digests,
+    compute_separate_profile_fingerprints, profile_data_digest_sha256,
+    verify_no_source_snapshot_drift, AppProfile, ProfileAssessment, ProfileFingerprintPair,
+    TableSourceDigestSnapshot, BEEBLY_PROFILE_TABLES, BEEBLY_STANDALONE_SEQUENCES,
+    PI3_PROFILE_TABLES,
+};
+
 pub use report::{
     execute_cutover, execute_rollback, prepare_cutover, CutoverManifest, CutoverState,
-    FullMigrationReport, TableDigestSnapshot,
+    FullMigrationReport, PitrRestoreSource, PostCutoverTxnDisposition, TableDigestSnapshot,
+    PRODUCTION_MIGRATION_STATUS, SESSIONS_MANAGEMENT_STATUS,
+};
+
+pub use shadow::{
+    compare_shadow_results, default_beebly_shadow_queries, default_pi3_shadow_queries,
+    evaluate_shadow_suite, run_shadow_suite_against_engine, ShadowComparisonResult,
+    ShadowHarnessReport, ShadowQueryDiff, ShadowQueryPair, SHADOW_ZERO_MISMATCH_THRESHOLD_PCT,
 };
 
 pub use schema::{
