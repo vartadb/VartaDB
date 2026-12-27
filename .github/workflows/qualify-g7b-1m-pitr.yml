@@ -1,0 +1,342 @@
+name: G7b 1M Targeted PITR Qualification (Exact SHA & Pipefail Hardened)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: "Required full 40-char lowercase hex git commit SHA of the VartaDB engine to qualify"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualify-g7b-1m-pitr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  pitr-pipefail-negative-control:
+    name: Negative control — pipefail | tee & exact-SHA guard fail closed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout workflow file (sparse)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/workflows/qualify-g7b-1m-pitr.yml
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prove failing piped command exits non-zero and SHA guard fails closed
+        run: |
+          mkdir -p artifacts/g7b-pitr-neg
+          WORKFLOW=".github/workflows/qualify-g7b-1m-pitr.yml"
+          LOG="artifacts/g7b-pitr-neg/NEGATIVE_CONTROL.txt"
+          LAB="$(mktemp -d)"
+          trap 'rm -rf "$LAB"' EXIT
+
+          # 1. Confirm workflow-level pipefail shell default, no shell overrides, and cancel-in-progress: false.
+          if ! grep -qE '^    shell: bash -euo pipefail \{0\}$' "$WORKFLOW"; then
+            echo "ERROR: workflow missing top-level shell: bash -euo pipefail {0} default" >&2
+            exit 1
+          fi
+          SHELL_LINES="$(grep -cE '^[[:space:]]+shell:' "$WORKFLOW")"
+          if [ "$SHELL_LINES" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 shell: declaration (workflow default), found ${SHELL_LINES}" >&2
+            exit 1
+          fi
+          if ! grep -qE '^  cancel-in-progress: false$' "$WORKFLOW"; then
+            echo "ERROR: workflow missing cancel-in-progress: false" >&2
+            exit 1
+          fi
+
+          # 2. Prove baseline without pipefail masks failures (demonstrates why pipefail is required).
+          UNSAFE_RC=0
+          bash -eu -c '(echo "intentional-failure-masked"; exit 17) | tee "$1"' _ "$LAB/masked.log" || UNSAFE_RC=$?
+          if [ "$UNSAFE_RC" -ne 0 ]; then
+            echo "ERROR: expected unhardened non-pipefail control to mask exit code, got ${UNSAFE_RC}" >&2
+            exit 1
+          fi
+
+          # 3. Prove hardened bash -euo pipefail fails closed with exact non-zero exit code through | tee.
+          SAFE_RC=0
+          bash -euo pipefail -c '(echo "intentional-failure-caught"; exit 17) | tee "$1"' _ "$LAB/caught.log" || SAFE_RC=$?
+          if [ "$SAFE_RC" -ne 17 ]; then
+            echo "ERROR: pipefail | tee negative control failed! expected exit 17, got ${SAFE_RC}" >&2
+            exit 1
+          fi
+
+          # 4. Also prove direct | tee inside this workflow's default shell propagates failure.
+          DIRECT_RC=0
+          (bash -c 'echo "direct-pipefail-probe"; exit 23' | tee "$LAB/direct.log") || DIRECT_RC=$?
+          if [ "$DIRECT_RC" -ne 23 ]; then
+            echo "ERROR: workflow default shell did not propagate pipeline exit 23, got ${DIRECT_RC}" >&2
+            exit 1
+          fi
+
+          # 5. Extract and verify exact-SHA guard function (zero drift from production step).
+          awk '/^[[:space:]]*# BEGIN_EXACT_SHA_GUARD$/{flag=1;next}/^[[:space:]]*# END_EXACT_SHA_GUARD$/{flag=0}flag' "$WORKFLOW" > "$LAB/guard.sh"
+          if ! grep -q "verify_exact_sha()" "$LAB/guard.sh"; then
+            echo "ERROR: failed to extract verify_exact_sha() guard from $WORKFLOW" >&2
+            exit 1
+          fi
+          # shellcheck source=/dev/null
+          source "$LAB/guard.sh"
+
+          git init -q "$LAB/dummy_engine"
+          git -C "$LAB/dummy_engine" -c user.name="ci-neg-control" -c user.email="ci-neg-control@local" \
+            commit --allow-empty -q -m "dummy engine commit"
+          ACTUAL_HEAD="$(git -C "$LAB/dummy_engine" rev-parse HEAD)"
+          if [ "$ACTUAL_HEAD" = "0000000000000000000000000000000000000000" ]; then
+            MISMATCH_SHA="1111111111111111111111111111111111111111"
+          else
+            MISMATCH_SHA="0000000000000000000000000000000000000000"
+          fi
+
+          {
+            echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "pipefail_default_present=true"
+            echo "unhardened_non_pipefail_rc=${UNSAFE_RC}"
+            echo "hardened_pipefail_tee_rc=${SAFE_RC}"
+            echo "workflow_direct_pipefail_rc=${DIRECT_RC}"
+            echo "dummy_engine_head=${ACTUAL_HEAD}"
+          } > "$LOG"
+
+          assert_reject() {
+            local case_name="$1"
+            local dir="$2"
+            local req_sha="$3"
+            local out
+            if out="$(verify_exact_sha "neg:${case_name}" "$dir" "$req_sha" 2>&1)"; then
+              echo "FAIL case=${case_name} expected=REJECT actual=ACCEPT output=${out}" | tee -a "$LOG" >&2
+              exit 1
+            fi
+            echo "PASS case=${case_name} expected=REJECT actual=REJECT" | tee -a "$LOG"
+          }
+
+          assert_accept() {
+            local case_name="$1"
+            local dir="$2"
+            local req_sha="$3"
+            local out
+            if ! out="$(verify_exact_sha "pos:${case_name}" "$dir" "$req_sha" 2>&1)"; then
+              echo "FAIL case=${case_name} expected=ACCEPT actual=REJECT output=${out}" | tee -a "$LOG" >&2
+              exit 1
+            fi
+            echo "PASS case=${case_name} expected=ACCEPT actual=ACCEPT" | tee -a "$LOG"
+          }
+
+          assert_reject "empty_sha" "$LAB/dummy_engine" ""
+          assert_reject "short_sha" "$LAB/dummy_engine" "${ACTUAL_HEAD:0:10}"
+          assert_reject "branch_ref" "$LAB/dummy_engine" "phase-3-dev"
+          assert_reject "uppercase_hex" "$LAB/dummy_engine" "$(echo "$ACTUAL_HEAD" | tr 'a-f' 'A-F')"
+          assert_reject "trailing_space" "$LAB/dummy_engine" "${ACTUAL_HEAD} "
+          assert_reject "sha_mismatch_40hex" "$LAB/dummy_engine" "$MISMATCH_SHA"
+          assert_reject "missing_dir" "$LAB/does_not_exist" "$ACTUAL_HEAD"
+          assert_accept "exact_head_match" "$LAB/dummy_engine" "$ACTUAL_HEAD"
+
+          echo "neg_control_status=PASS" | tee -a "$LOG"
+          (cd artifacts/g7b-pitr-neg && sha256sum NEGATIVE_CONTROL.txt > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload PITR pipefail negative control evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g7b-pitr-negative-control
+          path: artifacts/g7b-pitr-neg/
+          retention-days: 14
+
+  pitr-seq-fix-and-1m-qual:
+    name: PITR CommitSeq/wal_seq fix, regressions & 1M targeted PITR
+    needs: pitr-pipefail-negative-control
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve and validate requested engine_sha
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_ENGINE_SHA: ${{ github.event.inputs.engine_sha }}
+        run: |
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "ERROR: unsupported event='${EVENT_NAME}' ref='${GITHUB_REF}'; explicit workflow_dispatch engine_sha required" >&2
+            exit 1
+          fi
+          ENGINE_SHA="${INPUT_ENGINE_SHA}"
+          if [[ ! "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: engine_sha '${ENGINE_SHA}' is required and must be a full 40-char lowercase hex SHA" >&2
+            exit 1
+          fi
+          echo "engine_sha=${ENGINE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved engine_sha=${ENGINE_SHA}"
+
+      - name: Checkout requested VartaDB engine into engine/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.resolve.outputs.engine_sha }}
+          path: engine
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact engine_sha checkout (fail closed)
+        env:
+          REQUESTED_ENGINE_SHA: ${{ steps.resolve.outputs.engine_sha }}
+        run: |
+          # BEGIN_EXACT_SHA_GUARD
+          verify_exact_sha() {
+            local label="$1"
+            local dir="$2"
+            local expected="$3"
+            if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: ${label} requested SHA '${expected}' is not a full 40-char lowercase hex SHA" >&2
+              return 1
+            fi
+            if [ ! -d "$dir" ]; then
+              echo "ERROR: ${label} directory '${dir}' does not exist" >&2
+              return 1
+            fi
+            local actual
+            actual="$(git -C "$dir" rev-parse HEAD)"
+            if [[ ! "$actual" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: ${label} resolved HEAD '${actual}' is not a full 40-char lowercase hex SHA" >&2
+              return 1
+            fi
+            if [ "$actual" != "$expected" ]; then
+              echo "ERROR: ${label} SHA mismatch! requested=${expected} actual=${actual}" >&2
+              return 1
+            fi
+            echo "SHA_GUARD_OK label=${label} sha=${actual}"
+          }
+          # END_EXACT_SHA_GUARD
+
+          verify_exact_sha "engine" "engine" "$REQUESTED_ENGINE_SHA"
+
+          if [ ! -f "engine/crates/varta-core/tests/wave71_g7b_1m_targeted_pitr.rs" ]; then
+            echo "ERROR: engine/crates/varta-core/tests/wave71_g7b_1m_targeted_pitr.rs missing in engine SHA ${REQUESTED_ENGINE_SHA}" >&2
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - name: Verify fmt, clippy, exact SHA, Cargo.lock, and export provenance
+        env:
+          REQUESTED_ENGINE_SHA: ${{ steps.resolve.outputs.engine_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
+          WORKFLOW_REF: ${{ github.ref }}
+          WORKFLOW_EVENT: ${{ github.event_name }}
+        run: |
+          mkdir -p artifacts/rc8-pitr-fix
+          ENGINE_HEAD="$(git -C engine rev-parse HEAD)"
+          if [ "$ENGINE_HEAD" != "$REQUESTED_ENGINE_SHA" ]; then
+            echo "ERROR: engine SHA drifted before verification (expected=${REQUESTED_ENGINE_SHA} actual=${ENGINE_HEAD})" >&2
+            exit 1
+          fi
+          CARGO_LOCK_SHA256="$(sha256sum engine/Cargo.lock | awk '{print $1}')"
+          echo "$ENGINE_HEAD" | tee artifacts/rc8-pitr-fix/head_sha.txt
+          sha256sum engine/Cargo.lock | tee artifacts/rc8-pitr-fix/cargo_lock.sha256
+          {
+            echo "engine_sha=${ENGINE_HEAD}"
+            echo "requested_engine_sha=${REQUESTED_ENGINE_SHA}"
+            echo "workflow_sha=${WORKFLOW_SHA}"
+            echo "cargo_lock_sha256=${CARGO_LOCK_SHA256}"
+            echo "rustc_version=$(rustc --version)"
+            echo "cargo_version=$(cargo --version)"
+            echo "os_kernel_arch=$(uname -srmo)"
+            echo "timestamp_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "workflow_run_id=${WORKFLOW_RUN_ID}"
+            echo "workflow_ref=${WORKFLOW_REF}"
+            echo "workflow_event=${WORKFLOW_EVENT}"
+            echo "sha_guard_verified=true"
+            echo "pipefail_enforced=true"
+          } | tee artifacts/rc8-pitr-fix/PROVENANCE.txt
+          (cd engine && cargo fmt --all -- --check)
+          (cd engine && cargo clippy --locked --workspace --all-targets --all-features -- -D warnings)
+
+      - name: Run varta-storage & varta-core PITR/durability regressions
+        run: |
+          (cd engine && cargo test --locked -p varta-storage -- --nocapture) 2>&1 | tee artifacts/rc8-pitr-fix/varta_storage_tests.log
+          (cd engine && cargo test --locked -p varta-core \
+            --test m11_idempotency_pitr_cdc \
+            --test wave62_g4_10k_sigkill_and_legacy \
+            --test wave62_streaming_backup \
+            --test wave64_ckpt_backup_interop \
+            --test wave65_pitr_security_correctness \
+            --test wave66_rc6_security_recovery_matrix \
+            --test wave68_backup_pitr_hardening \
+            --test wave69_durable_security_catalog \
+            --test wave70_b03_quota_persistence \
+            --test wave71_g7b_1m_targeted_pitr \
+            -- --nocapture --test-threads=1) 2>&1 | tee artifacts/rc8-pitr-fix/varta_core_pitr_regressions.log
+
+      - name: Build, attest, and run 1M targeted PITR (--release, /usr/bin/time -v, pipefail enforced)
+        env:
+          REQUESTED_ENGINE_SHA: ${{ steps.resolve.outputs.engine_sha }}
+        run: |
+          (cd engine && cargo test --locked --release -p varta-core --test wave71_g7b_1m_targeted_pitr --no-run)
+
+          TEST_BIN_MATCHES=()
+          while IFS= read -r bin_path; do
+            TEST_BIN_MATCHES+=("$bin_path")
+          done < <(find engine/target/release/deps -maxdepth 1 -type f -executable -name 'wave71_g7b_1m_targeted_pitr-*' | LC_ALL=C sort)
+
+          if [ "${#TEST_BIN_MATCHES[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 release test binary, found ${#TEST_BIN_MATCHES[@]}: ${TEST_BIN_MATCHES[*]:-none}" >&2
+            exit 1
+          fi
+          TEST_BIN="${TEST_BIN_MATCHES[0]}"
+          TEST_BIN_SHA256="$(sha256sum "$TEST_BIN" | awk '{print $1}')"
+          CARGO_LOCK_AFTER="$(sha256sum engine/Cargo.lock | awk '{print $1}')"
+          CARGO_LOCK_BEFORE="$(awk '{print $1}' artifacts/rc8-pitr-fix/cargo_lock.sha256)"
+          if [ "$CARGO_LOCK_AFTER" != "$CARGO_LOCK_BEFORE" ]; then
+            echo "ERROR: Cargo.lock drifted during build (before=${CARGO_LOCK_BEFORE} after=${CARGO_LOCK_AFTER})" >&2
+            exit 1
+          fi
+          ENGINE_HEAD_AFTER="$(git -C engine rev-parse HEAD)"
+          if [ "$ENGINE_HEAD_AFTER" != "$REQUESTED_ENGINE_SHA" ]; then
+            echo "ERROR: engine SHA drifted during build (expected=${REQUESTED_ENGINE_SHA} actual=${ENGINE_HEAD_AFTER})" >&2
+            exit 1
+          fi
+
+          sha256sum "$TEST_BIN" | tee artifacts/rc8-pitr-fix/BINARY_SHA256.txt
+          {
+            echo "release_test_binary_path=${TEST_BIN}"
+            echo "release_test_binary_sha256=${TEST_BIN_SHA256}"
+            echo "cargo_lock_unchanged_after_build=true"
+          } | tee -a artifacts/rc8-pitr-fix/PROVENANCE.txt
+
+          REPO_ROOT="$PWD"
+          (cd engine && /usr/bin/time -v "$REPO_ROOT/$TEST_BIN" --ignored --nocapture --test-threads=1) 2>&1 | tee artifacts/rc8-pitr-fix/g7b_1m_targeted_pitr_fixed.log
+
+      - name: Generate and verify evidence SHA256SUMS.txt
+        if: always()
+        run: |
+          if [ -d artifacts/rc8-pitr-fix ]; then
+            (cd artifacts/rc8-pitr-fix && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt | LC_ALL=C sort | xargs -r sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc8-pitr-seq-fix-evidence
+          path: artifacts/rc8-pitr-fix/
+          retention-days: 14
