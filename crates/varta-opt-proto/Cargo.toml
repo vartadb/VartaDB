@@ -1,0 +1,21 @@
+[package]
+name = "varta-opt-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Track E isolated prototype: cost-based query optimizer, cardinality estimation, join ordering, and EXPLAIN ANALYZE"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+varta-engine-adapter = { path = "../varta-engine-adapter" }
+
+[dev-dependencies]
+tempfile = "3.27"
