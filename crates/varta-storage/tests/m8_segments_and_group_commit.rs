@@ -95,15 +95,21 @@ fn vdbs_segment_write_bloom_sparse_index_and_tamper_fail_closed() {
         SegmentReader::open(&seg_path, 16 * 1024 * 1024, Some(wrong_cipher)).unwrap_err();
     assert_eq!(wrong_err.code, ErrorCode::Corruption);
 
-    // Tampering a byte in block 0 fails closed with Corruption.
+    // Tampering a byte in block 0 fails closed with Corruption (XOR guarantees a real bit flip
+    // on random AEAD ciphertext instead of a 1/256 no-op overwrite with a constant byte).
     {
+        use std::io::Read;
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&seg_path)
             .unwrap();
         f.seek(SeekFrom::Start(50)).unwrap();
-        f.write_all(&[0xaa]).unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xff;
+        f.seek(SeekFrom::Start(50)).unwrap();
+        f.write_all(&b).unwrap();
     }
     let first_entry = reader.sparse_index()[0].clone();
     let tamper_err = reader.read_block(&first_entry, None).unwrap_err();

@@ -1,0 +1,54 @@
+name: RC8 W71-PITR-SEQ-DRIFT Fix & 1M Targeted PITR Qualification
+
+on:
+  push:
+    branches: [p3/wave71-rc8-pitr-seq-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc8-pitr-seq-fix-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  pitr-seq-fix-and-1m-qual:
+    name: PITR CommitSeq/wal_seq fix, regressions & 1M targeted PITR
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify fmt, clippy, exact SHA, Cargo.lock
+        run: |
+          mkdir -p artifacts/rc8-pitr-fix
+          git rev-parse HEAD | tee artifacts/rc8-pitr-fix/head_sha.txt
+          sha256sum Cargo.lock | tee artifacts/rc8-pitr-fix/cargo_lock.sha256
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Run varta-storage & varta-core PITR/durability regressions
+        run: |
+          cargo test --locked -p varta-storage -- --nocapture 2>&1 | tee artifacts/rc8-pitr-fix/varta_storage_tests.log
+          cargo test --locked -p varta-core --test m11_idempotency_pitr_cdc --test wave62_g4_10k_sigkill_and_legacy --test wave62_streaming_backup --test wave64_ckpt_backup_interop --test wave65_pitr_security_correctness --test wave66_rc6_security_recovery_matrix --test wave68_backup_pitr_hardening --test wave69_durable_security_catalog --test wave70_b03_quota_persistence --test wave71_g7b_1m_targeted_pitr -- --nocapture --test-threads=1 2>&1 | tee artifacts/rc8-pitr-fix/varta_core_pitr_regressions.log
+      - name: Run 1M targeted PITR (--release, /usr/bin/time -v, pipefail enforced)
+        run: |
+          /usr/bin/time -v cargo test --locked --release -p varta-core --test wave71_g7b_1m_targeted_pitr -- --ignored --nocapture --test-threads=1 2>&1 | tee artifacts/rc8-pitr-fix/g7b_1m_targeted_pitr_fixed.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rc8-pitr-seq-fix-evidence
+          path: artifacts/rc8-pitr-fix/

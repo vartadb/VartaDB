@@ -101,7 +101,9 @@ pub fn sync_file(file: &File) -> Result<()> {
         .map_err(|e| VartaError::storage_error(format!("fsync failed: {e}")))
 }
 
-/// Synchronizes directory metadata on platforms that require it (Unix).
+/// Synchronizes directory metadata on Unix, and validates directory existence on non-Unix
+/// platforms (NTFS directory-handle `FlushFileBuffers` is unavailable under
+/// `#![forbid(unsafe_code)]`; file-level `sync_all()` is still enforced).
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -117,7 +119,12 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        if !dir.is_dir() {
+            return Err(VartaError::storage_error(format!(
+                "directory '{}' does not exist or is not a directory for sync_dir",
+                dir.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -156,7 +163,12 @@ pub fn atomic_write_and_replace(tmp_path: &Path, target_path: &Path, bytes: &[u8
     })?;
 
     if let Some(parent) = target_path.parent() {
-        sync_dir(parent)?;
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        sync_dir(sync_parent)?;
     }
     Ok(())
 }
