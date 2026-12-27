@@ -2354,6 +2354,11 @@ impl StreamingAggState {
                 if count == 0 {
                     return Ok(Value::Null);
                 }
+                if has_float && sum_dec.is_some() {
+                    return Err(VartaError::type_error(
+                        "implicit mixed aggregate between Decimal and Float is forbidden; use explicit cast(...)",
+                    ));
+                }
                 if has_float {
                     let total = sum_float + (sum_int as f64);
                     let out = if is_avg {
@@ -2707,6 +2712,11 @@ fn compute_agg(rows: &[BTreeMap<String, Value>], spec: &AggSpec) -> Result<Value
                 }
             }
 
+            if has_float && sum_dec.is_some() {
+                return Err(VartaError::type_error(
+                    "implicit mixed aggregate between Decimal and Float is forbidden; use explicit cast(...)",
+                ));
+            }
             if has_float {
                 let total = sum_float + (sum_int as f64);
                 let out = if spec.func == AggFunc::Avg {
@@ -3208,5 +3218,461 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_type.code, varta_types::ErrorCode::TypeError);
         tx_g.rollback();
+    }
+
+    fn run_streaming_and_materialized_parity(
+        tx: &mut Transaction,
+        collection: &str,
+        filter: Option<&BoundExpr>,
+        group_by: &[String],
+        agg: &[AggSpec],
+        mode: SemanticMode,
+    ) -> Result<Vec<BTreeMap<String, Value>>> {
+        let empty_ctes = BTreeMap::new();
+        let empty_info = BTreeMap::new();
+        let streaming = execute_streaming_group_agg(
+            tx,
+            collection,
+            filter,
+            group_by,
+            agg,
+            mode,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut ExecutionStats::default(),
+        );
+        let plan = PhysicalPlan::CollectionScan {
+            collection: collection.to_string(),
+            filter: filter.cloned(),
+            select: None,
+            sort: None,
+            limit: None,
+        };
+        let materialized = execute_materialized_group_agg(
+            tx,
+            &plan,
+            group_by,
+            agg,
+            mode,
+            &ExecutionLimits::default(),
+            &CancelToken::new(),
+            &mut ExecutionStats::default(),
+            &empty_ctes,
+            &[],
+            None,
+            &empty_info,
+        );
+        match (streaming, materialized) {
+            (Ok(s_rows), Ok(m_rows)) => {
+                assert_eq!(
+                    s_rows, m_rows,
+                    "streaming vs materialized aggregate mismatch on '{collection}'"
+                );
+                Ok(s_rows)
+            }
+            (Err(s_err), Err(m_err)) => {
+                assert_eq!(
+                    s_err.code, m_err.code,
+                    "streaming vs materialized error code mismatch on '{collection}': {s_err:?} vs {m_err:?}"
+                );
+                assert_eq!(s_err.message, m_err.message);
+                Err(s_err)
+            }
+            (s, m) => panic!(
+                "streaming vs materialized result kind mismatch on '{collection}': {s:?} vs {m:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn streaming_group_agg_matches_materialized_across_edge_cases() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        for coll in [
+            "empty_t", "t1", "mix_if", "mix_id", "mix_df", "ovf_t", "grp_t",
+        ] {
+            mgr.create_collection(coll, None).unwrap();
+        }
+
+        let mut tx = mgr.begin().unwrap();
+
+        // 1. Empty collection: ungrouped returns 1 NULL/0 row; grouped returns 0 rows.
+        let base_aggs = vec![
+            AggSpec {
+                func: AggFunc::Count,
+                field: None,
+                alias: "cnt_all".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Count,
+                field: Some("x".to_string()),
+                alias: "cnt_x".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Sum,
+                field: Some("x".to_string()),
+                alias: "sum_x".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Avg,
+                field: Some("x".to_string()),
+                alias: "avg_x".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Min,
+                field: Some("x".to_string()),
+                alias: "min_x".to_string(),
+            },
+            AggSpec {
+                func: AggFunc::Max,
+                field: Some("x".to_string()),
+                alias: "max_x".to_string(),
+            },
+        ];
+        let empty_u = run_streaming_and_materialized_parity(
+            &mut tx,
+            "empty_t",
+            None,
+            &[],
+            &base_aggs,
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(empty_u.len(), 1);
+        assert_eq!(empty_u[0].get("cnt_all"), Some(&Value::Int(0)));
+        assert_eq!(empty_u[0].get("cnt_x"), Some(&Value::Int(0)));
+        assert_eq!(empty_u[0].get("sum_x"), Some(&Value::Null));
+        assert_eq!(empty_u[0].get("avg_x"), Some(&Value::Null));
+        assert_eq!(empty_u[0].get("min_x"), Some(&Value::Null));
+        assert_eq!(empty_u[0].get("max_x"), Some(&Value::Null));
+        let empty_g = run_streaming_and_materialized_parity(
+            &mut tx,
+            "empty_t",
+            None,
+            &["y".to_string()],
+            &base_aggs,
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert!(empty_g.is_empty());
+
+        // 2. SQLLogicTest external_evidence_aggfunc.test rows (1,'true'),(0,'false'),(NULL,'NULL'),(2,'true'),(2,'true'),(-1,'true').
+        insert_row(
+            &mut tx,
+            "t1",
+            "r1",
+            vec![("x", Value::Int(1)), ("y", Value::String("true".into()))],
+        );
+        insert_row(
+            &mut tx,
+            "t1",
+            "r2",
+            vec![("x", Value::Int(0)), ("y", Value::String("false".into()))],
+        );
+        insert_row(
+            &mut tx,
+            "t1",
+            "r3",
+            vec![("x", Value::Null), ("y", Value::String("NULL".into()))],
+        );
+        insert_row(
+            &mut tx,
+            "t1",
+            "r4",
+            vec![("x", Value::Int(2)), ("y", Value::String("true".into()))],
+        );
+        insert_row(
+            &mut tx,
+            "t1",
+            "r5",
+            vec![("x", Value::Int(2)), ("y", Value::String("true".into()))],
+        );
+        insert_row(
+            &mut tx,
+            "t1",
+            "r6",
+            vec![("x", Value::Int(-1)), ("y", Value::String("true".into()))],
+        );
+        tx.commit().unwrap();
+
+        let mut tx = mgr.begin().unwrap();
+        let rows_t1 = run_streaming_and_materialized_parity(
+            &mut tx,
+            "t1",
+            None,
+            &[],
+            &base_aggs,
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(rows_t1[0].get("cnt_all"), Some(&Value::Int(6)));
+        assert_eq!(rows_t1[0].get("cnt_x"), Some(&Value::Int(5)));
+        assert_eq!(rows_t1[0].get("sum_x"), Some(&Value::Int(4)));
+        assert_eq!(
+            rows_t1[0].get("avg_x"),
+            Some(&Value::Float(FiniteF64::new(0.8).unwrap()))
+        );
+        assert_eq!(rows_t1[0].get("min_x"), Some(&Value::Int(-1)));
+        assert_eq!(rows_t1[0].get("max_x"), Some(&Value::Int(2)));
+
+        // Filter matching 0 rows (case-sensitive 'null' vs 'NULL').
+        let rows_miss = run_streaming_and_materialized_parity(
+            &mut tx,
+            "t1",
+            Some(&BoundExpr::Compare {
+                field: "y".to_string(),
+                op: varta_vql::Comparator::Eq,
+                value: Value::String("null".into()),
+            }),
+            &[],
+            &base_aggs,
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(rows_miss[0].get("cnt_all"), Some(&Value::Int(0)));
+        assert_eq!(rows_miss[0].get("sum_x"), Some(&Value::Null));
+
+        // Text MIN/MAX follow ASCII lexicographic ordering ('NULL' < 'false' < 'true'); SUM/AVG reject with 42804.
+        let y_minmax = run_streaming_and_materialized_parity(
+            &mut tx,
+            "t1",
+            None,
+            &[],
+            &[
+                AggSpec {
+                    func: AggFunc::Count,
+                    field: Some("y".to_string()),
+                    alias: "cnt_y".to_string(),
+                },
+                AggSpec {
+                    func: AggFunc::Min,
+                    field: Some("y".to_string()),
+                    alias: "min_y".to_string(),
+                },
+                AggSpec {
+                    func: AggFunc::Max,
+                    field: Some("y".to_string()),
+                    alias: "max_y".to_string(),
+                },
+            ],
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(y_minmax[0].get("cnt_y"), Some(&Value::Int(6)));
+        assert_eq!(
+            y_minmax[0].get("min_y"),
+            Some(&Value::String("NULL".into()))
+        );
+        assert_eq!(
+            y_minmax[0].get("max_y"),
+            Some(&Value::String("true".into()))
+        );
+        for func in [AggFunc::Sum, AggFunc::Avg] {
+            let err = run_streaming_and_materialized_parity(
+                &mut tx,
+                "t1",
+                None,
+                &[],
+                &[AggSpec {
+                    func,
+                    field: Some("y".to_string()),
+                    alias: "bad".to_string(),
+                }],
+                SemanticMode::Sql,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, varta_types::ErrorCode::TypeError);
+            assert_eq!(err.code.sqlstate(), "42804");
+        }
+
+        // 3. Mixed Int + Float and Int + Decimal (exact decimal precision), plus mixed Decimal + Float rejection.
+        insert_row(&mut tx, "mix_if", "a", vec![("x", Value::Int(2))]);
+        insert_row(
+            &mut tx,
+            "mix_if",
+            "b",
+            vec![("x", Value::Float(FiniteF64::new(3.5).unwrap()))],
+        );
+        insert_row(
+            &mut tx,
+            "mix_id",
+            "a",
+            vec![("x", Value::Decimal(Decimal::parse("10.50").unwrap()))],
+        );
+        insert_row(
+            &mut tx,
+            "mix_id",
+            "b",
+            vec![("x", Value::Decimal(Decimal::parse("0.25").unwrap()))],
+        );
+        insert_row(&mut tx, "mix_id", "c", vec![("x", Value::Int(2))]);
+        insert_row(
+            &mut tx,
+            "mix_df",
+            "a",
+            vec![("x", Value::Decimal(Decimal::parse("1.50").unwrap()))],
+        );
+        insert_row(
+            &mut tx,
+            "mix_df",
+            "b",
+            vec![("x", Value::Float(FiniteF64::new(2.5).unwrap()))],
+        );
+        insert_row(&mut tx, "ovf_t", "a", vec![("x", Value::Int(i64::MAX))]);
+        insert_row(&mut tx, "ovf_t", "b", vec![("x", Value::Int(1))]);
+        insert_row(
+            &mut tx,
+            "grp_t",
+            "g1",
+            vec![("k", Value::Null), ("x", Value::Int(3))],
+        );
+        insert_row(&mut tx, "grp_t", "g2", vec![("x", Value::Int(7))]);
+        insert_row(
+            &mut tx,
+            "grp_t",
+            "g3",
+            vec![("k", Value::String("a".into())), ("x", Value::Null)],
+        );
+        tx.commit().unwrap();
+
+        let mut tx = mgr.begin().unwrap();
+        let rows_if = run_streaming_and_materialized_parity(
+            &mut tx,
+            "mix_if",
+            None,
+            &[],
+            &base_aggs[2..4],
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(
+            rows_if[0].get("sum_x"),
+            Some(&Value::Float(FiniteF64::new(5.5).unwrap()))
+        );
+        assert_eq!(
+            rows_if[0].get("avg_x"),
+            Some(&Value::Float(FiniteF64::new(2.75).unwrap()))
+        );
+
+        let rows_id = run_streaming_and_materialized_parity(
+            &mut tx,
+            "mix_id",
+            None,
+            &[],
+            &base_aggs[2..4],
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(
+            rows_id[0].get("sum_x"),
+            Some(&Value::Decimal(Decimal::parse("12.75").unwrap()))
+        );
+        assert_eq!(
+            rows_id[0].get("avg_x"),
+            Some(&Value::Float(FiniteF64::new(4.25).unwrap()))
+        );
+
+        // Regression: mixed Decimal + Float must fail closed with TypeError (42804), never drop Decimal.
+        for func in [AggFunc::Sum, AggFunc::Avg] {
+            let err_df = run_streaming_and_materialized_parity(
+                &mut tx,
+                "mix_df",
+                None,
+                &[],
+                &[AggSpec {
+                    func,
+                    field: Some("x".to_string()),
+                    alias: "mixed".to_string(),
+                }],
+                SemanticMode::Sql,
+            )
+            .unwrap_err();
+            assert_eq!(err_df.code, varta_types::ErrorCode::TypeError);
+            assert_eq!(err_df.code.sqlstate(), "42804");
+        }
+
+        // Integer SUM overflow returns NumericOverflow (22003).
+        let err_ovf = run_streaming_and_materialized_parity(
+            &mut tx,
+            "ovf_t",
+            None,
+            &[],
+            &[AggSpec {
+                func: AggFunc::Sum,
+                field: Some("x".to_string()),
+                alias: "s".to_string(),
+            }],
+            SemanticMode::Sql,
+        )
+        .unwrap_err();
+        assert_eq!(err_ovf.code, varta_types::ErrorCode::NumericOverflow);
+        assert_eq!(err_ovf.code.sqlstate(), "22003");
+
+        // Grouped NULL vs missing parity: SQL coalesces them (2 groups), VartaQL keeps them distinct (3 groups).
+        let grp_sql = run_streaming_and_materialized_parity(
+            &mut tx,
+            "grp_t",
+            None,
+            &["k".to_string()],
+            &base_aggs[..3],
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(grp_sql.len(), 2);
+        let grp_vql = run_streaming_and_materialized_parity(
+            &mut tx,
+            "grp_t",
+            None,
+            &["k".to_string()],
+            &base_aggs[..3],
+            SemanticMode::VartaQl,
+        )
+        .unwrap();
+        assert_eq!(grp_vql.len(), 3);
+
+        // `_id` aggregates: COUNT/MIN/MAX succeed; SUM/AVG fail with 42804.
+        let id_rows = run_streaming_and_materialized_parity(
+            &mut tx,
+            "t1",
+            None,
+            &[],
+            &[
+                AggSpec {
+                    func: AggFunc::Count,
+                    field: Some("_id".to_string()),
+                    alias: "c".to_string(),
+                },
+                AggSpec {
+                    func: AggFunc::Min,
+                    field: Some("_id".to_string()),
+                    alias: "mn".to_string(),
+                },
+                AggSpec {
+                    func: AggFunc::Max,
+                    field: Some("_id".to_string()),
+                    alias: "mx".to_string(),
+                },
+            ],
+            SemanticMode::Sql,
+        )
+        .unwrap();
+        assert_eq!(id_rows[0].get("c"), Some(&Value::Int(6)));
+        assert_eq!(id_rows[0].get("mn"), Some(&Value::String("r1".into())));
+        assert_eq!(id_rows[0].get("mx"), Some(&Value::String("r6".into())));
+        let err_id = run_streaming_and_materialized_parity(
+            &mut tx,
+            "t1",
+            None,
+            &[],
+            &[AggSpec {
+                func: AggFunc::Avg,
+                field: Some("_id".to_string()),
+                alias: "bad".to_string(),
+            }],
+            SemanticMode::Sql,
+        )
+        .unwrap_err();
+        assert_eq!(err_id.code, varta_types::ErrorCode::TypeError);
+        assert_eq!(err_id.code.sqlstate(), "42804");
+        tx.rollback();
     }
 }
