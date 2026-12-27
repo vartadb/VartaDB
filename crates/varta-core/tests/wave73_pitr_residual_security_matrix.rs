@@ -1222,7 +1222,9 @@ async fn w73_pitr_res_03_legacy_v1_backup_with_wal_archive_compat() {
         eng.shutdown_and_wait().await;
     }
 
-    // Sub-case (d): truncate trailing byte of `wal_archive.log` -> Corruption, zero target dir.
+    // Sub-case (d): truncate trailing byte of legacy `wal_archive.log` -> wal_seq fails
+    // Corruption; commit_seq fails closed UnsupportedVersion before EOF (since legacy DML
+    // lacks `commit_seq`). Neither leaves `rst_neg`.
     clone_dir(&bak_v1_legacy, &bak_v1_torn);
     let torn_wal = bak_v1_torn.join("wal_archive.log");
     let orig_len = fs::metadata(&torn_wal).unwrap().len();
@@ -1242,8 +1244,33 @@ async fn w73_pitr_res_03_legacy_v1_backup_with_wal_archive_compat() {
     assert_eq!(err_torn_wal.code, ErrorCode::Corruption);
     assert!(!rst_neg.exists());
 
-    let err_torn_cs = restore_pitr_to_commit_seq(
+    let err_torn_legacy_cs = restore_pitr_to_commit_seq(
         &bak_v1_torn,
+        &rst_neg,
+        Some(&bak_key),
+        Some(&rst_key),
+        cs_2,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err_torn_legacy_cs.code, ErrorCode::UnsupportedVersion);
+    assert!(!rst_neg.exists());
+
+    // Sub-case (e): truncate trailing byte of new-format `wal_archive.log` -> commit_seq
+    // fails closed Corruption with zero target dir.
+    let bak_v1_new_torn = root.join("bak_v1_new_torn");
+    clone_dir(&bak_v1_new, &bak_v1_new_torn);
+    let torn_new_wal = bak_v1_new_torn.join("wal_archive.log");
+    let orig_new_len = fs::metadata(&torn_new_wal).unwrap().len();
+    let f_new = fs::OpenOptions::new()
+        .write(true)
+        .open(&torn_new_wal)
+        .unwrap();
+    f_new.set_len(orig_new_len - 1).unwrap();
+    drop(f_new);
+
+    let err_torn_cs = restore_pitr_to_commit_seq(
+        &bak_v1_new_torn,
         &rst_neg,
         Some(&bak_key),
         Some(&rst_key),
