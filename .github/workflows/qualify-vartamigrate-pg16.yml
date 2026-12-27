@@ -272,6 +272,7 @@ jobs:
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_FAIL_CLOSED_PASS" "$OUT_DIR/resumed.log"
           grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=pi3" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
@@ -417,6 +418,7 @@ jobs:
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_FAIL_CLOSED_PASS" "$OUT_DIR/resumed.log"
           grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=beebly" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
@@ -562,6 +564,7 @@ jobs:
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_FAIL_CLOSED_PASS" "$OUT_DIR/resumed.log"
           grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=pi3" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
@@ -707,6 +710,7 @@ jobs:
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_FAIL_CLOSED_PASS" "$OUT_DIR/resumed.log"
           grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=beebly" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
@@ -816,7 +820,16 @@ jobs:
                   rep = json.loads(rep_path.read_text(encoding="utf-8"))
                   if rep.get("passed") is not True:
                       raise SystemExit(f"pitr_cutover_report.json did not pass in {job_name}")
-                  pitr_reports[job_name] = True
+                  if rep.get("post_ckpt_forensic_pitr_rejected_fail_closed") is not True:
+                      raise SystemExit(f"post-ckpt PITR fail-closed boundary not verified in {job_name}")
+                  if rep.get("uncheckpointed_pitr_drill_verified") is not True:
+                      raise SystemExit(f"uncheckpointed PITR drill not verified in {job_name}")
+                  pitr_reports[job_name] = {
+                      "passed": True,
+                      "post_ckpt_forensic_pitr_rejected_fail_closed": True,
+                      "uncheckpointed_pitr_drill_verified": True,
+                      "pitr_capability_boundary": rep.get("pitr_capability_boundary"),
+                  }
 
           unique_shas = set(engine_shas.values())
           if len(unique_shas) != 1:
