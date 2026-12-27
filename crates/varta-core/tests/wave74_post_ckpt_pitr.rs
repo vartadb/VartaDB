@@ -732,7 +732,7 @@ async fn w74_legacy_v1_and_v2_without_floor_strictly_require_seq_1() {
     for (label, bad_m, expected_code) in bad_manifests {
         let bad_dir = root.join(format!("bad_{label}"));
         clone_dir(&fix.bak_dir, &bad_dir);
-        write_backup_manifest_v2(&bad_dir, &bad_m, Some(&cipher)).unwrap();
+        write_backup_manifest_v2(&bad_dir, &bad_m, Some(&fix_bak_cipher)).unwrap();
         let dst = root.join(format!("rst_{label}"));
         let err = restore_pitr_to_commit_seq(
             &bad_dir,
