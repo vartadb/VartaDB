@@ -816,13 +816,16 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
     }
 
     // Exact checkpoint boundary with no WAL archive (`wal_archive_file == None`):
-    // `ckpt_seq` succeeds; `ckpt_seq - 1` and `ckpt_seq + 1` fail NotFound.
+    // `ckpt_only_cs` succeeds for commit_seq PITR and `ckpt_only_seq` for wal_seq PITR;
+    // `cs - 1` and `cs + 1` fail NotFound (`ADR-0040`).
     let bak_no_wal = root.join("bak_no_wal");
     let rst_ckpt_ok = root.join("rst_ckpt_ok");
-    let ckpt_only_seq = {
+    let rst_ckpt_wal_ok = root.join("rst_ckpt_wal_ok");
+    let (ckpt_only_seq, ckpt_only_cs) = {
         let eng = Engine::open(disk_cfg(rst_latest.clone(), rst_key_2.clone(), false))
             .await
             .unwrap();
+        let cs = eng.metrics().latest_commit_seq;
         let owner = eng
             .authenticate(Credentials {
                 username: "owner".to_string(),
@@ -836,7 +839,7 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
             .unwrap();
         drop(owner);
         eng.shutdown_and_wait().await;
-        seq
+        (seq, cs)
     };
     let no_wal_manifest =
         varta_storage::read_backup_manifest_v2(&bak_no_wal, Some(&cipher)).unwrap();
@@ -845,6 +848,18 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
         restore_pitr_to_commit_seq(
             &bak_no_wal,
             &rst_ckpt_ok,
+            Some(&bak_key),
+            Some(&rst_key_2),
+            ckpt_only_cs,
+            false
+        )
+        .unwrap(),
+        ckpt_only_cs
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_no_wal,
+            &rst_ckpt_wal_ok,
             Some(&bak_key),
             Some(&rst_key_2),
             ckpt_only_seq,
@@ -859,7 +874,7 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
             &rst_neg,
             Some(&bak_key),
             Some(&rst_key_2),
-            ckpt_only_seq + 1,
+            ckpt_only_cs + 1,
             false
         )
         .expect_err("future target without WAL must fail NotFound")
@@ -872,7 +887,7 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
             &rst_neg,
             Some(&bak_key),
             Some(&rst_key_2),
-            ckpt_only_seq - 1,
+            ckpt_only_cs - 1,
             false
         )
         .expect_err("earlier target without WAL must fail NotFound")

@@ -82,6 +82,10 @@ fn w68_backup_atomic_write_sync_dir_positive_and_missing_dir_fails_closed() {
             chunks: summary.chunks,
             wal_archive_file: None,
             has_security_catalog: false,
+            wal_archive_first_seq: None,
+            wal_archive_last_seq: None,
+            checkpoint_generation: None,
+            checkpoint_commit_seq: None,
         };
         write_backup_manifest_v2(&bak_dir, &manifest, cipher.as_ref()).unwrap();
 

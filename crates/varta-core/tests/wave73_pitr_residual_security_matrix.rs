@@ -316,6 +316,10 @@ mod sigkill_mid_restore {
             chunks: summary.chunks,
             wal_archive_file: Some("wal_archive.log".to_string()),
             has_security_catalog: true,
+            wal_archive_first_seq: None,
+            wal_archive_last_seq: None,
+            checkpoint_generation: None,
+            checkpoint_commit_seq: None,
         };
         write_backup_manifest_v2(bak_dir, &manifest, Some(&bak_cipher)).unwrap();
     }
