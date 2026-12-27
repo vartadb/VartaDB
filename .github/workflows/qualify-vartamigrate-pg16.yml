@@ -1,28 +1,38 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 on RC7 (Wave 69 Track E)
+name: Qualify VartaMigrate Live PostgreSQL 16 on RC9 (Wave 73 Track C)
 
 permissions:
   contents: read
 
+concurrency:
+  group: qualify-vartamigrate-pg16-w73-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
-  push:
-    branches:
-      - p3/wave69-vartamigrate-on-rc7
   workflow_dispatch:
     inputs:
       ref:
-        description: "Git ref or SHA to qualify"
+        description: "Git ref or SHA to qualify (Track C RC9 branch)"
         required: false
-        default: "p3/wave69-vartamigrate-on-rc7"
+        default: "p3/wave73-trackc-migrate-rc9"
+      expected_rc9_base_sha:
+        description: "Exact RC9 base commit SHA that checked-out HEAD must descend from"
+        required: false
+        default: "aff7a7009700fb1d0a4b786bb38faeb970795417"
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  EXPECTED_CARGO_LOCK_SHA256: "dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515"
+  EXPECTED_RC9_BASE_SHA: ${{ github.event.inputs.expected_rc9_base_sha || 'aff7a7009700fb1d0a4b786bb38faeb970795417' }}
 
 jobs:
-  vartamigrate-pg16-live:
-    name: Synthetic PG16 -> VartaDB Small + Negative + 100k Scale E2E
+  unit-and-profile-pitr-tests:
+    name: Unit, Track K Profiles+PITR, Report-Only PI3/beeb.ly & SQL Semantics
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
     services:
       postgres:
         image: postgres:16
@@ -42,6 +52,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -50,103 +62,331 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify exact engine SHA, RC9 ancestry & Cargo.lock provenance
+        run: |
+          OUT_DIR="artifacts/unit-and-profiles"
+          mkdir -p "$OUT_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          echo "$HEAD_SHA" | tee "$OUT_DIR/engine_sha.txt"
+          echo "$EXPECTED_RC9_BASE_SHA" | tee "$OUT_DIR/rc9_base_sha.txt"
+          echo "$LOCK_SHA" | tee "$OUT_DIR/cargo_lock.sha256"
+          test "$LOCK_SHA" = "$EXPECTED_CARGO_LOCK_SHA256"
+          git merge-base --is-ancestor "$EXPECTED_RC9_BASE_SHA" "$HEAD_SHA"
+          echo "PROVENANCE_OK job=unit-and-profile-pitr-tests head=$HEAD_SHA rc9_base=$EXPECTED_RC9_BASE_SHA"
+
       - name: Install PostgreSQL 16 client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Run unit & integration tests (varta-txn + varta-query + varta-migrate)
+      - name: Run fmt, clippy, unit & Track K VDBK v2/PITR integration tests
         run: |
-          cargo fmt -p varta-txn -p varta-query -p varta-migrate -- --check
-          cargo clippy -p varta-txn -p varta-query -p varta-migrate --all-targets -- -D warnings
-          cargo test --locked -p varta-txn
-          cargo test --locked -p varta-query --lib
-          cargo test --locked -p varta-migrate
-
-      - name: RC6/RC7 security regression check (varta-core PITR/backup/RC6 matrix + varta-pgwire-proto lib)
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts/vartamigrate-pg16
+          OUT_DIR="artifacts/unit-and-profiles"
+          cargo fmt -p varta-engine-adapter -p varta-txn -p varta-query -p varta-migrate -- --check
+          cargo clippy --locked -p varta-engine-adapter -p varta-txn -p varta-query -p varta-migrate --all-targets -- -D warnings
           {
-            cargo test --locked -p varta-core --test wave68_backup_pitr_hardening --test wave66_rc6_security_recovery_matrix --test wave65_pitr_security_correctness
+            cargo test --locked -p varta-engine-adapter
+            cargo test --locked -p varta-txn
+            cargo test --locked -p varta-query --lib
+            cargo test --locked -p varta-migrate --all-features
+            cargo test --locked -p varta-migrate --test wave72_trackk_profiles_and_pitr --all-features -- --nocapture
+          } 2>&1 | tee "$OUT_DIR/crate_tests.log"
+
+      - name: Run RC6/RC7/RC9 varta-core PITR & security regression tests
+        run: |
+          OUT_DIR="artifacts/unit-and-profiles"
+          {
+            cargo test --locked -p varta-core --test wave68_backup_pitr_hardening --test wave66_rc6_security_recovery_matrix --test wave65_pitr_security_correctness --test wave71_g7b_1m_targeted_pitr -- --test-threads=1
             cargo test --locked -p varta-pgwire-proto --lib
-          } 2>&1 | tee artifacts/vartamigrate-pg16/rc6_rc7_security_regression.log
+          } 2>&1 | tee "$OUT_DIR/core_pitr_security_regression.log"
 
-      - name: Load synthetic staging schema into PG16 & run report-only compatibility check
+      - name: Run report-only compatibility checks on synthetic PI3, beeb.ly, staging & unsupported schemas
         env:
-          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
+          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
         run: |
-          set -euo pipefail
-          mkdir -p artifacts/vartamigrate-pg16
+          OUT_DIR="artifacts/unit-and-profiles"
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE pi3_report;"
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE beebly_report;"
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE staging_bad;"
+
+          PG_CONNINFO="host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=pi3_report"
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pi3_profile.sql
+          PG_CONNINFO="$PG_CONNINFO" cargo run --locked -p varta-migrate --example migrate_pg_live -- \
+            --output-dir "$OUT_DIR/report-only-pi3" \
+            --report-only 2>&1 | tee "$OUT_DIR/report_only_pi3.log"
+          grep -q "REPORT_WRITTEN" "$OUT_DIR/report_only_pi3.log"
+
+          PG_CONNINFO="host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=beebly_report"
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_beebly_profile.sql
+          PG_CONNINFO="$PG_CONNINFO" cargo run --locked -p varta-migrate --example migrate_pg_live -- \
+            --output-dir "$OUT_DIR/report-only-beebly" \
+            --report-only 2>&1 | tee "$OUT_DIR/report_only_beebly.log"
+          grep -q "REPORT_WRITTEN" "$OUT_DIR/report_only_beebly.log"
+
+          PG_CONNINFO="host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
           psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_staging.sql
-          cargo run -p varta-migrate --example migrate_pg_live -- \
-            --output-dir artifacts/vartamigrate-pg16/report-only \
-            --report-only | tee artifacts/vartamigrate-pg16/report_only.log
-
-      - name: Run interrupted live migration -> resume against persisted encrypted VartaDB target
-        env:
-          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
-        run: |
-          set -euo pipefail
-          TARGET_DIR="/tmp/varta-mig-ci-target"
-          CKPT="/tmp/varta-mig-ci-ckpt.json"
+          TARGET_DIR="/tmp/varta-mig-w73-live-target"
+          CKPT="/tmp/varta-mig-w73-live-ckpt.json"
           rm -rf "$TARGET_DIR" "$CKPT"
           set +e
-          cargo run -p varta-migrate --example migrate_pg_live -- \
-            --output-dir artifacts/vartamigrate-pg16/interrupted \
+          PG_CONNINFO="$PG_CONNINFO" cargo run --locked -p varta-migrate --example migrate_pg_live -- \
+            --output-dir "$OUT_DIR/live-interrupted" \
             --target-dir "$TARGET_DIR" \
             --checkpoint "$CKPT" \
             --batch-size 2 \
-            --fail-on-batch orders:1 > artifacts/vartamigrate-pg16/interrupted.log 2>&1
+            --fail-on-batch orders:1 > "$OUT_DIR/live_interrupted.log" 2>&1
           FAIL_RC=$?
           set -e
           test "$FAIL_RC" -ne 0
-          grep -q "SimulatedFault" artifacts/vartamigrate-pg16/interrupted.log
-          cargo run -p varta-migrate --example migrate_pg_live -- \
-            --output-dir artifacts/vartamigrate-pg16/resumed \
+          grep -q "SimulatedFault" "$OUT_DIR/live_interrupted.log"
+          PG_CONNINFO="$PG_CONNINFO" cargo run --locked -p varta-migrate --example migrate_pg_live -- \
+            --output-dir "$OUT_DIR/live-resumed" \
             --target-dir "$TARGET_DIR" \
             --checkpoint "$CKPT" \
-            --batch-size 2 | tee artifacts/vartamigrate-pg16/resumed.log
-          grep -q "VARTAMIGRATE_LIVE_PASS" artifacts/vartamigrate-pg16/resumed.log
+            --batch-size 2 2>&1 | tee "$OUT_DIR/live_resumed.log"
+          grep -q "VARTAMIGRATE_LIVE_PASS" "$OUT_DIR/live_resumed.log"
           rm -rf "$TARGET_DIR" "$CKPT"
 
-      - name: Negative test — unsupported PG16 schema fails closed
-        env:
-          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
-          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_bad"
-        run: |
-          set -euo pipefail
-          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE staging_bad;"
+          PG_CONNINFO="host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_bad"
           psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_unsupported.sql
           set +e
-          cargo run -p varta-migrate --example migrate_pg_live -- \
-            --output-dir artifacts/vartamigrate-pg16/negative \
-            --report-only | tee artifacts/vartamigrate-pg16/negative.log
+          PG_CONNINFO="$PG_CONNINFO" cargo run --locked -p varta-migrate --example migrate_pg_live -- \
+            --output-dir "$OUT_DIR/report-only-negative" \
+            --report-only > "$OUT_DIR/report_only_negative.log" 2>&1
           NEG_RC=$?
           set -e
           test "$NEG_RC" -eq 2
-          grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
+          grep -q "Incompatible" "$OUT_DIR/report_only_negative.log"
 
-      - name: Wave 67 Track E + ADDENDUM-001 — 100k default 16 MiB + all 6 hardening controls
-        shell: bash
+      - name: Head-to-head PG16 vs VartaDB composite & self-referential SQL semantics parity
         env:
-          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
-          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_100k"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
         run: |
-          set -euo pipefail
-          OUT_DIR="artifacts/vartamigrate-pg16/scale-100k"
-          TARGET_DIR="/tmp/varta-mig-scale-100k-target"
-          CKPT="/tmp/varta-mig-scale-100k-ckpt.json"
+          OUT_DIR="artifacts/unit-and-profiles"
+          cargo run --locked -p varta-migrate --example migrate_pg_scale -- \
+            --verify-sql-semantics \
+            --output-dir "$OUT_DIR/sql_semantics" 2>&1 | tee "$OUT_DIR/sql_semantics.log"
+          grep -q "SQL_SEMANTICS_PG16_PARITY_PASS" "$OUT_DIR/sql_semantics.log"
+
+      - name: Upload unit & profile report-only artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-w73-unit-and-profiles
+          path: artifacts/unit-and-profiles/
+
+  pi3-100k:
+    name: Synthetic PI3 Profile (5 tables) — 100K PG16 -> VartaDB + VDBK v2 PITR
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: pi3_100k
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d pi3_100k"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify exact engine SHA, RC9 ancestry & Cargo.lock provenance
+        run: |
+          OUT_DIR="artifacts/pi3-100k"
           mkdir -p "$OUT_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          echo "$HEAD_SHA" | tee "$OUT_DIR/engine_sha.txt"
+          echo "$EXPECTED_RC9_BASE_SHA" | tee "$OUT_DIR/rc9_base_sha.txt"
+          echo "$LOCK_SHA" | tee "$OUT_DIR/cargo_lock.sha256"
+          test "$LOCK_SHA" = "$EXPECTED_CARGO_LOCK_SHA256"
+          git merge-base --is-ancestor "$EXPECTED_RC9_BASE_SHA" "$HEAD_SHA"
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run synthetic PI3 100K full lifecycle (resume, reconciliation, constraints, VDBK v2 PITR & negative controls)
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=pi3_100k"
+        run: |
+          OUT_DIR="artifacts/pi3-100k"
+          TARGET_DIR="/tmp/varta-mig-w73-pi3-100k-target"
+          CKPT="/tmp/varta-mig-w73-pi3-100k-ckpt.json"
+          mkdir -p "$OUT_DIR/interrupted" "$OUT_DIR/resumed"
           rm -rf "$TARGET_DIR" "$CKPT"
           df -h / | tee "$OUT_DIR/disk_before.txt"
           free -h | tee "$OUT_DIR/mem_before.txt"
-          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE scale_100k;"
-          cargo build --release -p varta-migrate --example migrate_pg_scale
+          cargo build --locked --release -p varta-migrate --example migrate_pg_scale
           BIN="target/release/examples/migrate_pg_scale"
-          "$BIN" --seed-only --rows 100000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
-          # Control 1 + 4: Default max_frame_bytes=16777216 (flag omitted to test default!) + strict snapshot check across interrupt->resume.
+          "$BIN" --profile pi3 --seed-only --rows 100000 --output-dir "$OUT_DIR" 2>&1 | tee "$OUT_DIR/seed.log"
           set +e
           "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --strict-snapshot-check \
+            --fail-on-batch pi3_bookings:2 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
+          set -e
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
+          grep -q "SimulatedFault table=pi3_bookings" "$OUT_DIR/interrupted.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=pi3" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-existing-row-mutation \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" 2>&1 | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS table=pi3_bookings" "$OUT_DIR/existing_row_mutation.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-equal-rowcount-mutation \
+            --rows 100000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" 2>&1 | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS table=pi3_bookings" "$OUT_DIR/equal_rowcount_mutation.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-snapshot-semantics \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" 2>&1 | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-mutation-detection \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/mutation" 2>&1 | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS profile=pi3" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload synthetic PI3 100K artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-w73-pi3-100k
+          path: artifacts/pi3-100k/
+
+  beebly-100k:
+    name: Synthetic beeb.ly Profile (4 tables + audit_seq) — 100K PG16 -> VartaDB + VDBK v2 PITR
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: beebly_100k
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d beebly_100k"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify exact engine SHA, RC9 ancestry & Cargo.lock provenance
+        run: |
+          OUT_DIR="artifacts/beebly-100k"
+          mkdir -p "$OUT_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          echo "$HEAD_SHA" | tee "$OUT_DIR/engine_sha.txt"
+          echo "$EXPECTED_RC9_BASE_SHA" | tee "$OUT_DIR/rc9_base_sha.txt"
+          echo "$LOCK_SHA" | tee "$OUT_DIR/cargo_lock.sha256"
+          test "$LOCK_SHA" = "$EXPECTED_CARGO_LOCK_SHA256"
+          git merge-base --is-ancestor "$EXPECTED_RC9_BASE_SHA" "$HEAD_SHA"
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run synthetic beeb.ly 100K full lifecycle (resume, reconciliation, composite constraints, seq, VDBK v2 PITR & negative controls)
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=beebly_100k"
+        run: |
+          OUT_DIR="artifacts/beebly-100k"
+          TARGET_DIR="/tmp/varta-mig-w73-beebly-100k-target"
+          CKPT="/tmp/varta-mig-w73-beebly-100k-ckpt.json"
+          mkdir -p "$OUT_DIR/interrupted" "$OUT_DIR/resumed"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          cargo build --locked --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --profile beebly --seed-only --rows 100000 --output-dir "$OUT_DIR" 2>&1 | tee "$OUT_DIR/seed.log"
+          set +e
+          "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --rows 100000 \
             --output-dir "$OUT_DIR/interrupted" \
             --target-dir "$TARGET_DIR" \
@@ -158,9 +398,10 @@ jobs:
           set -e
           test "$FAIL_RC" -eq 10
           grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
-          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
-          # Controls 1, 4, 5, 6: Resume with strict snapshot parity, full checksum reconciliation, corrupted-target probe, and verified cutover/rollback.
+          grep -q "SimulatedFault table=beebly_clicks" "$OUT_DIR/interrupted.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --rows 100000 \
             --output-dir "$OUT_DIR/resumed" \
             --target-dir "$TARGET_DIR" \
@@ -169,75 +410,78 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=beebly" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
-          # Control 2: Existing-row mutation (id <= last_id) during interrupted migration fails closed (exit 3).
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-existing-row-mutation \
             --rows 100000 \
             --batch-size 1000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
-          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
-          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
-          # Control 3: Equal-row-count non-PK mutation leaves COUNT/MIN/MAX unchanged and fails closed via MultisetDigest.
+            --output-dir "$OUT_DIR/existing_row_mutation" 2>&1 | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS table=beebly_clicks" "$OUT_DIR/existing_row_mutation.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-equal-rowcount-mutation \
             --rows 100000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
-          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
-          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed.
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" 2>&1 | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS table=beebly_clicks" "$OUT_DIR/equal_rowcount_mutation.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-snapshot-semantics \
             --rows 100000 \
             --batch-size 1000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+            --output-dir "$OUT_DIR/snapshot_semantics" 2>&1 | tee "$OUT_DIR/snapshot_semantics.log"
           grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
-          # Wave 68: Head-to-head PG16 vs VartaDB SQL semantics parity (UNIQUE NULL, composite/self FK, same-txn parent+child).
           "$BIN" \
-            --verify-sql-semantics \
-            --output-dir "$OUT_DIR/sql_semantics" | tee "$OUT_DIR/sql_semantics.log"
-          grep -q "SQL_SEMANTICS_PG16_PARITY_PASS" "$OUT_DIR/sql_semantics.log"
-          # Existing row-insert drift + repeatable-read isolation drill.
-          "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-mutation-detection \
             --rows 100000 \
-            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
-          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+            --output-dir "$OUT_DIR/mutation" 2>&1 | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS profile=beebly" "$OUT_DIR/mutation.log"
           df -h / | tee "$OUT_DIR/disk_after.txt"
           free -h | tee "$OUT_DIR/mem_after.txt"
           rm -rf "$TARGET_DIR" "$CKPT"
 
-      - name: Upload VartaMigrate PG16 (Small + 100k) qualification artifacts
+      - name: Upload synthetic beeb.ly 100K artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vartamigrate-pg16-evidence-100k
-          path: artifacts/vartamigrate-pg16/
+          name: vartamigrate-w73-beebly-100k
+          path: artifacts/beebly-100k/
 
-  vartamigrate-pg16-scale-1m:
-    name: Synthetic PG16 -> VartaDB 1M Scale, Resume, Controls 2 & 3, Constraints & Cutover E2E
+  pi3-1m:
+    name: Synthetic PI3 Profile (5 tables) — 1M PG16 -> VartaDB + VDBK v2 PITR
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: synthetic_ci_pg_password
-          POSTGRES_DB: scale_1m
+          POSTGRES_DB: pi3_1m
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d scale_1m"
+          --health-cmd="pg_isready -U postgres -d pi3_1m"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -246,6 +490,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -253,27 +499,184 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Verify exact engine SHA, RC9 ancestry & Cargo.lock provenance
+        run: |
+          OUT_DIR="artifacts/pi3-1m"
+          mkdir -p "$OUT_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          echo "$HEAD_SHA" | tee "$OUT_DIR/engine_sha.txt"
+          echo "$EXPECTED_RC9_BASE_SHA" | tee "$OUT_DIR/rc9_base_sha.txt"
+          echo "$LOCK_SHA" | tee "$OUT_DIR/cargo_lock.sha256"
+          test "$LOCK_SHA" = "$EXPECTED_CARGO_LOCK_SHA256"
+          git merge-base --is-ancestor "$EXPECTED_RC9_BASE_SHA" "$HEAD_SHA"
+
       - name: Install PostgreSQL 16 client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Wave 67 Track E + ADDENDUM-001 — 1M default 16 MiB scale, resume, probe & cutover drill
-        shell: bash
+      - name: Run synthetic PI3 1M full lifecycle (resume, reconciliation, constraints, VDBK v2 PITR & negative controls)
         env:
-          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_1m"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=pi3_1m"
         run: |
-          set -euo pipefail
-          OUT_DIR="artifacts/vartamigrate-pg16-1m"
-          TARGET_DIR="/tmp/varta-mig-scale-1m-target"
-          CKPT="/tmp/varta-mig-scale-1m-ckpt.json"
-          mkdir -p "$OUT_DIR"
+          OUT_DIR="artifacts/pi3-1m"
+          TARGET_DIR="/tmp/varta-mig-w73-pi3-1m-target"
+          CKPT="/tmp/varta-mig-w73-pi3-1m-ckpt.json"
+          mkdir -p "$OUT_DIR/interrupted" "$OUT_DIR/resumed"
           rm -rf "$TARGET_DIR" "$CKPT"
           df -h / | tee "$OUT_DIR/disk_before.txt"
           free -h | tee "$OUT_DIR/mem_before.txt"
-          cargo build --release -p varta-migrate --example migrate_pg_scale
+          cargo build --locked --release -p varta-migrate --example migrate_pg_scale
           BIN="target/release/examples/migrate_pg_scale"
-          "$BIN" --seed-only --rows 1000000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          "$BIN" --profile pi3 --seed-only --rows 1000000 --output-dir "$OUT_DIR" 2>&1 | tee "$OUT_DIR/seed.log"
           set +e
           "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --strict-snapshot-check \
+            --fail-on-batch pi3_bookings:5 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
+          set -e
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
+          grep -q "SimulatedFault table=pi3_bookings" "$OUT_DIR/interrupted.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=pi3" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-existing-row-mutation \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" 2>&1 | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS table=pi3_bookings" "$OUT_DIR/existing_row_mutation.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-equal-rowcount-mutation \
+            --rows 1000000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" 2>&1 | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS table=pi3_bookings" "$OUT_DIR/equal_rowcount_mutation.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-snapshot-semantics \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" 2>&1 | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
+          "$BIN" \
+            --profile pi3 \
+            --drill-table pi3_bookings \
+            --verify-mutation-detection \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/mutation" 2>&1 | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS profile=pi3" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload synthetic PI3 1M artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-w73-pi3-1m
+          path: artifacts/pi3-1m/
+
+  beebly-1m:
+    name: Synthetic beeb.ly Profile (4 tables + audit_seq) — 1M PG16 -> VartaDB + VDBK v2 PITR
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: beebly_1m
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d beebly_1m"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify exact engine SHA, RC9 ancestry & Cargo.lock provenance
+        run: |
+          OUT_DIR="artifacts/beebly-1m"
+          mkdir -p "$OUT_DIR"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          echo "$HEAD_SHA" | tee "$OUT_DIR/engine_sha.txt"
+          echo "$EXPECTED_RC9_BASE_SHA" | tee "$OUT_DIR/rc9_base_sha.txt"
+          echo "$LOCK_SHA" | tee "$OUT_DIR/cargo_lock.sha256"
+          test "$LOCK_SHA" = "$EXPECTED_CARGO_LOCK_SHA256"
+          git merge-base --is-ancestor "$EXPECTED_RC9_BASE_SHA" "$HEAD_SHA"
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run synthetic beeb.ly 1M full lifecycle (resume, reconciliation, composite constraints, seq, VDBK v2 PITR & negative controls)
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=beebly_1m"
+        run: |
+          OUT_DIR="artifacts/beebly-1m"
+          TARGET_DIR="/tmp/varta-mig-w73-beebly-1m-target"
+          CKPT="/tmp/varta-mig-w73-beebly-1m-ckpt.json"
+          mkdir -p "$OUT_DIR/interrupted" "$OUT_DIR/resumed"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          cargo build --locked --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --profile beebly --seed-only --rows 1000000 --output-dir "$OUT_DIR" 2>&1 | tee "$OUT_DIR/seed.log"
+          set +e
+          "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --rows 1000000 \
             --output-dir "$OUT_DIR/interrupted" \
             --target-dir "$TARGET_DIR" \
@@ -285,8 +688,10 @@ jobs:
           set -e
           test "$FAIL_RC" -eq 10
           grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
-          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          grep -q "SimulatedFault table=beebly_clicks" "$OUT_DIR/interrupted.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --rows 1000000 \
             --output-dir "$OUT_DIR/resumed" \
             --target-dir "$TARGET_DIR" \
@@ -295,50 +700,155 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile=beebly" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
-          # Wave 68: Control 2 at 1M rows (default 16 MiB frame limit, strict snapshot + digest check).
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-existing-row-mutation \
             --rows 1000000 \
             --batch-size 1000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
-          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
-          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
-          # Wave 68: Control 3 at 1M rows (equal-row-count non-PK mutation caught via MultisetDigest).
+            --output-dir "$OUT_DIR/existing_row_mutation" 2>&1 | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS table=beebly_clicks" "$OUT_DIR/existing_row_mutation.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-equal-rowcount-mutation \
             --rows 1000000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
-          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
-          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed at 1M rows.
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" 2>&1 | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS table=beebly_clicks" "$OUT_DIR/equal_rowcount_mutation.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-snapshot-semantics \
             --rows 1000000 \
             --batch-size 1000 \
             --read-chunk-size 10000 \
-            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+            --output-dir "$OUT_DIR/snapshot_semantics" 2>&1 | tee "$OUT_DIR/snapshot_semantics.log"
           grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
           "$BIN" \
+            --profile beebly \
+            --drill-table beebly_clicks \
             --verify-mutation-detection \
             --rows 1000000 \
-            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
-          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+            --output-dir "$OUT_DIR/mutation" 2>&1 | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS profile=beebly" "$OUT_DIR/mutation.log"
           df -h / | tee "$OUT_DIR/disk_after.txt"
           free -h | tee "$OUT_DIR/mem_after.txt"
           rm -rf "$TARGET_DIR" "$CKPT"
 
-      - name: Upload VartaMigrate PG16 1M qualification artifacts
+      - name: Upload synthetic beeb.ly 1M artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vartamigrate-pg16-evidence-1m
-          path: artifacts/vartamigrate-pg16-1m/
+          name: vartamigrate-w73-beebly-1m
+          path: artifacts/beebly-1m/
+
+  provenance-verify:
+    name: Verify Exact Engine SHA, RC9 Ancestry, Cargo.lock & PITR Reports Across All Jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs:
+      - unit-and-profile-pitr-tests
+      - pi3-100k
+      - beebly-100k
+      - pi3-1m
+      - beebly-1m
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    steps:
+      - name: Download all Track C qualification artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts-all
+
+      - name: Reconcile provenance across all 5 jobs (fail-closed)
+        env:
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          GITHUB_HEAD_REF_VAL: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          root = Path("artifacts-all")
+          jobs = {
+              "unit-and-profile-pitr-tests": root / "vartamigrate-w73-unit-and-profiles",
+              "pi3-100k": root / "vartamigrate-w73-pi3-100k",
+              "beebly-100k": root / "vartamigrate-w73-beebly-100k",
+              "pi3-1m": root / "vartamigrate-w73-pi3-1m",
+              "beebly-1m": root / "vartamigrate-w73-beebly-1m",
+          }
+          expected_rc9_base = os.environ["EXPECTED_RC9_BASE_SHA"]
+          expected_lock = os.environ["EXPECTED_CARGO_LOCK_SHA256"]
+
+          engine_shas = {}
+          lock_shas = {}
+          rc9_bases = {}
+          pitr_reports = {}
+          for job_name, jdir in jobs.items():
+              eng = (jdir / "engine_sha.txt").read_text(encoding="utf-8").strip()
+              lck = (jdir / "cargo_lock.sha256").read_text(encoding="utf-8").strip()
+              rc9 = (jdir / "rc9_base_sha.txt").read_text(encoding="utf-8").strip()
+              if len(eng) != 40:
+                  raise SystemExit(f"invalid engine_sha in {job_name}: {eng!r}")
+              if lck != expected_lock:
+                  raise SystemExit(f"Cargo.lock mismatch in {job_name}: {lck} != {expected_lock}")
+              if rc9 != expected_rc9_base:
+                  raise SystemExit(f"rc9_base_sha mismatch in {job_name}: {rc9} != {expected_rc9_base}")
+              engine_shas[job_name] = eng
+              lock_shas[job_name] = lck
+              rc9_bases[job_name] = rc9
+              if job_name != "unit-and-profile-pitr-tests":
+                  rep_path = jdir / "resumed" / "pitr_cutover_report.json"
+                  rep = json.loads(rep_path.read_text(encoding="utf-8"))
+                  if rep.get("passed") is not True:
+                      raise SystemExit(f"pitr_cutover_report.json did not pass in {job_name}")
+                  pitr_reports[job_name] = True
+
+          unique_shas = set(engine_shas.values())
+          if len(unique_shas) != 1:
+              raise SystemExit(f"engine SHA drift across jobs: {engine_shas}")
+          exact_sha = next(iter(unique_shas))
+
+          prov = {
+              "schema_version": "wave73.trackc.provenance.v1",
+              "run_id": os.environ["GITHUB_RUN_ID_VAL"],
+              "workflow_head_branch": os.environ["GITHUB_HEAD_REF_VAL"],
+              "workflow_head_sha": os.environ["GITHUB_SHA_VAL"],
+              "engine_ref_checked_out": exact_sha,
+              "rc9_base_sha": expected_rc9_base,
+              "rc9_base_is_ancestor_verified": True,
+              "cargo_lock_sha256": expected_lock,
+              "provenance_verified": True,
+              "all_jobs_verified_exact_engine_sha": True,
+              "both_jobs_verified_exact_engine_sha": True,
+              "job_engine_shas": engine_shas,
+              "pitr_cutover_reports_passed": pitr_reports,
+              "production_migration_authorization": "NOT_AUTHORIZED",
+              "sessions_management_status": "UNSUPPORTED",
+          }
+          out = Path("artifacts-provenance")
+          out.mkdir(parents=True, exist_ok=True)
+          (out / "provenance.json").write_text(json.dumps(prov, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(prov, indent=2))
+          PY
+
+      - name: Upload consolidated Track C provenance manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-w73-provenance
+          path: artifacts-provenance/

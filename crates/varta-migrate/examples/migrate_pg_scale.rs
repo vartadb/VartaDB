@@ -34,13 +34,16 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use varta_engine_adapter::{
-    AdapterBudgets, AdapterQueryResult, AdapterSession, Credentials, DiskConfig, DurabilityMode,
-    EncryptionKey, EngineConfig, ErrorCode, ExperimentalEngineAdapter, Params, SecretString, Value,
+    restore_pitr_to_commit_seq, AdapterBudgets, AdapterQueryResult, AdapterSession, Credentials,
+    DiskConfig, DurabilityMode, EncryptionKey, EngineConfig, ErrorCode, ExperimentalEngineAdapter,
+    Params, SecretString, Value,
 };
 use varta_migrate::{
     atomic_write_json_fsync, canonical_row_encoding, execute_cutover, execute_rollback,
-    prepare_cutover, quote_pg_ident, quote_pg_literal, AppProfile, CellValue, CutoverState,
-    LogicalRow, MigrateError, ReconciliationReport, SequenceReconciliation, TableReconciliation,
+    execute_rollback_with_pitr, prepare_cutover, prepare_cutover_with_vdbk_backup, quote_pg_ident,
+    quote_pg_literal, AppProfile, CellValue, CutoverManifest, CutoverState, LogicalRow,
+    MigrateError, PitrCutoverConfig, PitrRestoreSource, PitrRollbackConfig,
+    PostCutoverTxnDisposition, ReconciliationReport, SequenceReconciliation, TableReconciliation,
     PRODUCTION_MIGRATION_STATUS, SESSIONS_MANAGEMENT_STATUS,
 };
 use varta_security::sha256_hex;
@@ -653,6 +656,7 @@ struct CliArgs {
     strict_snapshot_check: bool,
     verify_corrupted_target_probe: bool,
     run_cutover_drill: bool,
+    run_pitr_cutover_drill: bool,
     keep_target: bool,
 }
 
@@ -691,6 +695,7 @@ fn print_usage() {
            --strict-snapshot-check           Enforce pg_current_snapshot(), bounds, and per-table source SHA-256 across resume\n\
            --verify-corrupted-target-probe   Mutate 1 target cell, assert matched=false & fail closed, then restore\n\
            --run-cutover-drill               Run cutover, negative rollback, cleanup, and post-rollback reconciliation\n\
+           --run-pitr-cutover-drill          Run encrypted VDBK v2 backup + restore_pitr_to_commit_seq rollback + negative controls\n\
            --keep-target                     Keep target directory after run\n\
            -h, --help                        Print this help text"
     );
@@ -719,6 +724,7 @@ fn parse_args() -> CliArgs {
     let mut strict_snapshot_check = false;
     let mut verify_corrupted_target_probe = false;
     let mut run_cutover_drill = false;
+    let mut run_pitr_cutover_drill = false;
     let mut keep_target = false;
 
     let mut i = 1usize;
@@ -787,6 +793,7 @@ fn parse_args() -> CliArgs {
             "--strict-snapshot-check" => strict_snapshot_check = true,
             "--verify-corrupted-target-probe" => verify_corrupted_target_probe = true,
             "--run-cutover-drill" => run_cutover_drill = true,
+            "--run-pitr-cutover-drill" => run_pitr_cutover_drill = true,
             "--keep-target" => keep_target = true,
             other => panic!("unknown argument: {other}"),
         }
@@ -821,6 +828,7 @@ fn parse_args() -> CliArgs {
         strict_snapshot_check,
         verify_corrupted_target_probe,
         run_cutover_drill,
+        run_pitr_cutover_drill,
         keep_target,
     }
 }
@@ -1308,7 +1316,35 @@ struct ScaleTelemetryReport {
     post_rollback_sequences_verified: Option<bool>,
     post_rollback_sequence_checks: Vec<PostRollbackSequenceCheck>,
     cutover_final_state: Option<String>,
+    pitr_cutover_verified: Option<bool>,
+    pitr_pre_cutover_seq: Option<u64>,
+    pitr_restored_commit_seq: Option<u64>,
     tables: Vec<TableTelemetry>,
+    passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PitrCutoverDrillReport {
+    app_profile: &'static str,
+    cutover_id: String,
+    vdbk_v2_backup_verified: bool,
+    vdbk_v2_manifest_sha256: Option<String>,
+    pre_cutover_seq: u64,
+    post_cutover_commit_seq: Option<u64>,
+    rollback_target_commit_seq: Option<u64>,
+    pitr_restored_commit_seq: u64,
+    pitr_restore_source: &'static str,
+    post_cutover_txn_disposition: Option<PostCutoverTxnDisposition>,
+    wrong_key_rejected: bool,
+    future_seq_rejected: bool,
+    corrupt_manifest_rejected: bool,
+    source_drift_rejected: bool,
+    restored_reconciliation_passed: bool,
+    post_cutover_row_absent: bool,
+    tables_verified: usize,
+    production_migration_authorization: &'static str,
+    sessions_management_status: &'static str,
+    elapsed_ms: u128,
     passed: bool,
 }
 
@@ -2903,7 +2939,11 @@ async fn verify_sql_semantics(cli: &CliArgs, conninfo: &str) {
 }
 
 #[allow(clippy::field_reassign_with_default)]
-fn open_scale_adapter(target_dir: &Path, max_frame_bytes: usize) -> EngineConfig {
+fn open_scale_adapter_with_key(
+    target_dir: &Path,
+    max_frame_bytes: usize,
+    encryption_key: EncryptionKey,
+) -> EngineConfig {
     assert_eq!(
         DiskConfig::default().max_frame_bytes,
         DEFAULT_MAX_FRAME_BYTES,
@@ -2913,16 +2953,25 @@ fn open_scale_adapter(target_dir: &Path, max_frame_bytes: usize) -> EngineConfig
     cfg.durability = DurabilityMode::Disk {
         data_dir: target_dir.to_path_buf(),
         disk_config: DiskConfig {
-            encryption_key: Some(EncryptionKey::from_bytes([0x67u8; 32])),
+            encryption_key: Some(encryption_key),
             max_frame_bytes,
             ..DiskConfig::default()
         },
     };
+    cfg.durable_security_catalog = true;
     cfg.lifecycle_config.auto_maintenance = true;
     cfg.lifecycle_config.maintenance_interval_ms = 500;
     cfg.lifecycle_config.checkpoint_wal_bytes_threshold = 32 * 1024 * 1024;
     cfg.exec_limits.max_result_rows = 100_000;
     cfg
+}
+
+fn open_scale_adapter(target_dir: &Path, max_frame_bytes: usize) -> EngineConfig {
+    open_scale_adapter_with_key(
+        target_dir,
+        max_frame_bytes,
+        EncryptionKey::from_bytes([0x67u8; 32]),
+    )
 }
 
 fn verify_chunked_checkpoints(target_dir: &Path, max_frame_bytes: usize) -> ChunkedCheckpointStats {
@@ -3881,6 +3930,436 @@ async fn run_cutover_and_rollback_drill(
     )
 }
 
+struct PendingPitrVerify {
+    report: PitrCutoverDrillReport,
+    restore_dir: PathBuf,
+    pre_bak_dir: PathBuf,
+    forensic_dir: PathBuf,
+    restore_key: EncryptionKey,
+    started_at: Instant,
+}
+
+async fn run_pitr_cutover_phase_a(
+    cli: &CliArgs,
+    psql: &mut PsqlSession,
+    session: &mut AdapterSession,
+    pre_recon: &ReconciliationReport,
+) -> PendingPitrVerify {
+    let t0 = Instant::now();
+    let pre_bak_dir = cli.output_dir.join("pitr_pre_cutover_backup");
+    let forensic_dir = cli.output_dir.join("pitr_forensic_vdbk");
+    let restore_dir = cli.output_dir.join("pitr_restored_db");
+    let neg_dir = cli.output_dir.join("pitr_neg_db");
+    let manifest_path = cli.output_dir.join("pitr_cutover_manifest.json");
+    let tampered_manifest_path = cli.output_dir.join("pitr_cutover_manifest_tampered.json");
+    for dir in [&pre_bak_dir, &forensic_dir, &restore_dir, &neg_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(&manifest_path);
+    let _ = std::fs::remove_file(&tampered_manifest_path);
+
+    let bak_key = EncryptionKey::from_bytes([0x72u8; 32]);
+    let wrong_key = EncryptionKey::from_bytes([0xEEu8; 32]);
+    let restore_key = EncryptionKey::from_bytes([0x73u8; 32]);
+    let cutover_id = format!("w73-trackc-{}-vdbk-pitr", cli.profile.as_str());
+
+    let prepared = prepare_cutover_with_vdbk_backup(
+        session,
+        PitrCutoverConfig {
+            cutover_id: &cutover_id,
+            source_endpoint: "pg://synthetic-pg16.local/scale",
+            target_endpoint: "vartadb://scale-target.local/db",
+            checkpoint_path: &cli.checkpoint,
+            pre_cutover_backup_dir: &pre_bak_dir,
+            manifest_path: &manifest_path,
+            backup_key: &bak_key,
+        },
+        pre_recon,
+    )
+    .await
+    .expect("prepare_cutover_with_vdbk_backup");
+    assert!(
+        prepared.vdbk_v2_backup_verified,
+        "VDBK v2 backup must be verified"
+    );
+    let pre_seq = prepared
+        .pre_cutover_seq
+        .expect("prepared pre_cutover_seq must be present");
+    assert_eq!(prepared.rollback_target_commit_seq, Some(pre_seq));
+    assert_eq!(
+        prepared.production_migration_authorization,
+        PRODUCTION_MIGRATION_STATUS
+    );
+    assert_eq!(
+        prepared.sessions_management_status,
+        SESSIONS_MANAGEMENT_STATUS
+    );
+
+    let active = execute_cutover(&manifest_path).expect("execute_cutover (PITR)");
+    assert_eq!(active.state, CutoverState::CutoverActive);
+
+    if has_pi3(cli.profile) {
+        let mut pr = Params::new();
+        pr.insert(
+            "1".to_string(),
+            Value::String("ROOM-POST-CUTOVER-PITR".to_string()),
+        );
+        pr.insert(
+            "2".to_string(),
+            Value::String("Post Cutover PITR".to_string()),
+        );
+        pr.insert("3".to_string(), Value::Int(1));
+        pr.insert("4".to_string(), Value::Int(12));
+        pr.insert("5".to_string(), Value::Bool(true));
+        pr.insert(
+            "6".to_string(),
+            Value::Timestamp(Timestamp::parse_rfc3339("2026-07-02T00:00:00Z").unwrap()),
+        );
+        session
+            .execute_sql(
+                "INSERT INTO pi3_rooms \
+                 (room_code, display_name, floor_num, capacity, is_active, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6);",
+                pr,
+            )
+            .await
+            .expect("post-cutover PITR pi3_rooms insert");
+    }
+    if has_beebly(cli.profile) {
+        let mut pl = Params::new();
+        pl.insert(
+            "1".to_string(),
+            Value::String("syn-post-cutover-pitr".to_string()),
+        );
+        pl.insert(
+            "2".to_string(),
+            Value::String("https://synthetic.example/post-pitr".to_string()),
+        );
+        pl.insert("3".to_string(), Value::Bool(true));
+        pl.insert("4".to_string(), Value::Int(100));
+        pl.insert(
+            "5".to_string(),
+            Value::Timestamp(Timestamp::parse_rfc3339("2026-07-02T00:00:00Z").unwrap()),
+        );
+        session
+            .execute_sql(
+                "INSERT INTO beebly_links \
+                 (slug, target_url, is_enabled, click_limit, created_at) \
+                 VALUES ($1, $2, $3, $4, $5);",
+                pl,
+            )
+            .await
+            .expect("post-cutover PITR beebly_links insert");
+    }
+    assert!(
+        session.metrics().latest_commit_seq > pre_seq,
+        "post-cutover write must advance CommitSeq beyond pre_cutover_seq={pre_seq}"
+    );
+
+    let mut post_tables = Vec::new();
+    let mut post_target_max_ids = BTreeMap::new();
+    let mut all_post_matched = true;
+    for spec in active_table_specs(cli.profile) {
+        let src_stats = stream_pg_table_stats(psql, spec, cli.read_chunk_size);
+        let tgt_stats = stream_varta_table_stats(session, spec, cli.read_chunk_size).await;
+        post_target_max_ids.insert(spec.name.to_string(), tgt_stats.max_id);
+        let (tel, rec) = reconcile_table_parity(spec.name, &src_stats, &tgt_stats, 0);
+        if !tel.matched {
+            all_post_matched = false;
+        }
+        post_tables.push(rec);
+    }
+    assert!(
+        !all_post_matched,
+        "post-cutover target writes must diverge from untouched source before PITR rollback"
+    );
+    let post_sequences = build_fresh_post_sequences(psql, cli.profile, &post_target_max_ids);
+    let post_recon = ReconciliationReport {
+        passed: all_post_matched,
+        tables: post_tables,
+        sequences: post_sequences,
+    };
+
+    // Negative control A: wrong backup key fails closed without creating restore dir.
+    let wrong_res = execute_rollback_with_pitr(
+        session,
+        PitrRollbackConfig {
+            manifest_path: &manifest_path,
+            target_db_dir: &cli.target_dir,
+            forensic_backup_dir: None,
+            pitr_restore_dir: &neg_dir,
+            pitr_restore_source: PitrRestoreSource::PreCutoverVdbkBackup,
+            backup_key: &wrong_key,
+            restore_key: &restore_key,
+            reason: "w73 wrong key negative control",
+        },
+        &post_recon,
+    )
+    .await;
+    let wrong_key_rejected =
+        matches!(wrong_res, Err(MigrateError::Cutover(_))) && !neg_dir.exists();
+    assert!(wrong_key_rejected, "wrong backup key must fail closed");
+
+    // Negative control B: future commit_seq fails closed without creating restore dir.
+    let pre_vdbk_dir = pre_bak_dir.join("vdbk_v2");
+    let future_res = restore_pitr_to_commit_seq(
+        &pre_vdbk_dir,
+        &neg_dir,
+        Some(&bak_key),
+        Some(&restore_key),
+        pre_seq.saturating_add(999),
+        false,
+    );
+    let future_seq_rejected = future_res.is_err() && !neg_dir.exists();
+    assert!(future_seq_rejected, "future commit_seq must fail closed");
+
+    // Negative control C: corrupt/tampered VDBK v2 manifest SHA-256 fails closed.
+    let mut tampered_manifest: CutoverManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("read pitr manifest"))
+            .expect("parse pitr manifest");
+    tampered_manifest.vdbk_v2_manifest_sha256 = Some("f".repeat(64));
+    atomic_write_json_fsync(&tampered_manifest_path, &tampered_manifest)
+        .expect("write tampered manifest");
+    let corrupt_res = execute_rollback_with_pitr(
+        session,
+        PitrRollbackConfig {
+            manifest_path: &tampered_manifest_path,
+            target_db_dir: &cli.target_dir,
+            forensic_backup_dir: None,
+            pitr_restore_dir: &neg_dir,
+            pitr_restore_source: PitrRestoreSource::PreCutoverVdbkBackup,
+            backup_key: &bak_key,
+            restore_key: &restore_key,
+            reason: "w73 corrupt manifest sha negative control",
+        },
+        &post_recon,
+    )
+    .await;
+    let _ = std::fs::remove_file(&tampered_manifest_path);
+    let corrupt_manifest_rejected = matches!(&corrupt_res, Err(MigrateError::Cutover(msg)) if msg.contains("tampered"))
+        && !neg_dir.exists();
+    assert!(
+        corrupt_manifest_rejected,
+        "tampered VDBK v2 manifest SHA-256 must fail closed"
+    );
+
+    // Negative control D: source drift (tampered source_sha256) fails closed before rollback.
+    let mut drifted_src = post_recon.clone();
+    drifted_src.tables[0].source_sha256 = "0".repeat(64);
+    let drift_res = execute_rollback_with_pitr(
+        session,
+        PitrRollbackConfig {
+            manifest_path: &manifest_path,
+            target_db_dir: &cli.target_dir,
+            forensic_backup_dir: None,
+            pitr_restore_dir: &neg_dir,
+            pitr_restore_source: PitrRestoreSource::PreCutoverVdbkBackup,
+            backup_key: &bak_key,
+            restore_key: &restore_key,
+            reason: "w73 source drift negative control",
+        },
+        &drifted_src,
+    )
+    .await;
+    let source_drift_rejected = matches!(
+        &drift_res,
+        Err(MigrateError::Cutover(msg)) if msg.contains("source database changed")
+    ) && !neg_dir.exists();
+    assert!(
+        source_drift_rejected,
+        "source drift must fail closed before rollback"
+    );
+
+    // Positive forensic VDBK v2 backup + restore_pitr_to_commit_seq back to exact pre_cutover_seq.
+    let rollback = execute_rollback_with_pitr(
+        session,
+        PitrRollbackConfig {
+            manifest_path: &manifest_path,
+            target_db_dir: &cli.target_dir,
+            forensic_backup_dir: Some(&forensic_dir),
+            pitr_restore_dir: &restore_dir,
+            pitr_restore_source: PitrRestoreSource::ForensicVdbkBackup,
+            backup_key: &bak_key,
+            restore_key: &restore_key,
+            reason: "w73 trackc synthetic post-cutover PITR rollback verification",
+        },
+        &post_recon,
+    )
+    .await
+    .expect("execute_rollback_with_pitr");
+    assert_eq!(rollback.restored_commit_seq, pre_seq);
+    assert_eq!(rollback.manifest.state, CutoverState::RolledBack);
+    assert!(rollback.manifest.pitr_restore_verified);
+    assert_eq!(rollback.manifest.pitr_restored_commit_seq, Some(pre_seq));
+    assert_eq!(rollback.manifest.rollback_target_commit_seq, Some(pre_seq));
+    assert!(matches!(
+        rollback.manifest.post_cutover_txns_preserved_or_isolated,
+        Some(PostCutoverTxnDisposition::IsolatedToForensicVdbkBackup { .. })
+    ));
+
+    PendingPitrVerify {
+        report: PitrCutoverDrillReport {
+            app_profile: cli.profile.as_str(),
+            cutover_id,
+            vdbk_v2_backup_verified: rollback.manifest.vdbk_v2_backup_verified,
+            vdbk_v2_manifest_sha256: rollback.manifest.vdbk_v2_manifest_sha256,
+            pre_cutover_seq: pre_seq,
+            post_cutover_commit_seq: rollback.manifest.post_cutover_commit_seq,
+            rollback_target_commit_seq: rollback.manifest.rollback_target_commit_seq,
+            pitr_restored_commit_seq: rollback.restored_commit_seq,
+            pitr_restore_source: "forensic_vdbk_backup",
+            post_cutover_txn_disposition: rollback.manifest.post_cutover_txns_preserved_or_isolated,
+            wrong_key_rejected,
+            future_seq_rejected,
+            corrupt_manifest_rejected,
+            source_drift_rejected,
+            restored_reconciliation_passed: false,
+            post_cutover_row_absent: false,
+            tables_verified: 0,
+            production_migration_authorization: PRODUCTION_MIGRATION_STATUS,
+            sessions_management_status: SESSIONS_MANAGEMENT_STATUS,
+            elapsed_ms: 0,
+            passed: false,
+        },
+        restore_dir,
+        pre_bak_dir,
+        forensic_dir,
+        restore_key,
+        started_at: t0,
+    }
+}
+
+async fn verify_pitr_restored_db(
+    cli: &CliArgs,
+    psql: &mut PsqlSession,
+    pre_tables: &[TableReconciliation],
+    pending: PendingPitrVerify,
+) -> PitrCutoverDrillReport {
+    let budgets = AdapterBudgets {
+        max_rows: 100_000,
+        query_timeout: Duration::from_secs(120),
+        ..AdapterBudgets::default()
+    };
+    let cfg = open_scale_adapter_with_key(
+        &pending.restore_dir,
+        cli.max_frame_bytes,
+        pending.restore_key,
+    );
+    let adapter = ExperimentalEngineAdapter::open(cfg, budgets)
+        .await
+        .expect("reopen PITR-restored encrypted DB");
+    let mut sess = adapter
+        .open_session(
+            Credentials {
+                username: "migrator".to_string(),
+                password: SecretString::new("scale-mig-pass".to_string()),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("open session on PITR-restored DB without re-bootstrap");
+
+    let mut restored_telemetry = Vec::new();
+    for (spec, pre_t) in active_table_specs(cli.profile)
+        .iter()
+        .zip(pre_tables.iter())
+    {
+        assert_eq!(spec.name, pre_t.table);
+        let src_stats = stream_pg_table_stats(psql, spec, cli.read_chunk_size);
+        let tgt_stats = stream_varta_table_stats(&mut sess, spec, cli.read_chunk_size).await;
+        let (tel, _) = reconcile_table_parity(spec.name, &src_stats, &tgt_stats, 0);
+        assert_eq!(
+            tel.source_sha256, pre_t.source_sha256,
+            "source SHA-256 drifted during PITR verify on {}",
+            spec.name
+        );
+        assert_eq!(
+            tel.target_sha256, pre_t.target_sha256,
+            "PITR-restored target SHA-256 mismatch on {}",
+            spec.name
+        );
+        restored_telemetry.push(tel);
+    }
+    let restored_reconciliation_passed = ensure_reconciliation_passed(&restored_telemetry).is_ok();
+    assert!(
+        restored_reconciliation_passed,
+        "PITR-restored reconciliation must match pre-cutover snapshot"
+    );
+
+    let room_absent = if has_pi3(cli.profile) {
+        match sess
+            .execute_sql(
+                "SELECT id FROM pi3_rooms WHERE room_code = 'ROOM-POST-CUTOVER-PITR';",
+                Params::new(),
+            )
+            .await
+            .expect("verify post-cutover PITR room absent")
+        {
+            AdapterQueryResult::Rows { rows, .. } => rows.is_empty(),
+            other => panic!("unexpected result checking pi3_rooms post-cutover row: {other:?}"),
+        }
+    } else {
+        true
+    };
+    let link_absent = if has_beebly(cli.profile) {
+        match sess
+            .execute_sql(
+                "SELECT id FROM beebly_links WHERE slug = 'syn-post-cutover-pitr';",
+                Params::new(),
+            )
+            .await
+            .expect("verify post-cutover PITR link absent")
+        {
+            AdapterQueryResult::Rows { rows, .. } => rows.is_empty(),
+            other => panic!("unexpected result checking beebly_links post-cutover row: {other:?}"),
+        }
+    } else {
+        true
+    };
+    let post_cutover_row_absent = room_absent && link_absent;
+    assert!(
+        post_cutover_row_absent,
+        "post-cutover row must be absent after restore_pitr_to_commit_seq rollback"
+    );
+
+    let _ = sess.logout();
+    adapter.engine().shutdown_and_wait().await;
+    if !cli.keep_target {
+        let _ = std::fs::remove_dir_all(&pending.pre_bak_dir);
+        let _ = std::fs::remove_dir_all(&pending.forensic_dir);
+        let _ = std::fs::remove_dir_all(&pending.restore_dir);
+    }
+
+    let mut report = pending.report;
+    report.restored_reconciliation_passed = restored_reconciliation_passed;
+    report.post_cutover_row_absent = post_cutover_row_absent;
+    report.tables_verified = restored_telemetry.len();
+    report.elapsed_ms = pending.started_at.elapsed().as_millis();
+    report.passed = report.vdbk_v2_backup_verified
+        && report.wrong_key_rejected
+        && report.future_seq_rejected
+        && report.corrupt_manifest_rejected
+        && report.source_drift_rejected
+        && report.restored_reconciliation_passed
+        && report.post_cutover_row_absent
+        && report.pitr_restored_commit_seq == report.pre_cutover_seq;
+    let report_path = cli.output_dir.join("pitr_cutover_report.json");
+    atomic_write_json_fsync(&report_path, &report).expect("write pitr_cutover_report.json");
+    assert!(report.passed, "PITR cutover drill report failed");
+    println!(
+        "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile={} pre_cutover_seq={} restored_seq={} \
+         wrong_key_rejected=true future_seq_rejected=true corrupt_manifest_rejected=true \
+         source_drift_rejected=true restored_reconciled=true post_cutover_row_absent=true \
+         tables_verified={}",
+        report.app_profile,
+        report.pre_cutover_seq,
+        report.pitr_restored_commit_seq,
+        report.tables_verified
+    );
+    report
+}
+
 fn load_or_new_checkpoint(path: &Path) -> (ScaleCheckpoint, bool) {
     if path.exists() {
         let bytes = std::fs::read(path).expect("read checkpoint");
@@ -4095,9 +4574,11 @@ async fn main() {
         .await
         .expect("open encrypted varta-core");
     let pass = SecretString::new("scale-mig-pass".to_string());
-    adapter
-        .bootstrap_owner("migrator", &pass)
-        .expect("bootstrap owner");
+    match adapter.bootstrap_owner("migrator", &pass) {
+        Ok(_) => {}
+        Err(e) if resumed_from_checkpoint && e.error_code() == ErrorCode::AlreadyExists => {}
+        Err(e) => panic!("bootstrap owner failed: {e}"),
+    }
     let mut session = adapter
         .open_session(
             Credentials {
@@ -4366,6 +4847,31 @@ async fn main() {
         (None, None, None, None, None, Vec::new())
     };
     let cutover_rollback_ms = t_cut.elapsed().as_millis();
+    let peak_rss_kib = read_proc_status_kib("VmHWM:");
+    let final_rss_kib = read_proc_status_kib("VmRSS:");
+    let target_disk_bytes = dir_bytes(&cli.target_dir);
+
+    let pending_pitr = if cli.run_pitr_cutover_drill {
+        Some(run_pitr_cutover_phase_a(&cli, &mut psql, &mut session, &recon_report).await)
+    } else {
+        None
+    };
+    let pre_recon_tables_for_pitr = pending_pitr.as_ref().map(|_| recon_report.tables.clone());
+
+    let _ = session.logout();
+    adapter.engine().shutdown_and_wait().await;
+
+    let (pitr_cutover_verified, pitr_pre_cutover_seq, pitr_restored_commit_seq) =
+        if let (Some(pending), Some(pre_tables)) = (pending_pitr, pre_recon_tables_for_pitr) {
+            let pitr_report = verify_pitr_restored_db(&cli, &mut psql, &pre_tables, pending).await;
+            (
+                Some(pitr_report.passed),
+                Some(pitr_report.pre_cutover_seq),
+                Some(pitr_report.pitr_restored_commit_seq),
+            )
+        } else {
+            (None, None, None)
+        };
 
     let total_ms = t_total.elapsed().as_millis();
     let resumed_migration_ms = migrate_ms;
@@ -4381,9 +4887,6 @@ async fn main() {
     let reconciliation_ms = reconcile_ms;
     let reconciliation_rows_per_sec =
         ((actual_total_rows * 2) as f64) / ((reconciliation_ms.max(1) as f64) / 1000.0);
-    let peak_rss_kib = read_proc_status_kib("VmHWM:");
-    let final_rss_kib = read_proc_status_kib("VmRSS:");
-    let target_disk_bytes = dir_bytes(&cli.target_dir);
 
     println!(
         "THROUGHPUT_SUMMARY full_dataset_rows={full_dataset_end_to_end_load_rows} \
@@ -4450,6 +4953,9 @@ async fn main() {
         post_rollback_sequences_verified,
         post_rollback_sequence_checks,
         cutover_final_state,
+        pitr_cutover_verified,
+        pitr_pre_cutover_seq,
+        pitr_restored_commit_seq,
         tables: table_telemetry,
         passed: all_matched,
     };
@@ -4460,8 +4966,6 @@ async fn main() {
         serde_json::to_string(&report).expect("serialize scale report")
     );
 
-    let _ = session.logout();
-    adapter.engine().shutdown_and_wait().await;
     drop(psql);
     if !cli.keep_target {
         let _ = std::fs::remove_dir_all(&cli.target_dir);
