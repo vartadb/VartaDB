@@ -753,7 +753,7 @@ async fn m14_audit_and_cdc_isolation() {
 
 #[tokio::test]
 async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
-    let (_eng, sess) = open_authed(EngineConfig::default()).await;
+    let (eng, sess) = open_authed(EngineConfig::default()).await;
     sess.query_with_language(
         "CREATE TABLE t_par (id BIGINT PRIMARY KEY, val BIGINT NOT NULL);",
         Params::new(),
@@ -769,6 +769,10 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
     .await
     .unwrap();
     let s1 = sess.create_branch("__s1", None).unwrap().base_seq;
+    // Pin s1 strictly before dropping __s1 so background maintenance GC
+    // (auto_maintenance = true, temporal_retention_seqs = 0) cannot reclaim s1
+    // before or between the SQL and VartaQL as_of queries.
+    let s1_pin = sess.pin_temporal_seq(s1).unwrap();
     sess.drop_branch("__s1").unwrap();
 
     sess.query_with_language(
@@ -779,7 +783,9 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
     .await
     .unwrap();
 
-    // SQL AS OF SYSTEM TIME vs VartaQL .as_of()
+    // Positive control: explicit GC cycles while s1 is pinned retain s1 so
+    // SQL AS OF SYSTEM TIME and VartaQL .as_of() return exact parity.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
     let sql_rows = extract_rows(
         sess.query_with_language(
             &format!("SELECT id, val FROM t_par AS OF SYSTEM TIME {s1} WHERE id = 1;"),
@@ -789,6 +795,8 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
         .await
         .unwrap(),
     );
+    assert_eq!(eng.gc_versions().unwrap(), 0);
+    assert_eq!(eng.metrics().gc_versions_reclaimed, 0);
     let vql_rows = extract_rows(
         sess.query_with_language(
             &format!("t_par.as_of({s1}).where(id == 1).select(id, val)"),
@@ -800,6 +808,44 @@ async fn m14_sql_and_vartaql_as_of_and_branch_ddl_parity() {
     );
     assert_eq!(sql_rows, vql_rows);
     assert_eq!(sql_rows[0].get("val"), Some(&Value::Int(42)));
+
+    // Negative control: after unpinning s1 and running explicit GC (latest_seq > s1),
+    // both SQL AS OF SYSTEM TIME and VartaQL .as_of() fail closed with InvalidQuery.
+    sess.unpin_temporal(s1_pin).unwrap();
+    let _ = eng.gc_versions().unwrap();
+    // Check monotonic total so this cannot flake if background GC ran right after unpin.
+    assert!(
+        eng.metrics().gc_versions_reclaimed >= 1,
+        "expected GC to reclaim unpinned sequence {s1}"
+    );
+    let sql_err = sess
+        .query_with_language(
+            &format!("SELECT id, val FROM t_par AS OF SYSTEM TIME {s1} WHERE id = 1;"),
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sql_err.code, ErrorCode::InvalidQuery);
+    assert!(
+        sql_err.message.contains("already reclaimed")
+            && sql_err.message.contains("min_retained_seq"),
+        "unexpected SQL reclaimed error: {sql_err:?}"
+    );
+    let vql_err = sess
+        .query_with_language(
+            &format!("t_par.as_of({s1}).where(id == 1).select(id, val)"),
+            Params::new(),
+            QueryLanguage::VartaQl,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(vql_err.code, ErrorCode::InvalidQuery);
+    assert!(
+        vql_err.message.contains("already reclaimed")
+            && vql_err.message.contains("min_retained_seq"),
+        "unexpected VartaQL reclaimed error: {vql_err:?}"
+    );
 
     // SQL CREATE BRANCH / SHOW BRANCHES / DROP BRANCH
     sess.query_with_language("CREATE BRANCH sql_b;", Params::new(), QueryLanguage::Sql)
