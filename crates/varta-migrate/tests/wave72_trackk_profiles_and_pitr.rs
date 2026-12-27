@@ -41,15 +41,27 @@ fn owner_creds() -> Credentials {
 
 async fn open_encrypted(
     dir: &std::path::Path,
-    key: EncryptionKey,
+    encryption_key: EncryptionKey,
     bootstrap: bool,
 ) -> (
     ExperimentalEngineAdapter,
     varta_engine_adapter::AdapterSession,
 ) {
-    let adapter = ExperimentalEngineAdapter::open_on_disk(dir.to_path_buf(), key)
-        .await
-        .unwrap();
+    let cfg = varta_engine_adapter::EngineConfig {
+        durability: varta_engine_adapter::DurabilityMode::Disk {
+            data_dir: dir.to_path_buf(),
+            disk_config: varta_engine_adapter::DiskConfig {
+                encryption_key: Some(encryption_key),
+                ..varta_engine_adapter::DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        ..varta_engine_adapter::EngineConfig::default()
+    };
+    let adapter =
+        ExperimentalEngineAdapter::open(cfg, varta_engine_adapter::AdapterBudgets::default())
+            .await
+            .unwrap();
     let creds = owner_creds();
     if bootstrap {
         adapter
