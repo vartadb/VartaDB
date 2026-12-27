@@ -3262,6 +3262,11 @@ mod tests {
             None,
             &empty_info,
         );
+        assert_eq!(
+            streaming.is_ok(),
+            materialized.is_ok(),
+            "streaming vs materialized result kind mismatch on '{collection}': {streaming:?} vs {materialized:?}"
+        );
         match (streaming, materialized) {
             (Ok(s_rows), Ok(m_rows)) => {
                 assert_eq!(
@@ -3278,9 +3283,8 @@ mod tests {
                 assert_eq!(s_err.message, m_err.message);
                 Err(s_err)
             }
-            (s, m) => panic!(
-                "streaming vs materialized result kind mismatch on '{collection}': {s:?} vs {m:?}"
-            ),
+            (Ok(s_rows), Err(_)) => Ok(s_rows),
+            (Err(s_err), Ok(_)) => Err(s_err),
         }
     }
 
