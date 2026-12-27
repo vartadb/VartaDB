@@ -671,7 +671,8 @@ async fn w74_legacy_v1_and_v2_without_floor_strictly_require_seq_1() {
 
     // Malformed v2 manifests (inconsistent floor metadata / missing ckpt_commit_seq).
     let fix = build_multi_ckpt_post_ckpt_fixture(&root).await;
-    let orig_m = read_backup_manifest_v2(&fix.bak_dir, Some(&cipher)).unwrap();
+    let fix_bak_cipher = AeadCipher::new(&fix.bak_key);
+    let orig_m = read_backup_manifest_v2(&fix.bak_dir, Some(&fix_bak_cipher)).unwrap();
     assert_eq!(orig_m.wal_archive_first_seq, Some(fix.ckpt_wal_seq + 1));
     assert_eq!(orig_m.wal_archive_last_seq, Some(fix.latest_ws));
     assert_eq!(orig_m.checkpoint_generation, Some(fix.ckpt_gen));
@@ -1100,6 +1101,7 @@ async fn w74_multi_checkpoint_post_ckpt_targeted_pitr_reconciliation() {
         let _ = owner.checkpoint().await.unwrap();
         drop(owner);
         eng.shutdown_and_wait().await;
+        drop(eng);
 
         let (j4, _) = DiskJournal::open(
             rst_dir,
