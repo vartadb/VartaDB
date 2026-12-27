@@ -627,6 +627,8 @@ async fn core_interrupted_restore_wrong_key_sec_catalog_and_legacy_v1_populated(
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     fs::write(
         bak_v99.join("manifest.vdb"),
@@ -724,6 +726,8 @@ async fn core_interrupted_restore_wrong_key_sec_catalog_and_legacy_v1_populated(
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     fs::write(
         v1_bak.join("backup.vdb"),

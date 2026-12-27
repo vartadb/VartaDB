@@ -255,6 +255,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 0,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -268,6 +270,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -281,6 +285,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 0,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -294,6 +300,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: false,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -307,6 +315,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: false,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -320,6 +330,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 0,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -333,6 +345,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -346,6 +360,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -359,6 +375,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
         (
@@ -372,6 +390,8 @@ fn w65_disk_journal_open_rejects_malformed_v1_and_v2_manifests() {
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 1,
                 checkpoint_chunked: true,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             },
         ),
     ];

@@ -117,6 +117,8 @@ fn write_v1_backup(
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     let m_frame = encode_frame(
         MAGIC_MANIFEST,

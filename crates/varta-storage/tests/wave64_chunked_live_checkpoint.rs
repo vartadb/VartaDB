@@ -250,6 +250,8 @@ fn wave64_chunked_live_checkpoint_matrix_ordering_generation_and_failpoints() {
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: true,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     let bad_frame = encode_frame_with_version(
         MAGIC_MANIFEST,

@@ -954,7 +954,15 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        // Match `varta_storage::platform::sync_dir` fail-closed parity under `#![forbid(unsafe_code)]`.
+        // Note: NTFS directory-handle `FlushFileBuffers` is not performed here; Windows builds are
+        // NOT sudden-power-loss-certified for directory metadata durability.
+        if !dir.is_dir() {
+            return Err(VartaError::storage_error(format!(
+                "security catalog directory '{}' does not exist or is not a directory",
+                dir.display()
+            )));
+        }
     }
     Ok(())
 }

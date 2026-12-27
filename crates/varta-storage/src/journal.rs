@@ -208,6 +208,12 @@ pub struct Manifest {
     /// True when `checkpoint_file` points to a `VDLI` v2 chunked live checkpoint index.
     #[serde(default)]
     pub checkpoint_chunked: bool,
+    /// Monotonic floor of the persisted `security_catalog.vdb` format version (`W71-WIN-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_catalog_version: Option<u32>,
+    /// Monotonic floor of the persisted `security_catalog.vdb` generation (`W71-WIN-03`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_catalog_generation: Option<u64>,
 }
 
 /// Serializable MVCC version entry (preserving original commit sequence and tombstones).
@@ -509,6 +515,8 @@ impl DiskJournal {
                 wal_file: WAL_FILE.to_string(),
                 checkpoint_generation: 0,
                 checkpoint_chunked: false,
+                security_catalog_version: None,
+                security_catalog_generation: None,
             };
             write_manifest_file(&dir, &m, config.max_frame_bytes, cipher.as_ref())?;
             m
@@ -773,6 +781,8 @@ impl DiskJournal {
             wal_file: WAL_FILE.to_string(),
             checkpoint_generation: self.manifest.checkpoint_generation,
             checkpoint_chunked: false,
+            security_catalog_version: self.manifest.security_catalog_version,
+            security_catalog_generation: self.manifest.security_catalog_generation,
         };
         write_manifest_file(
             &self.dir,
@@ -798,6 +808,35 @@ impl DiskJournal {
     /// Returns the current manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Monotonically advances the mirrored security-catalog version and generation floor in
+    /// `manifest.vdb` (`W71-WIN-03`). Rejects attempts to lower an already-recorded floor.
+    pub fn advance_security_catalog_floor(&mut self, version: u32, generation: u64) -> Result<()> {
+        let cur_ver = self.manifest.security_catalog_version.unwrap_or(0);
+        let cur_gen = self.manifest.security_catalog_generation.unwrap_or(0);
+        if version < cur_ver || generation < cur_gen {
+            return Err(VartaError::corruption(format!(
+                "refusing to lower manifest security catalog floor ({cur_ver}, {cur_gen}) -> ({version}, {generation})"
+            )));
+        }
+        if version == cur_ver
+            && generation == cur_gen
+            && self.manifest.security_catalog_version.is_some()
+        {
+            return Ok(());
+        }
+        let mut new_manifest = self.manifest.clone();
+        new_manifest.security_catalog_version = Some(version);
+        new_manifest.security_catalog_generation = Some(generation);
+        write_manifest_file(
+            &self.dir,
+            &new_manifest,
+            self.max_frame_bytes,
+            self.cipher.as_ref(),
+        )?;
+        self.manifest = new_manifest;
+        Ok(())
     }
 
     /// Returns the data directory path.
@@ -862,6 +901,8 @@ impl DiskJournal {
             wal_file: WAL_FILE.to_string(),
             checkpoint_generation: generation,
             checkpoint_chunked: true,
+            security_catalog_version: self.manifest.security_catalog_version,
+            security_catalog_generation: self.manifest.security_catalog_generation,
         };
         write_manifest_file(
             &self.dir,
@@ -900,6 +941,8 @@ impl DiskJournal {
             wal_file: WAL_FILE.to_string(),
             checkpoint_generation: self.manifest.checkpoint_generation,
             checkpoint_chunked: false,
+            security_catalog_version: self.manifest.security_catalog_version,
+            security_catalog_generation: self.manifest.security_catalog_generation,
         };
         write_manifest_file(
             &self.dir,

@@ -138,7 +138,7 @@ async fn run_ab_profile(concurrent_checkpoint: bool) -> (u64, u64, u64, u64, u64
     let live = engine.liveness_snapshot(LivenessConfig::default());
     let ckpts = engine.metrics().checkpoints_completed;
     drop(sess);
-    drop(engine);
+    engine.shutdown_and_wait().await;
     let _ = fs::remove_dir_all(&dir);
     (
         p50,
@@ -226,7 +226,7 @@ async fn c2_100k_unique_persisted_documents_scale_and_encrypted_reopen() {
         }
         sess.checkpoint().await.unwrap();
         drop(sess);
-        drop(engine);
+        engine.shutdown_and_wait().await;
     }
 
     // Encrypted fresh reopen + count + secondary index verification.
@@ -281,6 +281,6 @@ async fn c2_100k_unique_persisted_documents_scale_and_encrypted_reopen() {
     );
 
     drop(sess2);
-    drop(engine2);
+    engine2.shutdown_and_wait().await;
     let _ = fs::remove_dir_all(&dir);
 }

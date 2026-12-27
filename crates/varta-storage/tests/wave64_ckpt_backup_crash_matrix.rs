@@ -699,6 +699,8 @@ fn crash_matrix_wal_reclamation_interruption_and_replay_bounds() {
             wal_file: "wal.log".to_string(),
             checkpoint_generation: 2,
             checkpoint_chunked: true,
+            security_catalog_version: None,
+            security_catalog_generation: None,
         };
         write_raw_manifest(
             &dir,
@@ -904,6 +906,8 @@ fn crash_matrix_v1_v2_upgrade_with_wal_tail_and_version_compat() {
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 1,
         checkpoint_chunked: true,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     write_raw_manifest(&d_v99, 99, &m99, cfg.max_frame_bytes, Some(&cipher));
     assert_eq!(
@@ -922,6 +926,8 @@ fn crash_matrix_v1_v2_upgrade_with_wal_tail_and_version_compat() {
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 1,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     write_raw_manifest(
         &d_bad_flag,

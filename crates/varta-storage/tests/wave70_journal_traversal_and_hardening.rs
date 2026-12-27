@@ -124,6 +124,8 @@ fn w70_journal_open_rejects_v1_checkpoint_file_and_wal_file_traversal() {
                     wal_file: "wal.log".to_string(),
                     checkpoint_generation: 0,
                     checkpoint_chunked: false,
+                    security_catalog_version: None,
+                    security_catalog_generation: None,
                 },
                 cipher.as_ref(),
             );
@@ -157,6 +159,8 @@ fn w70_journal_open_rejects_v1_checkpoint_file_and_wal_file_traversal() {
                     wal_file: (*bad).to_string(),
                     checkpoint_generation: 0,
                     checkpoint_chunked: false,
+                    security_catalog_version: None,
+                    security_catalog_generation: None,
                 },
                 cipher.as_ref(),
             );
@@ -184,6 +188,8 @@ fn w70_journal_open_rejects_v1_checkpoint_file_and_wal_file_traversal() {
                     wal_file: (*bad).to_string(),
                     checkpoint_generation: 1,
                     checkpoint_chunked: true,
+                    security_catalog_version: None,
+                    security_catalog_generation: None,
                 },
                 cipher.as_ref(),
             );
@@ -244,6 +250,8 @@ fn w70_journal_open_rejects_leaf_symlink_ckpt_and_wal() {
             wal_file: "wal.log".to_string(),
             checkpoint_generation: 0,
             checkpoint_chunked: false,
+            security_catalog_version: None,
+            security_catalog_generation: None,
         },
         Some(&cipher),
     );
@@ -262,6 +270,8 @@ fn w70_journal_open_rejects_leaf_symlink_ckpt_and_wal() {
             wal_file: "wal.log".to_string(),
             checkpoint_generation: 0,
             checkpoint_chunked: false,
+            security_catalog_version: None,
+            security_catalog_generation: None,
         },
         Some(&cipher),
     );

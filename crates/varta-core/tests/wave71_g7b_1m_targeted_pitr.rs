@@ -6,7 +6,7 @@
 //!      (zero silent truncation!) and excludes later commits & post-target DDL.
 //!    - `restore_pitr_to_wal_seq(latest_wal_seq)` recovers identically.
 //!    - Passing a legacy `WalEntry` archive containing DML with `commit_seq: None`
-//!      to `restore_pitr_to_commit_seq` fails closed (`ErrorCode::Unsupported`).
+//!      to `restore_pitr_to_commit_seq` fails closed (`ErrorCode::UnsupportedVersion`).
 //!    - Non-monotonic `commit_seq` fails closed (`ErrorCode::Corruption`).
 //!    - `target_commit_seq == 0` yields empty DB cleanly.
 //! 2. Heavy `1,000,000`-document targeted PITR (`#[ignore]`, `--release` on CI/lab host):

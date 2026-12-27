@@ -203,7 +203,7 @@ enum Commands {
         #[arg(long)]
         owner_password_file: Option<PathBuf>,
     },
-    /// Restore a verified encrypted backup (or PITR up to `--to-seq`) to a new directory.
+    /// Restore a verified encrypted backup (or PITR up to `--to-commit-seq` / `--to-wal-seq`) to a new directory.
     Restore {
         #[arg(long)]
         backup_dir: PathBuf,
@@ -213,7 +213,14 @@ enum Commands {
         target_dir: PathBuf,
         #[arg(long)]
         target_key_file: PathBuf,
-        #[arg(long)]
+        /// Target logical DML commit sequence (`EngineMetrics::latest_commit_seq`) for PITR.
+        #[arg(long, conflicts_with_all = ["to_wal_seq", "to_seq"])]
+        to_commit_seq: Option<u64>,
+        /// Target 1-based physical WAL frame sequence (`EngineMetrics::latest_wal_seq`) for PITR.
+        #[arg(long, conflicts_with_all = ["to_commit_seq", "to_seq"])]
+        to_wal_seq: Option<u64>,
+        /// Legacy alias for `--to-wal-seq` (NOT a DML CommitSeq; see `W71-PITR-SEQ-DRIFT`).
+        #[arg(long, conflicts_with_all = ["to_commit_seq", "to_wal_seq"])]
         to_seq: Option<u64>,
     },
     /// Read-only inspection of a VartaDB data directory.
@@ -1021,20 +1028,47 @@ async fn main() -> std::process::ExitCode {
             backup_key_file,
             target_dir,
             target_key_file,
+            to_commit_seq,
+            to_wal_seq,
             to_seq,
         } => (|| {
             let b_key =
                 EncryptionKey::load_from_file(&backup_key_file).map_err(|e| e.to_string())?;
             let t_key =
                 EncryptionKey::load_from_file(&target_key_file).map_err(|e| e.to_string())?;
-            let seq = varta_core::restore_pitr(
-                &backup_dir,
-                &target_dir,
-                Some(&b_key),
-                Some(&t_key),
-                to_seq,
-                false,
-            )
+            let seq = if let Some(cs) = to_commit_seq {
+                varta_core::restore_pitr_to_commit_seq(
+                    &backup_dir,
+                    &target_dir,
+                    Some(&b_key),
+                    Some(&t_key),
+                    cs,
+                    false,
+                )
+            } else if let Some(ws) = to_wal_seq {
+                varta_core::restore_pitr_to_wal_seq(
+                    &backup_dir,
+                    &target_dir,
+                    Some(&b_key),
+                    Some(&t_key),
+                    ws,
+                    false,
+                )
+            } else {
+                if to_seq.is_some() {
+                    eprintln!(
+                        "WARNING: --to-seq targets a 1-based WAL frame sequence (wal_seq), NOT a DML CommitSeq (W71-PITR-SEQ-DRIFT). Prefer --to-commit-seq or --to-wal-seq."
+                    );
+                }
+                varta_core::restore_pitr(
+                    &backup_dir,
+                    &target_dir,
+                    Some(&b_key),
+                    Some(&t_key),
+                    to_seq,
+                    false,
+                )
+            }
             .map_err(|e| e.to_string())?;
             println!("Restored backup to '{}' (seq={seq})", target_dir.display());
             Ok(())

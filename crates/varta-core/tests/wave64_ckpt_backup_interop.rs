@@ -328,6 +328,8 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     fs::write(
         legacy_bak_dir.join("backup.vdb"),

@@ -490,3 +490,228 @@ fn wave66_cli_backup_preserves_legacy_non_catalog_dir_compat() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn wave72_cli_restore_explicit_commit_seq_wal_seq_and_legacy_warning() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let root = temp_dir("pitr_flags");
+    let data_dir = root.join("data");
+    let bak_dir = root.join("bak");
+    let rst_cs = root.join("rst_cs");
+    let rst_ws = root.join("rst_ws");
+    let rst_legacy = root.join("rst_legacy");
+    let db_key_file = root.join("db.key");
+    let bak_key_file = root.join("bak.key");
+    let rst_key_file = root.join("rst.key");
+    let pw = SecretString::new("CliPitrOwner#2026!");
+
+    let db_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let rst_key = EncryptionKey::generate();
+    write_key_file(&db_key_file, &db_key);
+    write_key_file(&bak_key_file, &bak_key);
+    write_key_file(&rst_key_file, &rst_key);
+
+    let (target_cs, target_ws) = {
+        let engine = Engine::open(disk_cfg(data_dir.clone(), db_key.clone(), true))
+            .await
+            .unwrap();
+        engine.bootstrap_owner("owner", &pw).unwrap();
+        let owner = engine
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pw.clone(),
+            })
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE TABLE cli_t (_id TEXT PRIMARY KEY, v INT NOT NULL);",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE SEQUENCE cli_seq START 1 INCREMENT 1 NO CYCLE;",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "SELECT NEXTVAL('cli_seq') AS n;",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "INSERT INTO cli_t (_id, v) VALUES ('r1', 10);",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "INSERT INTO cli_t (_id, v) VALUES ('r2', 20);",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let m = engine.metrics();
+        assert!(m.latest_wal_seq > m.latest_commit_seq + 2);
+        // Post-target commit excluded from PITR target.
+        owner
+            .query_with_language(
+                "INSERT INTO cli_t (_id, v) VALUES ('r3', 30);",
+                Default::default(),
+                varta_core::QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .backup(&bak_dir, Some(bak_key.clone()), false)
+            .await
+            .unwrap();
+        drop(owner);
+        engine.shutdown_and_wait().await;
+        (m.latest_commit_seq, m.latest_wal_seq)
+    };
+
+    // Mutual exclusion checks.
+    let never_created = root.join("never_created");
+    for extra in [
+        vec!["--to-commit-seq", "1", "--to-wal-seq", "1"],
+        vec!["--to-commit-seq", "1", "--to-seq", "1"],
+        vec!["--to-wal-seq", "1", "--to-seq", "1"],
+    ] {
+        let mut args = vec![
+            "restore",
+            "--backup-dir",
+            bak_dir.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--target-dir",
+            never_created.to_str().unwrap(),
+            "--target-key-file",
+            rst_key_file.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(!out.status.success(), "conflicting PITR flags must fail");
+    }
+
+    // Explicit --to-commit-seq recovers 2 rows (excluding r3).
+    let out_cs = Command::new(bin)
+        .args([
+            "restore",
+            "--backup-dir",
+            bak_dir.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--target-dir",
+            rst_cs.to_str().unwrap(),
+            "--target-key-file",
+            rst_key_file.to_str().unwrap(),
+            "--to-commit-seq",
+            &target_cs.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_cs.status.success(),
+        "cli --to-commit-seq failed: {}",
+        String::from_utf8_lossy(&out_cs.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_cs.stdout).contains(&format!("seq={target_cs}")),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out_cs.stdout)
+    );
+
+    // Explicit --to-wal-seq recovers identically.
+    let out_ws = Command::new(bin)
+        .args([
+            "restore",
+            "--backup-dir",
+            bak_dir.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--target-dir",
+            rst_ws.to_str().unwrap(),
+            "--target-key-file",
+            rst_key_file.to_str().unwrap(),
+            "--to-wal-seq",
+            &target_ws.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ws.status.success(),
+        "cli --to-wal-seq failed: {}",
+        String::from_utf8_lossy(&out_ws.stderr)
+    );
+
+    // Legacy --to-seq prints explicit stderr warning about wal_seq / W71-PITR-SEQ-DRIFT.
+    let out_leg = Command::new(bin)
+        .args([
+            "restore",
+            "--backup-dir",
+            bak_dir.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--target-dir",
+            rst_legacy.to_str().unwrap(),
+            "--target-key-file",
+            rst_key_file.to_str().unwrap(),
+            "--to-seq",
+            &target_ws.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_leg.status.success(),
+        "cli --to-seq failed: {}",
+        String::from_utf8_lossy(&out_leg.stderr)
+    );
+    let leg_err = String::from_utf8_lossy(&out_leg.stderr);
+    assert!(
+        leg_err.contains("W71-PITR-SEQ-DRIFT") && leg_err.contains("--to-commit-seq"),
+        "expected legacy --to-seq warning, got: {leg_err}"
+    );
+
+    for d in [&rst_cs, &rst_ws, &rst_legacy] {
+        let eng = Engine::open(disk_cfg(d.clone(), rst_key.clone(), true))
+            .await
+            .unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pw.clone(),
+            })
+            .await
+            .unwrap();
+        let (_out, pos) = owner
+            .query_positional_with_sql_dialect(
+                "SELECT _id, v FROM cli_t ORDER BY _id;",
+                Default::default(),
+                varta_core::SqlDialect::Postgres,
+            )
+            .await
+            .unwrap();
+        let pos = pos.expect("expected positional rows from SELECT _id, v");
+        assert_eq!(pos.rows.len(), 2);
+        assert_eq!(pos.rows[0][0], varta_types::Value::String("r1".to_string()));
+        assert_eq!(pos.rows[1][0], varta_types::Value::String("r2".to_string()));
+        drop(owner);
+        eng.shutdown_and_wait().await;
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

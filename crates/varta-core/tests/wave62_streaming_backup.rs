@@ -314,6 +314,8 @@ async fn chunked_backup_positive_negative_tamper_and_legacy_v1_restore() {
         wal_file: "wal.log".to_string(),
         checkpoint_generation: 0,
         checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
     };
     let m_frame = encode_frame(
         MAGIC_MANIFEST,

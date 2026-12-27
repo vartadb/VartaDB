@@ -292,6 +292,40 @@ fn path_exists_or_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// Safely removes stale temporary security-catalog staging files left behind by prior `SIGKILL`
+/// crashes (`W71-HYG-01`). Only invoked strictly AFTER `DirectoryLock` is held and the
+/// authoritative `security_catalog.vdb` has been AEAD-validated and loaded. Never follows
+/// symlinks and never removes directories.
+fn sweep_stale_security_catalog_temps(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_sec_tmp = name_str.starts_with(".security_catalog.vdb.tmp.")
+            || name_str == "security_catalog.init.tmp";
+        if !is_sec_tmp {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            if let Err(err) = fs::remove_file(&path) {
+                tracing::warn!(
+                    target: "varta_audit",
+                    event = "security_catalog_tmp_sweep_failed",
+                    path = %path.display(),
+                    error = %err,
+                    "failed to remove stale security catalog temp file"
+                );
+            }
+        }
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1008,23 +1042,50 @@ impl Engine {
                         let marker_path = data_dir.join(SECURITY_CATALOG_INIT_MARKER);
                         let cat_present = path_exists_or_symlink(&cat_path);
                         let marker_present = path_exists_or_symlink(&marker_path);
+                        let (manifest_sec_ver, manifest_sec_gen) = disk_opened
+                            .as_ref()
+                            .map(|(j, _)| {
+                                (
+                                    j.manifest().security_catalog_version,
+                                    j.manifest().security_catalog_generation,
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        if (manifest_sec_ver.is_some() || manifest_sec_gen.is_some())
+                            && !cat_present
+                        {
+                            return Err(VartaError::corruption(
+                                "security catalog missing despite manifest security floor; refusing fail-open restart",
+                            ));
+                        }
                         if cat_present {
                             let Some(ref key) = disk_config.encryption_key else {
                                 return Err(VartaError::forbidden(
                                     "encryption key required to open encrypted security catalog",
                                 ));
                             };
-                            let min_required_version = if marker_present {
+                            let marker_ver = if marker_present {
                                 read_security_catalog_marker(&marker_path)?
                             } else {
                                 1
                             };
+                            let min_required_version =
+                                marker_ver.max(manifest_sec_ver.unwrap_or(1));
                             let loaded = SecurityManager::load_encrypted_catalog_any(
                                 config.security_config.clone(),
                                 &cat_path,
                                 key,
                                 min_required_version,
                             )?;
+                            if let Some(floor_gen) = manifest_sec_gen {
+                                if loaded.generation < floor_gen {
+                                    return Err(VartaError::corruption(format!(
+                                        "security catalog rollback detected: generation {} < manifest floor {floor_gen}",
+                                        loaded.generation
+                                    )));
+                                }
+                            }
+                            sweep_stale_security_catalog_temps(data_dir);
                             if loaded.format_version == 1 {
                                 tracing::warn!(
                                     target: "varta_audit",
@@ -1823,6 +1884,14 @@ impl Engine {
                 &marker_path,
                 SECURITY_CATALOG_V2_MARKER_BYTES,
             )?;
+        }
+        // Mirror monotonic security-catalog version/generation floor into manifest.vdb
+        // strictly after catalog & marker are authoritative (`W71-WIN-03`).
+        if let Some(ref journal_arc) = self.inner.journal {
+            let mut guard = journal_arc
+                .lock()
+                .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+            guard.advance_security_catalog_floor(SECURITY_CATALOG_V2_FORMAT_VERSION, next_gen)?;
         }
         Ok(next_gen)
     }
@@ -3539,6 +3608,10 @@ impl Engine {
     ///
     /// This guarantees that no detached background task retains a strong `Arc<EngineInner>`
     /// holding the database directory lock after the caller drops its last `Engine`/`Session`.
+    ///
+    /// Embedded callers that reopen the same data directory immediately in-process MUST await
+    /// this method before calling `Engine::open` again (`W71-LIFE-01`); relying solely on `Drop`
+    /// triggers asynchronous task abort and can transiently encounter a fail-closed lock error.
     pub async fn shutdown_and_wait(&self) {
         self.inner
             .shutting_down
@@ -6415,7 +6488,16 @@ fn restore_pitr_inner(
             let ckpt_name = validate_wal_archive_name(
                 manifest.checkpoint_file.as_deref().unwrap_or("backup.vdb"),
             )?;
-            let b_file = fs::File::open(backup_dir.join(ckpt_name)).map_err(|e| {
+            let ckpt_path = backup_dir.join(ckpt_name);
+            if fs::symlink_metadata(&ckpt_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(VartaError::corruption(format!(
+                    "backup payload '{ckpt_name}' must not be a symlink"
+                )));
+            }
+            let b_file = fs::File::open(&ckpt_path).map_err(|e| {
                 VartaError::corruption(format!("backup payload '{ckpt_name}' missing: {e}"))
             })?;
             let mut b_reader = BufReader::new(b_file);
@@ -6473,6 +6555,14 @@ fn restore_pitr_inner(
     let wal_archive: Option<PathBuf> = match wal_archive_declared {
         Some(ref name) => {
             let path = backup_dir.join(name);
+            if fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(VartaError::corruption(format!(
+                    "backup WAL archive '{name}' must not be a symlink"
+                )));
+            }
             if !path.exists() {
                 return Err(VartaError::corruption(format!(
                     "backup manifest declares WAL archive '{name}', but file is missing"
@@ -6482,6 +6572,14 @@ fn restore_pitr_inner(
         }
         None if !is_v2_manifest => {
             let legacy_wal = backup_dir.join("wal_archive.log");
+            if fs::symlink_metadata(&legacy_wal)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(VartaError::corruption(
+                    "legacy backup WAL archive 'wal_archive.log' must not be a symlink",
+                ));
+            }
             legacy_wal.exists().then_some(legacy_wal)
         }
         None => None,
@@ -6582,6 +6680,10 @@ fn restore_pitr_inner(
         Ok(())
     }
 
+    let restored_sec_floor = restored_sec_cat
+        .as_ref()
+        .map(|(loaded, _)| (loaded.format_version, loaded.generation));
+
     // For v2 chunked backups, pre-open reader BEFORE creating target_dir so unexpected extra
     // chunk files fail closed without touching target_dir.
     let v2_manifest_holder: Option<BackupManifestV2> = match ckpt_source {
@@ -6624,6 +6726,8 @@ fn restore_pitr_inner(
                         wal_file: "wal.log".to_string(),
                         checkpoint_generation: 0,
                         checkpoint_chunked: false,
+                        security_catalog_version: restored_sec_floor.map(|(v, _)| v),
+                        security_catalog_generation: restored_sec_floor.map(|(_, g)| g),
                     };
                     let tm_payload = serde_json::to_vec(&target_manifest).map_err(|e| {
                         VartaError::internal(format!("restore manifest error: {e}"))
@@ -6661,6 +6765,8 @@ fn restore_pitr_inner(
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: restored_gen,
                 checkpoint_chunked: true,
+                security_catalog_version: restored_sec_floor.map(|(v, _)| v),
+                security_catalog_generation: restored_sec_floor.map(|(_, g)| g),
             };
             let tm_payload = serde_json::to_vec(&target_manifest)
                 .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
@@ -6737,6 +6843,8 @@ fn restore_pitr_inner(
                 wal_file: "wal.log".to_string(),
                 checkpoint_generation: 0,
                 checkpoint_chunked: false,
+                security_catalog_version: restored_sec_floor.map(|(v, _)| v),
+                security_catalog_generation: restored_sec_floor.map(|(_, g)| g),
             };
             let tm_payload = serde_json::to_vec(&target_manifest)
                 .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
@@ -6803,6 +6911,8 @@ fn restore_pitr_inner(
         wal_file: "wal.log".to_string(),
         checkpoint_generation: restored_gen,
         checkpoint_chunked: true,
+        security_catalog_version: restored_sec_floor.map(|(v, _)| v),
+        security_catalog_generation: restored_sec_floor.map(|(_, g)| g),
     };
     let tm_payload = serde_json::to_vec(&target_manifest)
         .map_err(|e| VartaError::internal(format!("restore manifest error: {e}")))?;
