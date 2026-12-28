@@ -1,0 +1,42 @@
+name: W82-A2 Track S — Provisional Alpha 3 Integration Sandbox
+
+on:
+  push:
+    branches: [p3/w82a2-alpha3-integration-sandbox]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  sandbox-verify:
+    name: fmt, clippy & integrated Alpha 3 regression suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+      - name: Verify Cargo.lock unchanged vs RC12
+        run: |
+          ACT="$(tr -d '\r' < Cargo.lock | sha256sum | awk '{print $1}')"
+          echo "cargo_lock_lf_sha256=$ACT"
+          test "$ACT" = "dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515"
+      - name: Clippy (--workspace --all-targets -- -D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Integrated Alpha 3 tests (Tracks H/I/K/L/R)
+        run: |
+          cargo test --locked -p varta-server --test v1_studio_routes --test adr0038_session_registry
+          cargo test --locked -p varta-cli --test wave73_unified_session_registry
+          cargo test --locked -p varta-core --test wave64_native_jsonb --test wave64_pg_app_compat --test wave65_pg_compat_p2
+          cargo test --locked -p varta-query --test s04_vartaql_conformance
+          cargo test --locked -p varta-migrate
+          cargo test --locked -p varta-types -p varta-sql -p varta-mysqlwire-proto -p varta-cache-proto
