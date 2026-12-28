@@ -83,6 +83,10 @@ async fn td03_selective_insert_update_delete_compensation() {
     )
     .await
     .unwrap();
+    // Hold a pre-insert snapshot strictly before `tx1.commit()` (latest_seq=0) so
+    // background maintenance GC (`auto_maintenance = true`, `temporal_retention_seqs = 0`)
+    // cannot reclaim prior images for `seq_ins`/`seq_upd`/`seq_del`/`seq_i2` previews.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_ins = tx1.commit().await.unwrap();
 
     // 2. Update -> undo restores prior value 10
@@ -194,9 +198,13 @@ async fn td03_selective_insert_update_delete_compensation() {
     );
     assert!(rows_i2.is_empty());
 
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
+
     // Original insert seq_ins had later mutations on i1 -> conflict
     let prv_old = owner.preview_undo(seq_ins, None, None, 4_000).unwrap();
     assert!(!prv_old.conflicts.is_empty());
+    owner.rollback_managed(_retention_pin).unwrap();
 
     // Audit chain intact and contains undo events
     assert!(eng.verify_audit_chain().is_ok());
@@ -204,7 +212,7 @@ async fn td03_selective_insert_update_delete_compensation() {
 
 #[tokio::test]
 async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
-    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
     owner
         .query_with_language(
             "CREATE TABLE kv (_id TEXT PRIMARY KEY, val INT NOT NULL);",
@@ -242,6 +250,9 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
         )
         .await
         .unwrap();
+    // Pin the pre-update snapshot strictly before `tx_k1.commit()` so background
+    // maintenance GC cannot reclaim `k1`'s prior image before `preview_undo`/`execute_undo`.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_k1 = tx_k1.commit().await.unwrap();
 
     // Unrelated subsequent transaction mutates k2 ONLY
@@ -254,6 +265,9 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
         .await
         .unwrap();
 
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
+
     // Selective undo of seq_k1 MUST succeed despite global seq advancing
     let prv = owner.preview_undo(seq_k1, None, None, 1_000).unwrap();
     assert!(prv.conflicts.is_empty());
@@ -261,6 +275,7 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
     owner
         .execute_undo(&prv.undo_preview_id, "undo-k1", 1_020)
         .unwrap();
+    owner.rollback_managed(_retention_pin).unwrap();
 
     let rows = extract_rows(
         owner
@@ -277,7 +292,7 @@ async fn td03_same_record_conflict_vs_unrelated_txn_succeeds() {
 
 #[tokio::test]
 async fn td03_mixed_valid_and_conflicting_records_atomic() {
-    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
     owner
         .query_with_language(
             "CREATE TABLE batch (_id TEXT PRIMARY KEY, val INT NOT NULL);",
@@ -321,6 +336,12 @@ async fn td03_mixed_valid_and_conflicting_records_atomic() {
     )
     .await
     .unwrap();
+    // Hold an active pre-batch snapshot strictly before `tx.commit()` (while `tx`
+    // itself pins that snapshot in `active_snapshots`) so background maintenance GC
+    // (`auto_maintenance = true`, `temporal_retention_seqs = 0`) cannot reclaim
+    // `r1`/`r2`'s prior images or advance `min_retained_seq` to `seq_batch` before
+    // `preview_undo` and `execute_undo` inspect `seq_batch`.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_batch = tx.commit().await.unwrap();
 
     // Subsequent update on r2 only
@@ -333,6 +354,10 @@ async fn td03_mixed_valid_and_conflicting_records_atomic() {
         .await
         .unwrap();
 
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing,
+    // deterministically preserving `seq_batch`'s before-images for undo inspection.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
+
     let prv = owner.preview_undo(seq_batch, None, None, 1_000).unwrap();
     assert_eq!(prv.conflicts.len(), 1);
     approver.approve_undo(&prv.undo_preview_id, 1_010).unwrap();
@@ -340,6 +365,7 @@ async fn td03_mixed_valid_and_conflicting_records_atomic() {
         .execute_undo(&prv.undo_preview_id, "undo-batch", 1_020)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
+    owner.rollback_managed(_retention_pin).unwrap();
 
     // r1 MUST remain 10 (no partial undo)
     let r1 = extract_rows(
@@ -385,7 +411,14 @@ async fn td03_idempotency_and_expired_history_fail_closed() {
     )
     .await
     .unwrap();
+    // Pin the pre-update snapshot strictly before `tx.commit()` for the positive
+    // preview/approve/execute/idempotency assertions, then release it strictly
+    // before the intentional GC-expiration negative control below.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_u = tx.commit().await.unwrap();
+
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
 
     let prv = owner.preview_undo(seq_u, None, None, 1_000).unwrap();
     approver.approve_undo(&prv.undo_preview_id, 1_010).unwrap();
@@ -408,6 +441,10 @@ async fn td03_idempotency_and_expired_history_fail_closed() {
         .execute_undo(&prv.undo_preview_id, "req-idem-2", 1_040)
         .unwrap_err();
     assert_eq!(reuse_err.code, ErrorCode::Conflict);
+
+    // Release pin strictly before forcing GC so the expired-history negative control
+    // runs unpinned (unlike removing the pin altogether in Wave 18 `a2e711ee`).
+    owner.rollback_managed(_retention_pin).unwrap();
 
     // Force GC and verify expired history fails closed
     let _ = eng.gc_versions();
@@ -432,7 +469,7 @@ async fn td03_idempotency_and_expired_history_fail_closed() {
 
 #[tokio::test]
 async fn td03_vartarules_and_fk_enforcement() {
-    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
     owner
         .query_with_language(
             "CREATE TABLE vault (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
@@ -463,6 +500,9 @@ async fn td03_vartarules_and_fk_enforcement() {
         )
         .await
         .unwrap();
+    // Pin the pre-deposit snapshot strictly before `tx_dep.commit()` so background
+    // maintenance GC cannot expire `seq_dep` across either undo attempt.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_dep = tx_dep.commit().await.unwrap();
 
     // Activate TD02 rule AFTER seq_dep requiring SUM(bal) >= 500
@@ -472,6 +512,9 @@ async fn td03_vartarules_and_fk_enforcement() {
             "SELECT FALSE FROM vault HAVING SUM(bal) < 500",
         )
         .unwrap();
+
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
 
     // Undoing seq_dep would restore bal=100 < 500 -> MUST fail atomically with ConstraintViolation!
     let prv = owner.preview_undo(seq_dep, None, None, 1_000).unwrap();
@@ -500,6 +543,7 @@ async fn td03_vartarules_and_fk_enforcement() {
     owner
         .execute_undo(&prv2.undo_preview_id, "undo-rule-ok", 2_020)
         .unwrap();
+    owner.rollback_managed(_retention_pin).unwrap();
     let rows2 = extract_rows(
         owner
             .query_with_language(
@@ -785,6 +829,9 @@ async fn td03_r01_durable_idempotency_crash_replay_and_payload_mismatch() {
         )
         .await
         .unwrap();
+        // Pin pre-tx1 snapshot strictly before `tx1.commit()` so background maintenance
+        // GC cannot expire `seq1` or `seq2` before `preview_undo`/`execute_undo`.
+        let _retention_pin = owner.begin_managed().unwrap();
         let seq1 = tx1.commit().await.unwrap();
 
         let mut tx2 = owner
@@ -799,6 +846,9 @@ async fn td03_r01_durable_idempotency_crash_replay_and_payload_mismatch() {
         .await
         .unwrap();
         let seq2 = tx2.commit().await.unwrap();
+
+        // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+        assert_eq!(eng.gc_versions().unwrap(), 0);
 
         let prv1 = owner.preview_undo(seq1, None, None, 1_000).unwrap();
         let prv2 = owner.preview_undo(seq2, None, None, 1_000).unwrap();
@@ -817,6 +867,7 @@ async fn td03_r01_durable_idempotency_crash_replay_and_payload_mismatch() {
             .execute_undo(&prv2_id, "r01-req-1", 1_030)
             .unwrap_err();
         assert_eq!(mismatch.code, ErrorCode::Conflict);
+        owner.rollback_managed(_retention_pin).unwrap();
     }
 
     // Reopen from encrypted WAL (crash/restart) and replay same request_id
@@ -831,7 +882,7 @@ async fn td03_r01_durable_idempotency_crash_replay_and_payload_mismatch() {
 
 #[tokio::test]
 async fn td03_r02_approval_security_barriers_and_rule_change() {
-    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
     owner
         .query_with_language(
             "CREATE TABLE r02 (_id TEXT PRIMARY KEY, bal INT NOT NULL);",
@@ -860,7 +911,13 @@ async fn td03_r02_approval_security_barriers_and_rule_change() {
     )
     .await
     .unwrap();
+    // Pin pre-update snapshot strictly before `tx.commit()` so background maintenance
+    // GC cannot expire `seq_up` across all three preview/execute barriers.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_up = tx.commit().await.unwrap();
+
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
 
     // 1. Expired approval TTL rejected
     let prv_exp = owner.preview_undo(seq_up, None, None, 1_000).unwrap();
@@ -905,6 +962,7 @@ async fn td03_r02_approval_security_barriers_and_rule_change() {
     }
     let r0 = handles.remove(0).await.unwrap();
     let r1 = handles.remove(0).await.unwrap();
+    owner_arc.rollback_managed(_retention_pin).unwrap();
     assert!(
         (r0.is_ok() && r1.is_err()) || (r1.is_ok() && r0.is_err()),
         "exactly one concurrent undo with distinct request_id should succeed: r0={r0:?}, r1={r1:?}"
@@ -913,7 +971,7 @@ async fn td03_r02_approval_security_barriers_and_rule_change() {
 
 #[tokio::test]
 async fn td03_r03_retention_boundary_reinsert_compensation_of_compensation_and_nested_branch() {
-    let (_eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
+    let (eng, owner, approver) = open_with_approver(EngineConfig::default()).await;
     owner
         .query_with_language(
             "CREATE TABLE r03_a (_id TEXT PRIMARY KEY, val INT NOT NULL);",
@@ -953,6 +1011,9 @@ async fn td03_r03_retention_boundary_reinsert_compensation_of_compensation_and_n
         )
         .await
         .unwrap();
+    // Pin pre-delete snapshot strictly before `tx_del.commit()` so background maintenance
+    // GC cannot expire `seq_del`, `seq_multi`, or the compensation commit before preview.
+    let _retention_pin = owner.begin_managed().unwrap();
     let seq_del = tx_del.commit().await.unwrap();
 
     let mut tx_reins = owner
@@ -1013,6 +1074,9 @@ async fn td03_r03_retention_boundary_reinsert_compensation_of_compensation_and_n
         .execute_undo(&prv_m.undo_preview_id, "r03-multi", 2_020)
         .unwrap();
 
+    // Positive control: explicit GC while `_retention_pin` is held reclaims nothing.
+    assert_eq!(eng.gc_versions().unwrap(), 0);
+
     // Compensate the compensation transaction itself -> restores (50, 60)!
     let prv_comp = owner
         .preview_undo(comp_out.compensating_commit_seq, None, None, 3_000)
@@ -1023,6 +1087,7 @@ async fn td03_r03_retention_boundary_reinsert_compensation_of_compensation_and_n
     owner
         .execute_undo(&prv_comp.undo_preview_id, "r03-comp-of-comp", 3_020)
         .unwrap();
+    owner.rollback_managed(_retention_pin).unwrap();
 
     let a_rows = extract_rows(
         owner
