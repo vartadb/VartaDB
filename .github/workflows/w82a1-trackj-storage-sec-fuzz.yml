@@ -62,7 +62,7 @@ jobs:
       - name: Validate inputs, corpus baseline, and record environment
         run: |
           set -euo pipefail
-          SECS="${{ inputs.duration_secs }}"
+          SECS="${{ inputs.duration_secs || '300' }}"
           if ! [[ "$SECS" =~ ^[0-9]+$ ]] || [ "$SECS" -lt 1 ] || [ "$SECS" -gt 3600 ]; then
             echo "ERROR: duration_secs must be an integer in 1..=3600 (got '$SECS')" >&2
             exit 2
@@ -121,7 +121,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}/varta-fuzz-tmp
         run: |
           set -euo pipefail
-          SECS="${{ inputs.duration_secs }}"
+          SECS="${{ inputs.duration_secs || '300' }}"
           trap 'rc=$?; {
             echo "### Fuzz Result: ${{ matrix.target }} (exit=$rc, max_total_time=${SECS}s, sanitizer=address)"
             grep -E "Done [0-9]+ runs|stat::number_of_executed_units|stat::average_exec_per_sec|stat::peak_rss_mb|cov: |ft: " "artifacts/fuzz/${{ matrix.target }}.log" | tail -n 20 || true
@@ -135,6 +135,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
+          mkdir -p artifacts/fuzz
           LOG="artifacts/fuzz/${{ matrix.target }}.log"
           if [ ! -f "$LOG" ]; then
             LOG="artifacts/fuzz/${{ matrix.target }}_smoke.log"
