@@ -1046,6 +1046,15 @@ impl SessionRegistry {
         }
     }
 
+    /// Returns `true` if this registry dispatches cancellations into the exact same
+    /// [`ActiveQueryRegistry`] allocation as `other`.
+    #[must_use]
+    pub fn shares_active_query_registry(&self, other: &Arc<ActiveQueryRegistry>) -> bool {
+        self.active_queries
+            .as_ref()
+            .is_some_and(|bound| Arc::ptr_eq(bound, other))
+    }
+
     /// Returns the number of currently registered sessions.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -2317,5 +2326,20 @@ mod tests {
         assert_eq!(reg.tenant_map_len(), 0);
         assert_eq!(reg.protocol_map_len(), 0);
         assert!(reg.invariant_holds());
+    }
+
+    #[test]
+    fn shares_active_query_registry_checks_pointer_identity() {
+        let aq1 = Arc::new(ActiveQueryRegistry::default());
+        let aq2 = Arc::new(ActiveQueryRegistry::default());
+        let bound = SessionRegistry::with_active_query_registry(
+            SessionRegistryConfig::default(),
+            Arc::clone(&aq1),
+        );
+        let unbound = SessionRegistry::new(8);
+
+        assert!(bound.shares_active_query_registry(&aq1));
+        assert!(!bound.shares_active_query_registry(&aq2));
+        assert!(!unbound.shares_active_query_registry(&aq1));
     }
 }
