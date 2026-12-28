@@ -8,6 +8,9 @@ defaults:
     shell: bash
 
 on:
+  push:
+    branches:
+      - p3/w82a1-alpha3-storage-security-fuzz
   workflow_dispatch:
     inputs:
       duration_secs:
