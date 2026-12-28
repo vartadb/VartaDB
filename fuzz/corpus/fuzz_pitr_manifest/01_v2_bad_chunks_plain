@@ -1,0 +1,2 @@
+
+{"format_version": 2, "encrypted": false, "checkpoint_seq": 2, "chunk_size_bytes": 512, "total_payload_bytes": 0, "chunk_chain_sha256": "BAD", "chunks": [{"index": 0, "file_name": "../x.vdb", "plain_len": 1, "sha256": "0"}], "wal_archive_file": null, "has_security_catalog": false}
