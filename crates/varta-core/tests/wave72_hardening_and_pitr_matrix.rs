@@ -841,9 +841,26 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
         eng.shutdown_and_wait().await;
         (seq, cs)
     };
+    assert_eq!(ckpt_only_cs, cs_latest);
+    assert_eq!(ckpt_only_seq, ws_latest);
+    assert!(ckpt_only_seq > ckpt_only_cs);
     let no_wal_manifest =
         varta_storage::read_backup_manifest_v2(&bak_no_wal, Some(&cipher)).unwrap();
     assert!(no_wal_manifest.wal_archive_file.is_none());
+    assert_eq!(no_wal_manifest.checkpoint_commit_seq, Some(ckpt_only_cs));
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_no_wal,
+            &rst_neg,
+            Some(&bak_key),
+            Some(&rst_key_2),
+            ckpt_only_seq,
+            false
+        )
+        .expect_err("WAL seq exceeding checkpoint_commit_seq must fail NotFound")
+        .code,
+        ErrorCode::NotFound
+    );
     assert_eq!(
         restore_pitr_to_commit_seq(
             &bak_no_wal,

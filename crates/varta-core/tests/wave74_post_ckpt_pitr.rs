@@ -570,6 +570,21 @@ async fn w74_target_commit_seq_zero_rejected() {
     assert_eq!(err.code, ErrorCode::InvalidQuery);
     assert!(!rst_dir.exists());
 
+    // Pre-existing empty target_dir must also fail closed and remain completely empty.
+    let rst_empty = root.join("rst_zero_empty");
+    fs::create_dir_all(&rst_empty).unwrap();
+    let err_empty = restore_pitr_to_commit_seq(
+        &fix.bak_dir,
+        &rst_empty,
+        Some(&fix.bak_key),
+        Some(&rst_key),
+        0,
+        false,
+    )
+    .expect_err("target_commit_seq == 0 on empty dir must fail closed with InvalidQuery");
+    assert_eq!(err_empty.code, ErrorCode::InvalidQuery);
+    assert!(fs::read_dir(&rst_empty).unwrap().next().is_none());
+
     // Direct storage helpers must also reject target_commit_seq == 0.
     let wal_path = fix.bak_dir.join("wal_archive.log");
     let bak_cipher = AeadCipher::new(&fix.bak_key);
@@ -1764,4 +1779,371 @@ mod sigkill_post_ckpt {
 
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[tokio::test]
+async fn w74_post_ckpt_reopen_preserves_commit_seq_and_rejects_corrupt_meta() {
+    let root = temp_dir("reopen_ckpt_cs");
+    let src_dir = root.join("src");
+    let bak_empty_wal = root.join("bak_empty_wal");
+    let bak_post_reopen = root.join("bak_post_reopen");
+    let rst_floor = root.join("rst_floor");
+    let rst_after = root.join("rst_after");
+    let rst_neg = root.join("rst_neg");
+    let src_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let dst_key = EncryptionKey::generate();
+    let owner_pw = SecretString::new("W74ReopenOwner#2026!");
+
+    // 1. Interleaved DDL + NEXTVAL + DML -> checkpoint -> reopen preserves CommitSeq != WalSeq.
+    let (ckpt_wal_seq, ckpt_cs) = {
+        let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+            .await
+            .unwrap();
+        eng.bootstrap_owner("owner", &owner_pw).unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE TABLE t_reopen (_id TEXT PRIMARY KEY, v INT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE SEQUENCE s_reopen START 1 INCREMENT 1 NO CYCLE;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('s_reopen') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        owner
+            .query_with_language(
+                "INSERT INTO t_reopen (_id, v) VALUES ('r1', 10);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('s_reopen') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        owner
+            .query_with_language(
+                "INSERT INTO t_reopen (_id, v) VALUES ('r2', 20);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let ws = owner.checkpoint().await.unwrap();
+        let cs = eng.metrics().latest_commit_seq;
+        assert_eq!(eng.metrics().latest_wal_seq, ws);
+        assert!(ws > cs + 2, "expected DDL+seq drift ws={ws} cs={cs}");
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        (ws, cs)
+    };
+
+    // Reopen: metrics must keep latest_commit_seq == ckpt_cs (NOT ckpt_wal_seq), immediate
+    // backup must have matching checkpoint_commit_seq, and the next DML commit must advance
+    // CommitSeq to ckpt_cs + 1.
+    let next_cs = {
+        let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+            .await
+            .unwrap();
+        let m = eng.metrics();
+        assert_eq!(m.latest_commit_seq, ckpt_cs);
+        assert_eq!(m.latest_wal_seq, ckpt_wal_seq);
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        let bak_ret = owner
+            .backup_chunked(&bak_empty_wal, Some(bak_key.clone()), false, 4096)
+            .await
+            .unwrap();
+        assert_eq!(bak_ret, ckpt_wal_seq);
+
+        owner
+            .query_with_language(
+                "INSERT INTO t_reopen (_id, v) VALUES ('r3', 30);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let cs_after = eng.metrics().latest_commit_seq;
+        assert_eq!(cs_after, ckpt_cs + 1);
+        let bak_after_ret = owner
+            .backup_chunked(&bak_post_reopen, Some(bak_key.clone()), false, 4096)
+            .await
+            .unwrap();
+        assert_eq!(bak_after_ret, cs_after);
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        cs_after
+    };
+
+    let bak_cipher = AeadCipher::new(&bak_key);
+    let empty_manifest = read_backup_manifest_v2(&bak_empty_wal, Some(&bak_cipher)).unwrap();
+    assert!(empty_manifest.wal_archive_file.is_none());
+    assert_eq!(empty_manifest.checkpoint_seq, ckpt_wal_seq);
+    assert_eq!(empty_manifest.checkpoint_commit_seq, Some(ckpt_cs));
+
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_empty_wal,
+            &rst_floor,
+            Some(&bak_key),
+            Some(&dst_key),
+            ckpt_cs,
+            false
+        )
+        .unwrap(),
+        ckpt_cs
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_empty_wal,
+            &rst_neg,
+            Some(&bak_key),
+            Some(&dst_key),
+            ckpt_wal_seq,
+            false
+        )
+        .expect_err("WAL seq must not satisfy commit_seq PITR on no-WAL backup")
+        .code,
+        ErrorCode::NotFound
+    );
+    assert!(!rst_neg.exists());
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_post_reopen,
+            &rst_after,
+            Some(&bak_key),
+            Some(&dst_key),
+            next_cs,
+            false
+        )
+        .unwrap(),
+        next_cs
+    );
+    let cycle_ws = {
+        let eng = Engine::open(disk_cfg(rst_after.clone(), dst_key.clone()))
+            .await
+            .unwrap();
+        assert_eq!(eng.metrics().latest_commit_seq, next_cs);
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            single_int(
+                owner
+                    .query_with_language(
+                        "SELECT COUNT(*) AS c FROM t_reopen;",
+                        Params::new(),
+                        QueryLanguage::Sql,
+                    )
+                    .await
+                    .unwrap(),
+                "c",
+            ),
+            3
+        );
+        // Repeated backup -> restore -> checkpoint -> reopen -> backup -> restore cycle.
+        let ws = owner.checkpoint().await.unwrap();
+        assert!(ws > next_cs);
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        ws
+    };
+    let bak_cycle2 = root.join("bak_cycle2");
+    let rst_cycle2 = root.join("rst_cycle2");
+    {
+        let eng = Engine::open(disk_cfg(rst_after.clone(), dst_key.clone()))
+            .await
+            .unwrap();
+        let m = eng.metrics();
+        assert_eq!(m.latest_commit_seq, next_cs);
+        assert_eq!(m.latest_wal_seq, cycle_ws);
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            owner
+                .backup_chunked(&bak_cycle2, Some(bak_key.clone()), false, 4096)
+                .await
+                .unwrap(),
+            cycle_ws
+        );
+        drop(owner);
+        eng.shutdown_and_wait().await;
+    }
+    let cycle2_manifest = read_backup_manifest_v2(&bak_cycle2, Some(&bak_cipher)).unwrap();
+    assert!(cycle2_manifest.wal_archive_file.is_none());
+    assert_eq!(cycle2_manifest.checkpoint_seq, cycle_ws);
+    assert_eq!(cycle2_manifest.checkpoint_commit_seq, Some(next_cs));
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_cycle2,
+            &rst_cycle2,
+            Some(&bak_key),
+            Some(&dst_key),
+            next_cs,
+            false
+        )
+        .unwrap(),
+        next_cs
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_cycle2,
+            &rst_neg,
+            Some(&bak_key),
+            Some(&dst_key),
+            cycle_ws,
+            false
+        )
+        .expect_err("repeated cycle WAL seq must fail NotFound for commit_seq PITR")
+        .code,
+        ErrorCode::NotFound
+    );
+    assert!(!rst_neg.exists());
+
+    // 2. Zero-DML checkpoint with DDL+NEXTVAL: reopen preserves latest_commit_seq == 0.
+    let zero_dir = root.join("zero_dml");
+    let zero_key = EncryptionKey::generate();
+    let zero_ws = {
+        let eng = Engine::open(disk_cfg(zero_dir.clone(), zero_key.clone()))
+            .await
+            .unwrap();
+        eng.bootstrap_owner("owner", &owner_pw).unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE SEQUENCE s_zero START 1 INCREMENT 1 NO CYCLE;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('s_zero') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        let ws = owner.checkpoint().await.unwrap();
+        assert!(ws >= 2);
+        assert_eq!(eng.metrics().latest_commit_seq, 0);
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        ws
+    };
+    {
+        let eng = Engine::open(disk_cfg(zero_dir, zero_key)).await.unwrap();
+        assert_eq!(eng.metrics().latest_commit_seq, 0);
+        assert_eq!(eng.metrics().latest_wal_seq, zero_ws);
+        eng.shutdown_and_wait().await;
+    }
+
+    // 3. Negative live checkpoint metadata cases: fail closed with ErrorCode::Corruption.
+    let neg_cases = [
+        (
+            "cs_gt_seq",
+            2u64,
+            r#"{"seq":2,"checkpoint_commit_seq":5,"collections":{},"branches":[],"min_retained_seq":0,"rules":[],"sequences":[],"idempotency_markers":[],"idempotency_fingerprints":[]}"#,
+        ),
+        (
+            "ver_gt_cs",
+            5u64,
+            r#"{"seq":5,"checkpoint_commit_seq":2,"collections":{"t":{"def":{"name":"t","schema":null,"indexes":{}},"docs_canonical_json":[],"version_history":[{"id":"x","seq":4,"doc_canonical_json":"{\"_id\":\"x\"}"}]}},"branches":[],"min_retained_seq":0,"rules":[],"sequences":[],"idempotency_markers":[],"idempotency_fingerprints":[]}"#,
+        ),
+        (
+            "dup_cs_null_then_int",
+            5u64,
+            r#"{"seq":5,"checkpoint_commit_seq":null,"checkpoint_commit_seq":1,"collections":{},"branches":[],"min_retained_seq":0,"rules":[],"sequences":[],"idempotency_markers":[],"idempotency_fingerprints":[]}"#,
+        ),
+    ];
+    for (label, seq, payload) in neg_cases {
+        let dir = root.join(format!("neg_{label}"));
+        let key = EncryptionKey::generate();
+        let cipher = AeadCipher::new(&key);
+        let dcfg = DiskConfig {
+            encryption_key: Some(key.clone()),
+            ..DiskConfig::default()
+        };
+        let (mut j, _) = DiskJournal::open(&dir, &dcfg).unwrap();
+        let (idx_name, _) = varta_storage::write_chunked_live_checkpoint_with(
+            &dir,
+            seq,
+            16 * 1024 * 1024,
+            Some(&cipher),
+            1,
+            varta_storage::DEFAULT_LIVE_CKPT_CHUNK_BYTES,
+            |w| {
+                w.write_all(payload.as_bytes()).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        j.publish_chunked_checkpoint_and_reclaim_wal(seq, 1, idx_name)
+            .unwrap();
+        drop(j);
+        let err = Engine::open(disk_cfg(dir, key))
+            .await
+            .expect_err(&format!("case {label} must fail closed"));
+        assert_eq!(err.code, ErrorCode::Corruption, "case {label}: {err:?}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }

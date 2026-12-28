@@ -578,7 +578,7 @@ pub fn validate_checkpoint_json_meta_streaming<R: Read>(
                     A: MapAccess<'de>,
                 {
                     let mut seq_opt: Option<u64> = None;
-                    let mut commit_seq_opt: Option<u64> = None;
+                    let mut commit_seq_opt: Option<Option<u64>> = None;
                     while let Some(key) = map.next_key::<String>()? {
                         if key == "seq" {
                             if seq_opt.is_some() {
@@ -596,13 +596,13 @@ pub fn validate_checkpoint_json_meta_streaming<R: Read>(
                                 return Err(de::Error::duplicate_field("checkpoint_commit_seq"));
                             }
                             let v: Option<u64> = map.next_value()?;
-                            commit_seq_opt = v;
+                            commit_seq_opt = Some(v);
                         } else {
                             let _: IgnoredAny = map.next_value()?;
                         }
                     }
                     let seq = seq_opt.ok_or_else(|| de::Error::missing_field("seq"))?;
-                    Ok((seq, commit_seq_opt))
+                    Ok((seq, commit_seq_opt.flatten()))
                 }
             }
             deserializer.deserialize_map(MetaVisitor(self.0))

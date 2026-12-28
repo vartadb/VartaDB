@@ -1331,7 +1331,8 @@ impl Engine {
                             )?;
                         }
                     }
-                    txn_mgr.set_recovered_seq(ckpt.seq)?;
+                    let recovered_commit_seq = ckpt.checkpoint_commit_seq.unwrap_or(ckpt.seq);
+                    txn_mgr.set_recovered_seq(recovered_commit_seq)?;
                     txn_mgr.set_min_retained_seq(ckpt.min_retained_seq)?;
                     let has_branches = !ckpt.branches.is_empty();
                     const RECOVERY_BATCH_SIZE: usize = 5_000;
@@ -1342,7 +1343,7 @@ impl Engine {
                                     "legacy checkpoint for collection '{coll_name}' without version_history cannot safely recover retained CoW branches"
                                 )));
                             }
-                            txn_mgr.set_min_retained_seq(ckpt.seq)?;
+                            txn_mgr.set_min_retained_seq(recovered_commit_seq)?;
                             let mut iter = docs_json.into_iter();
                             loop {
                                 let mut batch = Vec::with_capacity(RECOVERY_BATCH_SIZE);
@@ -1355,8 +1356,11 @@ impl Engine {
                                 if batch.is_empty() {
                                     break;
                                 }
-                                txn_mgr
-                                    .restore_checkpoint_collection(ckpt.seq, coll_name, batch)?;
+                                txn_mgr.restore_checkpoint_collection(
+                                    recovered_commit_seq,
+                                    coll_name,
+                                    batch,
+                                )?;
                             }
                         }
                         txn_mgr.validate_self_fks(coll_name)?;
@@ -3857,7 +3861,8 @@ fn stream_apply_checkpoint_to_txn_mgr(
     limits: &Limits,
 ) -> Result<StreamedCheckpointMeta> {
     const STREAM_BATCH_SIZE: usize = 4_096;
-    stream_decode_checkpoint_json(
+    let mut max_ver_seq = 0u64;
+    let meta = stream_decode_checkpoint_json(
         reader,
         expected_seq,
         STREAM_BATCH_SIZE,
@@ -3876,6 +3881,7 @@ fn stream_apply_checkpoint_to_txn_mgr(
         |coll_name, entries| {
             let mut batch = Vec::with_capacity(entries.len());
             for entry in entries {
+                max_ver_seq = max_ver_seq.max(entry.seq);
                 let rid = RecordId::new(&entry.id, limits)?;
                 let doc = match entry.doc_canonical_json {
                     Some(ref j) => Some(StorageOp::decode_document(j, limits)?),
@@ -3883,9 +3889,26 @@ fn stream_apply_checkpoint_to_txn_mgr(
                 };
                 batch.push((rid, entry.seq, doc));
             }
-            txn_mgr.restore_checkpoint_versions(expected_seq, coll_name, batch)
+            // Do not bump `txn_mgr.latest_seq` to physical WAL watermark `expected_seq`;
+            // `Engine::open_blocking_shared` sets the recovered logical `CommitSeq` from
+            // `checkpoint_commit_seq.unwrap_or(seq)` once streaming completes (`ADR-0040`).
+            txn_mgr.restore_checkpoint_versions(0, coll_name, batch)
         },
-    )
+    )?;
+    if let Some(ckpt_cs) = meta.checkpoint_commit_seq {
+        if ckpt_cs > meta.seq {
+            return Err(VartaError::corruption(format!(
+                "checkpoint_commit_seq ({ckpt_cs}) exceeds checkpoint seq ({})",
+                meta.seq
+            )));
+        }
+        if max_ver_seq > ckpt_cs {
+            return Err(VartaError::corruption(format!(
+                "checkpoint version seq ({max_ver_seq}) exceeds checkpoint_commit_seq ({ckpt_cs})"
+            )));
+        }
+    }
+    Ok(meta)
 }
 
 impl Session {
@@ -5875,8 +5898,11 @@ impl Session {
 
             // Acquire exclusive write gate for a consistent snapshot of `(live_manifest,
             // base_checkpoint, wal.log, security_catalog)` without torn concurrent WAL appends.
-            // Lock order matches `run_checkpoint_blocking`:
-            // `checkpoint_mutex -> checkpoint_write_gate -> txn_mgr -> catalog -> idempotency_commit_gate -> idempotency -> journal -> security_catalog_write_lock`.
+            // Lock order matches `run_checkpoint_blocking` (must NOT acquire
+            // `idempotency_commit_gate` here: `commit_managed_with_request_id` acquires
+            // `idempotency_commit_gate -> checkpoint_write_gate`, and `_write_gate` already
+            // excludes all in-flight commits and `idempotency` inserts under its read guard):
+            // `checkpoint_mutex -> checkpoint_write_gate -> txn_mgr -> catalog -> idempotency -> journal -> security_catalog_write_lock`.
             let _write_gate = engine
                 .inner
                 .checkpoint_write_gate
@@ -6073,10 +6099,6 @@ impl Session {
                     let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
                     let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
                     let (idempotency_markers, idempotency_fingerprints) = {
-                        let _idem_guard =
-                            engine.inner.idempotency_commit_gate.lock().map_err(|_| {
-                                VartaError::internal("idempotency_commit_gate lock poisoned")
-                            })?;
                         let guard = engine
                             .inner
                             .idempotency
@@ -6142,10 +6164,6 @@ impl Session {
                 let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
                 let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
                 let (idempotency_markers, idempotency_fingerprints) = {
-                    let _idem_guard =
-                        engine.inner.idempotency_commit_gate.lock().map_err(|_| {
-                            VartaError::internal("idempotency_commit_gate lock poisoned")
-                        })?;
                     let guard = engine
                         .inner
                         .idempotency
