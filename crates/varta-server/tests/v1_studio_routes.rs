@@ -1510,3 +1510,440 @@ async fn w82_trackk_restore_concurrency_symlink_sentinel_reopen_and_v1_fixture()
     engine.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn w82_trackr_empty_target_interrupted_staging_and_security_catalog_crash_consistency() {
+    let tmp_dir = std::env::temp_dir().join(format!("varta_w82_trackr_{}", uuid::Uuid::new_v4()));
+    let data_dir = tmp_dir.join("data");
+    let backup_root = tmp_dir.join("backups_root");
+    let restored_root = backup_root.join("restored");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_root).unwrap();
+
+    let db_key = EncryptionKey::generate();
+    let bk_key = EncryptionKey::generate();
+    let tgt_key = EncryptionKey::generate();
+    let to_hex =
+        |k: &EncryptionKey| -> String { k.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: data_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(db_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::open(cfg).await.unwrap();
+    engine
+        .bootstrap_owner("owner", &SecretString::new("OwnerPass123!".to_string()))
+        .unwrap();
+
+    let router = build_router_with_backup_root(
+        engine.clone(),
+        Limits::default(),
+        1024 * 1024,
+        Some(backup_root.clone()),
+    );
+
+    let (status, login, _) = call_json::<LoginResponse>(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner_token = login.expect("owner login").token;
+
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT NOT NULL);",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "INSERT INTO items (_id, tag) VALUES ('k1', 'v1');",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<CommitResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/checkpoint",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, bk_resp, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_trackr",
+            "backup_key_hex": to_hex(&bk_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    assert_eq!(bk_resp.unwrap()["commit_seq_verified"], true);
+
+    // 1. Pre-existing empty destination directory (and symlink to an empty dir) must fail closed
+    //    with 409 Conflict under strict no-replace semantics, leaving them untouched and leaving
+    //    zero `.staging-*` directories behind.
+    let empty_target = restored_root.join("empty_target");
+    std::fs::create_dir_all(&empty_target).unwrap();
+    let (st, _, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_trackr",
+            "target_name": "empty_target",
+            "backup_key_hex": to_hex(&bk_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "pre-existing empty directory must return 409 Conflict, body={}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(
+        std::fs::read_dir(&empty_target).unwrap().next().is_none(),
+        "pre-existing empty directory must remain empty"
+    );
+
+    #[cfg(unix)]
+    {
+        let external_empty = tmp_dir.join("external_empty_dir");
+        std::fs::create_dir_all(&external_empty).unwrap();
+        let empty_symlink = restored_root.join("empty_symlink");
+        std::os::unix::fs::symlink(&external_empty, &empty_symlink).unwrap();
+        let (st, _, raw) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/admin/restore",
+            Some(&owner_token),
+            Some(serde_json::json!({
+                "backup_name": "b_trackr",
+                "target_name": "empty_symlink",
+                "backup_key_hex": to_hex(&bk_key),
+                "target_key_hex": to_hex(&tgt_key),
+                "allow_unencrypted": false
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "symlink to empty directory must return 409 Conflict, body={}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(std::fs::symlink_metadata(&empty_symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(
+            std::fs::read_dir(&external_empty).unwrap().next().is_none(),
+            "symlink target directory must remain empty"
+        );
+    }
+
+    let staging_after_reject: Vec<String> = std::fs::read_dir(&restored_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".staging-"))
+        .collect();
+    assert!(
+        staging_after_reject.is_empty(),
+        "unexpected staging dirs after empty/symlink rejection: {staging_after_reject:?}"
+    );
+
+    // 2. Interrupted restore before publication: leftover `.staging-interrupted` inside restored/
+    //    must not appear in /v1/databases, cannot be attached via X-Varta-Database, and must not
+    //    block restoring a valid target_name.
+    let interrupted_staging = restored_root.join(".staging-interrupted");
+    std::fs::create_dir_all(&interrupted_staging).unwrap();
+    let partial_marker = interrupted_staging.join("partial.tmp");
+    std::fs::write(&partial_marker, b"interrupted-before-rename").unwrap();
+
+    let (st, dbs_resp, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::GET,
+        "/v1/databases",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    let db_names: Vec<String> = dbs_resp.unwrap()["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        db_names,
+        vec!["default".to_string()],
+        "leftover .staging-interrupted must not appear in /v1/databases"
+    );
+
+    let mut attach_router = router.clone();
+    let attach_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/query")
+        .header("authorization", format!("Bearer {owner_token}"))
+        .header("content-type", "application/json")
+        .header("x-varta-database", ".staging-interrupted")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "vql": "SELECT _id FROM items;",
+                "language": "sql"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let attach_resp = attach_router.call(attach_req).await.unwrap();
+    assert!(
+        attach_resp.status() == StatusCode::BAD_REQUEST
+            || attach_resp.status() == StatusCode::NOT_FOUND,
+        "attaching .staging-interrupted via X-Varta-Database must fail closed, got {}",
+        attach_resp.status()
+    );
+
+    let (st, rst_ok, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_trackr",
+            "target_name": "published_ok",
+            "backup_key_hex": to_hex(&bk_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    assert_eq!(rst_ok.unwrap()["commit_seq_verified"], true);
+    assert_eq!(
+        std::fs::read(&partial_marker).unwrap(),
+        b"interrupted-before-rename",
+        "unrelated .staging-interrupted dir must remain intact"
+    );
+
+    // 3. Interrupted restore after publication / encrypted security catalog consistency:
+    //    intact published dir reopens cleanly with encrypted catalog auth intact, whereas
+    //    removing or corrupting security_catalog.vdb fails closed on reopen.
+    let published_dir = restored_root.join("published_ok");
+    assert!(
+        published_dir.join("security_catalog.vdb").exists(),
+        "published restore must contain encrypted security_catalog.vdb"
+    );
+
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let e = entry.unwrap();
+            let ty = e.file_type().unwrap();
+            let target = dst.join(e.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+    let missing_cat_dir = tmp_dir.join("published_missing_catalog");
+    let corrupt_cat_dir = tmp_dir.join("published_corrupt_catalog");
+    copy_dir_all(&published_dir, &missing_cat_dir);
+    copy_dir_all(&published_dir, &corrupt_cat_dir);
+
+    // 3a. Removed security_catalog.vdb must fail closed on reopen.
+    std::fs::remove_file(missing_cat_dir.join("security_catalog.vdb")).unwrap();
+    let missing_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: missing_cat_dir,
+            disk_config: DiskConfig {
+                encryption_key: Some(tgt_key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    assert!(
+        Engine::open(missing_cfg).await.is_err(),
+        "reopening published restore with removed security_catalog.vdb must fail closed"
+    );
+
+    // 3b. Corrupted security_catalog.vdb must fail closed on reopen.
+    let corrupt_cat_path = corrupt_cat_dir.join("security_catalog.vdb");
+    let mut cat_bytes = std::fs::read(&corrupt_cat_path).unwrap();
+    assert!(!cat_bytes.is_empty());
+    let mid = cat_bytes.len() / 2;
+    cat_bytes[mid] ^= 0xFF;
+    std::fs::write(&corrupt_cat_path, cat_bytes).unwrap();
+    let corrupt_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: corrupt_cat_dir,
+            disk_config: DiskConfig {
+                encryption_key: Some(tgt_key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    assert!(
+        Engine::open(corrupt_cfg).await.is_err(),
+        "reopening published restore with corrupted security_catalog.vdb must fail closed"
+    );
+
+    // 3c. Intact published dir reopens cleanly with encrypted catalog auth and data intact.
+    let intact_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: published_dir,
+            disk_config: DiskConfig {
+                encryption_key: Some(tgt_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let reopened = Engine::open(intact_cfg).await.unwrap();
+    let r_router =
+        build_router_with_backup_root(reopened.clone(), Limits::default(), 1024 * 1024, None);
+    let (bad_st, _, _) = call_json::<LoginResponse>(
+        &r_router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "WrongPassword!"
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, StatusCode::UNAUTHORIZED);
+    let (good_st, r_login, _) = call_json::<LoginResponse>(
+        &r_router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(good_st, StatusCode::OK);
+    let r_token = r_login.expect("reopened owner login").token;
+    let (q_st, q_resp, _) = call_json::<serde_json::Value>(
+        &r_router,
+        Method::POST,
+        "/v1/query",
+        Some(&r_token),
+        Some(serde_json::json!({
+            "vql": "SELECT _id, tag FROM items WHERE _id = 'k1';",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK);
+    let rows = q_resp.unwrap()["rows"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["tag"], "v1");
+
+    // Verify audit log recorded deny:ALREADY_EXISTS for pre-existing empty target(s) and allow:ok.
+    let (st, audit_resp, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::GET,
+        "/v1/admin/audit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit_resp.unwrap()["entries"].as_array().unwrap().clone();
+    let restore_decisions: Vec<String> = entries
+        .iter()
+        .filter(|e| e["action"] == "restore_backup")
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["decision"].as_str().unwrap_or(""),
+                e["outcome"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    let expected_denies = if cfg!(unix) { 2 } else { 1 };
+    assert_eq!(
+        restore_decisions
+            .iter()
+            .filter(|s| *s == "deny:ALREADY_EXISTS")
+            .count(),
+        expected_denies,
+        "expected {expected_denies} deny:ALREADY_EXISTS audit entries, got {restore_decisions:?}"
+    );
+    assert_eq!(
+        restore_decisions
+            .iter()
+            .filter(|s| *s == "allow:ok")
+            .count(),
+        1,
+        "expected 1 allow:ok audit entry, got {restore_decisions:?}"
+    );
+
+    reopened.shutdown_and_wait().await;
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

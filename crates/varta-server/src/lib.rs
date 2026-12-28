@@ -2290,6 +2290,40 @@ pub fn validate_backup_root_disjoint(
     Ok(())
 }
 
+/// Flushes directory metadata for `restored_root` after atomic `rename` publication on Unix.
+///
+/// On non-Unix platforms (Windows NTFS), directory-handle `FlushFileBuffers` is unavailable under
+/// `#![forbid(unsafe_code)]`; file contents inside the staged directory are still fsynced via
+/// `File::sync_all()` inside `varta_core::restore_backup_outcome`, and directory existence is
+/// verified fail-closed here.
+fn sync_restored_root_dir(dir: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(dir).map_err(|e| {
+            VartaError::storage_error(format!(
+                "failed to open restored root directory '{}' for fsync: {e}",
+                dir.display()
+            ))
+        })?;
+        f.sync_all().map_err(|e| {
+            VartaError::storage_error(format!(
+                "restored root directory fsync '{}' failed: {e}",
+                dir.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !dir.is_dir() {
+            return Err(VartaError::storage_error(format!(
+                "restored root directory '{}' does not exist after restore publish",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn admin_restore(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2340,25 +2374,25 @@ async fn admin_restore(
     let staging_dir = restored_root.join(format!(".staging-{req_id}"));
     let allow_unencrypted = req.allow_unencrypted;
 
-    // Pre-check target existence so we never overwrite or remove an existing directory.
+    // Pre-check target existence using symlink_metadata so HTTP restore enforces deterministic
+    // no-replace semantics across Unix and Windows for any pre-existing path (non-empty dir,
+    // empty dir, regular file, or symlink) without wasting backup decryption/staging work.
+    // Note: Unix `RENAME_NOREPLACE`/`RENAME_EXCL` would require `unsafe` libc FFI prohibited by
+    // `#![forbid(unsafe_code)]`; concurrent non-empty restores are still serialized atomically
+    // by `std::fs::rename` below, and Windows `rename` never replaces an existing directory.
     if std::fs::symlink_metadata(&target_dir).is_ok() {
-        let is_nonempty = std::fs::read_dir(&target_dir)
-            .map(|mut it| it.next().is_some())
-            .unwrap_or(true);
-        if is_nonempty {
-            state.engine.record_admin_audit(
-                &principal.username,
-                "restore_backup",
-                None,
-                "deny",
-                &req_id,
-                "ALREADY_EXISTS",
-            );
-            return Err(api_err(VartaError::already_exists(format!(
-                "target directory '{}' is non-empty or already contains a database; restore refuses to overwrite existing files",
-                target_dir.display()
-            ))));
-        }
+        state.engine.record_admin_audit(
+            &principal.username,
+            "restore_backup",
+            None,
+            "deny",
+            &req_id,
+            "ALREADY_EXISTS",
+        );
+        return Err(api_err(VartaError::already_exists(format!(
+            "target directory '{}' already exists; restore refuses to overwrite or replace existing paths",
+            target_dir.display()
+        ))));
     }
 
     let staging_for_task = staging_dir.clone();
@@ -2388,7 +2422,7 @@ async fn admin_restore(
                 || std::fs::symlink_metadata(&target_for_task).is_ok()
             {
                 return Err(VartaError::already_exists(format!(
-                    "target directory '{}' is non-empty or already contains a database; restore refuses to overwrite existing files",
+                    "target directory '{}' already exists; restore refuses to overwrite or replace existing paths",
                     target_for_task.display()
                 )));
             }
@@ -2396,6 +2430,8 @@ async fn admin_restore(
                 "failed to publish restored directory: {e}"
             )));
         }
+        // Persist the new directory entry on Unix after atomic rename publication.
+        sync_restored_root_dir(&restored_root)?;
         Ok::<(u64, Option<u64>, bool), VartaError>((
             commit_seq,
             outcome.wal_seq,
