@@ -1,0 +1,26 @@
+name: W82A1 Track H Sessions
+
+on:
+  push:
+    branches: [p3/w82a1-alpha3-session-management]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  sessions-ci:
+    name: Format, Clippy & Session Registry Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked -p varta-core -p varta-server -p varta-pgwire-proto -p varta-cli --all-targets -- -D warnings
+      - run: cargo test --locked -p varta-server --test adr0038_session_registry --test v1_studio_routes
+      - run: cargo test --locked -p varta-cli --test wave73_unified_session_registry
