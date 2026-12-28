@@ -227,7 +227,13 @@ pub(crate) fn build_info_schema_map(
                     "data_type".to_string(),
                     Value::String(format!("{:?}", def.field_type).to_ascii_uppercase()),
                 );
-                let (_, udt_name, _) = pg_type_oid_for_field(def.field_type);
+                let (_, udt_name, _) = if def.is_uuid {
+                    (2950, "uuid", 16)
+                } else if def.is_jsonb {
+                    (3802, "jsonb", -1)
+                } else {
+                    pg_type_oid_for_field(def.field_type)
+                };
                 col_row.insert("udt_name".to_string(), Value::String(udt_name.to_string()));
                 col_row.insert("character_maximum_length".to_string(), Value::Null);
                 let (num_prec, num_radix, num_scale, dt_prec) = match def.field_type {
@@ -249,7 +255,14 @@ pub(crate) fn build_info_schema_map(
                 col_row.insert("numeric_precision_radix".to_string(), num_radix);
                 col_row.insert("numeric_scale".to_string(), num_scale);
                 col_row.insert("datetime_precision".to_string(), dt_prec);
-                col_row.insert("column_default".to_string(), Value::Null);
+                col_row.insert(
+                    "column_default".to_string(),
+                    if def.default_gen_uuid {
+                        Value::String("gen_random_uuid()".to_string())
+                    } else {
+                        Value::Null
+                    },
+                );
                 col_row.insert(
                     "identity_increment".to_string(),
                     match &def.identity {

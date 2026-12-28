@@ -10,7 +10,7 @@ use varta_ir::{JoinType, SemanticMode, SetOpKind};
 use varta_security::EncryptionKey;
 use varta_txn::Transaction;
 use varta_types::{
-    Decimal, Document, FiniteF64, IndexKey, Limits, RecordId, Result, Value, VartaError,
+    Decimal, Document, ErrorCode, FiniteF64, IndexKey, Limits, RecordId, Result, Value, VartaError,
 };
 use varta_vql::{AggFunc, AggSpec, SortSpec};
 
@@ -536,7 +536,8 @@ fn execute_in_txn_with_ctx_pos(
                 if !check_exprs.is_empty() {
                     for chk in check_exprs {
                         if !eval_row_check(&candidate, chk)? {
-                            return Err(VartaError::constraint_violation(
+                            return Err(VartaError::check_violation(
+                                ErrorCode::ConstraintViolation,
                                 "CHECK constraint violated on UPDATE",
                             ));
                         }
@@ -714,7 +715,8 @@ fn execute_in_txn_with_ctx_pos(
                                         }
                                         for chk in check_exprs {
                                             if !eval_row_check(&candidate, chk)? {
-                                                return Err(VartaError::constraint_violation(
+                                                return Err(VartaError::check_violation(
+                                                    ErrorCode::ConstraintViolation,
                                                     "CHECK constraint violated on MERGE UPDATE",
                                                 ));
                                             }
@@ -759,7 +761,8 @@ fn execute_in_txn_with_ctx_pos(
                         if !check_exprs.is_empty() {
                             for chk in check_exprs {
                                 if !eval_row_check(&obj, chk)? {
-                                    return Err(VartaError::constraint_violation(
+                                    return Err(VartaError::check_violation(
+                                        ErrorCode::ConstraintViolation,
                                         "CHECK constraint violated on MERGE INSERT",
                                     ));
                                 }

@@ -53,5 +53,14 @@ jobs:
           --test wave64_native_jsonb
           --test wave64_pg_app_compat
 
+      - name: varta-core PG compat P2 tests
+        run: cargo test --locked -p varta-core --test wave65_pg_compat_p2
+
+      - name: varta-types tests
+        run: cargo test --locked -p varta-types
+
+      - name: varta-sql tests
+        run: cargo test --locked -p varta-sql
+
       - name: varta-query VartaQL conformance test
         run: cargo test --locked -p varta-query --test s04_vartaql_conformance

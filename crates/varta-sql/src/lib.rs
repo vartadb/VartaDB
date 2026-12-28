@@ -13,7 +13,8 @@ use varta_ir::{
     SemanticMode, SequenceExprKind, SetOpKind,
 };
 use varta_types::{
-    parse_prefixed_bytes, Date, Decimal, FieldType, FiniteF64, Result, Timestamp, Value, VartaError,
+    normalize_uuid, parse_prefixed_bytes, Date, Decimal, FieldType, FiniteF64, Result, Timestamp,
+    Value, VartaError,
 };
 use varta_vql::{
     AggFunc, AggSpec, BinaryOp, CastType, Comparator, Expr, JoinSpec, ScalarFunc, ValueExpr,
@@ -1010,6 +1011,8 @@ impl<'a> SqlParser<'a> {
                     let mut nullable = true;
                     let mut col_identity: Option<IdentitySpec> = None;
                     let mut is_jsonb = false;
+                    let mut is_uuid = false;
+                    let mut default_gen_uuid = false;
                     let field_type = match ty_kw.to_ascii_uppercase().as_str() {
                         "SERIAL" | "BIGSERIAL" => {
                             nullable = false;
@@ -1096,7 +1099,18 @@ impl<'a> SqlParser<'a> {
                             }
                             FieldType::Decimal
                         }
-                        "DATE" | "TIMESTAMP" => FieldType::Timestamp,
+                        "DATE" | "TIMESTAMPTZ" => FieldType::Timestamp,
+                        "TIMESTAMP" => {
+                            if self.consume_kw("WITH") || self.consume_kw("WITHOUT") {
+                                self.expect_kw("TIME")?;
+                                self.expect_kw("ZONE")?;
+                            }
+                            FieldType::Timestamp
+                        }
+                        "UUID" => {
+                            is_uuid = true;
+                            FieldType::String
+                        }
                         "DATETIME2" if self.dialect == SqlDialect::SqlServer => {
                             if self.peek_kind() == Some(&SqlTokenKind::LParen) {
                                 self.next();
@@ -1193,6 +1207,21 @@ impl<'a> SqlParser<'a> {
                                     target_field: ref_cols[0].clone(),
                                 },
                             );
+                        } else if self.consume_kw("DEFAULT") {
+                            if self.consume_kw("GEN_RANDOM_UUID") {
+                                self.expect_kind(&SqlTokenKind::LParen, "'('")?;
+                                self.expect_kind(&SqlTokenKind::RParen, "')'")?;
+                                if !is_uuid && field_type != FieldType::String {
+                                    return Err(VartaError::type_error(format!(
+                                        "DEFAULT gen_random_uuid() requires a UUID or TEXT column, got '{col}'"
+                                    )));
+                                }
+                                default_gen_uuid = true;
+                            } else {
+                                return Err(VartaError::unsupported_feature(format!(
+                                    "unsupported column DEFAULT expression on '{col}' (only DEFAULT gen_random_uuid() is supported)"
+                                )));
+                            }
                         } else if self.consume_kw("CHECK") {
                             let mut tmp_fields = fields.clone();
                             tmp_fields.insert(
@@ -1217,6 +1246,12 @@ impl<'a> SqlParser<'a> {
                         let mut fd = FieldDef::scalar(field_type, !nullable, nullable);
                         if is_jsonb {
                             fd = fd.with_jsonb();
+                        }
+                        if is_uuid {
+                            fd = fd.with_uuid();
+                        }
+                        if default_gen_uuid {
+                            fd = fd.with_default_gen_uuid();
                         }
                         if let Some(id_spec) = col_identity {
                             fd = fd.with_identity(id_spec);
@@ -2575,9 +2610,36 @@ impl<'a> SqlParser<'a> {
             }
         }
 
-        if self.consume_kw("FOR") || self.consume_kw("WINDOW") || self.consume_kw("RETURNING") {
+        if self.consume_kw("FOR") {
+            let lock_mode = if self.consume_kw("UPDATE") {
+                "FOR UPDATE"
+            } else if self.consume_kw("SHARE") {
+                "FOR SHARE"
+            } else if self.consume_kw("NO") {
+                self.expect_kw("KEY")?;
+                self.expect_kw("UPDATE")?;
+                "FOR NO KEY UPDATE"
+            } else if self.consume_kw("KEY") {
+                self.expect_kw("SHARE")?;
+                "FOR KEY SHARE"
+            } else {
+                "FOR"
+            };
+            let wait_mode = if self.consume_kw("NOWAIT") {
+                " NOWAIT"
+            } else if self.consume_kw("SKIP") {
+                self.expect_kw("LOCKED")?;
+                " SKIP LOCKED"
+            } else {
+                ""
+            };
+            return Err(VartaError::unsupported_feature(format!(
+                "row-level locking clause '{lock_mode}{wait_mode}' is not supported (see ADR-0035)"
+            )));
+        }
+        if self.consume_kw("WINDOW") || self.consume_kw("RETURNING") {
             return Err(VartaError::unsupported_feature(
-                "WINDOW, FOR UPDATE, and RETURNING clauses are not supported",
+                "WINDOW and RETURNING clauses are not supported",
             ));
         }
 
@@ -3341,7 +3403,9 @@ impl<'a> SqlParser<'a> {
                         let ts = Timestamp::parse_rfc3339(&format!("{d}T00:00:00Z"))?;
                         Ok(ValueExpr::Literal(Value::Timestamp(ts)))
                     }
-                    "TIMESTAMP" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
+                    "TIMESTAMP" | "TIMESTAMPTZ"
+                        if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) =>
+                    {
                         let Some(SqlToken {
                             kind: SqlTokenKind::String(lit),
                             ..
@@ -3350,8 +3414,18 @@ impl<'a> SqlParser<'a> {
                             unreachable!()
                         };
                         Ok(ValueExpr::Literal(Value::Timestamp(
-                            Timestamp::parse_rfc3339(&lit)?,
+                            Timestamp::parse_pg_timestamp(&lit)?,
                         )))
+                    }
+                    "UUID" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
+                        let Some(SqlToken {
+                            kind: SqlTokenKind::String(lit),
+                            ..
+                        }) = self.next().cloned()
+                        else {
+                            unreachable!()
+                        };
+                        Ok(ValueExpr::Literal(Value::String(normalize_uuid(&lit)?)))
                     }
                     "BYTEA" if matches!(self.peek_kind(), Some(SqlTokenKind::String(_))) => {
                         let Some(SqlToken {
@@ -3442,9 +3516,17 @@ impl<'a> SqlParser<'a> {
                                 CastType::Decimal
                             }
                             "DATE" => CastType::Date,
-                            "TIMESTAMP" => CastType::Timestamp,
+                            "TIMESTAMPTZ" => CastType::Timestamp,
+                            "TIMESTAMP" => {
+                                if self.consume_kw("WITH") || self.consume_kw("WITHOUT") {
+                                    self.expect_kw("TIME")?;
+                                    self.expect_kw("ZONE")?;
+                                }
+                                CastType::Timestamp
+                            }
                             "BYTEA" => CastType::Bytes,
                             "JSONB" => CastType::Jsonb,
+                            "UUID" => CastType::Uuid,
                             other => {
                                 return Err(VartaError::unsupported_feature(format!(
                                     "unsupported SQL CAST target '{other}'"
@@ -3561,6 +3643,8 @@ impl<'a> SqlParser<'a> {
                             "DECIMAL" => ScalarFunc::Decimal,
                             "DATE" => ScalarFunc::Date,
                             "TIMESTAMP" => ScalarFunc::Timestamp,
+                            "JSONB_SET" => ScalarFunc::JsonbSet,
+                            "GEN_RANDOM_UUID" => ScalarFunc::GenRandomUuid,
                             "FORMAT_TYPE" if self.dialect == SqlDialect::Postgres => {
                                 ScalarFunc::FormatType
                             }
