@@ -13,3 +13,6 @@ workspace = true
 serde = { workspace = true }
 thiserror = { workspace = true }
 varta-types = { path = "../varta-types" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

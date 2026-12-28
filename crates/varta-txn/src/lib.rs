@@ -268,4 +268,56 @@ mod tests {
         };
         assert_eq!(sum, 200);
     }
+
+    #[test]
+    fn wave65_paginated_export_batch_json_handles_multi_batch_and_max_seq() {
+        let mgr = TransactionManager::new(TxnConfig::default());
+        mgr.create_collection("items", None).unwrap();
+
+        let mut tx1 = mgr.begin().unwrap();
+        for i in 0..25 {
+            tx1.insert("items", doc(&format!("d{i:03}"), i)).unwrap();
+        }
+        let s1 = tx1.commit().unwrap();
+
+        // Update d000 (multi-version) and delete d001 at s2.
+        let mut tx2 = mgr.begin().unwrap();
+        let mut patch = BTreeMap::new();
+        patch.insert("age".to_string(), Value::Int(999));
+        tx2.update("items", &rid("d000"), patch).unwrap();
+        tx2.delete("items", &rid("d001")).unwrap();
+        let s2 = tx2.commit().unwrap();
+
+        // Insert d099 after `s2` (must be excluded when max_seq == s2).
+        let mut tx3 = mgr.begin().unwrap();
+        tx3.insert("items", doc("d099", 99)).unwrap();
+        let s3 = tx3.commit().unwrap();
+        assert!(s3 > s2 && s2 > s1);
+
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        loop {
+            let (next, batch) = mgr
+                .export_retained_versions_json_batch("items", cursor.as_ref(), s2, 7)
+                .unwrap();
+            collected.extend(batch);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        // 25 inserts at s1 + 1 update at s2 + 1 tombstone at s2 = 27 (d099 at s3 excluded).
+        assert_eq!(collected.len(), 27);
+        assert!(collected
+            .iter()
+            .all(|(id, seq, _)| id != "d099" && *seq <= s2));
+        let d000_versions: Vec<_> = collected.iter().filter(|(id, _, _)| id == "d000").collect();
+        assert_eq!(d000_versions.len(), 2);
+        assert_eq!(d000_versions[0].1, s1);
+        assert_eq!(d000_versions[1].1, s2);
+        let d001_versions: Vec<_> = collected.iter().filter(|(id, _, _)| id == "d001").collect();
+        assert_eq!(d001_versions.len(), 2);
+        assert!(d001_versions[0].2.is_some());
+        assert!(d001_versions[1].2.is_none());
+    }
 }
