@@ -221,7 +221,7 @@ pub enum BinaryOp {
     JsonKeyExists,
 }
 
-/// Target scalar/document types for explicit `cast(<expr> as <type>)` (`LS10`, `SQLC03`, Wave 64).
+/// Target scalar/document types for explicit `cast(<expr> as <type>)` (`LS10`, `SQLC03`, Wave 64/65).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastType {
     Int,
@@ -233,9 +233,10 @@ pub enum CastType {
     Timestamp,
     Bytes,
     Jsonb,
+    Uuid,
 }
 
-/// Built-in P2/SQLC03 scalar functions (`LS10`, `SQLC03`).
+/// Built-in P2/SQLC03 scalar functions (`LS10`, `SQLC03`, Wave 65).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarFunc {
     Lower,
@@ -249,6 +250,8 @@ pub enum ScalarFunc {
     Date,
     Timestamp,
     FormatType,
+    JsonbSet,
+    GenRandomUuid,
 }
 
 /// Comparison operators supported in P1/P2.

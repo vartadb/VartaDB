@@ -537,10 +537,13 @@ impl Engine {
                                 )?;
                                 if !eval_row_check(&before_obj, &bound)? {
                                     tx.rollback();
-                                    return Err(VartaError::constraint_violation(format!(
-                                        "CHECK constraint violated during undo on '{}'",
-                                        rec.collection
-                                    )));
+                                    return Err(VartaError::check_violation(
+                                        varta_types::ErrorCode::ConstraintViolation,
+                                        format!(
+                                            "CHECK constraint violated during undo on '{}'",
+                                            rec.collection
+                                        ),
+                                    ));
                                 }
                             }
                         }

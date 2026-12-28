@@ -495,6 +495,7 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 CastType::Timestamp => "timestamp",
                 CastType::Bytes => "bytes",
                 CastType::Jsonb => "jsonb",
+                CastType::Uuid => "uuid",
             };
             format!("cast({} as {t})", format_value_expr(expr))
         }
@@ -521,6 +522,8 @@ pub fn format_value_expr(val: &ValueExpr) -> String {
                 ScalarFunc::Date => "date",
                 ScalarFunc::Timestamp => "timestamp",
                 ScalarFunc::FormatType => "format_type",
+                ScalarFunc::JsonbSet => "jsonb_set",
+                ScalarFunc::GenRandomUuid => "gen_random_uuid",
             };
             let rendered: Vec<String> = args.iter().map(format_value_expr).collect();
             format!("{fname}({})", rendered.join(", "))
