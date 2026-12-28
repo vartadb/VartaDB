@@ -3,18 +3,27 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use varta_engine_adapter::{AdapterQueryResult, AdapterSession, Params, TxState, Value};
+use varta_engine_adapter::{
+    restore_pitr_to_commit_seq, AdapterQueryResult, AdapterSession, EncryptionKey, Params, TxState,
+    Value,
+};
+use varta_security::sha256_hex;
 use varta_types::{
     from_canonical_json_str, to_canonical_json_string, Decimal, ErrorCode, FiniteF64, Limits,
     Timestamp,
 };
 
 use crate::pipeline::{
-    compute_resume_sequence_start, diff_row_digests, logical_rows_checksum, table_sha256,
-    validate_target_constraints, MigrationCheckpoint, MigrationPhase, ReconciliationReport,
-    SequenceProgress, SequenceReconciliation, TableProgress, TableReconciliation,
+    atomic_write_json_fsync, compute_resume_sequence_start, diff_row_digests,
+    logical_rows_checksum, table_sha256, validate_target_constraints, MigrationCheckpoint,
+    MigrationPhase, ReconciliationReport, SequenceProgress, SequenceReconciliation, TableProgress,
+    TableReconciliation,
 };
-use crate::report::FullMigrationReport;
+use crate::report::{
+    prepare_cutover, verify_source_untouched_and_compute_deltas, CutoverManifest, CutoverState,
+    FullMigrationReport, PitrRestoreSource, PostCutoverTxnDisposition, PRODUCTION_MIGRATION_STATUS,
+    SESSIONS_MANAGEMENT_STATUS,
+};
 use crate::schema::{
     assess_compatibility, format_create_sequence_sql, map_source_type_to_varta,
     schema_fingerprint_sha256, strip_outer_check_parens, topological_table_order,
@@ -202,7 +211,7 @@ fn cell_to_value_for_sql_type(cell: &CellValue, sql_type: &str) -> Result<Value,
     }
 }
 
-fn value_to_cell(v: &Value) -> CellValue {
+pub(crate) fn value_to_cell(v: &Value) -> CellValue {
     match v {
         Value::Null => CellValue::Null,
         Value::Bool(b) => CellValue::Bool(*b),
@@ -1089,6 +1098,279 @@ pub async fn migrate_source_to_engine(
     migrate_standalone_sequences(source, session, &mut scratch_ckpt, &mut executed_ddl).await?;
 
     reconcile_source_against_engine(source, session).await
+}
+
+/// Configuration for preparing a cutover backed by a real encrypted `VDBK v2` snapshot.
+pub struct PitrCutoverConfig<'a> {
+    pub cutover_id: &'a str,
+    pub source_endpoint: &'a str,
+    pub target_endpoint: &'a str,
+    pub checkpoint_path: &'a Path,
+    pub pre_cutover_backup_dir: &'a Path,
+    pub manifest_path: &'a Path,
+    pub backup_key: &'a EncryptionKey,
+}
+
+impl std::fmt::Debug for PitrCutoverConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PitrCutoverConfig")
+            .field("cutover_id", &self.cutover_id)
+            .field("source_endpoint", &self.source_endpoint)
+            .field("target_endpoint", &self.target_endpoint)
+            .field("checkpoint_path", &self.checkpoint_path)
+            .field("pre_cutover_backup_dir", &self.pre_cutover_backup_dir)
+            .field("manifest_path", &self.manifest_path)
+            .field("backup_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Configuration for rollback using `restore_pitr_to_commit_seq` with explicit post-cutover
+/// transaction disposition.
+pub struct PitrRollbackConfig<'a> {
+    pub manifest_path: &'a Path,
+    pub target_db_dir: &'a Path,
+    pub forensic_backup_dir: Option<&'a Path>,
+    pub pitr_restore_dir: &'a Path,
+    pub pitr_restore_source: PitrRestoreSource,
+    pub backup_key: &'a EncryptionKey,
+    pub restore_key: &'a EncryptionKey,
+    pub reason: &'a str,
+}
+
+impl std::fmt::Debug for PitrRollbackConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PitrRollbackConfig")
+            .field("manifest_path", &self.manifest_path)
+            .field("target_db_dir", &self.target_db_dir)
+            .field("forensic_backup_dir", &self.forensic_backup_dir)
+            .field("pitr_restore_dir", &self.pitr_restore_dir)
+            .field("pitr_restore_source", &self.pitr_restore_source)
+            .field("backup_key", &"[REDACTED]")
+            .field("restore_key", &"[REDACTED]")
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Verified outcome of [`execute_rollback_with_pitr`].
+#[derive(Debug, Clone)]
+pub struct PitrRollbackResult {
+    pub manifest: CutoverManifest,
+    pub restored_commit_seq: u64,
+    pub pitr_source_dir: String,
+}
+
+fn read_and_hash_vdbk_manifest(backup_dir: &Path) -> Result<String, MigrateError> {
+    let manifest_path = backup_dir.join("manifest.vdb");
+    let bytes = std::fs::read(&manifest_path).map_err(|e| {
+        MigrateError::Cutover(format!(
+            "failed to read VDBK v2 manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Err(MigrateError::Cutover(format!(
+            "VDBK v2 manifest '{}' is empty",
+            manifest_path.display()
+        )));
+    }
+    Ok(sha256_hex(&bytes))
+}
+
+/// Prepares a cutover manifest after creating and verifying a real encrypted `VDBK v2` snapshot
+/// on the live `varta-core` engine (replacing JSON-only `prepare_cutover`).
+pub async fn prepare_cutover_with_vdbk_backup(
+    session: &AdapterSession,
+    cfg: PitrCutoverConfig<'_>,
+    reconciliation: &ReconciliationReport,
+) -> Result<CutoverManifest, MigrateError> {
+    if !reconciliation.passed {
+        return Err(MigrateError::Cutover(
+            "cannot prepare cutover: reconciliation failed".to_string(),
+        ));
+    }
+    if reconciliation.sequences.iter().any(|s| !s.collision_free) {
+        return Err(MigrateError::Cutover(
+            "cannot prepare cutover: one or more sequences are not collision-free".to_string(),
+        ));
+    }
+
+    let vdbk_dir = cfg.pre_cutover_backup_dir.join("vdbk_v2");
+    if vdbk_dir.join("manifest.vdb").exists() {
+        return Err(MigrateError::Cutover(format!(
+            "VDBK v2 backup destination '{}' already contains manifest.vdb",
+            vdbk_dir.display()
+        )));
+    }
+
+    let observed_seq = session.metrics().latest_commit_seq;
+    let backup_commit_seq = session
+        .backup(&vdbk_dir, Some(cfg.backup_key.clone()), false)
+        .await
+        .map_err(|e| MigrateError::Cutover(format!("encrypted VDBK v2 backup failed: {e}")))?;
+    if backup_commit_seq < observed_seq {
+        return Err(MigrateError::Cutover(format!(
+            "VDBK v2 backup commit_seq {backup_commit_seq} regressed behind observed {observed_seq}"
+        )));
+    }
+    let manifest_sha = read_and_hash_vdbk_manifest(&vdbk_dir)?;
+
+    let mut manifest = prepare_cutover(
+        cfg.cutover_id,
+        cfg.source_endpoint,
+        cfg.target_endpoint,
+        cfg.checkpoint_path,
+        cfg.pre_cutover_backup_dir,
+        cfg.manifest_path,
+        reconciliation,
+    )?;
+    manifest.pre_cutover_seq = Some(backup_commit_seq);
+    manifest.rollback_target_commit_seq = Some(backup_commit_seq);
+    manifest.vdbk_v2_backup_dir = Some(vdbk_dir.display().to_string());
+    manifest.vdbk_v2_manifest_sha256 = Some(manifest_sha);
+    manifest.vdbk_v2_backup_verified = true;
+    manifest.production_migration_authorization = PRODUCTION_MIGRATION_STATUS.to_string();
+    manifest.sessions_management_status = SESSIONS_MANAGEMENT_STATUS.to_string();
+    atomic_write_json_fsync(cfg.manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
+/// Rolls routing back to the untouched source after verifying the pre-cutover `VDBK v2` manifest,
+/// recording explicit post-cutover transaction disposition, and restoring an encrypted target
+/// directory to exact `pre_cutover_seq` via `restore_pitr_to_commit_seq`.
+pub async fn execute_rollback_with_pitr(
+    session: &AdapterSession,
+    cfg: PitrRollbackConfig<'_>,
+    current_source_check: &ReconciliationReport,
+) -> Result<PitrRollbackResult, MigrateError> {
+    let bytes = std::fs::read(cfg.manifest_path)?;
+    let mut manifest: CutoverManifest = serde_json::from_slice(&bytes)?;
+    if !matches!(
+        manifest.state,
+        CutoverState::Prepared | CutoverState::CutoverActive
+    ) {
+        return Err(MigrateError::Cutover(format!(
+            "cannot rollback from state {:?}",
+            manifest.state
+        )));
+    }
+    if !manifest.vdbk_v2_backup_verified {
+        return Err(MigrateError::Cutover(
+            "cannot execute PITR rollback: pre-cutover VDBK v2 backup was not verified".to_string(),
+        ));
+    }
+    let pre_cutover_seq = manifest.pre_cutover_seq.ok_or_else(|| {
+        MigrateError::Cutover(
+            "cannot execute PITR rollback: manifest missing pre_cutover_seq".to_string(),
+        )
+    })?;
+    let pre_vdbk_dir_str = manifest.vdbk_v2_backup_dir.clone().ok_or_else(|| {
+        MigrateError::Cutover(
+            "cannot execute PITR rollback: manifest missing vdbk_v2_backup_dir".to_string(),
+        )
+    })?;
+    let expected_manifest_sha = manifest.vdbk_v2_manifest_sha256.clone().ok_or_else(|| {
+        MigrateError::Cutover(
+            "cannot execute PITR rollback: manifest missing vdbk_v2_manifest_sha256".to_string(),
+        )
+    })?;
+    let pre_vdbk_dir = std::path::PathBuf::from(&pre_vdbk_dir_str);
+    let actual_manifest_sha = read_and_hash_vdbk_manifest(&pre_vdbk_dir)?;
+    if actual_manifest_sha != expected_manifest_sha {
+        return Err(MigrateError::Cutover(format!(
+            "pre-cutover VDBK v2 manifest tampered: expected={expected_manifest_sha}, actual={actual_manifest_sha}"
+        )));
+    }
+
+    // Fail closed if source changed relative to pre-cutover snapshot before touching target/backups.
+    let deltas = verify_source_untouched_and_compute_deltas(&manifest, current_source_check)?;
+
+    let post_cutover_commit_seq = session.metrics().latest_commit_seq;
+    if post_cutover_commit_seq < pre_cutover_seq {
+        return Err(MigrateError::Cutover(format!(
+            "post-cutover commit_seq {post_cutover_commit_seq} regressed behind pre_cutover_seq {pre_cutover_seq}"
+        )));
+    }
+
+    let disposition = if post_cutover_commit_seq == pre_cutover_seq && deltas.is_empty() {
+        PostCutoverTxnDisposition::NoneCommitted
+    } else if let Some(forensic_dir) = cfg.forensic_backup_dir {
+        if forensic_dir.join("manifest.vdb").exists() {
+            return Err(MigrateError::Cutover(format!(
+                "forensic VDBK v2 destination '{}' already contains manifest.vdb",
+                forensic_dir.display()
+            )));
+        }
+        let forensic_seq = session
+            .backup(forensic_dir, Some(cfg.backup_key.clone()), false)
+            .await
+            .map_err(|e| MigrateError::Cutover(format!("forensic VDBK v2 backup failed: {e}")))?;
+        let forensic_sha = read_and_hash_vdbk_manifest(forensic_dir)?;
+        PostCutoverTxnDisposition::IsolatedToForensicVdbkBackup {
+            forensic_backup_dir: forensic_dir.display().to_string(),
+            forensic_backup_commit_seq: forensic_seq,
+            forensic_manifest_sha256: forensic_sha,
+        }
+    } else {
+        PostCutoverTxnDisposition::QuarantinedInTargetDir {
+            target_dir: cfg.target_db_dir.display().to_string(),
+            observed_post_cutover_seq: post_cutover_commit_seq,
+            delta_rows_by_table: deltas.clone(),
+        }
+    };
+
+    let pitr_source_dir = match cfg.pitr_restore_source {
+        PitrRestoreSource::PreCutoverVdbkBackup => pre_vdbk_dir,
+        PitrRestoreSource::ForensicVdbkBackup => match &disposition {
+            PostCutoverTxnDisposition::IsolatedToForensicVdbkBackup {
+                forensic_backup_dir,
+                ..
+            } => std::path::PathBuf::from(forensic_backup_dir),
+            _ => {
+                return Err(MigrateError::Cutover(
+                    "ForensicVdbkBackup PITR restore requested without a forensic VDBK v2 backup"
+                        .to_string(),
+                ));
+            }
+        },
+    };
+
+    let restored_seq = restore_pitr_to_commit_seq(
+        &pitr_source_dir,
+        cfg.pitr_restore_dir,
+        Some(cfg.backup_key),
+        Some(cfg.restore_key),
+        pre_cutover_seq,
+        false,
+    )
+    .map_err(|e| MigrateError::Cutover(format!("restore_pitr_to_commit_seq failed: {e}")))?;
+    if restored_seq != pre_cutover_seq {
+        return Err(MigrateError::Cutover(format!(
+            "PITR restore returned commit_seq {restored_seq}, expected pre_cutover_seq {pre_cutover_seq}"
+        )));
+    }
+
+    manifest.state = CutoverState::RolledBack;
+    manifest.active_write_endpoint = manifest.source_endpoint.clone();
+    manifest.post_cutover_delta_tables = deltas;
+    manifest.rollback_reason = Some(cfg.reason.to_string());
+    manifest.source_verified_untouched_on_rollback = true;
+    manifest.post_cutover_commit_seq = Some(post_cutover_commit_seq);
+    manifest.rollback_target_commit_seq = Some(pre_cutover_seq);
+    manifest.post_cutover_txns_preserved_or_isolated = Some(disposition);
+    manifest.pitr_restore_verified = true;
+    manifest.pitr_restored_commit_seq = Some(restored_seq);
+    manifest.pitr_restore_dir = Some(cfg.pitr_restore_dir.display().to_string());
+    manifest.production_migration_authorization = PRODUCTION_MIGRATION_STATUS.to_string();
+    manifest.sessions_management_status = SESSIONS_MANAGEMENT_STATUS.to_string();
+    atomic_write_json_fsync(cfg.manifest_path, &manifest)?;
+
+    Ok(PitrRollbackResult {
+        manifest,
+        restored_commit_seq: restored_seq,
+        pitr_source_dir: pitr_source_dir.display().to_string(),
+    })
 }
 
 #[cfg(test)]

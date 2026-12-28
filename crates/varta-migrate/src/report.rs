@@ -80,12 +80,54 @@ impl FullMigrationReport {
     }
 }
 
+/// Governance constants preserved across every cutover/rollback manifest.
+pub const PRODUCTION_MIGRATION_STATUS: &str = "NOT_AUTHORIZED";
+pub const SESSIONS_MANAGEMENT_STATUS: &str = "UNSUPPORTED";
+
+fn default_production_migration_status() -> String {
+    PRODUCTION_MIGRATION_STATUS.to_string()
+}
+
+fn default_sessions_management_status() -> String {
+    SESSIONS_MANAGEMENT_STATUS.to_string()
+}
+
 /// Explicit state machine for staging cutover and rollback drills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CutoverState {
     Prepared,
     CutoverActive,
     RolledBack,
+}
+
+/// Explicit source backup chosen for `restore_pitr_to_commit_seq` during rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PitrRestoreSource {
+    /// Restore directly from the verified pre-cutover `VDBK v2` snapshot.
+    PreCutoverVdbkBackup,
+    /// Restore from the post-cutover forensic `VDBK v2` backup back to `pre_cutover_seq`
+    /// (fails closed if intervening checkpoint reclaimed WAL archive frames).
+    ForensicVdbkBackup,
+}
+
+/// Explicit disposition of any transactions committed on target after cutover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+pub enum PostCutoverTxnDisposition {
+    /// Zero transactions committed after `pre_cutover_seq` and zero target row deltas observed.
+    NoneCommitted,
+    /// Post-cutover transactions preserved in an encrypted forensic `VDBK v2` backup before PITR rollback.
+    IsolatedToForensicVdbkBackup {
+        forensic_backup_dir: String,
+        forensic_backup_commit_seq: u64,
+        forensic_manifest_sha256: String,
+    },
+    /// Post-cutover transactions left untouched inside the quarantined target database directory.
+    QuarantinedInTargetDir {
+        target_dir: String,
+        observed_post_cutover_seq: u64,
+        delta_rows_by_table: BTreeMap<String, isize>,
+    },
 }
 
 /// Immutable per-table digest snapshot captured prior to cutover.
@@ -111,6 +153,38 @@ pub struct CutoverManifest {
     pub post_cutover_delta_tables: BTreeMap<String, isize>,
     pub rollback_reason: Option<String>,
     pub source_verified_untouched_on_rollback: bool,
+    /// Logical `CommitSeq` captured from the encrypted `VDBK v2` pre-cutover backup.
+    #[serde(default)]
+    pub pre_cutover_seq: Option<u64>,
+    /// Target `CommitSeq` passed to `restore_pitr_to_commit_seq` during rollback.
+    #[serde(default)]
+    pub rollback_target_commit_seq: Option<u64>,
+    /// Latest target `CommitSeq` observed immediately prior to rollback.
+    #[serde(default)]
+    pub post_cutover_commit_seq: Option<u64>,
+    /// Directory containing the real encrypted `VDBK v2` pre-cutover backup.
+    #[serde(default)]
+    pub vdbk_v2_backup_dir: Option<String>,
+    /// SHA-256 hex digest of `manifest.vdb` inside `vdbk_v2_backup_dir`.
+    #[serde(default)]
+    pub vdbk_v2_manifest_sha256: Option<String>,
+    /// True only when a real encrypted `VDBK v2` backup was created and verified.
+    #[serde(default)]
+    pub vdbk_v2_backup_verified: bool,
+    /// Explicit preservation/isolation outcome for post-cutover target transactions.
+    #[serde(default)]
+    pub post_cutover_txns_preserved_or_isolated: Option<PostCutoverTxnDisposition>,
+    /// True only when `restore_pitr_to_commit_seq` completed and matched `rollback_target_commit_seq`.
+    #[serde(default)]
+    pub pitr_restore_verified: bool,
+    #[serde(default)]
+    pub pitr_restored_commit_seq: Option<u64>,
+    #[serde(default)]
+    pub pitr_restore_dir: Option<String>,
+    #[serde(default = "default_production_migration_status")]
+    pub production_migration_authorization: String,
+    #[serde(default = "default_sessions_management_status")]
+    pub sessions_management_status: String,
 }
 
 /// Prepares a cutover manifest after validating full reconciliation and sequence checks.
@@ -184,9 +258,52 @@ pub fn prepare_cutover(
         post_cutover_delta_tables: BTreeMap::new(),
         rollback_reason: None,
         source_verified_untouched_on_rollback: false,
+        pre_cutover_seq: None,
+        rollback_target_commit_seq: None,
+        post_cutover_commit_seq: None,
+        vdbk_v2_backup_dir: None,
+        vdbk_v2_manifest_sha256: None,
+        vdbk_v2_backup_verified: false,
+        post_cutover_txns_preserved_or_isolated: None,
+        pitr_restore_verified: false,
+        pitr_restored_commit_seq: None,
+        pitr_restore_dir: None,
+        production_migration_authorization: PRODUCTION_MIGRATION_STATUS.to_string(),
+        sessions_management_status: SESSIONS_MANAGEMENT_STATUS.to_string(),
     };
     atomic_write_json_fsync(manifest_path, &manifest)?;
     Ok(manifest)
+}
+
+/// Verifies that source tables in `current_source_check` match `manifest.pre_cutover_source_tables`
+/// exactly and returns any post-cutover target row/digest deltas.
+pub(crate) fn verify_source_untouched_and_compute_deltas(
+    manifest: &CutoverManifest,
+    current_source_check: &ReconciliationReport,
+) -> Result<BTreeMap<String, isize>, MigrateError> {
+    let mut source_untouched =
+        current_source_check.tables.len() == manifest.pre_cutover_source_tables.len();
+    let mut deltas = BTreeMap::new();
+    for t in &current_source_check.tables {
+        match manifest.pre_cutover_source_tables.get(&t.table) {
+            Some(pre) if pre.row_count == t.source_rows && pre.sha256 == t.source_sha256 => {}
+            _ => source_untouched = false,
+        }
+        if let Some(pre_tgt) = manifest.pre_cutover_target_tables.get(&t.table) {
+            let delta = t.target_rows as isize - pre_tgt.row_count as isize;
+            if delta != 0 || t.target_sha256 != pre_tgt.sha256 {
+                deltas.insert(t.table.clone(), delta);
+            }
+        }
+    }
+
+    if !source_untouched {
+        return Err(MigrateError::Cutover(
+            "source database changed relative to pre-cutover snapshot; refusing blind rollback"
+                .to_string(),
+        ));
+    }
+    Ok(deltas)
 }
 
 /// Switches `active_write_endpoint` from source PostgreSQL to target VartaDB.
@@ -224,29 +341,7 @@ pub fn execute_rollback(
         )));
     }
 
-    // Verify source snapshot is byte-for-byte identical to pre-cutover state.
-    let mut source_untouched =
-        current_source_check.tables.len() == manifest.pre_cutover_source_tables.len();
-    let mut deltas = BTreeMap::new();
-    for t in &current_source_check.tables {
-        match manifest.pre_cutover_source_tables.get(&t.table) {
-            Some(pre) if pre.row_count == t.source_rows && pre.sha256 == t.source_sha256 => {}
-            _ => source_untouched = false,
-        }
-        if let Some(pre_tgt) = manifest.pre_cutover_target_tables.get(&t.table) {
-            let delta = t.target_rows as isize - pre_tgt.row_count as isize;
-            if delta != 0 || t.target_sha256 != pre_tgt.sha256 {
-                deltas.insert(t.table.clone(), delta);
-            }
-        }
-    }
-
-    if !source_untouched {
-        return Err(MigrateError::Cutover(
-            "source database changed relative to pre-cutover snapshot; refusing blind rollback"
-                .to_string(),
-        ));
-    }
+    let deltas = verify_source_untouched_and_compute_deltas(&manifest, current_source_check)?;
 
     manifest.state = CutoverState::RolledBack;
     manifest.active_write_endpoint = manifest.source_endpoint.clone();
