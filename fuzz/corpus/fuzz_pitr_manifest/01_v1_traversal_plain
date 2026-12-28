@@ -1,0 +1,1 @@
+{"format_version": 1, "encrypted": false, "checkpoint_seq": 1, "checkpoint_file": "../etc/passwd", "wal_file": "wal.log", "checkpoint_generation": 0, "checkpoint_chunked": false}

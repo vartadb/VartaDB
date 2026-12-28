@@ -1,0 +1,1 @@
+{"format_version": 1, "encrypted": false, "checkpoint_seq": 1, "checkpoint_file": "backup.vdb", "wal_file": "wal.log", "checkpoint_generation": 3, "checkpoint_chunked": true}

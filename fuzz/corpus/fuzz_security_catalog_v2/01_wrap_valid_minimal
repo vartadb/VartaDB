@@ -1,0 +1,1 @@
+{"format_version": 2, "generation": 1, "users": {}, "tenancy": {"tenant_by_user": {}, "roles_by_user": {}, "collection_tenants": {}}, "row_policies": {}, "oidc": null, "tenant_quotas": {"t1": {"max_collections": 1, "max_storage_bytes": 100, "max_concurrent_queries": 1}}}

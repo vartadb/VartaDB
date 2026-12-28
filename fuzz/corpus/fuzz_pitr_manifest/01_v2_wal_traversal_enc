@@ -1,0 +1,1 @@
+K{"format_version": 2, "encrypted": true, "checkpoint_seq": 2, "chunk_size_bytes": 1024, "total_payload_bytes": 10, "chunk_chain_sha256": "GENESIS", "chunks": [], "wal_archive_file": "../../wal.log", "has_security_catalog": true}
