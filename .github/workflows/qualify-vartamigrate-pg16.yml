@@ -1,0 +1,344 @@
+name: Qualify VartaMigrate Live PostgreSQL 16 on RC7 (Wave 69 Track E)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - p3/wave69-vartamigrate-on-rc7
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to qualify"
+        required: false
+        default: "p3/wave69-vartamigrate-on-rc7"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  vartamigrate-pg16-live:
+    name: Synthetic PG16 -> VartaDB Small + Negative + 100k Scale E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: staging_src
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d staging_src"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Run unit & integration tests (varta-txn + varta-query + varta-migrate)
+        run: |
+          cargo fmt -p varta-txn -p varta-query -p varta-migrate -- --check
+          cargo clippy -p varta-txn -p varta-query -p varta-migrate --all-targets -- -D warnings
+          cargo test --locked -p varta-txn
+          cargo test --locked -p varta-query --lib
+          cargo test --locked -p varta-migrate
+
+      - name: RC6/RC7 security regression check (varta-core PITR/backup/RC6 matrix + varta-pgwire-proto lib)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/vartamigrate-pg16
+          {
+            cargo test --locked -p varta-core --test wave68_backup_pitr_hardening --test wave66_rc6_security_recovery_matrix --test wave65_pitr_security_correctness
+            cargo test --locked -p varta-pgwire-proto --lib
+          } 2>&1 | tee artifacts/vartamigrate-pg16/rc6_rc7_security_regression.log
+
+      - name: Load synthetic staging schema into PG16 & run report-only compatibility check
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/vartamigrate-pg16
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_staging.sql
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/report-only \
+            --report-only | tee artifacts/vartamigrate-pg16/report_only.log
+
+      - name: Run interrupted live migration -> resume against persisted encrypted VartaDB target
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_src"
+        run: |
+          set -euo pipefail
+          TARGET_DIR="/tmp/varta-mig-ci-target"
+          CKPT="/tmp/varta-mig-ci-ckpt.json"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          set +e
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/interrupted \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 2 \
+            --fail-on-batch orders:1 > artifacts/vartamigrate-pg16/interrupted.log 2>&1
+          FAIL_RC=$?
+          set -e
+          test "$FAIL_RC" -ne 0
+          grep -q "SimulatedFault" artifacts/vartamigrate-pg16/interrupted.log
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/resumed \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 2 | tee artifacts/vartamigrate-pg16/resumed.log
+          grep -q "VARTAMIGRATE_LIVE_PASS" artifacts/vartamigrate-pg16/resumed.log
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Negative test — unsupported PG16 schema fails closed
+        env:
+          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=staging_bad"
+        run: |
+          set -euo pipefail
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE staging_bad;"
+          psql "$PG_CONNINFO" -v ON_ERROR_STOP=1 -f crates/varta-migrate/fixtures/synthetic_pg16_unsupported.sql
+          set +e
+          cargo run -p varta-migrate --example migrate_pg_live -- \
+            --output-dir artifacts/vartamigrate-pg16/negative \
+            --report-only | tee artifacts/vartamigrate-pg16/negative.log
+          NEG_RC=$?
+          set -e
+          test "$NEG_RC" -eq 2
+          grep -q "Incompatible" artifacts/vartamigrate-pg16/negative.log
+
+      - name: Wave 67 Track E + ADDENDUM-001 — 100k default 16 MiB + all 6 hardening controls
+        shell: bash
+        env:
+          PG_ADMIN_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=postgres"
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_100k"
+        run: |
+          set -euo pipefail
+          OUT_DIR="artifacts/vartamigrate-pg16/scale-100k"
+          TARGET_DIR="/tmp/varta-mig-scale-100k-target"
+          CKPT="/tmp/varta-mig-scale-100k-ckpt.json"
+          mkdir -p "$OUT_DIR"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          psql "$PG_ADMIN_CONNINFO" -v ON_ERROR_STOP=1 -c "CREATE DATABASE scale_100k;"
+          cargo build --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --seed-only --rows 100000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          # Control 1 + 4: Default max_frame_bytes=16777216 (flag omitted to test default!) + strict snapshot check across interrupt->resume.
+          set +e
+          "$BIN" \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --strict-snapshot-check \
+            --fail-on-batch beebly_clicks:2 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
+          set -e
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
+          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          # Controls 1, 4, 5, 6: Resume with strict snapshot parity, full checksum reconciliation, corrupted-target probe, and verified cutover/rollback.
+          "$BIN" \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
+            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          # Control 2: Existing-row mutation (id <= last_id) during interrupted migration fails closed (exit 3).
+          "$BIN" \
+            --verify-existing-row-mutation \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
+          # Control 3: Equal-row-count non-PK mutation leaves COUNT/MIN/MAX unchanged and fails closed via MultisetDigest.
+          "$BIN" \
+            --verify-equal-rowcount-mutation \
+            --rows 100000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
+          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed.
+          "$BIN" \
+            --verify-snapshot-semantics \
+            --rows 100000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
+          # Wave 68: Head-to-head PG16 vs VartaDB SQL semantics parity (UNIQUE NULL, composite/self FK, same-txn parent+child).
+          "$BIN" \
+            --verify-sql-semantics \
+            --output-dir "$OUT_DIR/sql_semantics" | tee "$OUT_DIR/sql_semantics.log"
+          grep -q "SQL_SEMANTICS_PG16_PARITY_PASS" "$OUT_DIR/sql_semantics.log"
+          # Existing row-insert drift + repeatable-read isolation drill.
+          "$BIN" \
+            --verify-mutation-detection \
+            --rows 100000 \
+            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload VartaMigrate PG16 (Small + 100k) qualification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-pg16-evidence-100k
+          path: artifacts/vartamigrate-pg16/
+
+  vartamigrate-pg16-scale-1m:
+    name: Synthetic PG16 -> VartaDB 1M Scale, Resume, Controls 2 & 3, Constraints & Cutover E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: synthetic_ci_pg_password
+          POSTGRES_DB: scale_1m
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d scale_1m"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install PostgreSQL 16 client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Wave 67 Track E + ADDENDUM-001 — 1M default 16 MiB scale, resume, probe & cutover drill
+        shell: bash
+        env:
+          PG_CONNINFO: "host=127.0.0.1 port=5432 user=postgres password=synthetic_ci_pg_password dbname=scale_1m"
+        run: |
+          set -euo pipefail
+          OUT_DIR="artifacts/vartamigrate-pg16-1m"
+          TARGET_DIR="/tmp/varta-mig-scale-1m-target"
+          CKPT="/tmp/varta-mig-scale-1m-ckpt.json"
+          mkdir -p "$OUT_DIR"
+          rm -rf "$TARGET_DIR" "$CKPT"
+          df -h / | tee "$OUT_DIR/disk_before.txt"
+          free -h | tee "$OUT_DIR/mem_before.txt"
+          cargo build --release -p varta-migrate --example migrate_pg_scale
+          BIN="target/release/examples/migrate_pg_scale"
+          "$BIN" --seed-only --rows 1000000 --output-dir "$OUT_DIR" | tee "$OUT_DIR/seed.log"
+          set +e
+          "$BIN" \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/interrupted" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --strict-snapshot-check \
+            --fail-on-batch beebly_clicks:5 2>&1 | tee "$OUT_DIR/interrupted.log"
+          FAIL_RC=${PIPESTATUS[0]}
+          set -e
+          test "$FAIL_RC" -eq 10
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
+          grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
+          "$BIN" \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/resumed" \
+            --target-dir "$TARGET_DIR" \
+            --checkpoint "$CKPT" \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --strict-snapshot-check \
+            --verify-corrupted-target-probe \
+            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+          grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
+          grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
+          grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          # Wave 68: Control 2 at 1M rows (default 16 MiB frame limit, strict snapshot + digest check).
+          "$BIN" \
+            --verify-existing-row-mutation \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/existing_row_mutation" | tee "$OUT_DIR/existing_row_mutation.log"
+          grep -q "EXISTING_ROW_MUTATION_PASS" "$OUT_DIR/existing_row_mutation.log"
+          grep -q "max_frame_bytes=16777216" "$OUT_DIR/existing_row_mutation.log"
+          # Wave 68: Control 3 at 1M rows (equal-row-count non-PK mutation caught via MultisetDigest).
+          "$BIN" \
+            --verify-equal-rowcount-mutation \
+            --rows 1000000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/equal_rowcount_mutation" | tee "$OUT_DIR/equal_rowcount_mutation.log"
+          grep -q "EQUAL_ROWCOUNT_MUTATION_PASS" "$OUT_DIR/equal_rowcount_mutation.log"
+          # Wave 68: Equal-snapshot digest-only catch + unrelated XID activity conservative fail-closed at 1M rows.
+          "$BIN" \
+            --verify-snapshot-semantics \
+            --rows 1000000 \
+            --batch-size 1000 \
+            --read-chunk-size 10000 \
+            --output-dir "$OUT_DIR/snapshot_semantics" | tee "$OUT_DIR/snapshot_semantics.log"
+          grep -q "SNAPSHOT_SEMANTICS_PASS" "$OUT_DIR/snapshot_semantics.log"
+          "$BIN" \
+            --verify-mutation-detection \
+            --rows 1000000 \
+            --output-dir "$OUT_DIR/mutation" | tee "$OUT_DIR/mutation.log"
+          grep -q "MUTATION_DETECTION_PASS" "$OUT_DIR/mutation.log"
+          df -h / | tee "$OUT_DIR/disk_after.txt"
+          free -h | tee "$OUT_DIR/mem_after.txt"
+          rm -rf "$TARGET_DIR" "$CKPT"
+
+      - name: Upload VartaMigrate PG16 1M qualification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vartamigrate-pg16-evidence-1m
+          path: artifacts/vartamigrate-pg16-1m/

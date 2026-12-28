@@ -32,7 +32,7 @@
   - Secondary index tunggal & komposit, unik & non-unik, serta `build_index_online` tanpa memblokir reader aktif.
 - **Durable Idempotency, PITR & CDC (`M11`):**
   - Rekonsiliasi `request_id` idempoten yang tersimpan di WAL (`commit_managed_idempotent`, `GET /v1/idempotency/{request_id}`).
-  - Backup online terenkripsi dengan kunci terpisah + arsip WAL (`wal_archive.log`) dan Point-in-Time Recovery (`restore_pitr` / `vartadb restore --to-seq`).
+  - Backup online terenkripsi dengan kunci terpisah + arsip WAL (`wal_archive.log`) dan Point-in-Time Recovery (`restore_pitr_to_commit_seq` untuk `EngineMetrics::latest_commit_seq`, `restore_pitr_to_wal_seq` untuk 1-based WAL frame seq; legacy `restore_pitr` / `--to-seq` alias ke `--to-wal-seq` dengan peringatan `W71-PITR-SEQ-DRIFT`). `POST /v1/admin/restore` saat ini hanya mendukung **full restore** (PITR tertarget dijalankan offline via CLI).
   - Change Data Capture stream (`GET /v1/cdc`, `Session::cdc_since`) terurut per `commit_seq` dan difilter RBAC.
 
 ### C. Query Languages (`VartaQL`, `.vql` & `SQL S1/S2`, `.sql`) over Shared Typed IR (`S03`, `S04`, `S06`, `S07`)
@@ -52,8 +52,8 @@
   - `RowFieldPolicy` (filter kepemilikan baris & dynamic masking `Redact`, `PartialEmail`, `Nullify`) + `ChainedAuditLog` (SHA-256 hash chain + `verify_chain()`).
 
 ### E. Server, CLI, SDK & Observability
-- **HTTP/TLS Server (`/v1`):** `/v1/health`, `/v1/ready`, `/v1/metrics` (Prometheus text exposition), `/v1/auth/login`, `/v1/auth/logout`, `/v1/query`, `/v1/transactions/**`, `/v1/idempotency/{request_id}`, `/v1/cdc`, `/v1/admin/users`, `/v1/admin/checkpoint`.
-- **CLI (`vartadb`):** `init`, `serve`, `query` (`--vql` / `--file`), `shell` (REPL interaktif), `backup`, `restore` (`--to-seq`), `inspect`.
+- **HTTP/TLS Server (`/v1`):** `/v1/health`, `/v1/ready`, `/v1/metrics` (Prometheus text exposition), `/v1/auth/login`, `/v1/auth/logout`, `/v1/query`, `/v1/transactions/**`, `/v1/idempotency/{request_id}`, `/v1/cdc`, `/v1/admin/users`, `/v1/admin/checkpoint`, `/v1/admin/restore` (full restore only; PITR tertarget via `vartadb restore --to-commit-seq` / `--to-wal-seq`).
+- **CLI (`vartadb`):** `init`, `serve`, `query` (`--vql` / `--file`), `shell` (REPL interaktif), `backup`, `restore` (`--to-commit-seq` / `--to-wal-seq` / legacy `--to-seq` dengan peringatan `W71-PITR-SEQ-DRIFT`), `inspect`.
 - **SDKs:** Async Rust SDK (`varta-client`), Python SDK (`sdks/python`), TypeScript/JS SDK (`sdks/typescript`), serta Embedded Rust API (`varta-core`).
 
 ---
@@ -66,7 +66,7 @@
 | **Query Language** | VartaQL v0.2-draft & SQL S1/S2 over shared `varta-ir` (`join`, `union`, `group`, `aggregate`, contracts, guarded mutations) | `LEFT/OUTER JOIN`, `HAVING`, subquery/CTE SQL, full-text, vector/graph search |
 | **Relasional** | Skema ketat, unique/composite index, FK check saat insert/update, inner join | `ON DELETE CASCADE` / `RESTRICT` otomatis, deklarasi FK via sintaks DDL VQL |
 | **Isolasi Transaksi** | MVCC Snapshot Isolation (*first-committer-wins*) | Serializable (SSI) anti *write skew* |
-| **Platform** | Rust 1.100.1 (`aarch64-apple-darwin` teruji lokal; Linux/Windows via CI matrix) | FreeBSD, mobile/embedded non-desktop targets |
+| **Platform** | Rust 1.100.1 (`aarch64-apple-darwin` teruji lokal; Linux/Windows via CI matrix; **Windows NTFS power-loss directory-metadata durability = `NOT_CERTIFIED` (`W71-WIN-01` / `W71-WIN-04`)**) | FreeBSD, mobile/embedded non-desktop targets |
 
 ---
 

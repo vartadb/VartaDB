@@ -812,6 +812,9 @@ async fn td02_legacy_checkpoint_without_rules_recovers_cleanly() {
         branches: Vec::new(),
         min_retained_seq: 0,
         rules: Vec::new(),
+        sequences: Vec::new(),
+        idempotency_markers: Vec::new(),
+        idempotency_fingerprints: Vec::new(),
     };
     // Simulate legacy JSON without `rules` field
     let mut val = serde_json::to_value(&state).unwrap();
