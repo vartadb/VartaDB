@@ -1,0 +1,57 @@
+name: W82a1 Track I — Native JSONB (Wave 64 port)
+
+# Remaining PG-compat audit notes (outside Wave 64 JSONB port scope):
+# - TIMESTAMPTZ: OID 1184 decoded in pgwire (mapped to Timestamp), but `TIMESTAMPTZ` DDL/CAST keyword is not accepted in varta-sql (`CREATE TABLE`/`CAST` only handle `DATE`/`TIMESTAMP`).
+# - UUID: OID 2950 decoded as UTF-8 text in pgwire, but `UUID` column type / CAST / validation is absent in varta-sql and varta-types (only `RecordId` v4 generation exists).
+# - SQLSTATE 23514: `ErrorCode::AssertionFailed` maps to `23514`, whereas `ConstraintViolation` defaults to `23000` (CHECK violations need `pg_sqlstate: Some("23514")` refinement like FK's `23503`, and varta-sql CHECK only supports literal bounds).
+# - SELECT FOR UPDATE: explicitly rejected in varta-sql (`"WINDOW, FOR UPDATE, and RETURNING clauses are not supported"`).
+# - jsonb_set(): not implemented anywhere across varta-vql/varta-sql/varta-query.
+
+on:
+  push:
+    branches:
+      - p3/w82a1-alpha3-native-jsonb
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+permissions:
+  contents: read
+
+jobs:
+  jsonb-tracki:
+    name: fmt, clippy & JSONB regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (affected crates)
+        run: >-
+          cargo clippy --locked
+          -p varta-catalog
+          -p varta-vql
+          -p varta-sql
+          -p varta-query
+          -p varta-pgwire-proto
+          -p varta-core
+          --all-targets
+          -- -D warnings
+
+      - name: varta-core JSONB & PG app-compat tests
+        run: >-
+          cargo test --locked -p varta-core
+          --test wave64_native_jsonb
+          --test wave64_pg_app_compat
+
+      - name: varta-query VartaQL conformance test
+        run: cargo test --locked -p varta-query --test s04_vartaql_conformance
