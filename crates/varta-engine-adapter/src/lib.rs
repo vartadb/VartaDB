@@ -24,8 +24,10 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 pub use varta_core::{
-    resolve_language_version, ActiveQueryGuard, ActiveQueryRegistry, DurabilityMode, Engine,
-    EngineConfig, PositionalRows, QueryLanguage, Session, SessionGuard, SessionId, SessionMetadata,
+    resolve_language_version, restore_backup_outcome, restore_pitr_to_commit_seq,
+    restore_pitr_to_wal_seq, ActiveQueryGuard, ActiveQueryRegistry, BackupOutcome,
+    CheckpointOutcome, DurabilityMode, Engine, EngineConfig, EngineMetrics, PositionalRows,
+    QueryLanguage, RestoreOutcome, Session, SessionGuard, SessionId, SessionMetadata,
     SessionProtocol, SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
     SessionTerminationHook, SqlDialect, TerminateSessionOutcome, TerminationReason,
     DEFAULT_VARTAQL_VERSION, LEGACY_VARTAQL_VERSION, SQL_COMPATIBILITY_PROFILE,
@@ -36,7 +38,7 @@ pub use varta_security::{
     Principal, SecretString, TenantQuota,
 };
 pub use varta_storage::DiskConfig;
-pub use varta_txn::{IsolationLevel, TxnId};
+pub use varta_txn::{CommitSeq, IsolationLevel, TxnId};
 pub use varta_types::{ErrorCode, Value, VartaError};
 
 /// Errors returned by [`ExperimentalEngineAdapter`], preserving `varta-types` [`ErrorCode`]
@@ -1651,6 +1653,52 @@ impl AdapterSession {
             self.closed = true;
         }
         Ok(self.session.logout()?)
+    }
+
+    /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
+    /// using this session's authenticated principal (`Permission::Backup` required).
+    pub async fn backup(
+        &self,
+        dest_dir: impl AsRef<std::path::Path>,
+        backup_key: Option<EncryptionKey>,
+        allow_unencrypted: bool,
+    ) -> Result<CommitSeq, AdapterError> {
+        Ok(self
+            .session
+            .backup(dest_dir, backup_key, allow_unencrypted)
+            .await?)
+    }
+
+    /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
+    /// returning typed [`BackupOutcome`] with separate logical `commit_seq`, physical `wal_seq`,
+    /// `frames_copied`, and `commit_seq_verified` (`Permission::Backup` required).
+    pub async fn backup_outcome(
+        &self,
+        dest_dir: impl AsRef<std::path::Path>,
+        backup_key: Option<EncryptionKey>,
+        allow_unencrypted: bool,
+    ) -> Result<BackupOutcome, AdapterError> {
+        Ok(self
+            .session
+            .backup_outcome(dest_dir, backup_key, allow_unencrypted)
+            .await?)
+    }
+
+    /// Forces an engine checkpoint using this session's authenticated principal
+    /// (`Permission::Backup` required).
+    pub async fn checkpoint(&self) -> Result<u64, AdapterError> {
+        Ok(self.session.checkpoint().await?)
+    }
+
+    /// Forces an engine checkpoint returning typed [`CheckpointOutcome`] with atomically captured
+    /// physical `wal_seq` and logical `commit_seq` (`Permission::Backup` required).
+    pub async fn checkpoint_outcome(&self) -> Result<CheckpointOutcome, AdapterError> {
+        Ok(self.session.checkpoint_outcome().await?)
+    }
+
+    /// Returns a point-in-time metrics snapshot for this session's engine.
+    pub fn metrics(&self) -> EngineMetrics {
+        self.engine.metrics()
     }
 
     /// Returns a reference to the underlying [`Engine`] for diagnostics.
