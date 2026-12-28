@@ -3749,6 +3749,26 @@ pub struct EngineMetrics {
     pub wal_bytes: u64,
 }
 
+/// Domain-separated backup metadata returned by [`Session::backup_outcome`] and
+/// [`Session::backup_chunked_outcome`] (`R-12`, `W71-PITR-SEQ-DRIFT`, `ADR-0040`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupOutcome {
+    /// Logical DML commit watermark captured in this backup (`EngineMetrics::latest_commit_seq`).
+    /// Safe to pass to [`restore_pitr_to_commit_seq`].
+    pub commit_seq: CommitSeq,
+    /// Latest 1-based physical WAL frame sequence covered by this backup
+    /// (`wal_archive_last_seq` when `frames_copied > 0`, else `checkpoint_seq`).
+    /// Safe to pass to [`restore_pitr_to_wal_seq`].
+    pub wal_seq: u64,
+    /// Logical DML commit sequence corresponding to the base checkpoint (when available).
+    pub checkpoint_commit_seq: Option<CommitSeq>,
+    /// Base checkpoint sequence written to `BackupManifestV2::checkpoint_seq`
+    /// (physical `wal_seq` for checkpointed disk databases, logical `seq` for base-0 / memory).
+    pub checkpoint_seq: u64,
+    /// Number of contiguous delta WAL frames copied into `wal_archive.log`.
+    pub frames_copied: u64,
+}
+
 /// Authenticated user session bound to a [`Principal`] and [`AuthToken`].
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -5819,13 +5839,30 @@ impl Session {
     /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
     /// in `dest_dir` (requires `Backup` permission).
     /// Fails if `dest_dir` already contains a backup or live database.
+    ///
+    /// Always returns the logical DML [`CommitSeq`] (`EngineMetrics::latest_commit_seq`),
+    /// never the physical WAL sequence (`R-12`). Use [`Session::backup_outcome`] or
+    /// [`Session::backup_chunked_outcome`] when both `commit_seq` and `wal_seq` are needed.
     pub async fn backup(
         &self,
         dest_dir: impl AsRef<Path>,
         backup_key: Option<EncryptionKey>,
         allow_unencrypted: bool,
     ) -> Result<CommitSeq> {
-        self.backup_chunked(
+        self.backup_outcome(dest_dir, backup_key, allow_unencrypted)
+            .await
+            .map(|outcome| outcome.commit_seq)
+    }
+
+    /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
+    /// and returns domain-separated [`BackupOutcome`] metadata (`R-12`).
+    pub async fn backup_outcome(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        backup_key: Option<EncryptionKey>,
+        allow_unencrypted: bool,
+    ) -> Result<BackupOutcome> {
+        self.backup_chunked_outcome(
             dest_dir,
             backup_key,
             allow_unencrypted,
@@ -5836,6 +5873,10 @@ impl Session {
 
     /// Creates a consistent, encrypted chunked backup snapshot using an explicit chunk size
     /// (`MIN_BACKUP_CHUNK_BYTES..=MAX_BACKUP_CHUNK_BYTES`, `ADR-0029`).
+    ///
+    /// Always returns the logical DML [`CommitSeq`] (`EngineMetrics::latest_commit_seq`),
+    /// never the physical WAL sequence (`R-12`). Use [`Session::backup_chunked_outcome`]
+    /// when both `commit_seq` and `wal_seq` are needed.
     pub async fn backup_chunked(
         &self,
         dest_dir: impl AsRef<Path>,
@@ -5843,6 +5884,21 @@ impl Session {
         allow_unencrypted: bool,
         chunk_size_bytes: usize,
     ) -> Result<CommitSeq> {
+        self.backup_chunked_outcome(dest_dir, backup_key, allow_unencrypted, chunk_size_bytes)
+            .await
+            .map(|outcome| outcome.commit_seq)
+    }
+
+    /// Creates a consistent, encrypted chunked backup snapshot using an explicit chunk size
+    /// (`MIN_BACKUP_CHUNK_BYTES..=MAX_BACKUP_CHUNK_BYTES`, `ADR-0029`) and returns
+    /// domain-separated [`BackupOutcome`] metadata (`R-12`).
+    pub async fn backup_chunked_outcome(
+        &self,
+        dest_dir: impl AsRef<Path>,
+        backup_key: Option<EncryptionKey>,
+        allow_unencrypted: bool,
+        chunk_size_bytes: usize,
+    ) -> Result<BackupOutcome> {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
         let dest = dest_dir.as_ref().to_path_buf();
@@ -5942,7 +5998,8 @@ impl Session {
                 manifest_ckpt_commit_seq,
                 summary,
                 wal_summary,
-                return_seq,
+                outcome_commit_seq,
+                outcome_wal_seq,
             ) = if let (Some(ref src_dir), Some((ref live_manifest, live_max_frame))) =
                 (&engine.inner.data_dir, &live_ckpt_info)
             {
@@ -6068,18 +6125,20 @@ impl Session {
                     } else {
                         0
                     };
-                    let ret = if wal_summary.frames_copied == 0 {
-                        base_ckpt_seq
+                    let ret_commit_seq = if wal_summary.frames_copied == 0 {
+                        ckpt_commit_seq.unwrap_or(seq)
                     } else {
                         seq
                     };
+                    let ret_wal_seq = wal_summary.last_seq.unwrap_or(base_ckpt_seq);
                     (
                         base_ckpt_seq,
                         ckpt_gen,
                         ckpt_commit_seq,
                         summary,
                         wal_summary,
-                        ret,
+                        ret_commit_seq,
+                        ret_wal_seq,
                     )
                 } else {
                     // Base-0 disk DB: stream MVCC snapshot at `seq` plus contiguous WAL `1..=W`.
@@ -6144,7 +6203,8 @@ impl Session {
                             last_seq: None,
                         }
                     };
-                    (seq, 0u64, Some(seq), summary, wal_summary, seq)
+                    let ret_wal_seq = wal_summary.last_seq.unwrap_or(seq);
+                    (seq, 0u64, Some(seq), summary, wal_summary, seq, ret_wal_seq)
                 }
             } else {
                 // Memory mode: stream MVCC snapshot at `seq` with no WAL archive.
@@ -6196,7 +6256,7 @@ impl Session {
                     first_seq: None,
                     last_seq: None,
                 };
-                (seq, 0u64, Some(seq), summary, wal_summary, seq)
+                (seq, 0u64, Some(seq), summary, wal_summary, seq, seq)
             };
 
             let wal_archive_file = (wal_summary.frames_copied > 0)
@@ -6278,7 +6338,13 @@ impl Session {
             };
             write_backup_manifest_v2(&dest, &manifest, cipher.as_ref())?;
 
-            Ok(return_seq)
+            Ok(BackupOutcome {
+                commit_seq: outcome_commit_seq,
+                wal_seq: outcome_wal_seq,
+                checkpoint_commit_seq: manifest_ckpt_commit_seq,
+                checkpoint_seq: manifest_ckpt_seq,
+                frames_copied: wal_summary.frames_copied,
+            })
         })
         .await
         .map_err(|e| VartaError::internal(format!("backup task panicked: {e}")))?;
@@ -6482,6 +6548,9 @@ impl SessionTransaction {
 
 /// Verifies an encrypted/checksummed backup in `backup_dir` and restores it into a fresh `target_dir`.
 /// Never overwrites an existing live database directory.
+///
+/// Always returns the logical DML [`CommitSeq`] (falling back to checkpoint sequence only for
+/// legacy backups lacking `checkpoint_commit_seq` metadata; `R-12`).
 pub fn restore_backup(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -6620,7 +6689,10 @@ pub fn restore_pitr_to_wal_seq(
 /// `ADR-0036`).
 ///
 /// **Warning (`W71-PITR-SEQ-DRIFT`):** `target_seq` is interpreted as a 1-based **WAL frame
-/// sequence** (`EngineMetrics::latest_wal_seq`), NOT a DML `CommitSeq`. Prefer
+/// sequence** (`EngineMetrics::latest_wal_seq`), NOT a DML `CommitSeq`. When `target_seq` is
+/// `None`, returns the logical DML `CommitSeq` (falling back to checkpoint sequence only for
+/// legacy backups lacking `checkpoint_commit_seq` metadata; `R-12`); when `Some(wal_seq)` is
+/// provided, returns the restored physical `wal_seq`. Prefer
 /// [`restore_pitr_to_commit_seq`] when targeting `EngineMetrics::latest_commit_seq` or
 /// `commit_managed_idempotent` return values, or [`restore_pitr_to_wal_seq`] when targeting
 /// explicit WAL frame numbers.
@@ -7341,7 +7413,8 @@ fn restore_pitr_inner(
     } else {
         match target_seq {
             Some(PitrTarget::CommitSeq(cs)) => cs,
-            _ => hdr.ckpt_seq,
+            Some(PitrTarget::WalSeq(ws)) => ws,
+            None => hdr.ckpt_commit_seq.unwrap_or(hdr.ckpt_seq),
         }
     };
 

@@ -815,8 +815,10 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
     }
 
     // Exact checkpoint boundary with no WAL archive (`wal_archive_file == None`):
+    // `backup()` returns true logical `CommitSeq` (`cs_latest`), while `backup_outcome()`
+    // exposes both `commit_seq` (`cs_latest`) and `wal_seq` (`ws_latest`).
     // `ckpt_only_cs` succeeds for commit_seq PITR and `ckpt_only_seq` for wal_seq PITR;
-    // `cs - 1` and `cs + 1` fail NotFound (`ADR-0040`).
+    // `cs - 1` and `cs + 1` fail NotFound (`ADR-0040`, `R-12`).
     let bak_no_wal = root.join("bak_no_wal");
     let rst_ckpt_ok = root.join("rst_ckpt_ok");
     let rst_ckpt_wal_ok = root.join("rst_ckpt_wal_ok");
@@ -832,13 +834,18 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
             })
             .await
             .unwrap();
-        let seq = owner
-            .backup(&bak_no_wal, Some(bak_key.clone()), false)
+        let outcome = owner
+            .backup_outcome(&bak_no_wal, Some(bak_key.clone()), false)
             .await
             .unwrap();
+        assert_eq!(outcome.commit_seq, cs);
+        assert_eq!(outcome.wal_seq, ws_latest);
+        assert_eq!(outcome.checkpoint_seq, ws_latest);
+        assert_eq!(outcome.checkpoint_commit_seq, Some(cs));
+        assert_eq!(outcome.frames_copied, 0);
         drop(owner);
         eng.shutdown_and_wait().await;
-        (seq, cs)
+        (outcome.wal_seq, outcome.commit_seq)
     };
     assert_eq!(ckpt_only_cs, cs_latest);
     assert_eq!(ckpt_only_seq, ws_latest);

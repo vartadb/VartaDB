@@ -1026,11 +1026,14 @@ async fn wave66_wal_gaps_torn_tail_missing_archive_and_unreachable_target_fail_c
     }
 
     // 7. Post-checkpoint backup with wal_archive_file == None:
-    //    older target_seq fails closed (NotFound); exact checkpoint_seq succeeds with security.
-    let (ckpt_seq, ckpt_creds) =
+    //    `build_wal_backup_fixture` returns logical CommitSeq (`R-12`);
+    //    older physical wal_seq fails closed (NotFound); exact checkpoint_seq succeeds with security.
+    let (ckpt_cs, ckpt_creds) =
         build_wal_backup_fixture(&ckpt_src_dir, &ckpt_bak_dir, &src_key, &bak_key, true).await;
     let ckpt_manifest = read_backup_manifest_v2(&ckpt_bak_dir, Some(&cipher)).unwrap();
     assert!(ckpt_manifest.wal_archive_file.is_none());
+    assert_eq!(ckpt_manifest.checkpoint_commit_seq, Some(ckpt_cs));
+    assert!(ckpt_manifest.checkpoint_seq > ckpt_cs);
     let dst_ckpt_old = root.join("dst_ckpt_old");
     assert_eq!(
         restore_pitr(
@@ -1038,7 +1041,7 @@ async fn wave66_wal_gaps_torn_tail_missing_archive_and_unreachable_target_fail_c
             &dst_ckpt_old,
             Some(&bak_key),
             Some(&rst_key),
-            Some(ckpt_seq - 1),
+            Some(ckpt_manifest.checkpoint_seq - 1),
             false,
         )
         .unwrap_err()
@@ -1053,11 +1056,11 @@ async fn wave66_wal_gaps_torn_tail_missing_archive_and_unreachable_target_fail_c
         &dst_ckpt_exact,
         Some(&bak_key),
         Some(&rst_key),
-        Some(ckpt_seq),
+        Some(ckpt_manifest.checkpoint_seq),
         false,
     )
     .unwrap();
-    assert_eq!(got_ckpt, ckpt_seq);
+    assert_eq!(got_ckpt, ckpt_manifest.checkpoint_seq);
     assert_restored_security_invariants(&dst_ckpt_exact, &rst_key, &ckpt_creds, &["a2"], &["b1"])
         .await;
 

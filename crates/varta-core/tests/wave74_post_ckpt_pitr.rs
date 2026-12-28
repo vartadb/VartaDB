@@ -1893,7 +1893,7 @@ async fn w74_post_ckpt_reopen_preserves_commit_seq_and_rejects_corrupt_meta() {
             .backup_chunked(&bak_empty_wal, Some(bak_key.clone()), false, 4096)
             .await
             .unwrap();
-        assert_eq!(bak_ret, ckpt_wal_seq);
+        assert_eq!(bak_ret, ckpt_cs);
 
         owner
             .query_with_language(
@@ -2008,13 +2008,15 @@ async fn w74_post_ckpt_reopen_preserves_commit_seq_and_rejects_corrupt_meta() {
             })
             .await
             .unwrap();
-        assert_eq!(
-            owner
-                .backup_chunked(&bak_cycle2, Some(bak_key.clone()), false, 4096)
-                .await
-                .unwrap(),
-            cycle_ws
-        );
+        let cycle2_outcome = owner
+            .backup_chunked_outcome(&bak_cycle2, Some(bak_key.clone()), false, 4096)
+            .await
+            .unwrap();
+        assert_eq!(cycle2_outcome.commit_seq, next_cs);
+        assert_eq!(cycle2_outcome.wal_seq, cycle_ws);
+        assert_eq!(cycle2_outcome.checkpoint_seq, cycle_ws);
+        assert_eq!(cycle2_outcome.checkpoint_commit_seq, Some(next_cs));
+        assert_eq!(cycle2_outcome.frames_copied, 0);
         drop(owner);
         eng.shutdown_and_wait().await;
     }
@@ -2906,5 +2908,278 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
     drop(reader);
     drop(owner);
     eng.shutdown_and_wait().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn r12_backup_restore_checkpoint_return_logical_commit_seq_when_wal_diverges() {
+    let root = temp_dir("r12_repro");
+    let src_dir = root.join("src");
+    let bak_empty = root.join("bak_empty");
+    let bak_empty_outcome_dir = root.join("bak_empty_outcome");
+    let bak_nextval = root.join("bak_nextval");
+    let bak_nextval_plain = root.join("bak_nextval_plain");
+    let bak_delta = root.join("bak_delta");
+    let rst_neg = root.join("rst_neg");
+    let rst_from_empty_ret = root.join("rst_from_empty_ret");
+    let rst_full_empty = root.join("rst_full_empty");
+    let rst_full_delta = root.join("rst_full_delta");
+    let rst_wal_empty = root.join("rst_wal_empty");
+    let rst_wal_delta = root.join("rst_wal_delta");
+
+    let src_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let dst_key = EncryptionKey::generate();
+    let owner_pw = SecretString::new("R12OwnerSecret#2026!");
+
+    let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+        .await
+        .unwrap();
+    eng.bootstrap_owner("owner", &owner_pw).unwrap();
+    let owner = eng
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: owner_pw.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Exact Wave 77 R-12 workload: 3 DDL + 8 NEXTVAL + 3 DML -> wal_seq=14, commit_seq=3.
+    for ddl in [
+        "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT, n INT);",
+        "CREATE UNIQUE INDEX idx_items_tag ON items (tag);",
+        "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+    ] {
+        owner
+            .query_with_language(ddl, Params::new(), QueryLanguage::Sql)
+            .await
+            .unwrap();
+    }
+    for i in 1..=3 {
+        let nv = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        owner
+            .query_with_language(
+                &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {nv});"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..5 {
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+    }
+
+    let m = eng.metrics();
+    assert_eq!(m.latest_wal_seq, 14);
+    assert_eq!(m.latest_commit_seq, 3);
+    assert_eq!(owner.checkpoint().await.unwrap(), 14);
+
+    // 1. Immediate no-WAL backup returns logical CommitSeq=3 (never physical wal_seq=14).
+    let bak_empty_ret = owner
+        .backup(&bak_empty, Some(bak_key.clone()), false)
+        .await
+        .unwrap();
+    assert_eq!(bak_empty_ret, 3);
+    let empty_outcome = owner
+        .backup_chunked_outcome(&bak_empty_outcome_dir, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(empty_outcome.commit_seq, 3);
+    assert_eq!(empty_outcome.wal_seq, 14);
+    assert_eq!(empty_outcome.checkpoint_commit_seq, Some(3));
+    assert_eq!(empty_outcome.checkpoint_seq, 14);
+    assert_eq!(empty_outcome.frames_copied, 0);
+
+    // 2. +2 non-DML NEXTVAL frames keep commit_seq=3 (NO backward jump from 14 -> 3) while wal_seq=16.
+    for _ in 0..2 {
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+    }
+    let nv_outcome = owner
+        .backup_chunked_outcome(&bak_nextval, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(nv_outcome.commit_seq, 3);
+    assert_eq!(nv_outcome.wal_seq, 16);
+    assert_eq!(nv_outcome.checkpoint_commit_seq, Some(3));
+    assert_eq!(nv_outcome.checkpoint_seq, 14);
+    assert_eq!(nv_outcome.frames_copied, 2);
+    assert_eq!(
+        owner
+            .backup(&bak_nextval_plain, Some(bak_key.clone()), false)
+            .await
+            .unwrap(),
+        3
+    );
+
+    // 3. +12 DML inserts -> commit_seq=15, wal_seq=28, frames_copied=14.
+    for i in 4..=15 {
+        owner
+            .query_with_language(
+                &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+    }
+    let delta_outcome = owner
+        .backup_chunked_outcome(&bak_delta, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(delta_outcome.commit_seq, 15);
+    assert_eq!(delta_outcome.wal_seq, 28);
+    assert_eq!(delta_outcome.checkpoint_commit_seq, Some(3));
+    assert_eq!(delta_outcome.checkpoint_seq, 14);
+    assert_eq!(delta_outcome.frames_copied, 14);
+
+    drop(owner);
+    eng.shutdown_and_wait().await;
+
+    // 4. Passing physical wal_seq=14 to commit_seq PITR on bak_empty still fails closed.
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_empty,
+            &rst_neg,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .expect_err("wal_seq=14 must not satisfy commit_seq PITR on bak_empty")
+        .code,
+        ErrorCode::NotFound
+    );
+    assert!(!rst_neg.exists());
+
+    // 5. Restoring bak_delta using bak_empty's returned seq (3) restores exactly 3 rows (never 14).
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_delta,
+            &rst_from_empty_ret,
+            Some(&bak_key),
+            Some(&dst_key),
+            bak_empty_ret,
+            false
+        )
+        .unwrap(),
+        3
+    );
+
+    // 6. Full restore_backup returns logical CommitSeq on both backups (3 then 15).
+    assert_eq!(
+        restore_backup(
+            &bak_empty,
+            &rst_full_empty,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        restore_backup(
+            &bak_delta,
+            &rst_full_delta,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        15
+    );
+
+    // 7. Explicit wal_seq PITR using BackupOutcome::wal_seq succeeds on both backups (14 and 28).
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_empty,
+            &rst_wal_empty,
+            Some(&bak_key),
+            Some(&dst_key),
+            empty_outcome.wal_seq,
+            false
+        )
+        .unwrap(),
+        14
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_delta,
+            &rst_wal_delta,
+            Some(&bak_key),
+            Some(&dst_key),
+            delta_outcome.wal_seq,
+            false
+        )
+        .unwrap(),
+        28
+    );
+
+    for (dir, expected_rows, expected_cs) in [
+        (&rst_from_empty_ret, 3i64, 3u64),
+        (&rst_full_empty, 3, 3),
+        (&rst_wal_empty, 3, 3),
+        (&rst_full_delta, 15, 15),
+        (&rst_wal_delta, 15, 15),
+    ] {
+        let reopened = Engine::open(disk_cfg(dir.clone(), dst_key.clone()))
+            .await
+            .unwrap();
+        assert_eq!(reopened.metrics().latest_commit_seq, expected_cs);
+        let ro = reopened
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            single_int(
+                ro.query_with_language(
+                    "SELECT COUNT(*) AS c FROM items;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+                "c",
+            ),
+            expected_rows
+        );
+        drop(ro);
+        reopened.shutdown_and_wait().await;
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

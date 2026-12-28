@@ -715,3 +715,232 @@ async fn wave72_cli_restore_explicit_commit_seq_wal_seq_and_legacy_warning() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn r12_cli_backup_outputs_explicit_commit_and_wal_seq() {
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let root = temp_dir("r12_cli_seq");
+    let data_dir = root.join("data");
+    let db_key_file = root.join("db.key");
+    let bak_key_file = root.join("bak.key");
+    let rst_key_file = root.join("rst.key");
+    let owner_pw_file = root.join("owner.pw");
+    let bak_empty = root.join("bak_empty");
+    let bak_delta = root.join("bak_delta");
+    let rst_dir = root.join("rst_from_cs3");
+
+    let db_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let rst_key = EncryptionKey::generate();
+    let owner_pw_str = "R12CliOwnerSecret#2026!";
+    let owner_pw = SecretString::new(owner_pw_str);
+    write_key_file(&db_key_file, &db_key);
+    write_key_file(&bak_key_file, &bak_key);
+    write_key_file(&rst_key_file, &rst_key);
+    write_secret_file(&owner_pw_file, owner_pw_str);
+
+    {
+        let eng = Engine::open(disk_cfg(data_dir.clone(), db_key.clone(), true))
+            .await
+            .unwrap();
+        eng.bootstrap_owner("owner", &owner_pw).unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT, n INT);",
+            "CREATE UNIQUE INDEX idx_items_tag ON items (tag);",
+            "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+        ] {
+            owner
+                .query_with_language(sql, Default::default(), varta_core::QueryLanguage::Sql)
+                .await
+                .unwrap();
+        }
+        for i in 1..=3 {
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Default::default(),
+                    varta_core::QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+            owner
+                .query_with_language(
+                    &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                    Default::default(),
+                    varta_core::QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+        }
+        for _ in 0..5 {
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Default::default(),
+                    varta_core::QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(eng.metrics().latest_wal_seq, 14);
+        assert_eq!(eng.metrics().latest_commit_seq, 3);
+        assert_eq!(owner.checkpoint().await.unwrap(), 14);
+        drop(owner);
+        eng.shutdown_and_wait().await;
+    }
+
+    let out_empty = Command::new(bin)
+        .args([
+            "backup",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            db_key_file.to_str().unwrap(),
+            "--dest-dir",
+            bak_empty.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--durable-security-catalog",
+            "--owner-user",
+            "owner",
+            "--owner-password-file",
+            owner_pw_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_empty.status.success(),
+        "cli backup empty failed: {}",
+        String::from_utf8_lossy(&out_empty.stderr)
+    );
+    let stdout_empty = String::from_utf8_lossy(&out_empty.stdout);
+    assert!(
+        stdout_empty.contains("commit_seq=3, wal_seq=14, frames_copied=0"),
+        "unexpected backup stdout: {stdout_empty}"
+    );
+    assert!(
+        !stdout_empty.contains("(seq="),
+        "ambiguous seq= label must be removed: {stdout_empty}"
+    );
+
+    {
+        let eng = Engine::open(disk_cfg(data_dir.clone(), db_key.clone(), true))
+            .await
+            .unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Default::default(),
+                    varta_core::QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+        }
+        for i in 4..=15 {
+            owner
+                .query_with_language(
+                    &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                    Default::default(),
+                    varta_core::QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(eng.metrics().latest_wal_seq, 28);
+        assert_eq!(eng.metrics().latest_commit_seq, 15);
+        drop(owner);
+        eng.shutdown_and_wait().await;
+    }
+
+    let out_delta = Command::new(bin)
+        .args([
+            "backup",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            db_key_file.to_str().unwrap(),
+            "--dest-dir",
+            bak_delta.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--durable-security-catalog",
+            "--owner-user",
+            "owner",
+            "--owner-password-file",
+            owner_pw_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_delta.status.success(),
+        "cli backup delta failed: {}",
+        String::from_utf8_lossy(&out_delta.stderr)
+    );
+    let stdout_delta = String::from_utf8_lossy(&out_delta.stdout);
+    assert!(
+        stdout_delta.contains("commit_seq=15, wal_seq=28, frames_copied=14"),
+        "unexpected delta backup stdout: {stdout_delta}"
+    );
+
+    let out_rst = Command::new(bin)
+        .args([
+            "restore",
+            "--backup-dir",
+            bak_delta.to_str().unwrap(),
+            "--backup-key-file",
+            bak_key_file.to_str().unwrap(),
+            "--target-dir",
+            rst_dir.to_str().unwrap(),
+            "--target-key-file",
+            rst_key_file.to_str().unwrap(),
+            "--to-commit-seq",
+            "3",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rst.status.success(),
+        "cli restore --to-commit-seq 3 failed: {}",
+        String::from_utf8_lossy(&out_rst.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_rst.stdout).contains("(seq=3)"));
+
+    let reopened = Engine::open(disk_cfg(rst_dir.clone(), rst_key.clone(), true))
+        .await
+        .unwrap();
+    let owner = reopened
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: owner_pw,
+        })
+        .await
+        .unwrap();
+    let (_out, pos) = owner
+        .query_positional_with_sql_dialect(
+            "SELECT _id FROM items ORDER BY _id;",
+            Default::default(),
+            varta_core::SqlDialect::Postgres,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pos.expect("positional rows").rows.len(), 3);
+    drop(owner);
+    reopened.shutdown_and_wait().await;
+
+    let _ = fs::remove_dir_all(&root);
+}
