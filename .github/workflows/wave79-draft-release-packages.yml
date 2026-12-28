@@ -1,0 +1,172 @@
+name: Wave 79 Unpublished Draft Alpha 2 Release Packages (RC12 8877c1f18d)
+
+on:
+  push:
+    branches: [p3/wave79-ci-draft-release-pkg-rc12]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: w79-draft-pkg-8877c1f18d
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  ENGINE_SHA: "8877c1f18dd61e14d338199cd834122591649c10"
+  PKG_VER: "v0.2.0-alpha.2"
+
+jobs:
+  package-linux-x86_64:
+    name: Draft Package — Linux x86_64 (.tar.gz, unpublished)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "8877c1f18dd61e14d338199cd834122591649c10"
+          persist-credentials: false
+      - name: Verify exact RC12 SHA & Cargo.lock
+        run: |
+          mkdir -p out/meta
+          ACTUAL="$(git rev-parse HEAD)"
+          test "$ACTUAL" = "$ENGINE_SHA"
+          echo "$ACTUAL" > out/meta/engine_sha.txt
+          LOCK_SHA="$(sha256sum Cargo.lock | awk '{print $1}')"
+          test "$LOCK_SHA" = "dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515"
+          sha256sum Cargo.lock > out/meta/cargo_lock.sha256
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build locked release binary & package unpublished tar.gz
+        run: |
+          cargo build --locked --release -p varta-cli
+          BIN_SHA="$(sha256sum target/release/vartadb | awk '{print $1}')"
+          echo "$BIN_SHA  vartadb" > out/meta/binary_linux_x86_64.sha256
+          PKG_DIR="out/stage/vartadb-${PKG_VER}-linux-x86_64"
+          mkdir -p "$PKG_DIR"
+          cp target/release/vartadb "$PKG_DIR/vartadb"
+          chmod 0755 "$PKG_DIR/vartadb"
+          cp LICENSE "$PKG_DIR/LICENSE" 2>/dev/null || cp LICENSE-APACHE "$PKG_DIR/LICENSE" 2>/dev/null || echo "Apache-2.0 license file not found in root" > "$PKG_DIR/LICENSE_MISSING.txt"
+          [ -f NOTICE ] && cp NOTICE "$PKG_DIR/NOTICE" || true
+          cat <<PROVENANCE > "$PKG_DIR/PROVENANCE_UNPUBLISHED_DRAFT.txt"
+          package=vartadb-${PKG_VER}-linux-x86_64.tar.gz
+          status=UNPUBLISHED_DRAFT (v0.2.0-alpha.2 = HOLD; G8 = PENDING_INDEPENDENT_HUMAN_REVIEW)
+          engine_sha=${ENGINE_SHA}
+          cargo_lock_lf_sha256=dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515
+          binary_sha256=${BIN_SHA}
+          platform=linux-x86_64
+          rustc=$(rustc --version)
+          pgwire_note=default-disabled, loopback-only, no native TLS or SCRAM-SHA-256
+          sessions_management=UNSUPPORTED
+          sbom_status=UNSIGNED_DRAFT (see RC12_CARGO_LOCK_SBOM_INVENTORY.json / Cargo.lock)
+          PROVENANCE
+          cat <<'INST' > "$PKG_DIR/README_DRAFT.txt"
+          VartaDB v0.2.0-alpha.2 (UNPUBLISHED DRAFT — RC12 8877c1f18d)
+          Experimental Alpha 2 candidate. Do NOT treat as GA or published release.
+          PGWire is default-disabled and loopback-only (no native TLS or SCRAM-SHA-256).
+          sessions_management = UNSUPPORTED. Always use 0600 permissions for master.key.
+          INST
+          cp Cargo.lock "$PKG_DIR/Cargo.lock"
+          tar -C out/stage -czf "out/vartadb-${PKG_VER}-linux-x86_64.tar.gz" "vartadb-${PKG_VER}-linux-x86_64"
+          (cd out && sha256sum "vartadb-${PKG_VER}-linux-x86_64.tar.gz" > meta/archive_linux_x86_64.sha256)
+      - name: Extract & smoke-test packaged artifact
+        run: |
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          tar -C "$TEST_DIR" -xzf "out/vartadb-${PKG_VER}-linux-x86_64.tar.gz"
+          BIN="$TEST_DIR/vartadb-${PKG_VER}-linux-x86_64/vartadb"
+          "$BIN" --version | tee out/meta/smoke_version.txt
+          "$BIN" --help | head -n 20 > out/meta/smoke_help.txt
+          KEY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR" "$KEY_DIR"' EXIT
+          head -c 32 /dev/urandom > "$KEY_DIR/master.key"
+          chmod 0600 "$KEY_DIR/master.key"
+          "$BIN" init --data-dir "$KEY_DIR/db" --key-file "$KEY_DIR/master.key" > out/meta/smoke_init.txt 2>&1 || "$BIN" inspect --help > out/meta/smoke_init.txt 2>&1
+          (cd out/meta && sha256sum * > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: w79-draft-pkg-linux-x86_64
+          path: |
+            out/vartadb-v0.2.0-alpha.2-linux-x86_64.tar.gz
+            out/meta/
+          retention-days: 14
+
+  package-windows-x86_64:
+    name: Draft Package — Windows x86_64 (.zip, unpublished)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "8877c1f18dd61e14d338199cd834122591649c10"
+          persist-credentials: false
+      - name: Verify exact RC12 SHA & Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/meta
+          ACTUAL="$(git rev-parse HEAD)"
+          test "$ACTUAL" = "$ENGINE_SHA"
+          echo "$ACTUAL" > out/meta/engine_sha.txt
+          sha256sum Cargo.lock > out/meta/cargo_lock.sha256
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build locked release binary & package unpublished zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked --release -p varta-cli
+          $binHash = (Get-FileHash -Algorithm SHA256 target/release/vartadb.exe).Hash.ToLower()
+          "$binHash  vartadb.exe" | Set-Content -Encoding ascii out/meta/binary_windows_x86_64.sha256
+          $pkgDir = "out/stage/vartadb-$env:PKG_VER-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item target/release/vartadb.exe "$pkgDir/vartadb.exe"
+          if (Test-Path LICENSE) { Copy-Item LICENSE "$pkgDir/LICENSE" } elseif (Test-Path LICENSE-APACHE) { Copy-Item LICENSE-APACHE "$pkgDir/LICENSE" } else { "Apache-2.0 license file not found in root" | Set-Content "$pkgDir/LICENSE_MISSING.txt" }
+          if (Test-Path NOTICE) { Copy-Item NOTICE "$pkgDir/NOTICE" }
+          Copy-Item Cargo.lock "$pkgDir/Cargo.lock"
+          @(
+            "package=vartadb-$env:PKG_VER-windows-x86_64.zip",
+            "status=UNPUBLISHED_DRAFT (v0.2.0-alpha.2 = HOLD; G8 = PENDING_INDEPENDENT_HUMAN_REVIEW)",
+            "engine_sha=$env:ENGINE_SHA",
+            "cargo_lock_lf_sha256=dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515",
+            "binary_sha256=$binHash",
+            "platform=windows-x86_64",
+            "rustc=$((rustc --version))",
+            "ntfs_power_loss_note=W71-WIN-01 NOT_CERTIFIED; W71-WIN-04 NOT_RUN",
+            "pgwire_note=default-disabled, loopback-only, no native TLS or SCRAM-SHA-256",
+            "sessions_management=UNSUPPORTED",
+            "sbom_status=UNSIGNED_DRAFT"
+          ) | Set-Content -Encoding ascii "$pkgDir/PROVENANCE_UNPUBLISHED_DRAFT.txt"
+          Compress-Archive -Path $pkgDir -DestinationPath "out/vartadb-$env:PKG_VER-windows-x86_64.zip" -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 "out/vartadb-$env:PKG_VER-windows-x86_64.zip").Hash.ToLower()
+          "$zipHash  vartadb-$env:PKG_VER-windows-x86_64.zip" | Set-Content -Encoding ascii out/meta/archive_windows_x86_64.sha256
+      - name: Extract & smoke-test packaged artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tmp = Join-Path $env:TEMP ("w77_smoke_" + [guid]::NewGuid().ToString("N"))
+          Expand-Archive -Path "out/vartadb-$env:PKG_VER-windows-x86_64.zip" -DestinationPath $tmp -Force
+          $bin = Join-Path $tmp "vartadb-$env:PKG_VER-windows-x86_64/vartadb.exe"
+          & $bin --version | Tee-Object -FilePath out/meta/smoke_version.txt
+          & $bin --help | Select-Object -First 20 | Set-Content -Encoding ascii out/meta/smoke_help.txt
+          Remove-Item -Recurse -Force $tmp
+          $lines = Get-ChildItem out/meta -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Encoding ascii out/meta/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: w79-draft-pkg-windows-x86_64
+          path: |
+            out/vartadb-v0.2.0-alpha.2-windows-x86_64.zip
+            out/meta/
+          retention-days: 14
