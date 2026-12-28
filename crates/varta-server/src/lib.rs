@@ -1235,6 +1235,9 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
          # HELP vartadb_latest_commit_seq Latest committed sequence number\n\
          # TYPE vartadb_latest_commit_seq gauge\n\
          vartadb_latest_commit_seq {}\n\
+         # HELP vartadb_latest_wal_seq Latest physical WAL frame sequence number\n\
+         # TYPE vartadb_latest_wal_seq gauge\n\
+         vartadb_latest_wal_seq {}\n\
          # HELP vartadb_write_disabled Whether engine is write-disabled (1=disabled)\n\
          # TYPE vartadb_write_disabled gauge\n\
          vartadb_write_disabled {}\n\
@@ -1267,6 +1270,7 @@ async fn prometheus_metrics(State(state): State<AppState>) -> Response {
          vartadb_governor_pressure_level {}\n",
         m.active_snapshots,
         m.latest_commit_seq,
+        m.latest_wal_seq,
         u8::from(m.write_disabled),
         u8::from(m.shutting_down),
         ready_val,

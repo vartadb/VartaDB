@@ -10,11 +10,22 @@ use crate::resp2::{
 use crate::store::VartaCache;
 
 /// Authentication settings for the isolated VartaCache RESP2 listener (`W57-CACHE-NO-AUTH`).
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CacheAuthConfig {
     /// When `Some`, every command except `AUTH` fails closed with `-NOAUTH` until the
     /// connection authenticates with a constant-time match against this password.
     pub require_password: Option<String>,
+}
+
+impl std::fmt::Debug for CacheAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheAuthConfig")
+            .field(
+                "require_password",
+                &self.require_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -261,4 +272,19 @@ async fn spawn_loopback_server_inner(
         }
     });
     Ok((addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CacheAuthConfig;
+
+    #[test]
+    fn alpha3_cache_auth_config_debug_redacts_require_password() {
+        let cfg = CacheAuthConfig {
+            require_password: Some("SuperSecretCachePw!".to_string()),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("SuperSecretCachePw!"));
+    }
 }

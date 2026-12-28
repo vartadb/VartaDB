@@ -9,11 +9,24 @@ use crate::codec::{
     CLIENT_PLUGIN_AUTH, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, DEFAULT_MAX_PACKET_BYTES,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MySqlServerConfig {
     pub max_packet_bytes: usize,
     pub server_version: String,
     pub require_password: Option<String>,
+}
+
+impl std::fmt::Debug for MySqlServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MySqlServerConfig")
+            .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("server_version", &self.server_version)
+            .field(
+                "require_password",
+                &self.require_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for MySqlServerConfig {
@@ -622,4 +635,20 @@ pub async fn spawn_loopback_server(
         }
     });
     Ok((addr, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MySqlServerConfig;
+
+    #[test]
+    fn alpha3_mysql_server_config_debug_redacts_require_password() {
+        let cfg = MySqlServerConfig {
+            require_password: Some("SuperSecretMySqlPw!".to_string()),
+            ..MySqlServerConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("SuperSecretMySqlPw!"));
+    }
 }
