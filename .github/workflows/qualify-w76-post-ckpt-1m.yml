@@ -1,52 +1,40 @@
 name: Wave 76 Post-Checkpoint 1M Targeted PITR Qualification
 
 on:
-  workflow_dispatch:
-    inputs:
-      engine_sha:
-        description: "Exact 40-hex commit SHA to qualify (fail-closed)"
-        required: true
-        type: string
+  push:
+    branches: [p3/wave76-ci-trigger-post-ckpt-1m]
 
 permissions:
   contents: read
 
 concurrency:
-  group: w76-post-ckpt-1m-${{ inputs.engine_sha }}
+  group: w76-post-ckpt-1m-25aad5ffe6
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  ENGINE_SHA: "25aad5ffe67c52d024bf348ac5425abfe8474fe6"
 
 jobs:
   post-ckpt-1m-pitr:
-    name: 1M Post-Checkpoint Targeted PITR & Concurrent Stress
+    name: 1M Post-Checkpoint Targeted PITR & Concurrent Stress (RC11 25aad5ffe6)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
       run:
         shell: bash -euo pipefail {0}
     steps:
-      - name: Validate exact 40-hex engine_sha format
-        env:
-          ENGINE_SHA: ${{ inputs.engine_sha }}
-        run: |
-          if [[ ! "$ENGINE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: engine_sha must be exactly 40 lowercase hex characters, got: '$ENGINE_SHA'" >&2
-            exit 1
-          fi
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.engine_sha }}
+          ref: "25aad5ffe67c52d024bf348ac5425abfe8474fe6"
           persist-credentials: false
-      - name: Verify checked-out HEAD matches exact engine_sha
-        env:
-          ENGINE_SHA: ${{ inputs.engine_sha }}
+      - name: Verify checked-out HEAD matches exact RC11 SHA & Cargo.lock
         run: |
           mkdir -p artifacts/w76-post-ckpt-1m
           ACTUAL_SHA="$(git rev-parse HEAD)"
           echo "$ACTUAL_SHA" | tee artifacts/w76-post-ckpt-1m/head_sha.txt
+          echo "$ENGINE_SHA" | tee artifacts/w76-post-ckpt-1m/requested_engine_sha.txt
           if [[ "$ACTUAL_SHA" != "$ENGINE_SHA" ]]; then
             echo "ERROR: checked-out HEAD ($ACTUAL_SHA) != requested engine_sha ($ENGINE_SHA)" >&2
             exit 1
@@ -60,6 +48,10 @@ jobs:
       - name: Run 1M post-checkpoint targeted PITR (--release, /usr/bin/time -v)
         run: |
           /usr/bin/time -v cargo test --locked --release -p varta-core --test wave74_post_ckpt_pitr wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee artifacts/w76-post-ckpt-1m/wave76_1m_post_ckpt_targeted_pitr.log
+      - name: Checksum evidence
+        if: always()
+        run: |
+          (cd artifacts/w76-post-ckpt-1m && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt | sort | xargs sha256sum > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
