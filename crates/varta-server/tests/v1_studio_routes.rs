@@ -106,6 +106,14 @@ async fn v1_studio_routes_positive_and_negative_matrix() {
     let caps = caps.expect("capabilities payload");
     assert!(caps.languages.contains(&QueryLanguage::VartaQl));
     assert!(caps.languages.contains(&QueryLanguage::Sql));
+    assert!(
+        caps.engine_commit == "unknown"
+            || (caps.engine_commit.len() == 40
+                && caps.engine_commit.bytes().all(|b| b.is_ascii_hexdigit())),
+        "unexpected engine_commit: {}",
+        caps.engine_commit
+    );
+    assert_eq!(caps.sessions_management, "UNSUPPORTED");
     assert!(caps.admin_backup_restore);
     assert!(caps.query_contracts);
     assert!(caps.guarded_mutations);

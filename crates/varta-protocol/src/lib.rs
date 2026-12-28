@@ -172,6 +172,8 @@ pub struct ErrorResponse {
 pub struct CapabilitiesResponse {
     pub api_version: String,
     pub engine_version: String,
+    #[serde(default)]
+    pub engine_commit: String,
     pub languages: Vec<QueryLanguage>,
     pub catalog_discovery: bool,
     pub metrics: bool,

@@ -1013,6 +1013,7 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
     Json(CapabilitiesResponse {
         api_version: "/v1".to_string(),
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
+        engine_commit: env!("VARTA_ENGINE_COMMIT").to_string(),
         languages: vec![QueryLanguage::VartaQl, QueryLanguage::Sql],
         catalog_discovery: true,
         metrics: true,
