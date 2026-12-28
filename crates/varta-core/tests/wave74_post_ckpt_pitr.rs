@@ -27,12 +27,11 @@ use uuid::Uuid;
 use varta_core::{
     restore_backup, restore_pitr_to_commit_seq, restore_pitr_to_wal_seq, DurabilityMode, Engine,
     EngineConfig, LifecycleConfig, QueryLanguage, SECURITY_CATALOG_FILE,
-    SECURITY_CATALOG_INIT_MARKER,
 };
 use varta_query::{Params, QueryOutput};
 use varta_security::{
     AeadCipher, Credentials, EncryptionKey, Permission, SecretString, SecurityConfig,
-    SecurityManager, TenantQuota, SECURITY_CATALOG_V2_MARKER_BYTES,
+    SecurityManager, TenantQuota,
 };
 use varta_storage::format::{
     decode_frame, encode_frame, FrameRead, FORMAT_VERSION, MAGIC_CHECKPOINT, MAGIC_MANIFEST,
@@ -41,8 +40,7 @@ use varta_storage::format::{
 use varta_storage::{
     peek_live_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore_by_commit_seq,
     stream_pitr_wal_restore_by_commit_seq_from_floor, write_backup_manifest_v2, BackupManifestV2,
-    CheckpointState, ChunkedBackupWriter, DiskConfig, DiskJournal, Manifest, StorageOp, WalEntry,
-    BACKUP_FORMAT_CHUNKED_V2, MIN_BACKUP_CHUNK_BYTES,
+    CheckpointState, DiskConfig, DiskJournal, Manifest, StorageOp, WalEntry,
 };
 use varta_types::{ErrorCode, Value};
 
@@ -1446,6 +1444,9 @@ mod sigkill_post_ckpt {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
+    use varta_core::SECURITY_CATALOG_INIT_MARKER;
+    use varta_security::SECURITY_CATALOG_V2_MARKER_BYTES;
+    use varta_storage::{ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, MIN_BACKUP_CHUNK_BYTES};
 
     const TEST_NAME: &str =
         "sigkill_post_ckpt::w74_sigkill_mid_post_ckpt_pitr_restore_fails_closed";
@@ -2145,5 +2146,765 @@ async fn w74_post_ckpt_reopen_preserves_commit_seq_and_rejects_corrupt_meta() {
         assert_eq!(err.code, ErrorCode::Corruption, "case {label}: {err:?}");
     }
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+#[ignore = "Heavy 1M post-checkpoint targeted PITR qualification — run in release mode on CI/lab host"]
+async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Barrier;
+
+    fn rss_kib() -> u64 {
+        let pid = std::process::id().to_string();
+        let Ok(out) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() else {
+            return 0;
+        };
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+    }
+
+    let total_docs: i64 = 1_000_000;
+    let batch_size: i64 = 1_000;
+    let expected_pre_sum: i64 = 499_500_000;
+
+    let root = temp_dir("w76_1m_post_ckpt");
+    let src_dir = root.join("src");
+    let bak_dir = root.join("bak_post_reopen");
+    let rst_dir = root.join("rst_pitr");
+    let rst_neg = root.join("rst_neg");
+
+    let src_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let rst_key = EncryptionKey::generate();
+    let wrong_key = EncryptionKey::from_bytes([0xa5; 32]);
+
+    let owner_pw = SecretString::new("W76Owner1M#2026!");
+    let reader_pw = SecretString::new("W76Reader1M#2026!");
+    let disabled_pw = SecretString::new("W76Disabled1M#2026!");
+
+    let req_pre_ckpt = "w76-1m-pre-ckpt";
+    let req_post_keep = "w76-1m-post-keep";
+    let req_post_drop = "w76-1m-post-drop";
+    let req_after_bak = "w76-1m-after-bak";
+    let conc_writers: usize = 4;
+    let conc_iters: usize = 16;
+
+    let mut peak_rss = rss_kib();
+    let t_write = Instant::now();
+
+    // 1. Write 1,000,000 docs (batched, bounded memory, default max_frame_bytes=16 MiB)
+    //    with DDL, inline UNIQUE constraint, named UNIQUE INDEX, and CREATE SEQUENCE/NEXTVAL
+    //    interleaved with DML so physical wal_seq != logical commit_seq.
+    let (ckpt_wal_seq, ckpt_cs, req_pre_cs, pre_seq_val) = {
+        let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+            .await
+            .unwrap();
+        eng.bootstrap_owner("owner", &owner_pw).unwrap();
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+
+        owner
+            .query_with_language(
+                "CREATE TABLE items (_id TEXT PRIMARY KEY, bucket INT NOT NULL, amount INT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE INDEX idx_items_bucket ON items (bucket);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE TABLE uniq_items (_id TEXT PRIMARY KEY, code TEXT NOT NULL, UNIQUE (code));",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE UNIQUE INDEX idx_uniq_code ON uniq_items (code);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE TABLE conc_items (_id TEXT PRIMARY KEY, worker INT NOT NULL, iter INT NOT NULL);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "CREATE SEQUENCE seq_w76 START 1000 INCREMENT 5 NO CYCLE;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let n0 = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_w76') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        assert_eq!(n0, 1000);
+
+        let read_grants = BTreeMap::from([
+            ("items".to_string(), BTreeSet::from([Permission::Read])),
+            ("uniq_items".to_string(), BTreeSet::from([Permission::Read])),
+        ]);
+        owner
+            .create_user("reader_w76", &reader_pw, read_grants.clone())
+            .unwrap();
+        owner
+            .create_user("disabled_w76", &disabled_pw, read_grants)
+            .unwrap();
+        owner.disable_user("disabled_w76").unwrap();
+
+        owner
+            .query_with_language(
+                "INSERT INTO uniq_items (_id, code) VALUES ('u0', 'CODE-0');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+
+        let tx_pre = owner.begin_managed().unwrap();
+        owner
+            .query_managed_with_language(
+                tx_pre,
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d0000000', 0, 0);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let pre_cs = owner
+            .commit_managed_idempotent(tx_pre, req_pre_ckpt)
+            .await
+            .unwrap();
+
+        let mut inserted: i64 = 1;
+        let mut mid_seq_val = n0;
+        while inserted < total_docs {
+            let end = (inserted + batch_size).min(total_docs);
+            let tx = owner.begin_managed().unwrap();
+            for i in inserted..end {
+                owner
+                    .query_managed_with_language(
+                        tx,
+                        &format!(
+                            "INSERT INTO items (_id, bucket, amount) VALUES ('d{i:07}', {}, {});",
+                            i % 100,
+                            i % 1000
+                        ),
+                        Params::new(),
+                        QueryLanguage::Sql,
+                    )
+                    .await
+                    .unwrap();
+            }
+            owner.commit_managed(tx).await.unwrap();
+            inserted = end;
+            if inserted == 500_000 {
+                mid_seq_val = single_int(
+                    owner
+                        .query_with_language(
+                            "SELECT NEXTVAL('seq_w76') AS v;",
+                            Params::new(),
+                            QueryLanguage::Sql,
+                        )
+                        .await
+                        .unwrap(),
+                    "v",
+                );
+                assert_eq!(mid_seq_val, 1005);
+            }
+            if inserted % 250_000 == 0 || inserted == total_docs {
+                peak_rss = peak_rss.max(rss_kib());
+            }
+        }
+
+        let c_ws = owner.checkpoint().await.unwrap();
+        let c_m = eng.metrics();
+        assert_eq!(c_m.latest_wal_seq, c_ws);
+        assert!(
+            c_ws > c_m.latest_commit_seq,
+            "expected interleaved DDL/seq drift: wal_seq={c_ws}, commit_seq={}",
+            c_m.latest_commit_seq
+        );
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        (c_ws, c_m.latest_commit_seq, pre_cs, mid_seq_val)
+    };
+    let write_elapsed_s = t_write.elapsed().as_secs_f64();
+
+    assert_eq!(
+        peek_live_manifest_version(&src_dir.join("manifest.vdb")).unwrap(),
+        2
+    );
+    let ckpt_gen = {
+        let (j, _) = DiskJournal::open(
+            &src_dir,
+            &DiskConfig {
+                encryption_key: Some(src_key.clone()),
+                ..DiskConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(j.manifest().checkpoint_seq, ckpt_wal_seq);
+        assert!(j.manifest().checkpoint_generation >= 1);
+        j.manifest().checkpoint_generation
+    };
+
+    // 2. Reopen checkpointed 1M DB, verify sequence-domain preservation, execute post-reopen
+    //    DML + sequence + unique-indexed inserts, then run concurrent idempotent commits
+    //    simultaneously with encrypted backup_chunked.
+    let (
+        target_cs,
+        target_ws,
+        req_post_keep_cs,
+        seq_at_target,
+        bak_elapsed_s,
+        bak_ret,
+        conc_req_ids,
+    ) = {
+        let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+            .await
+            .unwrap();
+        let m_reopen = eng.metrics();
+        assert_eq!(m_reopen.latest_commit_seq, ckpt_cs);
+        assert_eq!(m_reopen.latest_wal_seq, ckpt_wal_seq);
+        assert!(m_reopen.latest_wal_seq > m_reopen.latest_commit_seq);
+
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw.clone(),
+            })
+            .await
+            .unwrap();
+
+        owner
+            .query_with_language(
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d_post_keep', 0, 42);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "INSERT INTO uniq_items (_id, code) VALUES ('u_keep', 'CODE-KEEP');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let s_target = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_w76') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        assert_eq!(s_target, pre_seq_val + 5);
+
+        let tx_keep = owner.begin_managed().unwrap();
+        owner
+            .query_managed_with_language(
+                tx_keep,
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d_post_keep_idem', 1, 58);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let keep_cs = owner
+            .commit_managed_idempotent(tx_keep, req_post_keep)
+            .await
+            .unwrap();
+        let m_target = eng.metrics();
+        assert_eq!(keep_cs, m_target.latest_commit_seq);
+        assert!(m_target.latest_commit_seq > ckpt_cs);
+        assert!(m_target.latest_wal_seq > m_target.latest_commit_seq);
+
+        // Post-target batch that MUST be absent after targeted restore.
+        owner
+            .query_with_language(
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d_post_drop', 0, 999);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        owner
+            .query_with_language(
+                "INSERT INTO uniq_items (_id, code) VALUES ('u_drop', 'CODE-DROP');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let s_after = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_w76') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        assert!(s_after > s_target);
+        let tx_drop = owner.begin_managed().unwrap();
+        owner
+            .query_managed_with_language(
+                tx_drop,
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d_post_drop_idem', 2, 777);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let drop_cs = owner
+            .commit_managed_idempotent(tx_drop, req_post_drop)
+            .await
+            .unwrap();
+        assert!(drop_cs > m_target.latest_commit_seq);
+
+        // Concurrent idempotent commits racing directly with backup_chunked (Defect C stress).
+        let barrier = Arc::new(Barrier::new(conc_writers + 1));
+        let mut handles = Vec::with_capacity(conc_writers);
+        let mut expected_conc_reqs = Vec::with_capacity(conc_writers * conc_iters);
+        for w in 0..conc_writers {
+            let sess = owner.clone();
+            let bar = Arc::clone(&barrier);
+            for i in 0..conc_iters {
+                expected_conc_reqs.push(format!("w76-conc-w{w}-i{i:02}"));
+            }
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
+                let mut seqs = Vec::with_capacity(conc_iters);
+                for i in 0..conc_iters {
+                    let tx = sess.begin_managed().unwrap();
+                    sess.query_managed_with_language(
+                        tx,
+                        &format!(
+                            "INSERT INTO conc_items (_id, worker, iter) VALUES ('c_w{w}_i{i:02}', {w}, {i});"
+                        ),
+                        Params::new(),
+                        QueryLanguage::Sql,
+                    )
+                    .await
+                    .unwrap();
+                    let req = format!("w76-conc-w{w}-i{i:02}");
+                    let cs = sess.commit_managed_idempotent(tx, &req).await.unwrap();
+                    seqs.push(cs);
+                }
+                seqs
+            }));
+        }
+
+        let bak_sess = owner.clone();
+        let bak_path = bak_dir.clone();
+        let bak_k = bak_key.clone();
+        let bar_bak = Arc::clone(&barrier);
+        let bak_handle = tokio::spawn(async move {
+            bar_bak.wait().await;
+            let t0 = Instant::now();
+            let ret = bak_sess
+                .backup_chunked(
+                    &bak_path,
+                    Some(bak_k),
+                    false,
+                    varta_storage::DEFAULT_BACKUP_CHUNK_BYTES,
+                )
+                .await
+                .unwrap();
+            (ret, t0.elapsed().as_secs_f64())
+        });
+
+        let (ret, bk_s) = tokio::time::timeout(Duration::from_secs(180), bak_handle)
+            .await
+            .expect("backup_chunked deadlocked or timed out under concurrent idempotent commits")
+            .unwrap();
+        for h in handles {
+            let seqs = tokio::time::timeout(Duration::from_secs(180), h)
+                .await
+                .expect("concurrent idempotent writer deadlocked or timed out")
+                .unwrap();
+            for cs in seqs {
+                assert!(cs > m_target.latest_commit_seq);
+            }
+        }
+        assert!(ret >= drop_cs);
+        peak_rss = peak_rss.max(rss_kib());
+
+        // Record an extra later batch after backup_chunked finishes.
+        let tx_final = owner.begin_managed().unwrap();
+        owner
+            .query_managed_with_language(
+                tx_final,
+                "INSERT INTO items (_id, bucket, amount) VALUES ('d_after_bak', 3, 555);",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        let final_cs = owner
+            .commit_managed_idempotent(tx_final, req_after_bak)
+            .await
+            .unwrap();
+        assert!(final_cs > ret);
+
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        (
+            m_target.latest_commit_seq,
+            m_target.latest_wal_seq,
+            keep_cs,
+            s_target,
+            bk_s,
+            ret,
+            expected_conc_reqs,
+        )
+    };
+
+    let bak_cipher = AeadCipher::new(&bak_key);
+    let manifest = read_backup_manifest_v2(&bak_dir, Some(&bak_cipher)).unwrap();
+    assert_eq!(manifest.checkpoint_seq, ckpt_wal_seq);
+    assert_eq!(manifest.checkpoint_generation, Some(ckpt_gen));
+    assert_eq!(manifest.checkpoint_commit_seq, Some(ckpt_cs));
+    assert_eq!(manifest.wal_archive_first_seq, Some(ckpt_wal_seq + 1));
+    assert!(manifest.wal_archive_last_seq.is_some());
+
+    // Negative controls: 0, pre-checkpoint floor, wrong backup key.
+    assert_eq!(
+        restore_pitr_to_commit_seq(&bak_dir, &rst_neg, Some(&bak_key), Some(&rst_key), 0, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidQuery
+    );
+    assert!(!rst_neg.exists());
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_dir,
+            &rst_neg,
+            Some(&bak_key),
+            Some(&rst_key),
+            ckpt_cs - 1,
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
+    assert!(!rst_neg.exists());
+    let wrong_bak_err = restore_pitr_to_commit_seq(
+        &bak_dir,
+        &rst_neg,
+        Some(&wrong_key),
+        Some(&rst_key),
+        target_cs,
+        false,
+    )
+    .expect_err("wrong backup key must fail closed");
+    assert!(matches!(
+        wrong_bak_err.code,
+        ErrorCode::Corruption | ErrorCode::Unauthenticated | ErrorCode::Internal
+    ));
+
+    // 3. Targeted post-checkpoint PITR restore to target_cs (strictly after ckpt_cs).
+    let t_rst = Instant::now();
+    let got_cs = restore_pitr_to_commit_seq(
+        &bak_dir,
+        &rst_dir,
+        Some(&bak_key),
+        Some(&rst_key),
+        target_cs,
+        false,
+    )
+    .unwrap();
+    let pitr_copy_s = t_rst.elapsed().as_secs_f64();
+    assert_eq!(got_cs, target_cs);
+    assert_eq!(
+        peek_live_manifest_version(&rst_dir.join("manifest.vdb")).unwrap(),
+        2
+    );
+    {
+        let (j_rst, _) = DiskJournal::open(
+            &rst_dir,
+            &DiskConfig {
+                encryption_key: Some(rst_key.clone()),
+                ..DiskConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(j_rst.manifest().checkpoint_seq, ckpt_wal_seq);
+        assert_eq!(j_rst.manifest().checkpoint_generation, ckpt_gen);
+    }
+    assert!(rst_dir.join(SECURITY_CATALOG_FILE).exists());
+
+    // Wrong key must fail reopening restored DB.
+    let wrong_open_err = Engine::open(disk_cfg(rst_dir.clone(), wrong_key))
+        .await
+        .expect_err("wrong restore key must fail open");
+    assert!(matches!(
+        wrong_open_err.code,
+        ErrorCode::Corruption | ErrorCode::Unauthenticated | ErrorCode::Internal
+    ));
+
+    let t_open = Instant::now();
+    let eng = Engine::open(disk_cfg(rst_dir.clone(), rst_key))
+        .await
+        .unwrap();
+    let reopen_s = t_open.elapsed().as_secs_f64();
+    assert_eq!(eng.metrics().latest_commit_seq, target_cs);
+
+    let owner = eng
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: owner_pw,
+        })
+        .await
+        .unwrap();
+
+    let agg = rows_of(
+        owner
+            .query_with_language(
+                "SELECT COUNT(*) AS cnt, SUM(amount) AS total FROM items;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(agg[0].get("cnt"), Some(&Value::Int(total_docs + 2)));
+    assert_eq!(
+        agg[0].get("total"),
+        Some(&Value::Int(expected_pre_sum + 42 + 58))
+    );
+    assert_eq!(
+        single_int(
+            owner
+                .query_with_language(
+                    "SELECT COUNT(*) AS cnt FROM items WHERE bucket = 0;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "cnt",
+        ),
+        10_001
+    );
+    assert!(rows_of(
+        owner
+            .query_with_language(
+                "SELECT _id FROM items WHERE _id = 'd_post_drop' OR _id = 'd_post_drop_idem' OR _id = 'd_after_bak';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    )
+    .is_empty());
+    assert_eq!(
+        single_int(
+            owner
+                .query_with_language(
+                    "SELECT COUNT(*) AS cnt FROM conc_items;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "cnt",
+        ),
+        0
+    );
+    assert_eq!(
+        single_int(
+            owner
+                .query_with_language(
+                    "SELECT COUNT(*) AS cnt FROM uniq_items;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "cnt",
+        ),
+        2
+    );
+    assert!(rows_of(
+        owner
+            .query_with_language(
+                "SELECT _id FROM uniq_items WHERE _id = 'u_drop';",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+    )
+    .is_empty());
+
+    // G4 idempotency request-ID fingerprints match target; later request IDs absent.
+    assert_eq!(
+        owner.lookup_request_id(req_pre_ckpt).unwrap(),
+        Some(req_pre_cs)
+    );
+    assert_eq!(
+        owner.lookup_request_id(req_post_keep).unwrap(),
+        Some(req_post_keep_cs)
+    );
+    assert_eq!(owner.lookup_request_id(req_post_drop).unwrap(), None);
+    assert_eq!(owner.lookup_request_id(req_after_bak).unwrap(), None);
+    for req_id in &conc_req_ids {
+        assert_eq!(
+            owner.lookup_request_id(req_id).unwrap(),
+            None,
+            "post-target concurrent request_id {req_id} must be absent"
+        );
+    }
+
+    // Sequence value matches exact target state.
+    let post_restore_seq = single_int(
+        owner
+            .query_with_language(
+                "SELECT NEXTVAL('seq_w76') AS v;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        "v",
+    );
+    assert_eq!(post_restore_seq, seq_at_target + 5);
+
+    // Durable security catalog rejects disabled user and preserves reader grant.
+    assert_eq!(
+        eng.authenticate(Credentials {
+            username: "disabled_w76".to_string(),
+            password: disabled_pw,
+        })
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Unauthenticated
+    );
+    let reader = eng
+        .authenticate(Credentials {
+            username: "reader_w76".to_string(),
+            password: reader_pw,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        single_int(
+            reader
+                .query_with_language(
+                    "SELECT COUNT(*) AS cnt FROM items WHERE bucket = 0;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "cnt",
+        ),
+        10_001
+    );
+
+    // First new DML insert on restored DB must receive logical CommitSeq == target_cs + 1.
+    owner
+        .query_with_language(
+            "INSERT INTO items (_id, bucket, amount) VALUES ('d_next_after_restore', 4, 1);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eng.metrics().latest_commit_seq, target_cs + 1);
+
+    // UNIQUE constraint & named unique index still reject duplicates and allow rolled-back code.
+    assert_eq!(
+        owner
+            .query_with_language(
+                "INSERT INTO uniq_items (_id, code) VALUES ('u_dup0', 'CODE-0');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::AlreadyExists
+    );
+    assert_eq!(
+        owner
+            .query_with_language(
+                "INSERT INTO uniq_items (_id, code) VALUES ('u_dup_keep', 'CODE-KEEP');",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::AlreadyExists
+    );
+    owner
+        .query_with_language(
+            "INSERT INTO uniq_items (_id, code) VALUES ('u_reuse_drop', 'CODE-DROP');",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eng.metrics().latest_commit_seq, target_cs + 2);
+
+    let rto_s = t_rst.elapsed().as_secs_f64();
+    peak_rss = peak_rss.max(rss_kib());
+    println!(
+        "{{\"kind\":\"wave76_1m_post_ckpt_targeted_pitr\",\"docs\":{total_docs},\"restored_items\":{},\"max_frame_bytes\":16777216,\"ckpt_wal_seq\":{ckpt_wal_seq},\"ckpt_commit_seq\":{ckpt_cs},\"ckpt_gen\":{ckpt_gen},\"target_commit_seq\":{target_cs},\"target_wal_seq\":{target_ws},\"backup_ret\":{bak_ret},\"next_commit_seq\":{},\"concurrent_idempotent_commits\":{},\"backup_chunks\":{},\"write_elapsed_s\":{write_elapsed_s:.2},\"backup_elapsed_s\":{bak_elapsed_s:.2},\"pitr_copy_elapsed_s\":{pitr_copy_s:.2},\"reopen_elapsed_s\":{reopen_s:.2},\"rto_s\":{rto_s:.2},\"peak_rss_kib\":{peak_rss},\"unique_ok\":true,\"seq_ok\":true,\"g4_ok\":true,\"sec_ok\":true,\"passed\":true}}",
+        total_docs + 2,
+        target_cs + 1,
+        conc_writers * conc_iters,
+        manifest.chunks.len(),
+    );
+
+    drop(reader);
+    drop(owner);
+    eng.shutdown_and_wait().await;
     let _ = fs::remove_dir_all(&root);
 }

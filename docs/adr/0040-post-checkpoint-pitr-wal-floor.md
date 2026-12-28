@@ -1,6 +1,6 @@
 # ADR-0040 — Trusted Checkpoint-Floor WAL Validation & Post-Checkpoint Targeted PITR
 
-- **Status:** Implemented on isolated Track C branch `p3/wave74-trackc-pitr-post-ckpt` (`W73-PITR-POST-CKPT-01`, `OD-P3-W74-001` §4); pending build/test execution once MacBook build slot frees and Owner review
+- **Status:** Implemented and integrated into RC11 (`p3/wave76-alpha2-rc11-final-qualification`, integrating Track C `2280ff0ce3` on top of `847818b644`); pre-freeze local checks & CI qualification tracked under `OD-P3-W76-001` pending Owner release approval
 - **Date:** 2026-12-27
 - **Supersedes / Extends:** [ADR-0036](0036-security-preserving-pitr.md) (closes post-checkpoint historical tail limitation inside a checkpointed backup's delta window; preserves all ADR-0036 security, symlink, AEAD, and fail-closed invariants)
 
@@ -45,7 +45,7 @@ Every backup and PITR operation MUST distinguish:
 
 ### 3. Consistent Base-Checkpoint + Contiguous Delta Backup Capture
 
-`Session::backup_chunked` serializes against live `checkpoint()` via `checkpoint_mutex` and captures a consistent point under `checkpoint_write_gate.write()` (preserving exact lock order `checkpoint_mutex → checkpoint_write_gate → txn_mgr → catalog → idempotency_commit_gate → idempotency → journal → security_catalog_write_lock`):
+`Session::backup_chunked` serializes against live `checkpoint()` via `checkpoint_mutex` and captures a consistent point under `checkpoint_write_gate.write()`. It MUST **not** acquire `idempotency_commit_gate` inside `checkpoint_write_gate.write()` (Defect C AB-BA deadlock fix: `commit_managed_with_request_id` acquires `idempotency_commit_gate → checkpoint_write_gate.read()`, and the exclusive write gate already blocks all in-flight commits and `idempotency` inserts). The global acyclic lock order is `idempotency_commit_gate → checkpoint_write_gate → txn_mgr → catalog → idempotency → journal → security_catalog_write_lock` (with `checkpoint_mutex` acquired strictly before `checkpoint_write_gate`, never under `idempotency_commit_gate`).
 
 - **Base-0 live DB (`live_manifest.checkpoint_seq == 0` or `Memory` mode):** Streams MVCC state at `snap_seq` (emitting `"seq": snap_seq, "checkpoint_commit_seq": snap_seq`) and archives `wal.log` frames `1..=W` via `stream_wal_archive_after_seq(..., 0, ...)`. Sets `wal_archive_first_seq = Some(1)` (if non-empty), `checkpoint_generation = Some(0)`, `checkpoint_commit_seq = Some(snap_seq)`. Returns `Ok(snap_seq)`.
 - **Checkpointed live DB (`live_manifest.checkpoint_seq = C > 0`):** Streams the authentic base checkpoint at `C` (`VDLI`/`VDLC` v2 via `read_chunked_live_checkpoint_stream`, or legacy v1 single-frame `ckpt_*.vdb`) verbatim into `ChunkedBackupWriter` (re-encrypting with `backup_key` in bounded RAM) while extracting `checkpoint_commit_seq` in O(1) memory via `validate_checkpoint_json_meta_streaming`. Archives `wal.log` frames strictly `> C` (skipping any pre-reclamation frames `<= C` and enforcing strict contiguity `C+1, C+2, ..., W`). Preserves backup-time `security_catalog.vdb` (`VDBSECC2`) per ADR-0036.
@@ -78,3 +78,9 @@ Note: Existing test `crates/varta-core/tests/wave71_g7b_1m_targeted_pitr.rs:327`
 - All ADR-0036 checks remain enforced: missing/undeclared/corrupt/wrong-key/downgraded `security_catalog.vdb`, symlinks, unexpected extra chunk files, gaps, duplicates, out-of-order sequences, torn tails, `RestoreStagingGuard`, `TempFileGuard`, and `manifest.vdb`-last atomic publish ordering.
 - Post-backup security changes (after backup `B` was taken) remain outside snapshot `B` and must be re-applied and verified by operators after restore (unchanged from ADR-0036).
 - Targets strictly **before** the live checkpoint floor (historical pre-checkpoint state already reclaimed from `wal.log`) continue to fail closed (`ErrorCode::NotFound`). Full arbitrary history across reclaimed checkpoints requires an external continuous WAL archive store, which remains out of scope for this ADR.
+
+### 7. Track C Remediation Notes (`2280ff0ce3`, Wave 75)
+
+- **Defect A (`checkpoint_commit_seq` preserved across reopen):** `StreamedCheckpointMeta` and `stream_decode_checkpoint_json` (`crates/varta-storage/src/live_ckpt_stream.rs`) now parse and retain `"checkpoint_commit_seq"`. On reopen, `stream_apply_checkpoint_to_txn_mgr` passes `0` instead of physical `expected_seq` to `txn_mgr.restore_checkpoint_versions`, fails closed with `ErrorCode::Corruption` if `checkpoint_commit_seq > meta.seq` or `max_ver_seq > checkpoint_commit_seq`, and `Engine::open_blocking_shared` restores logical `latest_commit_seq` from `checkpoint_commit_seq.unwrap_or(ckpt.seq)`.
+- **Defect B (duplicate-`null` JSON field rejection):** Both `validate_checkpoint_json_meta_streaming` (`crates/varta-storage/src/backup_stream.rs`) and `stream_decode_checkpoint_json` (`crates/varta-storage/src/live_ckpt_stream.rs`) store the parsed field in `Option<Option<u64>>`, rejecting duplicate `"checkpoint_commit_seq": null` followed by another value with `ErrorCode::Corruption`.
+- **Defect C (`backup_chunked` AB-BA deadlock fix):** Removed the two redundant `idempotency_commit_gate.lock()` acquisitions inside `checkpoint_write_gate.write()` in `Session::backup_chunked` (matching `run_checkpoint_blocking`).

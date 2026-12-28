@@ -32,12 +32,12 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
-  test-matrix:
+  test-unix:
     name: Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -60,4 +60,30 @@ jobs:
         if: always()
         with:
           name: varf-evidence-${{ matrix.os }}
+          path: artifacts/varf/
+
+  test-windows:
+    name: Test (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --no-default-features
+      - run: cargo build --locked --workspace --release
+      - run: python3 -m unittest discover -s tools/varf/tests -v
+      - run: python3 tools/varf/varf.py self-test
+      - run: python3 tools/varf/varf.py run --suite smoke --profile disk --seed 42 --out artifacts/varf/ci_smoke
+      - run: python3 tools/varf/varf.py run --suite correctness --profile disk --seed 42 --out artifacts/varf/ci_correctness
+      - run: python3 tools/varf/varf.py verify-manifest artifacts/varf/ci_smoke
+      - run: python3 tools/varf/varf.py verify-manifest artifacts/varf/ci_correctness
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: varf-evidence-windows-latest
           path: artifacts/varf/

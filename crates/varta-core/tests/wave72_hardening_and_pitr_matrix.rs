@@ -268,7 +268,6 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
     let src_dir = root.join("src");
     let bak_dir = root.join("bak");
     let bak_mixed = root.join("bak_mixed");
-    let bak_sym = root.join("bak_sym");
     let rst_early = root.join("rst_early");
     let rst_mid = root.join("rst_mid");
     let rst_latest = root.join("rst_latest");
@@ -915,6 +914,7 @@ async fn w72_pitr_interleaved_ddl_seq_key_rotation_mixed_wal_and_symlinks() {
     // Symlinked wal_archive.log (both wal_seq and commit_seq) and symlinked v1 backup.vdb must fail closed.
     #[cfg(unix)]
     {
+        let bak_sym = root.join("bak_sym");
         clone_dir(&bak_dir, &bak_sym);
         fs::remove_file(bak_sym.join("wal_archive.log")).unwrap();
         std::os::unix::fs::symlink(
