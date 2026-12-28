@@ -137,6 +137,134 @@ pub struct IrQuery {
     pub stages: Vec<IrStage>,
 }
 
+/// Returns `true` if `name` refers to a built-in `information_schema.*` or `pg_catalog.*`
+/// (including standard unqualified `pg_*` catalog aliases) virtual metadata relation.
+#[must_use]
+pub fn is_virtual_catalog_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("information_schema.")
+        || lower.starts_with("pg_catalog.")
+        || matches!(
+            lower.as_str(),
+            "dual"
+                | "sys.dual"
+                | "sysibm.sysdummy1"
+                | "user_tables"
+                | "all_tables"
+                | "sys.all_tables"
+                | "user_tab_columns"
+                | "all_tab_columns"
+                | "sys.all_tab_columns"
+                | "syscat.tables"
+                | "syscat.columns"
+                | "syscat.indexes"
+                | "pg_type"
+                | "pg_namespace"
+                | "pg_class"
+                | "pg_attribute"
+                | "pg_constraint"
+                | "pg_index"
+                | "pg_database"
+                | "pg_proc"
+                | "pg_roles"
+                | "pg_description"
+        )
+}
+
+/// Operation kind for typed native SQL sequence evaluation statements (`SELECT nextval(...)`,
+/// Oracle `seq.NEXTVAL`/`CURRVAL`, SQL Server/Db2 `NEXT`/`PREVIOUS VALUE FOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceExprKind {
+    NextVal,
+    CurrVal,
+}
+
+/// Source row image for SQL Server `OUTPUT` clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputSource {
+    /// Post-image row (`INSERTED.*` / `INSERTED.col`).
+    Inserted,
+    /// Pre-image row (`DELETED.*` / `DELETED.col`).
+    Deleted,
+}
+
+/// A single projected item in a SQL Server `OUTPUT` clause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputItem {
+    /// Which row image to read from.
+    pub source: OutputSource,
+    /// Column name, or `None` for wildcard `*`.
+    pub column: Option<String>,
+    /// Optional `AS alias` override for the output column name.
+    pub alias: Option<String>,
+}
+
+/// Conflict-resolution policy for `INSERT ... ON CONFLICT` (`Wave 7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OnConflictPolicy {
+    DoNothing {
+        target_columns: Vec<String>,
+    },
+    DoUpdate {
+        target_columns: Vec<String>,
+        assignments: Vec<(String, ValueExpr)>,
+    },
+}
+
+/// Source relation for a SQL `MERGE INTO ... USING ...` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeSource {
+    Table {
+        collection: String,
+        alias: Option<String>,
+    },
+    Subquery {
+        query: Box<IrQuery>,
+        alias: Option<String>,
+    },
+}
+
+/// Action executed for a `WHEN MATCHED` clause in [`IrMerge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeMatchedAction {
+    Update {
+        assignments: Vec<(String, ValueExpr)>,
+    },
+    Delete,
+}
+
+/// Action executed for a `WHEN NOT MATCHED` clause in [`IrMerge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeNotMatchedAction {
+    Insert {
+        columns: Vec<String>,
+        values: Vec<ValueExpr>,
+    },
+}
+
+/// Conditional branch in a SQL `MERGE` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeWhenClause {
+    Matched {
+        condition: Option<Expr>,
+        action: MergeMatchedAction,
+    },
+    NotMatched {
+        condition: Option<Expr>,
+        action: MergeNotMatchedAction,
+    },
+}
+
+/// Typed IR representation of a SQL `MERGE INTO ... USING ... ON ...` statement (`Wave 16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrMerge {
+    pub target_collection: String,
+    pub target_alias: Option<String>,
+    pub source: MergeSource,
+    pub on_condition: Expr,
+    pub when_clauses: Vec<MergeWhenClause>,
+}
+
 /// Language-independent compiled IR statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IrStatement {
@@ -155,6 +283,7 @@ pub enum IrStatement {
     CreateIndex {
         collection: String,
         field: String,
+        unique: bool,
     },
     CreateBranch {
         name: String,
@@ -173,9 +302,29 @@ pub enum IrStatement {
         if_exists: bool,
     },
     ListRules,
+    CreateSequence {
+        name: String,
+        start: Option<i64>,
+        increment: i64,
+        min_value: Option<i64>,
+        max_value: Option<i64>,
+        cycle: bool,
+        if_not_exists: bool,
+    },
+    DropSequence {
+        name: String,
+        if_exists: bool,
+    },
+    SequenceExpr {
+        name: String,
+        kind: SequenceExprKind,
+        alias: Option<String>,
+    },
     Insert {
         collection: String,
         object: BTreeMap<String, ValueExpr>,
+        on_conflict: Option<OnConflictPolicy>,
+        output: Option<Vec<OutputItem>>,
     },
     Get {
         collection: String,
@@ -189,6 +338,7 @@ pub enum IrStatement {
         sort: Vec<IrOrderKey>,
         limit: Option<LimitSpec>,
         patch: BTreeMap<String, ValueExpr>,
+        output: Option<Vec<OutputItem>>,
     },
     Delete {
         collection: String,
@@ -196,7 +346,9 @@ pub enum IrStatement {
         filter: Option<Expr>,
         sort: Vec<IrOrderKey>,
         limit: Option<LimitSpec>,
+        output: Option<Vec<OutputItem>>,
     },
+    Merge(IrMerge),
     Ensure {
         target: EnsureTarget,
         predicate: Expr,
@@ -205,6 +357,9 @@ pub enum IrStatement {
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackToSavepoint(String),
     Explain(Box<IrStatement>),
 }
 
@@ -225,10 +380,13 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
         Statement::CreateIndex { collection, field } => IrStatement::CreateIndex {
             collection: collection.clone(),
             field: field.clone(),
+            unique: false,
         },
         Statement::Insert { collection, object } => IrStatement::Insert {
             collection: collection.clone(),
             object: object.clone(),
+            on_conflict: None,
+            output: None,
         },
         Statement::Get { collection, id } => IrStatement::Get {
             collection: collection.clone(),
@@ -256,6 +414,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 .collect(),
             limit: limit.clone(),
             patch: patch.clone(),
+            output: None,
         },
         Statement::Delete {
             collection,
@@ -276,6 +435,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
                 })
                 .collect(),
             limit: limit.clone(),
+            output: None,
         },
         Statement::Ensure { target, predicate } => IrStatement::Ensure {
             target: target.clone(),
@@ -347,11 +507,18 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
         | IrStatement::CreateBranch { .. }
         | IrStatement::DropBranch { .. }
         | IrStatement::CreateRule { .. }
-        | IrStatement::DropRule { .. } => IrEffect::Catalog,
+        | IrStatement::DropRule { .. }
+        | IrStatement::CreateSequence { .. }
+        | IrStatement::DropSequence { .. } => IrEffect::Catalog,
         IrStatement::ListBranches | IrStatement::ListRules => IrEffect::Read,
-        IrStatement::Insert { .. } | IrStatement::Update { .. } | IrStatement::Delete { .. } => {
-            IrEffect::Write
-        }
+        IrStatement::SequenceExpr { kind, .. } => match kind {
+            SequenceExprKind::NextVal => IrEffect::Write,
+            SequenceExprKind::CurrVal => IrEffect::Read,
+        },
+        IrStatement::Insert { .. }
+        | IrStatement::Update { .. }
+        | IrStatement::Delete { .. }
+        | IrStatement::Merge(_) => IrEffect::Write,
         IrStatement::Get { .. } | IrStatement::Query(_) | IrStatement::Ensure { .. } => {
             IrEffect::Read
         }
@@ -362,7 +529,12 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
                 IrEffect::Read
             }
         }
-        IrStatement::Begin | IrStatement::Commit | IrStatement::Rollback => IrEffect::Transaction,
+        IrStatement::Begin
+        | IrStatement::Commit
+        | IrStatement::Rollback
+        | IrStatement::Savepoint(_)
+        | IrStatement::ReleaseSavepoint(_)
+        | IrStatement::RollbackToSavepoint(_) => IrEffect::Transaction,
         IrStatement::Explain(_) => IrEffect::Explain,
     }
 }
@@ -374,6 +546,10 @@ pub fn statement_effect(stmt: &IrStatement) -> IrEffect {
 pub fn validate_ir_scope(stmt: &IrStatement) -> Result<()> {
     match stmt {
         IrStatement::Query(q) => validate_query_scope(q),
+        IrStatement::Merge(m) => match &m.source {
+            MergeSource::Subquery { query, .. } => validate_query_scope(query),
+            MergeSource::Table { .. } => Ok(()),
+        },
         IrStatement::Explain(inner) => validate_ir_scope(inner),
         IrStatement::TransactionBlock(stmts) => {
             for s in stmts {
@@ -468,7 +644,9 @@ fn validate_query_scope(q: &IrQuery) -> Result<()> {
                             check_field_in_scope(&item.path, scope)?;
                         }
                     }
-                    if !next_scope.insert(item.output_name.clone()) {
+                    if !next_scope.insert(item.output_name.clone())
+                        && q.mode == SemanticMode::VartaQl
+                    {
                         return Err(VartaError::invalid_query(format!(
                             "duplicate projection output name '{}'",
                             item.output_name
@@ -659,5 +837,45 @@ mod tests {
             validate_ir_scope(&lower_vql(&stmt))?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn wave16_ir_merge_structure_and_clauses() {
+        let merge = IrMerge {
+            target_collection: "ledger".to_string(),
+            target_alias: Some("t".to_string()),
+            source: MergeSource::Table {
+                collection: "staging".to_string(),
+                alias: Some("s".to_string()),
+            },
+            on_condition: Expr::Compare {
+                field: "t._id".to_string(),
+                op: varta_vql::Comparator::Eq,
+                value: ValueExpr::Field("s._id".to_string()),
+            },
+            when_clauses: vec![
+                MergeWhenClause::Matched {
+                    condition: None,
+                    action: MergeMatchedAction::Update {
+                        assignments: vec![(
+                            "t.amount".to_string(),
+                            ValueExpr::Field("s.amount".to_string()),
+                        )],
+                    },
+                },
+                MergeWhenClause::NotMatched {
+                    condition: None,
+                    action: MergeNotMatchedAction::Insert {
+                        columns: vec!["_id".to_string(), "amount".to_string()],
+                        values: vec![
+                            ValueExpr::Field("s._id".to_string()),
+                            ValueExpr::Field("s.amount".to_string()),
+                        ],
+                    },
+                },
+            ],
+        };
+        assert_eq!(merge.target_collection, "ledger");
+        assert_eq!(merge.when_clauses.len(), 2);
     }
 }

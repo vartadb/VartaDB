@@ -14,7 +14,7 @@
 1. **Append-Only Compensating Write Semantics:**
    - `TD03` NEVER rewrites historical WAL/MVCC entries or `ChainedAuditLog` records. Every undo executes as a new forward transaction (`MutationOp` / compensating `INSERT`/`UPDATE`/`DELETE`) committed at a new monotonic `CommitSeq`.
 2. **Retained History & Conflict Pre-Check (`M14`):**
-   - Undo preview reads retained before/after state at `target_seq` (failing closed with `ErrorCode::InvalidQuery` if `target_seq < min_retained_seq` or history was purged by GC).
+   - Undo preview reads retained before/after state at `target_seq` (failing closed with `ErrorCode::SnapshotExpired` if `target_seq < min_retained_seq` or history was purged by GC, matching `inspect_commit_for_undo` in `crates/varta-txn/src/coordinator.rs`).
    - Compare each target key's **affected-record `latest_seq`** (not merely the global watermark, which advances on unrelated writes) against `target_seq`: if later commits modified that specific record (`record_latest_seq > target_seq`) or if external CDC/outbox effects are marked irreversible, flag a conflict and **refuse unsafe automatic undo**.
 3. **Approval & Idempotency (`S07` Pattern):**
    - Reuse the `S07` two-step flow: `preview_undo` (read-only diff + conflict report + redacted values per `RowFieldPolicy`, returning bounded-TTL `undo_preview_id`) → `approve_undo` (separation-of-duties admin/approver) → `execute_undo` (one-use atomic, idempotent via `request_id`, executed under `IsolationLevel::Serializable` so `TD02` invariants and FK/UNIQUE/CHECK constraints are re-validated at commit time).
@@ -29,7 +29,7 @@
 
 1. `td03_undo_respects_active_td02_rule`: Compensating a prior transfer when a `SUM(bal) >= 0` rule is active succeeds if invariant holds and aborts (`ConstraintViolation`) if compensation would break a post-`target_seq` invariant.
 2. `td03_undo_conflict_on_later_record_mutation`: Record modified after `target_seq` (`record_latest_seq > target_seq`) fails closed in `preview_undo` / `execute_undo` even when unrelated collections advanced the global watermark.
-3. `td03_undo_history_purged_fails_closed`: `target_seq < min_retained_seq` returns `ErrorCode::InvalidQuery`.
+3. `td03_undo_history_purged_fails_closed`: `target_seq < min_retained_seq` returns `ErrorCode::SnapshotExpired`.
 4. `td03_undo_idempotency_and_separation_of_duties`: Same actor cannot approve own undo; duplicate `request_id` returns the original compensating `CommitSeq`.
 
 ## Consequences

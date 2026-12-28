@@ -1,0 +1,15 @@
+[package]
+name = "varta-observability-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Track O observability prototype: bounded-cardinality metrics, PII/credential redaction, and non-blocking bounded log sink"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }

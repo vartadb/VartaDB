@@ -110,10 +110,12 @@ pub struct CommitRequest {
     pub request_id: Option<String>,
 }
 
-/// `POST /v1/transactions/{id}/commit` response payload.
+/// `POST /v1/transactions/{id}/commit` (and `POST /v1/admin/checkpoint`) response payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitResponse {
     pub commit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_seq: Option<u64>,
 }
 
 /// `GET /v1/idempotency/{request_id}` response payload (`M11-01`).
@@ -197,6 +199,14 @@ pub struct CapabilitiesResponse {
     pub sql_compatibility_profile: String,
     #[serde(default)]
     pub serializable_isolation: bool,
+    #[serde(default)]
+    pub query_cancel: bool,
+    #[serde(default = "default_sessions_management_status")]
+    pub sessions_management: String,
+}
+
+fn default_sessions_management_status() -> String {
+    "UNSUPPORTED".to_string()
 }
 
 /// Public principal summary returned by `GET /v1/admin/users` (`GAP-06`, never exposes hashes).
@@ -247,6 +257,10 @@ pub struct BackupRequest {
 pub struct BackupResponse {
     pub backup_name: String,
     pub commit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_seq_verified: Option<bool>,
 }
 
 /// `POST /v1/admin/restore` request payload (`GAP-06`, always restores to an isolated target).
@@ -267,6 +281,10 @@ pub struct RestoreRequest {
 pub struct RestoreResponse {
     pub target_name: String,
     pub commit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_seq_verified: Option<bool>,
 }
 
 /// `POST /v1/contracts` request payload (`GAP-04`).
