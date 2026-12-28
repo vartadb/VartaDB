@@ -8,7 +8,7 @@
 //!    - Passing a legacy `WalEntry` archive containing DML with `commit_seq: None`
 //!      to `restore_pitr_to_commit_seq` fails closed (`ErrorCode::UnsupportedVersion`).
 //!    - Non-monotonic `commit_seq` fails closed (`ErrorCode::Corruption`).
-//!    - `target_commit_seq == 0` yields empty DB cleanly.
+//!    - `target_commit_seq == 0` fails closed with `ErrorCode::InvalidQuery` (`ADR-0040`).
 //! 2. Heavy `1,000,000`-document targeted PITR (`#[ignore]`, `--release` on CI/lab host):
 //!    - Verifies `1,000,000` docs restored exactly (`NOT 996,001`), exact `SUM`, G4 keep/drop,
 //!      sequence monotonicity, secondary index parity, `VDBSECC2` (`r1m`, `disabled_1m`,
@@ -323,8 +323,8 @@ async fn w71_pitr_commit_seq_vs_wal_seq_and_legacy_fail_closed() {
     drop(owner_ws);
     eng_ws.shutdown_and_wait().await;
 
-    // 3. target_commit_seq == 0 yields empty database cleanly.
-    let got_zero = restore_pitr_to_commit_seq(
+    // 3. target_commit_seq == 0 fails closed with InvalidQuery (ADR-0040).
+    let zero_err = restore_pitr_to_commit_seq(
         &bak_dir,
         &rst_zero,
         Some(&bak_key),
@@ -332,8 +332,9 @@ async fn w71_pitr_commit_seq_vs_wal_seq_and_legacy_fail_closed() {
         0,
         false,
     )
-    .unwrap();
-    assert_eq!(got_zero, 0);
+    .expect_err("target_commit_seq == 0 must fail closed with InvalidQuery");
+    assert_eq!(zero_err.code, ErrorCode::InvalidQuery);
+    assert!(!rst_zero.exists());
 
     // 4. Negative: legacy DML WAL (commit_seq: None) must fail closed on commit_seq PITR.
     clone_dir(&bak_dir, &bak_legacy);

@@ -720,6 +720,7 @@ pub fn read_chunked_live_checkpoint(
 #[derive(Debug, Clone)]
 pub struct StreamedCheckpointMeta {
     pub seq: u64,
+    pub checkpoint_commit_seq: Option<u64>,
     pub collections: BTreeMap<String, CollectionDef>,
     pub legacy_docs: BTreeMap<String, Vec<String>>,
     pub branches: Vec<CheckpointBranch>,
@@ -1015,6 +1016,7 @@ where
                 {
                     let s = self.0;
                     let mut seq_opt: Option<u64> = None;
+                    let mut checkpoint_commit_seq_opt: Option<Option<u64>> = None;
                     let mut collections = BTreeMap::new();
                     let mut legacy_docs = BTreeMap::new();
                     let mut branches = Vec::new();
@@ -1040,6 +1042,15 @@ where
                                     ));
                                 }
                                 seq_opt = Some(v);
+                            }
+                            "checkpoint_commit_seq" => {
+                                if checkpoint_commit_seq_opt.is_some() {
+                                    return Err(de::Error::duplicate_field(
+                                        "checkpoint_commit_seq",
+                                    ));
+                                }
+                                let v: Option<u64> = map.next_value()?;
+                                checkpoint_commit_seq_opt = Some(v);
                             }
                             "collections" => {
                                 let (defs, ldocs) = map.next_value_seed(CollectionsMapSeed {
@@ -1068,6 +1079,7 @@ where
                     let seq = seq_opt.ok_or_else(|| de::Error::missing_field("seq"))?;
                     Ok(StreamedCheckpointMeta {
                         seq,
+                        checkpoint_commit_seq: checkpoint_commit_seq_opt.flatten(),
                         collections,
                         legacy_docs,
                         branches,
@@ -1283,6 +1295,7 @@ mod tests {
         )
         .expect("canonical stream decode");
         assert_eq!(meta.seq, 7);
+        assert_eq!(meta.checkpoint_commit_seq, None);
         assert_eq!(defs, vec![("items".to_string(), "items".to_string())]);
         assert_eq!(batch_sizes, vec![2, 1]);
         assert_eq!(
@@ -1299,12 +1312,36 @@ mod tests {
             vec![("r1".to_string(), "abc".to_string())]
         );
 
-        // Reversed key order: version_history before def, seq at end.
-        let reversed = r#"{"collections":{"items":{"version_history":[{"id":"x","seq":4,"doc_canonical_json":"{\"_id\":\"x\"}"}],"def":{"name":"items","schema":null,"indexes":{}}}},"seq":4}"#;
+        // Positive: checkpoint_commit_seq present (canonical & reversed order) and explicit null.
+        let with_cs = r#"{"seq":13,"checkpoint_commit_seq":5,"collections":{}}"#;
+        let meta_cs = stream_decode_checkpoint_json(
+            &mut Cursor::new(with_cs.as_bytes()),
+            13,
+            2,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("canonical checkpoint_commit_seq");
+        assert_eq!(meta_cs.seq, 13);
+        assert_eq!(meta_cs.checkpoint_commit_seq, Some(5));
+
+        let with_null_cs = r#"{"seq":13,"checkpoint_commit_seq":null,"collections":{}}"#;
+        let meta_null_cs = stream_decode_checkpoint_json(
+            &mut Cursor::new(with_null_cs.as_bytes()),
+            13,
+            2,
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )
+        .expect("null checkpoint_commit_seq");
+        assert_eq!(meta_null_cs.checkpoint_commit_seq, None);
+
+        // Reversed key order: version_history before def, seq and checkpoint_commit_seq at end.
+        let reversed = r#"{"collections":{"items":{"version_history":[{"id":"x","seq":4,"doc_canonical_json":"{\"_id\":\"x\"}"}],"def":{"name":"items","schema":null,"indexes":{}}}},"checkpoint_commit_seq":4,"seq":9}"#;
         let mut rev_ids = Vec::new();
         let meta2 = stream_decode_checkpoint_json(
             &mut Cursor::new(reversed.as_bytes()),
-            4,
+            9,
             2,
             |_, _| Ok(()),
             |_, batch| {
@@ -1315,14 +1352,21 @@ mod tests {
             },
         )
         .expect("reversed stream decode");
-        assert_eq!(meta2.seq, 4);
+        assert_eq!(meta2.seq, 9);
+        assert_eq!(meta2.checkpoint_commit_seq, Some(4));
         assert_eq!(rev_ids, vec!["x".to_string()]);
 
-        // Negative cases: missing seq, mismatched seq, duplicate seq, trailing garbage.
+        // Negative cases: missing seq, mismatched seq, duplicate seq, duplicate/invalid
+        // checkpoint_commit_seq, trailing garbage.
         for bad in [
             r#"{"collections":{}}"#.to_string(),
             sample_json(8),
             r#"{"seq":7,"seq":7,"collections":{}}"#.to_string(),
+            r#"{"seq":7,"checkpoint_commit_seq":null,"checkpoint_commit_seq":3,"collections":{}}"#
+                .to_string(),
+            r#"{"seq":7,"checkpoint_commit_seq":3,"checkpoint_commit_seq":3,"collections":{}}"#
+                .to_string(),
+            r#"{"seq":7,"checkpoint_commit_seq":"bad","collections":{}}"#.to_string(),
             format!("{} trailing", sample_json(7)),
             r#"{"seq":7,"collections":{"items":{"version_history":[]}}}"#.to_string(),
         ] {

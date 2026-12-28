@@ -54,6 +54,30 @@ pub struct BackupManifestV2 {
     pub chunks: Vec<BackupChunkMeta>,
     pub wal_archive_file: Option<String>,
     pub has_security_catalog: bool,
+    /// First contiguous physical WAL frame sequence expected in `wal_archive_file`
+    /// (`1` for base-0 backups; `checkpoint_seq + 1` for post-checkpoint delta backups).
+    /// `None` in pre-`ADR-0040` manifests, which strictly enforce `expected_seq = 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_archive_first_seq: Option<u64>,
+    /// Last contiguous physical WAL frame sequence recorded in `wal_archive_file` at backup time.
+    /// When present, restore enforces exact EOF sequence equality to reject frame-aligned tail truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_archive_last_seq: Option<u64>,
+    /// Live checkpoint generation of the base checkpoint payload (`0` for base-0 or legacy v1
+    /// checkpoints; `>= 1` for `VDLI` v2 chunked checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_generation: Option<u64>,
+    /// Logical DML `CommitSeq` watermark captured at `checkpoint_seq` inside the base checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_commit_seq: Option<u64>,
+}
+
+/// Summary returned by [`stream_wal_archive_after_seq`] (`ADR-0040`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalArchiveSummary {
+    pub frames_copied: u64,
+    pub first_seq: Option<u64>,
+    pub last_seq: Option<u64>,
 }
 
 /// Summary returned by [`ChunkedBackupWriter::finish`].
@@ -520,6 +544,186 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Validates checkpoint JSON syntax, exact unique `seq` field match, optional unique
+/// `checkpoint_commit_seq` field (`ADR-0040`), and absence of trailing non-whitespace bytes
+/// in bounded O(1) memory.
+pub fn validate_checkpoint_json_meta_streaming<R: Read>(
+    reader: R,
+    expected_seq: u64,
+) -> Result<Option<u64>> {
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+    use std::fmt;
+
+    struct MetaSeed(u64);
+    impl<'de> DeserializeSeed<'de> for MetaSeed {
+        type Value = (u64, Option<u64>);
+        fn deserialize<D>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<(u64, Option<u64>), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct MetaVisitor(u64);
+            impl<'de> Visitor<'de> for MetaVisitor {
+                type Value = (u64, Option<u64>);
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("checkpoint state JSON object")
+                }
+                fn visit_map<A>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<(u64, Option<u64>), A::Error>
+                where
+                    A: MapAccess<'de>,
+                {
+                    let mut seq_opt: Option<u64> = None;
+                    let mut commit_seq_opt: Option<Option<u64>> = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "seq" {
+                            if seq_opt.is_some() {
+                                return Err(de::Error::duplicate_field("seq"));
+                            }
+                            let v: u64 = map.next_value()?;
+                            if v != self.0 {
+                                return Err(de::Error::custom(
+                                    "chunked backup checkpoint sequence mismatch",
+                                ));
+                            }
+                            seq_opt = Some(v);
+                        } else if key == "checkpoint_commit_seq" {
+                            if commit_seq_opt.is_some() {
+                                return Err(de::Error::duplicate_field("checkpoint_commit_seq"));
+                            }
+                            let v: Option<u64> = map.next_value()?;
+                            commit_seq_opt = Some(v);
+                        } else {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                    let seq = seq_opt.ok_or_else(|| de::Error::missing_field("seq"))?;
+                    Ok((seq, commit_seq_opt.flatten()))
+                }
+            }
+            deserializer.deserialize_map(MetaVisitor(self.0))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    let (seq, commit_seq_opt) = MetaSeed(expected_seq)
+        .deserialize(&mut de)
+        .map_err(|e| VartaError::corruption(format!("corrupt chunked backup payload: {e}")))?;
+    de.end().map_err(|e| {
+        VartaError::corruption(format!("trailing garbage in chunked backup payload: {e}"))
+    })?;
+    if seq != expected_seq {
+        return Err(VartaError::corruption(
+            "chunked backup checkpoint sequence mismatch",
+        ));
+    }
+    Ok(commit_seq_opt)
+}
+
+/// Streams WAL frames strictly after `base_ckpt_seq` (`base_ckpt_seq + 1..`) from `src_wal`
+/// to `dest_wal` one frame at a time without buffering the archive in RAM (`ADR-0040`).
+///
+/// Pre-reclamation frames with `seq <= base_ckpt_seq` are skipped (matching `DiskJournal::open`).
+/// All frames with `seq > base_ckpt_seq` must be strictly contiguous starting at
+/// `base_ckpt_seq + 1` with zero gaps, duplicates, or torn trailing frames.
+pub fn stream_wal_archive_after_seq(
+    src_wal: &Path,
+    dest_wal: &Path,
+    base_ckpt_seq: u64,
+    src_cipher: Option<&AeadCipher>,
+    dest_cipher: Option<&AeadCipher>,
+    max_wal_frame_bytes: usize,
+) -> Result<WalArchiveSummary> {
+    let in_file = File::open(src_wal)
+        .map_err(|e| VartaError::storage_error(format!("failed opening WAL for archive: {e}")))?;
+    let mut reader = BufReader::new(in_file);
+    let tmp_path = dest_wal.with_extension("tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let out_file = File::create(&tmp_path).map_err(|e| {
+        VartaError::storage_error(format!("failed creating WAL archive temp file: {e}"))
+    })?;
+    let mut writer = BufWriter::new(out_file);
+    let mut expected_seq = base_ckpt_seq
+        .checked_add(1)
+        .ok_or_else(|| VartaError::corruption("WAL archive sequence overflow"))?;
+    let mut frames_copied = 0u64;
+    let mut first_seq = None;
+    let mut last_seq = None;
+
+    loop {
+        match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, src_cipher)? {
+            FrameRead::Ok { seq, payload } => {
+                if seq <= base_ckpt_seq {
+                    continue;
+                }
+                if seq != expected_seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL archive sequence gap, duplicate, or missing segment after checkpoint_seq {base_ckpt_seq}: expected {expected_seq}, got {seq}"
+                    )));
+                }
+                let re_framed =
+                    encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, dest_cipher)?;
+                writer.write_all(&re_framed).map_err(|e| {
+                    VartaError::storage_error(format!("failed writing WAL archive: {e}"))
+                })?;
+                if first_seq.is_none() {
+                    first_seq = Some(seq);
+                }
+                last_seq = Some(seq);
+                frames_copied = frames_copied.saturating_add(1);
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| VartaError::corruption("WAL archive sequence overflow"))?;
+            }
+            FrameRead::Eof => break,
+            FrameRead::TornTrailingWrite => {
+                return Err(VartaError::corruption(
+                    "WAL contains truncated or torn trailing frame; refusing incomplete archive",
+                ));
+            }
+        }
+    }
+
+    if frames_copied == 0 {
+        drop(writer);
+        return Ok(WalArchiveSummary {
+            frames_copied: 0,
+            first_seq: None,
+            last_seq: None,
+        });
+    }
+    writer
+        .flush()
+        .map_err(|e| VartaError::storage_error(format!("failed flushing WAL archive: {e}")))?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| VartaError::storage_error(format!("failed finalizing WAL archive: {e}")))?;
+    inner
+        .sync_all()
+        .map_err(|e| VartaError::storage_error(format!("failed syncing WAL archive: {e}")))?;
+    drop(inner);
+    fs::rename(&tmp_path, dest_wal)
+        .map_err(|e| VartaError::storage_error(format!("failed publishing WAL archive: {e}")))?;
+    tmp_guard.disarm();
+    if let Some(parent) = dest_wal.parent() {
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(sync_parent)?;
+    }
+    Ok(WalArchiveSummary {
+        frames_copied,
+        first_seq,
+        last_seq,
+    })
+}
+
 /// Streams WAL frames from `src_wal` to `dest_wal` one frame at a time without buffering
 /// the entire WAL archive in RAM. Returns the number of frames copied.
 ///
@@ -590,23 +794,74 @@ pub fn stream_wal_archive(
     Ok(copied)
 }
 
-/// Streams PITR WAL frames `1..=target_seq` directly to `dest_wal` without buffering in RAM.
+fn publish_wal_writer(
+    mut writer: BufWriter<File>,
+    tmp_path: &Path,
+    dest_wal: &Path,
+    tmp_guard: &mut TempFileGuard,
+) -> Result<()> {
+    writer
+        .flush()
+        .map_err(|e| VartaError::storage_error(format!("failed flushing restored WAL: {e}")))?;
+    let inner = writer
+        .into_inner()
+        .map_err(|e| VartaError::storage_error(format!("failed finalizing restored WAL: {e}")))?;
+    inner
+        .sync_all()
+        .map_err(|e| VartaError::storage_error(format!("failed syncing restored WAL: {e}")))?;
+    drop(inner);
+    fs::rename(tmp_path, dest_wal)
+        .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
+    tmp_guard.disarm();
+    if let Some(parent) = dest_wal.parent() {
+        let sync_parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        crate::platform::sync_dir(sync_parent)?;
+    }
+    Ok(())
+}
+
+/// Streams PITR WAL frames `expected_floor..=target_seq` directly to `dest_wal` without
+/// buffering in RAM (`ADR-0040`).
+///
+/// `expected_floor` MUST come from the AEAD-authenticated backup manifest (`1` for base-0 /
+/// legacy backups, or `checkpoint_seq + 1` for post-checkpoint delta backups) — never guessed
+/// from the first WAL frame in `wal_archive`.
 ///
 /// Fails closed if:
-/// - the archive contains any sequence gap, duplicate, out-of-order frame, or missing initial
-///   segment (must start at sequence `1` for base-0 WAL replay),
+/// - `expected_floor == 0`,
+/// - `target_seq < expected_floor - 1` (pre-floor target -> `NotFound`),
+/// - the archive is empty or contains any gap, duplicate, out-of-order frame, or missing
+///   segment starting at `expected_floor`,
+/// - `expected_last_seq` is `Some(want)` and the archive EOF sequence differs (frame-aligned
+///   tail truncation -> `Corruption`),
 /// - the archive contains a truncated/torn trailing frame or corrupt frame, or
-/// - `target_seq` is unreachable (the archive ends before `target_seq`).
-///
-/// Returns `target_seq` on success after fsyncing both the WAL file and its parent directory.
-pub fn stream_pitr_wal_restore(
+/// - `target_seq` exceeds the highest contiguous sequence in the archive (`NotFound`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_pitr_wal_restore_from_floor(
     wal_archive: &Path,
     dest_wal: &Path,
+    expected_floor: u64,
     target_seq: u64,
+    expected_last_seq: Option<u64>,
     backup_cipher: Option<&AeadCipher>,
     target_cipher: Option<&AeadCipher>,
     max_wal_frame_bytes: usize,
 ) -> Result<u64> {
+    if expected_floor == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive expected_floor must be >= 1",
+        ));
+    }
+    let base_seq = expected_floor - 1;
+    if target_seq < base_seq {
+        return Err(VartaError::not_found(format!(
+            "target_seq {target_seq} precedes checkpoint floor {base_seq}"
+        )));
+    }
     let in_file = File::open(wal_archive)
         .map_err(|e| VartaError::storage_error(format!("failed opening WAL archive: {e}")))?;
     let mut reader = BufReader::new(in_file);
@@ -616,8 +871,11 @@ pub fn stream_pitr_wal_restore(
         VartaError::storage_error(format!("failed creating restored WAL temp file: {e}"))
     })?;
     let mut writer = BufWriter::new(out_file);
-    let mut expected_seq = 1u64;
-    let mut last_seq = 0u64;
+    let mut expected_seq = expected_floor;
+    let mut frames_seen = 0u64;
+    let mut last_seen = base_seq;
+    let mut last_written = base_seq;
+    let mut frames_written = 0u64;
 
     loop {
         match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)? {
@@ -627,13 +885,16 @@ pub fn stream_pitr_wal_restore(
                         "WAL archive sequence gap, duplicate, or missing segment: expected {expected_seq}, got {seq}"
                     )));
                 }
+                frames_seen = frames_seen.saturating_add(1);
+                last_seen = seq;
                 if seq <= target_seq {
                     let frame =
                         encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, target_cipher)?;
                     writer.write_all(&frame).map_err(|e| {
                         VartaError::storage_error(format!("failed writing restored WAL: {e}"))
                     })?;
-                    last_seq = seq;
+                    last_written = seq;
+                    frames_written = frames_written.saturating_add(1);
                 }
                 expected_seq = expected_seq
                     .checked_add(1)
@@ -648,69 +909,54 @@ pub fn stream_pitr_wal_restore(
         }
     }
 
-    if last_seq != target_seq {
+    if frames_seen == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive is empty; expected frames starting at authenticated floor",
+        ));
+    }
+    if let Some(want_last) = expected_last_seq {
+        if last_seen != want_last {
+            return Err(VartaError::corruption(format!(
+                "WAL archive truncated or modified: expected final sequence {want_last}, got {last_seen}"
+            )));
+        }
+    }
+    if last_written != target_seq {
         return Err(VartaError::not_found(format!(
-            "target_seq {target_seq} is unreachable in WAL archive (highest contiguous sequence is {last_seq})"
+            "target_seq {target_seq} is unreachable in WAL archive (highest contiguous sequence is {last_seen})"
         )));
     }
 
-    writer
-        .flush()
-        .map_err(|e| VartaError::storage_error(format!("failed flushing restored WAL: {e}")))?;
-    let inner = writer
-        .into_inner()
-        .map_err(|e| VartaError::storage_error(format!("failed finalizing restored WAL: {e}")))?;
-    inner
-        .sync_all()
-        .map_err(|e| VartaError::storage_error(format!("failed syncing restored WAL: {e}")))?;
-    drop(inner);
-    fs::rename(&tmp_path, dest_wal)
-        .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
-    tmp_guard.disarm();
-    if let Some(parent) = dest_wal.parent() {
-        let sync_parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        crate::platform::sync_dir(sync_parent)?;
+    if frames_written == 0 {
+        drop(writer);
+        return Ok(base_seq);
     }
-    Ok(last_seq)
+    publish_wal_writer(writer, &tmp_path, dest_wal, &mut tmp_guard)?;
+    Ok(last_written)
 }
 
-fn wal_entry_has_dml_op(entry: &WalEntry) -> bool {
-    entry.ops.iter().any(|op| {
-        matches!(
-            op,
-            StorageOp::PutRecord { .. }
-                | StorageOp::DeleteRecord { .. }
-                | StorageOp::BranchPutRecord { .. }
-                | StorageOp::BranchDeleteRecord { .. }
-                | StorageOp::IdempotencyMarker { .. }
-        )
-    })
-}
-
-/// Streams PITR WAL frames up to and including logical DML `target_commit_seq`
-/// (`EngineMetrics::latest_commit_seq`) directly to `dest_wal` without buffering in RAM.
+/// Streams all contiguous WAL delta frames starting at authenticated `expected_floor` to
+/// `dest_wal` for full post-checkpoint restore (`ADR-0040`).
 ///
-/// Unlike [`stream_pitr_wal_restore`] (which indexes 1-based WAL frame numbers), this
-/// function matches `WalEntry::commit_seq`, ensuring DDL and sequence frames never shift
-/// the recovery target or silently truncate committed transactions (`W71-PITR-SEQ-DRIFT`).
-///
-/// Fails closed if:
-/// - any frame contains a WAL sequence gap, duplicate, torn tail, or corrupt payload,
-/// - any frame containing DML lacks `commit_seq` (legacy pre-RC8 WAL format),
-/// - `commit_seq` values are zero or non-strictly-monotonic, or
-/// - `target_commit_seq` is not reached by the archive.
-pub fn stream_pitr_wal_restore_by_commit_seq(
+/// Validates contiguity, `entry.seq == frame.seq`, optional `commit_seq` monotonicity,
+/// `expected_last_seq` EOF match, and absence of torn trailing frames.
+/// Returns `(last_wal_seq, last_dml_commit_seq)`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_pitr_wal_restore_full_from_floor(
     wal_archive: &Path,
     dest_wal: &Path,
-    target_commit_seq: u64,
+    expected_floor: u64,
+    base_commit_seq: Option<u64>,
+    expected_last_seq: Option<u64>,
     backup_cipher: Option<&AeadCipher>,
     target_cipher: Option<&AeadCipher>,
     max_wal_frame_bytes: usize,
-) -> Result<u64> {
+) -> Result<(u64, Option<u64>)> {
+    if expected_floor == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive expected_floor must be >= 1",
+        ));
+    }
     let in_file = File::open(wal_archive)
         .map_err(|e| VartaError::storage_error(format!("failed opening WAL archive: {e}")))?;
     let mut reader = BufReader::new(in_file);
@@ -720,12 +966,11 @@ pub fn stream_pitr_wal_restore_by_commit_seq(
         VartaError::storage_error(format!("failed creating restored WAL temp file: {e}"))
     })?;
     let mut writer = BufWriter::new(out_file);
-
-    let mut expected_seq = 1u64;
-    let mut prev_commit_seq = 0u64;
-    let mut highest_commit_seq = 0u64;
-    let mut reached_target = target_commit_seq == 0;
-    let mut matched_target = target_commit_seq == 0;
+    let mut expected_seq = expected_floor;
+    let mut frames_seen = 0u64;
+    let mut last_seen = expected_floor - 1;
+    let mut prev_commit_seq = base_commit_seq.unwrap_or(0);
+    let mut last_dml_commit_seq = None;
 
     loop {
         match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)? {
@@ -744,11 +989,177 @@ pub fn stream_pitr_wal_restore_by_commit_seq(
                         entry.seq
                     )));
                 }
+                if let Some(cs) = entry.commit_seq {
+                    if cs == 0 || cs <= prev_commit_seq {
+                        return Err(VartaError::corruption(format!(
+                            "WAL archive commit_seq must be strictly monotonic and > {prev_commit_seq} (frame {seq}: {cs})"
+                        )));
+                    }
+                    prev_commit_seq = cs;
+                    last_dml_commit_seq = Some(cs);
+                }
+                let frame =
+                    encode_frame(MAGIC_WAL, seq, &payload, max_wal_frame_bytes, target_cipher)?;
+                writer.write_all(&frame).map_err(|e| {
+                    VartaError::storage_error(format!("failed writing restored WAL: {e}"))
+                })?;
+                frames_seen = frames_seen.saturating_add(1);
+                last_seen = seq;
+                expected_seq = expected_seq
+                    .checked_add(1)
+                    .ok_or_else(|| VartaError::corruption("WAL archive sequence overflow"))?;
+            }
+            FrameRead::Eof => break,
+            FrameRead::TornTrailingWrite => {
+                return Err(VartaError::corruption(
+                    "WAL archive contains truncated or torn trailing frame",
+                ));
+            }
+        }
+    }
+
+    if frames_seen == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive is empty; expected frames starting at authenticated floor",
+        ));
+    }
+    if let Some(want_last) = expected_last_seq {
+        if last_seen != want_last {
+            return Err(VartaError::corruption(format!(
+                "WAL archive truncated or modified: expected final sequence {want_last}, got {last_seen}"
+            )));
+        }
+    }
+
+    publish_wal_writer(writer, &tmp_path, dest_wal, &mut tmp_guard)?;
+    Ok((last_seen, last_dml_commit_seq))
+}
+
+/// Streams PITR WAL frames `1..=target_seq` directly to `dest_wal` without buffering in RAM.
+///
+/// Fails closed if:
+/// - the archive contains any sequence gap, duplicate, out-of-order frame, or missing initial
+///   segment (must start at sequence `1` for base-0 WAL replay),
+/// - the archive contains a truncated/torn trailing frame or corrupt frame, or
+/// - `target_seq` is unreachable (the archive ends before `target_seq`).
+///
+/// Returns `target_seq` on success after fsyncing both the WAL file and its parent directory.
+pub fn stream_pitr_wal_restore(
+    wal_archive: &Path,
+    dest_wal: &Path,
+    target_seq: u64,
+    backup_cipher: Option<&AeadCipher>,
+    target_cipher: Option<&AeadCipher>,
+    max_wal_frame_bytes: usize,
+) -> Result<u64> {
+    stream_pitr_wal_restore_from_floor(
+        wal_archive,
+        dest_wal,
+        1,
+        target_seq,
+        None,
+        backup_cipher,
+        target_cipher,
+        max_wal_frame_bytes,
+    )
+}
+
+fn wal_entry_has_dml_op(entry: &WalEntry) -> bool {
+    entry.ops.iter().any(|op| {
+        matches!(
+            op,
+            StorageOp::PutRecord { .. }
+                | StorageOp::DeleteRecord { .. }
+                | StorageOp::BranchPutRecord { .. }
+                | StorageOp::BranchDeleteRecord { .. }
+                | StorageOp::IdempotencyMarker { .. }
+        )
+    })
+}
+
+/// Streams PITR WAL frames from authenticated `expected_floor` up to and including logical DML
+/// `target_commit_seq` (`EngineMetrics::latest_commit_seq`) directly to `dest_wal` without
+/// buffering in RAM (`ADR-0040`).
+///
+/// Fails closed if:
+/// - `target_commit_seq == 0` (`ErrorCode::InvalidQuery`),
+/// - `expected_floor == 0` (`ErrorCode::Corruption`),
+/// - `target_commit_seq < base_commit_seq` (`ErrorCode::NotFound`),
+/// - the archive is empty, contains a WAL sequence gap, duplicate, missing segment, torn tail,
+///   corrupt payload, or mismatches `expected_last_seq`,
+/// - any frame containing DML lacks `commit_seq` (legacy pre-RC8 WAL format),
+/// - `commit_seq` values are zero or not strictly `> base_commit_seq` and monotonic, or
+/// - `target_commit_seq` is not reached by the archive (`ErrorCode::NotFound`).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_pitr_wal_restore_by_commit_seq_from_floor(
+    wal_archive: &Path,
+    dest_wal: &Path,
+    expected_floor: u64,
+    base_commit_seq: u64,
+    target_commit_seq: u64,
+    expected_last_seq: Option<u64>,
+    backup_cipher: Option<&AeadCipher>,
+    target_cipher: Option<&AeadCipher>,
+    max_wal_frame_bytes: usize,
+) -> Result<u64> {
+    if target_commit_seq == 0 {
+        return Err(VartaError::invalid_query(
+            "target_commit_seq must be >= 1 (0 is not a valid commit target)",
+        ));
+    }
+    if expected_floor == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive expected_floor must be >= 1",
+        ));
+    }
+    if target_commit_seq < base_commit_seq {
+        return Err(VartaError::not_found(format!(
+            "target_commit_seq {target_commit_seq} precedes checkpoint commit floor {base_commit_seq}"
+        )));
+    }
+    let in_file = File::open(wal_archive)
+        .map_err(|e| VartaError::storage_error(format!("failed opening WAL archive: {e}")))?;
+    let mut reader = BufReader::new(in_file);
+    let tmp_path = dest_wal.with_extension("tmp");
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let out_file = File::create(&tmp_path).map_err(|e| {
+        VartaError::storage_error(format!("failed creating restored WAL temp file: {e}"))
+    })?;
+    let mut writer = BufWriter::new(out_file);
+
+    let mut expected_seq = expected_floor;
+    let mut prev_commit_seq = base_commit_seq;
+    let mut highest_commit_seq = base_commit_seq;
+    let mut frames_seen = 0u64;
+    let mut last_seen_seq = expected_floor - 1;
+    let mut frames_written = 0u64;
+    let mut reached_target = target_commit_seq == base_commit_seq;
+    let mut matched_target = target_commit_seq == base_commit_seq;
+
+    loop {
+        match decode_frame(&mut reader, MAGIC_WAL, max_wal_frame_bytes, backup_cipher)? {
+            FrameRead::Ok { seq, payload } => {
+                if seq != expected_seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL archive sequence gap, duplicate, or missing segment: expected {expected_seq}, got {seq}"
+                    )));
+                }
+                let entry: WalEntry = serde_json::from_slice(&payload).map_err(|e| {
+                    VartaError::corruption(format!("corrupt WAL entry JSON at frame {seq}: {e}"))
+                })?;
+                if entry.seq != seq {
+                    return Err(VartaError::corruption(format!(
+                        "WAL entry seq mismatch at frame {seq}: payload seq {}",
+                        entry.seq
+                    )));
+                }
+                frames_seen = frames_seen.saturating_add(1);
+                last_seen_seq = seq;
                 let write_frame = match entry.commit_seq {
                     Some(cs) => {
                         if cs == 0 || cs <= prev_commit_seq {
                             return Err(VartaError::corruption(format!(
-                                "WAL archive commit_seq must be strictly monotonic and >= 1 (frame {seq}: {cs} after {prev_commit_seq})"
+                                "WAL archive commit_seq must be strictly monotonic and > {prev_commit_seq} (frame {seq}: {cs})"
                             )));
                         }
                         prev_commit_seq = cs;
@@ -779,6 +1190,7 @@ pub fn stream_pitr_wal_restore_by_commit_seq(
                     writer.write_all(&frame).map_err(|e| {
                         VartaError::storage_error(format!("failed writing restored WAL: {e}"))
                     })?;
+                    frames_written = frames_written.saturating_add(1);
                 }
                 expected_seq = expected_seq
                     .checked_add(1)
@@ -793,32 +1205,54 @@ pub fn stream_pitr_wal_restore_by_commit_seq(
         }
     }
 
+    if frames_seen == 0 {
+        return Err(VartaError::corruption(
+            "WAL archive is empty; expected frames starting at authenticated floor",
+        ));
+    }
+    if let Some(want_last) = expected_last_seq {
+        if last_seen_seq != want_last {
+            return Err(VartaError::corruption(format!(
+                "WAL archive truncated or modified: expected final sequence {want_last}, got {last_seen_seq}"
+            )));
+        }
+    }
     if !matched_target {
         return Err(VartaError::not_found(format!(
             "target_commit_seq {target_commit_seq} is unreachable in WAL archive (highest commit_seq is {highest_commit_seq})"
         )));
     }
 
-    writer
-        .flush()
-        .map_err(|e| VartaError::storage_error(format!("failed flushing restored WAL: {e}")))?;
-    let inner = writer
-        .into_inner()
-        .map_err(|e| VartaError::storage_error(format!("failed finalizing restored WAL: {e}")))?;
-    inner
-        .sync_all()
-        .map_err(|e| VartaError::storage_error(format!("failed syncing restored WAL: {e}")))?;
-    drop(inner);
-    fs::rename(&tmp_path, dest_wal)
-        .map_err(|e| VartaError::storage_error(format!("failed publishing restored WAL: {e}")))?;
-    tmp_guard.disarm();
-    if let Some(parent) = dest_wal.parent() {
-        let sync_parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        };
-        crate::platform::sync_dir(sync_parent)?;
+    if frames_written == 0 {
+        drop(writer);
+        return Ok(target_commit_seq);
     }
+    publish_wal_writer(writer, &tmp_path, dest_wal, &mut tmp_guard)?;
     Ok(target_commit_seq)
+}
+
+/// Streams PITR WAL frames up to and including logical DML `target_commit_seq`
+/// (`EngineMetrics::latest_commit_seq`) directly to `dest_wal` without buffering in RAM.
+///
+/// Rejects `target_commit_seq == 0` with `ErrorCode::InvalidQuery` (`ADR-0040`).
+/// Enforces base-0 `expected_floor = 1`.
+pub fn stream_pitr_wal_restore_by_commit_seq(
+    wal_archive: &Path,
+    dest_wal: &Path,
+    target_commit_seq: u64,
+    backup_cipher: Option<&AeadCipher>,
+    target_cipher: Option<&AeadCipher>,
+    max_wal_frame_bytes: usize,
+) -> Result<u64> {
+    stream_pitr_wal_restore_by_commit_seq_from_floor(
+        wal_archive,
+        dest_wal,
+        1,
+        0,
+        target_commit_seq,
+        None,
+        backup_cipher,
+        target_cipher,
+        max_wal_frame_bytes,
+    )
 }

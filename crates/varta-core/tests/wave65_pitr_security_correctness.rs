@@ -806,7 +806,8 @@ async fn wave65_pitr_wal_availability_after_checkpoint_and_gap_rejection() {
     let src_b = root.join("src_b");
     let bak_b = root.join("bak_b");
     let key_b = EncryptionKey::generate();
-    let _ = setup_security_and_data_backup(&src_b, &bak_b, &key_b, &bak_key, true, 2).await;
+    let (_, _, owner_pw_v2_b, ..) =
+        setup_security_and_data_backup(&src_b, &bak_b, &key_b, &bak_key, true, 2).await;
     let tail_frames = read_wal_frames(&bak_b.join("wal_archive.log"), &bak_cipher);
     assert!(!tail_frames.is_empty());
     let first_tail_seq = tail_frames[0].0;
@@ -831,21 +832,91 @@ async fn wave65_pitr_wal_availability_after_checkpoint_and_gap_rejection() {
     );
     assert!(!out_b_pre.exists());
 
-    // Post-checkpoint seq without base checkpoint MUST fail closed (not produce unbootable WAL!).
+    // Post-checkpoint seq with authenticated checkpoint floor (`ADR-0040`) succeeds and restores
+    // exact checkpointed base state + contiguous WAL delta `ckpt_seq+1..=first_tail_seq`,
+    // while preserving `security_catalog.vdb`.
     let out_b_tail = root.join("out_b_tail");
+    let got_b_tail = restore_pitr(
+        &bak_b,
+        &out_b_tail,
+        Some(&bak_key),
+        Some(&rst_key),
+        Some(first_tail_seq),
+        false,
+    )
+    .expect("post-checkpoint targeted PITR with authenticated floor must succeed");
+    assert_eq!(got_b_tail, first_tail_seq);
+    assert!(out_b_tail.join(SECURITY_CATALOG_FILE).exists());
+    assert!(out_b_tail.join(SECURITY_CATALOG_INIT_MARKER).exists());
+    assert_eq!(
+        peek_live_manifest_version(&out_b_tail.join("manifest.vdb")).unwrap(),
+        2
+    );
+    {
+        let eng_b = Engine::open(disk_cfg(out_b_tail, rst_key.clone(), false))
+            .await
+            .unwrap();
+        assert_eq!(
+            eng_b
+                .bootstrap_owner("rogue", &SecretString::new("Rogue#2026!"))
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+        let owner_b = eng_b
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw_v2_b.clone(),
+            })
+            .await
+            .unwrap();
+        let a_rows = match owner_b
+            .query_with_language(
+                "SELECT _id FROM tenant_a_docs ORDER BY _id;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap()
+        {
+            QueryOutput::Rows { chunks, .. } => chunks
+                .into_iter()
+                .flatten()
+                .filter_map(|r| match r.get("_id") {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("expected Rows, got {other:?}"),
+        };
+        assert_eq!(a_rows, vec!["a2".to_string(), "post_0".to_string()]);
+        drop(owner_b);
+        eng_b.shutdown_and_wait().await;
+    }
+
+    // Legacy v2 manifest lacking `wal_archive_first_seq` must still fail closed on the tail.
+    let bak_b_legacy = root.join("bak_b_legacy");
+    clone_dir(&bak_b, &bak_b_legacy);
+    let mut legacy_m = read_backup_manifest_v2(&bak_b_legacy, Some(&bak_cipher)).unwrap();
+    legacy_m.wal_archive_first_seq = None;
+    legacy_m.wal_archive_last_seq = None;
+    legacy_m.checkpoint_generation = None;
+    legacy_m.checkpoint_commit_seq = None;
+    write_backup_manifest_v2(&bak_b_legacy, &legacy_m, Some(&bak_cipher)).unwrap();
+    let out_b_leg = root.join("out_b_leg");
     assert!(
         restore_pitr(
-            &bak_b,
-            &out_b_tail,
+            &bak_b_legacy,
+            &out_b_leg,
             Some(&bak_key),
             Some(&rst_key),
             Some(first_tail_seq),
             false
         )
         .is_err(),
-        "post-checkpoint tail PITR silently succeeded with missing base WAL segments!"
+        "legacy manifest lacking floor metadata must fail closed on post-checkpoint WAL tail!"
     );
-    assert!(!out_b_tail.exists());
+    assert!(!out_b_leg.exists());
 
     // Part C: Non-checkpointed backup with contiguous WAL 1..=6 -> gap / dup / short / torn / deleted.
     let src_c = root.join("src_c");

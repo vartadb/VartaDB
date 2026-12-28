@@ -15,10 +15,13 @@ use std::ops::Bound;
 
 pub use backup_stream::{
     peek_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore,
-    stream_pitr_wal_restore_by_commit_seq, stream_wal_archive, write_backup_manifest_v2,
-    BackupChunkMeta, BackupManifestV2, BackupStreamSummary, ChunkedBackupReader,
-    ChunkedBackupWriter, BACKUP_FORMAT_CHUNKED_V2, DEFAULT_BACKUP_CHUNK_BYTES, MAGIC_BACKUP_CHUNK,
-    MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES, MIN_BACKUP_CHUNK_BYTES,
+    stream_pitr_wal_restore_by_commit_seq, stream_pitr_wal_restore_by_commit_seq_from_floor,
+    stream_pitr_wal_restore_from_floor, stream_pitr_wal_restore_full_from_floor,
+    stream_wal_archive, stream_wal_archive_after_seq, validate_checkpoint_json_meta_streaming,
+    write_backup_manifest_v2, BackupChunkMeta, BackupManifestV2, BackupStreamSummary,
+    ChunkedBackupReader, ChunkedBackupWriter, WalArchiveSummary, BACKUP_FORMAT_CHUNKED_V2,
+    DEFAULT_BACKUP_CHUNK_BYTES, MAGIC_BACKUP_CHUNK, MAX_BACKUP_CHUNKS, MAX_BACKUP_CHUNK_BYTES,
+    MIN_BACKUP_CHUNK_BYTES,
 };
 
 pub use group_commit::{GroupCommitConfig, GroupCommitStats, GroupCommitter};

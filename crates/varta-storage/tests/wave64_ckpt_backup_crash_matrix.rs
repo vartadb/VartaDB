@@ -158,6 +158,10 @@ fn write_backup_fixture(
         chunks: summary.chunks,
         wal_archive_file: None,
         has_security_catalog: false,
+        wal_archive_first_seq: None,
+        wal_archive_last_seq: None,
+        checkpoint_generation: None,
+        checkpoint_commit_seq: None,
     };
     write_backup_manifest_v2(dir, &manifest, cipher).unwrap();
     manifest

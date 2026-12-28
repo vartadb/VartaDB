@@ -80,13 +80,15 @@ use varta_storage::format::{
 };
 use varta_storage::platform::{atomic_write_and_replace, validate_safe_path};
 use varta_storage::{
-    peek_manifest_version, read_backup_manifest_v2, stream_decode_checkpoint_json,
-    stream_pitr_wal_restore, stream_pitr_wal_restore_by_commit_seq, stream_wal_archive,
+    peek_manifest_version, read_backup_manifest_v2, read_chunked_live_checkpoint_stream,
+    stream_decode_checkpoint_json, stream_pitr_wal_restore_by_commit_seq_from_floor,
+    stream_pitr_wal_restore_from_floor, stream_pitr_wal_restore_full_from_floor,
+    stream_wal_archive_after_seq, validate_checkpoint_json_meta_streaming,
     validate_checkpoint_json_seq_streaming, write_backup_manifest_v2, BackupManifestV2,
     CheckpointBranch, CheckpointVersionEntry, ChunkedBackupReader, ChunkedBackupWriter, DiskConfig,
     DiskJournal, Failpoint, GroupCommitStats, GroupCommitter, HybridBlockCache, HybridCacheConfig,
     HybridCacheStats, Manifest, SegmentReader, SegmentRecord, SegmentWriteOptions, SegmentWriter,
-    StorageOp, StreamedCheckpointMeta, WalEntry, BACKUP_FORMAT_CHUNKED_V2,
+    StorageOp, StreamedCheckpointMeta, WalArchiveSummary, WalEntry, BACKUP_FORMAT_CHUNKED_V2,
     DEFAULT_BACKUP_CHUNK_BYTES,
 };
 pub use varta_txn::{BranchDiffEntry, BranchMeta, IsolationLevel, SsiStats};
@@ -1329,7 +1331,8 @@ impl Engine {
                             )?;
                         }
                     }
-                    txn_mgr.set_recovered_seq(ckpt.seq)?;
+                    let recovered_commit_seq = ckpt.checkpoint_commit_seq.unwrap_or(ckpt.seq);
+                    txn_mgr.set_recovered_seq(recovered_commit_seq)?;
                     txn_mgr.set_min_retained_seq(ckpt.min_retained_seq)?;
                     let has_branches = !ckpt.branches.is_empty();
                     const RECOVERY_BATCH_SIZE: usize = 5_000;
@@ -1340,7 +1343,7 @@ impl Engine {
                                     "legacy checkpoint for collection '{coll_name}' without version_history cannot safely recover retained CoW branches"
                                 )));
                             }
-                            txn_mgr.set_min_retained_seq(ckpt.seq)?;
+                            txn_mgr.set_min_retained_seq(recovered_commit_seq)?;
                             let mut iter = docs_json.into_iter();
                             loop {
                                 let mut batch = Vec::with_capacity(RECOVERY_BATCH_SIZE);
@@ -1353,8 +1356,11 @@ impl Engine {
                                 if batch.is_empty() {
                                     break;
                                 }
-                                txn_mgr
-                                    .restore_checkpoint_collection(ckpt.seq, coll_name, batch)?;
+                                txn_mgr.restore_checkpoint_collection(
+                                    recovered_commit_seq,
+                                    coll_name,
+                                    batch,
+                                )?;
                             }
                         }
                         txn_mgr.validate_self_fks(coll_name)?;
@@ -3775,6 +3781,10 @@ fn stream_checkpoint_state_json<W: std::io::Write>(
 
     writer.write_all(br#"{"seq":"#).map_err(map_io)?;
     serde_json::to_writer(&mut *writer, &seq).map_err(map_json)?;
+    writer
+        .write_all(br#","checkpoint_commit_seq":"#)
+        .map_err(map_io)?;
+    serde_json::to_writer(&mut *writer, &snap_seq).map_err(map_json)?;
     writer.write_all(br#","collections":{"#).map_err(map_io)?;
 
     for (idx, (name, def)) in coll_defs.iter().enumerate() {
@@ -3851,7 +3861,8 @@ fn stream_apply_checkpoint_to_txn_mgr(
     limits: &Limits,
 ) -> Result<StreamedCheckpointMeta> {
     const STREAM_BATCH_SIZE: usize = 4_096;
-    stream_decode_checkpoint_json(
+    let mut max_ver_seq = 0u64;
+    let meta = stream_decode_checkpoint_json(
         reader,
         expected_seq,
         STREAM_BATCH_SIZE,
@@ -3870,6 +3881,7 @@ fn stream_apply_checkpoint_to_txn_mgr(
         |coll_name, entries| {
             let mut batch = Vec::with_capacity(entries.len());
             for entry in entries {
+                max_ver_seq = max_ver_seq.max(entry.seq);
                 let rid = RecordId::new(&entry.id, limits)?;
                 let doc = match entry.doc_canonical_json {
                     Some(ref j) => Some(StorageOp::decode_document(j, limits)?),
@@ -3877,9 +3889,26 @@ fn stream_apply_checkpoint_to_txn_mgr(
                 };
                 batch.push((rid, entry.seq, doc));
             }
-            txn_mgr.restore_checkpoint_versions(expected_seq, coll_name, batch)
+            // Do not bump `txn_mgr.latest_seq` to physical WAL watermark `expected_seq`;
+            // `Engine::open_blocking_shared` sets the recovered logical `CommitSeq` from
+            // `checkpoint_commit_seq.unwrap_or(seq)` once streaming completes (`ADR-0040`).
+            txn_mgr.restore_checkpoint_versions(0, coll_name, batch)
         },
-    )
+    )?;
+    if let Some(ckpt_cs) = meta.checkpoint_commit_seq {
+        if ckpt_cs > meta.seq {
+            return Err(VartaError::corruption(format!(
+                "checkpoint_commit_seq ({ckpt_cs}) exceeds checkpoint seq ({})",
+                meta.seq
+            )));
+        }
+        if max_ver_seq > ckpt_cs {
+            return Err(VartaError::corruption(format!(
+                "checkpoint version seq ({max_ver_seq}) exceeds checkpoint_commit_seq ({ckpt_cs})"
+            )));
+        }
+    }
+    Ok(meta)
 }
 
 impl Session {
@@ -5817,6 +5846,9 @@ impl Session {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
         let dest = dest_dir.as_ref().to_path_buf();
+        // Serialize backups against live checkpoints so `VDLI`/`VDLC` generations and
+        // `wal.log` reclamation cannot race with base-checkpoint + delta capture (`ADR-0040`).
+        let _ckpt_sf = self.engine.inner.checkpoint_mutex.lock().await;
         let bg_guard = self.engine.try_enter_bg_op()?;
         let engine = self.engine.clone();
         let req_id = Uuid::new_v4().to_string();
@@ -5864,6 +5896,19 @@ impl Session {
                 }
             }
 
+            // Acquire exclusive write gate for a consistent snapshot of `(live_manifest,
+            // base_checkpoint, wal.log, security_catalog)` without torn concurrent WAL appends.
+            // Lock order matches `run_checkpoint_blocking` (must NOT acquire
+            // `idempotency_commit_gate` here: `commit_managed_with_request_id` acquires
+            // `idempotency_commit_gate -> checkpoint_write_gate`, and `_write_gate` already
+            // excludes all in-flight commits and `idempotency` inserts under its read guard):
+            // `checkpoint_mutex -> checkpoint_write_gate -> txn_mgr -> catalog -> idempotency -> journal -> security_catalog_write_lock`.
+            let _write_gate = engine
+                .inner
+                .checkpoint_write_gate
+                .write()
+                .map_err(|_| VartaError::internal("checkpoint_write_gate lock poisoned"))?;
+
             fs::create_dir_all(&dest).map_err(|e| {
                 VartaError::storage_error(format!(
                     "failed to create backup directory '{}': {e}",
@@ -5873,83 +5918,289 @@ impl Session {
 
             let tx = engine.inner.txn_mgr.begin()?;
             let seq = tx.snapshot_seq();
-            let cat_snapshot = {
-                let guard = engine
-                    .inner
-                    .catalog
-                    .lock()
-                    .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
-                guard.clone()
+            let live_ckpt_info: Option<(Manifest, usize)> =
+                if let Some(ref journal_arc) = engine.inner.journal {
+                    let j = journal_arc
+                        .lock()
+                        .map_err(|_| VartaError::internal("journal lock poisoned"))?;
+                    Some((j.manifest().clone(), j.max_frame_bytes()))
+                } else {
+                    None
+                };
+
+            let (src_cipher, max_wal_frame) = match &engine.inner.config.durability {
+                DurabilityMode::Disk { disk_config, .. } => (
+                    disk_config.encryption_key.as_ref().map(AeadCipher::new),
+                    disk_config.max_frame_bytes.max(64 * 1024 * 1024),
+                ),
+                DurabilityMode::Memory => (None, 64 * 1024 * 1024),
             };
 
-            let mut coll_defs = BTreeMap::new();
-            for coll_name in cat_snapshot.list_collections() {
-                let def = cat_snapshot.get_collection(coll_name)?.clone();
-                coll_defs.insert(coll_name.to_string(), def);
-            }
-
-            let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
-            let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
-            let (idempotency_markers, idempotency_fingerprints) = {
-                // Synchronize with `commit_managed_with_request_id` so every commit with
-                // `commit_seq <= seq` has finished inserting its marker into `idempotency`
-                // before we snapshot (no other lock is held here, preserving lock order).
-                let _idem_guard =
-                    engine.inner.idempotency_commit_gate.lock().map_err(|_| {
-                        VartaError::internal("idempotency_commit_gate lock poisoned")
+            let (
+                manifest_ckpt_seq,
+                manifest_ckpt_gen,
+                manifest_ckpt_commit_seq,
+                summary,
+                wal_summary,
+                return_seq,
+            ) = if let (Some(ref src_dir), Some((ref live_manifest, live_max_frame))) =
+                (&engine.inner.data_dir, &live_ckpt_info)
+            {
+                if live_manifest.checkpoint_seq > 0 {
+                    // Checkpointed live DB (`ADR-0040`): back up the authentic base checkpoint at
+                    // `C = live_manifest.checkpoint_seq` plus contiguous WAL frames `C+1..=W`.
+                    tx.rollback();
+                    let base_ckpt_seq = live_manifest.checkpoint_seq;
+                    let ckpt_file = live_manifest.checkpoint_file.as_deref().ok_or_else(|| {
+                        VartaError::corruption(
+                            "live manifest declares checkpoint_seq > 0 without checkpoint_file",
+                        )
                     })?;
-                let guard = engine
-                    .inner
-                    .idempotency
-                    .lock()
-                    .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
-                guard.snapshot(seq)
-            };
-            let rules = cat_snapshot.list_rules();
-            let sequences = cat_snapshot.all_sequences();
-
-            let mut chunk_writer =
-                ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
-            stream_checkpoint_state_json(
-                &mut chunk_writer,
-                seq,
-                seq,
-                &coll_defs,
-                &engine.inner.txn_mgr,
-                &branches,
-                min_retained_seq,
-                &rules,
-                &sequences,
-                &idempotency_markers,
-                &idempotency_fingerprints,
-            )?;
-            tx.rollback();
-            let summary = chunk_writer.finish()?;
-
-            // Stream WAL frames for PITR without buffering the entire archive in RAM (`ADR-0029`).
-            let mut wal_archive_file = None;
-            if let Some(ref src_dir) = engine.inner.data_dir {
-                let src_wal = src_dir.join("wal.log");
-                if src_wal.exists() {
-                    let (src_cipher, max_wal_frame) = match &engine.inner.config.durability {
-                        DurabilityMode::Disk { disk_config, .. } => (
-                            disk_config.encryption_key.as_ref().map(AeadCipher::new),
-                            disk_config.max_frame_bytes.max(64 * 1024 * 1024),
-                        ),
-                        DurabilityMode::Memory => (None, 64 * 1024 * 1024),
+                    let ckpt_file = validate_wal_archive_name(ckpt_file)?;
+                    let mut chunk_writer =
+                        ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
+                    let ckpt_commit_seq = if live_manifest.checkpoint_chunked {
+                        read_chunked_live_checkpoint_stream(
+                            src_dir,
+                            ckpt_file,
+                            base_ckpt_seq,
+                            live_manifest.checkpoint_generation,
+                            *live_max_frame,
+                            src_cipher.as_ref(),
+                            |reader| {
+                                struct TeeReader<'a, R, W> {
+                                    reader: R,
+                                    writer: &'a mut W,
+                                }
+                                impl<R: Read, W: Write> Read for TeeReader<'_, R, W> {
+                                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                                        let n = self.reader.read(buf)?;
+                                        if n > 0 {
+                                            self.writer.write_all(&buf[..n])?;
+                                        }
+                                        Ok(n)
+                                    }
+                                }
+                                let tee = TeeReader {
+                                    reader,
+                                    writer: &mut chunk_writer,
+                                };
+                                let mut buf_reader = BufReader::with_capacity(64 * 1024, tee);
+                                let cs_opt = validate_checkpoint_json_meta_streaming(
+                                    &mut buf_reader,
+                                    base_ckpt_seq,
+                                )?;
+                                let _ = std::io::copy(&mut buf_reader, &mut std::io::sink())
+                                    .map_err(|e| {
+                                        VartaError::corruption(format!(
+                                            "failed draining live checkpoint stream to backup: {e}"
+                                        ))
+                                    })?;
+                                Ok(cs_opt)
+                            },
+                        )?
+                    } else {
+                        let ckpt_path = src_dir.join(ckpt_file);
+                        if fs::symlink_metadata(&ckpt_path)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            return Err(VartaError::corruption(format!(
+                                "live checkpoint '{ckpt_file}' must not be a symlink"
+                            )));
+                        }
+                        let f = fs::File::open(&ckpt_path).map_err(|e| {
+                            VartaError::corruption(format!(
+                                "live checkpoint '{ckpt_file}' missing: {e}"
+                            ))
+                        })?;
+                        let mut b_reader = BufReader::new(f);
+                        match decode_frame(
+                            &mut b_reader,
+                            MAGIC_CHECKPOINT,
+                            max_wal_frame,
+                            src_cipher.as_ref(),
+                        )? {
+                            FrameRead::Ok { seq: f_seq, payload } => {
+                                if f_seq != base_ckpt_seq {
+                                    return Err(VartaError::corruption(
+                                        "live v1 checkpoint sequence mismatch against manifest",
+                                    ));
+                                }
+                                let cs_opt = validate_checkpoint_json_meta_streaming(
+                                    std::io::Cursor::new(&payload),
+                                    base_ckpt_seq,
+                                )?;
+                                chunk_writer.write_all(&payload).map_err(|e| {
+                                    VartaError::storage_error(format!(
+                                        "failed writing live v1 checkpoint into backup chunks: {e}"
+                                    ))
+                                })?;
+                                cs_opt
+                            }
+                            FrameRead::Eof | FrameRead::TornTrailingWrite => {
+                                return Err(VartaError::corruption(
+                                    "live v1 checkpoint is truncated",
+                                ));
+                            }
+                        }
                     };
-                    let copied = stream_wal_archive(
-                        &src_wal,
-                        &dest.join("wal_archive.log"),
-                        src_cipher.as_ref(),
-                        cipher.as_ref(),
-                        max_wal_frame,
-                    )?;
-                    if copied > 0 {
-                        wal_archive_file = Some("wal_archive.log".to_string());
+                    let summary = chunk_writer.finish()?;
+                    let src_wal = src_dir.join("wal.log");
+                    let wal_summary = if src_wal.exists() {
+                        stream_wal_archive_after_seq(
+                            &src_wal,
+                            &dest.join("wal_archive.log"),
+                            base_ckpt_seq,
+                            src_cipher.as_ref(),
+                            cipher.as_ref(),
+                            max_wal_frame,
+                        )?
+                    } else {
+                        WalArchiveSummary {
+                            frames_copied: 0,
+                            first_seq: None,
+                            last_seq: None,
+                        }
+                    };
+                    let ckpt_gen = if live_manifest.checkpoint_chunked {
+                        live_manifest.checkpoint_generation
+                    } else {
+                        0
+                    };
+                    let ret = if wal_summary.frames_copied == 0 {
+                        base_ckpt_seq
+                    } else {
+                        seq
+                    };
+                    (
+                        base_ckpt_seq,
+                        ckpt_gen,
+                        ckpt_commit_seq,
+                        summary,
+                        wal_summary,
+                        ret,
+                    )
+                } else {
+                    // Base-0 disk DB: stream MVCC snapshot at `seq` plus contiguous WAL `1..=W`.
+                    let cat_snapshot = {
+                        let guard = engine
+                            .inner
+                            .catalog
+                            .lock()
+                            .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                        guard.clone()
+                    };
+                    let mut coll_defs = BTreeMap::new();
+                    for coll_name in cat_snapshot.list_collections() {
+                        let def = cat_snapshot.get_collection(coll_name)?.clone();
+                        coll_defs.insert(coll_name.to_string(), def);
                     }
+                    let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+                    let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+                    let (idempotency_markers, idempotency_fingerprints) = {
+                        let guard = engine
+                            .inner
+                            .idempotency
+                            .lock()
+                            .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                        guard.snapshot(seq)
+                    };
+                    let rules = cat_snapshot.list_rules();
+                    let sequences = cat_snapshot.all_sequences();
+
+                    let mut chunk_writer =
+                        ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
+                    stream_checkpoint_state_json(
+                        &mut chunk_writer,
+                        seq,
+                        seq,
+                        &coll_defs,
+                        &engine.inner.txn_mgr,
+                        &branches,
+                        min_retained_seq,
+                        &rules,
+                        &sequences,
+                        &idempotency_markers,
+                        &idempotency_fingerprints,
+                    )?;
+                    tx.rollback();
+                    let summary = chunk_writer.finish()?;
+
+                    let src_wal = src_dir.join("wal.log");
+                    let wal_summary = if src_wal.exists() {
+                        stream_wal_archive_after_seq(
+                            &src_wal,
+                            &dest.join("wal_archive.log"),
+                            0,
+                            src_cipher.as_ref(),
+                            cipher.as_ref(),
+                            max_wal_frame,
+                        )?
+                    } else {
+                        WalArchiveSummary {
+                            frames_copied: 0,
+                            first_seq: None,
+                            last_seq: None,
+                        }
+                    };
+                    (seq, 0u64, Some(seq), summary, wal_summary, seq)
                 }
-            }
+            } else {
+                // Memory mode: stream MVCC snapshot at `seq` with no WAL archive.
+                let cat_snapshot = {
+                    let guard = engine
+                        .inner
+                        .catalog
+                        .lock()
+                        .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+                    guard.clone()
+                };
+                let mut coll_defs = BTreeMap::new();
+                for coll_name in cat_snapshot.list_collections() {
+                    let def = cat_snapshot.get_collection(coll_name)?.clone();
+                    coll_defs.insert(coll_name.to_string(), def);
+                }
+                let branches = Session::build_checkpoint_branches(&engine.inner.txn_mgr)?;
+                let min_retained_seq = engine.inner.txn_mgr.min_retained_seq()?;
+                let (idempotency_markers, idempotency_fingerprints) = {
+                    let guard = engine
+                        .inner
+                        .idempotency
+                        .lock()
+                        .map_err(|_| VartaError::internal("idempotency lock poisoned"))?;
+                    guard.snapshot(seq)
+                };
+                let rules = cat_snapshot.list_rules();
+                let sequences = cat_snapshot.all_sequences();
+
+                let mut chunk_writer =
+                    ChunkedBackupWriter::new(&dest, chunk_size_bytes, cipher.as_ref())?;
+                stream_checkpoint_state_json(
+                    &mut chunk_writer,
+                    seq,
+                    seq,
+                    &coll_defs,
+                    &engine.inner.txn_mgr,
+                    &branches,
+                    min_retained_seq,
+                    &rules,
+                    &sequences,
+                    &idempotency_markers,
+                    &idempotency_fingerprints,
+                )?;
+                tx.rollback();
+                let summary = chunk_writer.finish()?;
+                let wal_summary = WalArchiveSummary {
+                    frames_copied: 0,
+                    first_seq: None,
+                    last_seq: None,
+                };
+                (seq, 0u64, Some(seq), summary, wal_summary, seq)
+            };
+
+            let wal_archive_file = (wal_summary.frames_copied > 0)
+                .then(|| "wal_archive.log".to_string());
 
             let mut has_security_catalog = false;
             if let Some(ref src_dir) = engine.inner.data_dir {
@@ -6013,17 +6264,21 @@ impl Session {
             let manifest = BackupManifestV2 {
                 format_version: BACKUP_FORMAT_CHUNKED_V2,
                 encrypted: cipher.is_some(),
-                checkpoint_seq: seq,
+                checkpoint_seq: manifest_ckpt_seq,
                 chunk_size_bytes,
                 total_payload_bytes: summary.total_payload_bytes,
                 chunk_chain_sha256: summary.chunk_chain_sha256,
                 chunks: summary.chunks,
                 wal_archive_file,
                 has_security_catalog,
+                wal_archive_first_seq: wal_summary.first_seq,
+                wal_archive_last_seq: wal_summary.last_seq,
+                checkpoint_generation: Some(manifest_ckpt_gen),
+                checkpoint_commit_seq: manifest_ckpt_commit_seq,
             };
             write_backup_manifest_v2(&dest, &manifest, cipher.as_ref())?;
 
-            Ok(seq)
+            Ok(return_seq)
         })
         .await
         .map_err(|e| VartaError::internal(format!("backup task panicked: {e}")))?;
@@ -6310,10 +6565,14 @@ pub enum PitrTarget {
 
 /// Restores an encrypted backup to a logical DML transaction commit sequence
 /// (`EngineMetrics::latest_commit_seq`), eliminating the `wal_seq` vs `CommitSeq`
-/// ambiguity (`W71-PITR-SEQ-DRIFT`).
+/// ambiguity (`W71-PITR-SEQ-DRIFT`, `ADR-0040`).
 ///
-/// Fails closed if any DML frame in `wal_archive.log` lacks `commit_seq` metadata
-/// (legacy pre-RC8 WAL format) — use [`restore_pitr_to_wal_seq`] explicitly in that case.
+/// Fails closed if:
+/// - `target_commit_seq == 0` (`ErrorCode::InvalidQuery`),
+/// - `target_commit_seq` precedes a post-checkpoint backup's `checkpoint_commit_seq`
+///   floor (`ErrorCode::NotFound`), or
+/// - any DML frame in `wal_archive.log` lacks `commit_seq` metadata (legacy pre-RC8 WAL
+///   format) — use [`restore_pitr_to_wal_seq`] explicitly in that case.
 pub fn restore_pitr_to_commit_seq(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -6322,6 +6581,11 @@ pub fn restore_pitr_to_commit_seq(
     target_commit_seq: CommitSeq,
     allow_unencrypted: bool,
 ) -> Result<CommitSeq> {
+    if target_commit_seq == 0 {
+        return Err(VartaError::invalid_query(
+            "target_commit_seq must be >= 1 (0 is not a valid commit target)",
+        ));
+    }
     restore_pitr_inner(
         backup_dir.as_ref(),
         target_dir.as_ref(),
@@ -6427,6 +6691,12 @@ fn restore_pitr_inner(
         )));
     }
 
+    if matches!(target_seq, Some(PitrTarget::CommitSeq(0))) {
+        return Err(VartaError::invalid_query(
+            "target_commit_seq must be >= 1 (0 is not a valid commit target)",
+        ));
+    }
+
     let backup_cipher = match (backup_key, allow_unencrypted) {
         (Some(k), _) => Some(AeadCipher::new(k)),
         (None, true) => None,
@@ -6451,17 +6721,24 @@ fn restore_pitr_inner(
         StreamedV2(BackupManifestV2),
     }
 
+    struct BackupHeader {
+        ckpt_seq: u64,
+        ckpt_source: RecoveryCkptSource,
+        wal_archive_declared: Option<String>,
+        manifest_has_sec_cat: bool,
+        is_v2_manifest: bool,
+        wal_expected_floor: Option<u64>,
+        wal_expected_last: Option<u64>,
+        post_ckpt_delta: bool,
+        ckpt_commit_seq: Option<u64>,
+        ckpt_generation: Option<u64>,
+    }
+
     let max_frame = 64 * 1024 * 1024;
     let live_max_frame = DiskConfig::default().max_frame_bytes;
     let manifest_path = backup_dir.join("manifest.vdb");
     let manifest_ver = peek_manifest_version(&manifest_path)?;
-    let (ckpt_seq, ckpt_source, wal_archive_declared, manifest_has_sec_cat, is_v2_manifest): (
-        u64,
-        RecoveryCkptSource,
-        Option<String>,
-        bool,
-        bool,
-    ) = match manifest_ver {
+    let hdr = match manifest_ver {
         FORMAT_VERSION => {
             let m_file = fs::File::open(&manifest_path)
                 .map_err(|e| VartaError::not_found(format!("backup manifest not found: {e}")))?;
@@ -6514,13 +6791,18 @@ fn restore_pitr_inner(
                     return Err(VartaError::corruption("backup checkpoint is truncated"));
                 }
             };
-            (
-                manifest.checkpoint_seq,
-                RecoveryCkptSource::Legacy(st),
-                None,
-                false,
-                false,
-            )
+            BackupHeader {
+                ckpt_seq: manifest.checkpoint_seq,
+                ckpt_source: RecoveryCkptSource::Legacy(st),
+                wal_archive_declared: None,
+                manifest_has_sec_cat: false,
+                is_v2_manifest: false,
+                wal_expected_floor: None,
+                wal_expected_last: None,
+                post_ckpt_delta: false,
+                ckpt_commit_seq: None,
+                ckpt_generation: None,
+            }
         }
         BACKUP_FORMAT_CHUNKED_V2 => {
             let manifest = read_backup_manifest_v2(backup_dir, backup_cipher.as_ref())?;
@@ -6530,13 +6812,84 @@ fn restore_pitr_inner(
             let seq = manifest.checkpoint_seq;
             let wal_file = manifest.wal_archive_file.clone();
             let has_sec = manifest.has_security_catalog;
-            (
-                seq,
-                RecoveryCkptSource::StreamedV2(manifest),
-                wal_file,
-                has_sec,
-                true,
-            )
+            let wal_last = manifest.wal_archive_last_seq;
+            let ckpt_cs = manifest.checkpoint_commit_seq;
+            let ckpt_gen = manifest.checkpoint_generation;
+            // Enforce trusted checkpoint-floor metadata bound inside AEAD-authenticated
+            // `BackupManifestV2`; never infer the floor from the first WAL frame (`ADR-0040`).
+            let (wal_expected_floor, post_ckpt_delta) = match (
+                &wal_file,
+                manifest.wal_archive_first_seq,
+                manifest.wal_archive_last_seq,
+            ) {
+                (None, Some(_), _) | (None, _, Some(_)) => {
+                    return Err(VartaError::corruption(
+                        "backup v2 manifest specifies WAL archive bounds without wal_archive_file",
+                    ));
+                }
+                (None, None, None) => (None, false),
+                (Some(_), None, last_opt) => {
+                    if let Some(last) = last_opt {
+                        if last < 1 {
+                            return Err(VartaError::corruption(
+                                "backup v2 manifest wal_archive_last_seq must be >= 1",
+                            ));
+                        }
+                    }
+                    // Pre-ADR-0040 legacy v2 backup: strictly require WAL sequence floor 1.
+                    (Some(1u64), false)
+                }
+                (Some(_), Some(0), _) => {
+                    return Err(VartaError::corruption(
+                        "backup v2 manifest wal_archive_first_seq must be >= 1",
+                    ));
+                }
+                (Some(_), Some(1), last_opt) => {
+                    if let Some(last) = last_opt {
+                        if last < 1 {
+                            return Err(VartaError::corruption(
+                                "backup v2 manifest wal_archive_last_seq must be >= wal_archive_first_seq",
+                            ));
+                        }
+                    }
+                    (Some(1u64), false)
+                }
+                (Some(_), Some(first), last_opt) => {
+                    if seq == 0 {
+                        return Err(VartaError::corruption(
+                            "backup v2 manifest claims post-checkpoint WAL floor > 1 with checkpoint_seq == 0",
+                        ));
+                    }
+                    let expected = seq.checked_add(1).ok_or_else(|| {
+                        VartaError::corruption("backup v2 manifest checkpoint_seq overflow")
+                    })?;
+                    if first != expected {
+                        return Err(VartaError::corruption(format!(
+                            "backup v2 manifest wal_archive_first_seq ({first}) does not match checkpoint_seq + 1 ({expected})"
+                        )));
+                    }
+                    if let Some(last) = last_opt {
+                        if last < first {
+                            return Err(VartaError::corruption(format!(
+                                "backup v2 manifest wal_archive_last_seq ({last}) < wal_archive_first_seq ({first})"
+                            )));
+                        }
+                    }
+                    (Some(expected), true)
+                }
+            };
+            BackupHeader {
+                ckpt_seq: seq,
+                ckpt_source: RecoveryCkptSource::StreamedV2(manifest),
+                wal_archive_declared: wal_file,
+                manifest_has_sec_cat: has_sec,
+                is_v2_manifest: true,
+                wal_expected_floor,
+                wal_expected_last: wal_last,
+                post_ckpt_delta,
+                ckpt_commit_seq: ckpt_cs,
+                ckpt_generation: ckpt_gen,
+            }
         }
         other => {
             return Err(VartaError::unsupported(format!(
@@ -6545,7 +6898,7 @@ fn restore_pitr_inner(
         }
     };
 
-    let wal_archive: Option<PathBuf> = match wal_archive_declared {
+    let wal_archive: Option<PathBuf> = match hdr.wal_archive_declared {
         Some(ref name) => {
             let path = backup_dir.join(name);
             if fs::symlink_metadata(&path)
@@ -6563,7 +6916,7 @@ fn restore_pitr_inner(
             }
             Some(path)
         }
-        None if !is_v2_manifest => {
+        None if !hdr.is_v2_manifest => {
             let legacy_wal = backup_dir.join("wal_archive.log");
             if fs::symlink_metadata(&legacy_wal)
                 .map(|m| m.file_type().is_symlink())
@@ -6583,7 +6936,7 @@ fn restore_pitr_inner(
     let backup_sec_marker = backup_dir.join(SECURITY_CATALOG_INIT_MARKER);
     let bak_cat_present = path_exists_or_symlink(&backup_sec_cat);
     let bak_marker_present = path_exists_or_symlink(&backup_sec_marker);
-    if manifest_has_sec_cat && !bak_cat_present {
+    if hdr.manifest_has_sec_cat && !bak_cat_present {
         return Err(VartaError::corruption(
             "backup manifest declares security catalog, but security_catalog.vdb is missing",
         ));
@@ -6593,7 +6946,7 @@ fn restore_pitr_inner(
             "security catalog initialization marker present without security_catalog.vdb",
         ));
     }
-    if is_v2_manifest && !manifest_has_sec_cat && bak_cat_present {
+    if hdr.is_v2_manifest && !hdr.manifest_has_sec_cat && bak_cat_present {
         return Err(VartaError::corruption(
             "unexpected undeclared security_catalog.vdb in v2 backup directory",
         ));
@@ -6620,21 +6973,48 @@ fn restore_pitr_inner(
         None
     };
 
-    // Decide targeted WAL PITR vs checkpoint restore BEFORE creating target_dir.
-    let use_wal_pitr = match (target_seq, &wal_archive) {
-        (Some(_), Some(_)) => true,
-        (Some(target), None) => {
-            let requested = match target {
-                PitrTarget::WalSeq(s) | PitrTarget::CommitSeq(s) => s,
-            };
-            if requested != ckpt_seq {
+    // Validate pre-floor target constraints and choose recovery mode BEFORE creating target_dir.
+    let use_wal_pitr = if hdr.post_ckpt_delta {
+        match target_seq {
+            Some(PitrTarget::WalSeq(ws)) if ws < hdr.ckpt_seq => {
                 return Err(VartaError::not_found(format!(
-                    "target {target:?} cannot be reconstructed: backup has no WAL archive covering 1..={requested} (checkpoint_seq={ckpt_seq})"
+                    "target WalSeq({ws}) precedes post-checkpoint floor checkpoint_seq={}",
+                    hdr.ckpt_seq
                 )));
             }
-            false
+            Some(PitrTarget::CommitSeq(cs)) => {
+                let Some(ckpt_cs) = hdr.ckpt_commit_seq else {
+                    return Err(VartaError::unsupported(
+                        "post-checkpoint backup lacks checkpoint_commit_seq metadata; use restore_pitr_to_wal_seq",
+                    ));
+                };
+                if cs < ckpt_cs {
+                    return Err(VartaError::not_found(format!(
+                        "target CommitSeq({cs}) precedes post-checkpoint floor checkpoint_commit_seq={ckpt_cs}"
+                    )));
+                }
+            }
+            _ => {}
         }
-        (None, _) => false,
+        false
+    } else {
+        match (target_seq, &wal_archive) {
+            (Some(_), Some(_)) => true,
+            (Some(target), None) => {
+                let ok = match target {
+                    PitrTarget::WalSeq(ws) => ws == hdr.ckpt_seq,
+                    PitrTarget::CommitSeq(cs) => cs == hdr.ckpt_commit_seq.unwrap_or(hdr.ckpt_seq),
+                };
+                if !ok {
+                    return Err(VartaError::not_found(format!(
+                        "target {target:?} cannot be reconstructed: backup has no WAL archive covering floor..target (checkpoint_seq={}, checkpoint_commit_seq={:?})",
+                        hdr.ckpt_seq, hdr.ckpt_commit_seq
+                    )));
+                }
+                false
+            }
+            (None, _) => false,
+        }
     };
 
     // Persist backup-time security catalog and marker before WAL/checkpoint files and
@@ -6679,7 +7059,7 @@ fn restore_pitr_inner(
 
     // For v2 chunked backups, pre-open reader BEFORE creating target_dir so unexpected extra
     // chunk files fail closed without touching target_dir.
-    let v2_manifest_holder: Option<BackupManifestV2> = match ckpt_source {
+    let v2_manifest_holder: Option<BackupManifestV2> = match hdr.ckpt_source {
         RecoveryCkptSource::StreamedV2(manifest) => Some(manifest),
         RecoveryCkptSource::Legacy(state) => {
             let created_dir = !target_dir.exists();
@@ -6694,22 +7074,29 @@ fn restore_pitr_inner(
             if use_wal_pitr {
                 if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
                     let last_seq = match target {
-                        PitrTarget::WalSeq(ws) => stream_pitr_wal_restore(
+                        PitrTarget::WalSeq(ws) => stream_pitr_wal_restore_from_floor(
                             wal_path,
                             &target_dir.join("wal.log"),
+                            1,
                             ws,
+                            None,
                             backup_cipher.as_ref(),
                             target_cipher.as_ref(),
                             max_frame,
                         )?,
-                        PitrTarget::CommitSeq(cs) => stream_pitr_wal_restore_by_commit_seq(
-                            wal_path,
-                            &target_dir.join("wal.log"),
-                            cs,
-                            backup_cipher.as_ref(),
-                            target_cipher.as_ref(),
-                            max_frame,
-                        )?,
+                        PitrTarget::CommitSeq(cs) => {
+                            stream_pitr_wal_restore_by_commit_seq_from_floor(
+                                wal_path,
+                                &target_dir.join("wal.log"),
+                                1,
+                                0,
+                                cs,
+                                None,
+                                backup_cipher.as_ref(),
+                                target_cipher.as_ref(),
+                                max_frame,
+                            )?
+                        }
                     };
                     let target_manifest = Manifest {
                         format_version: FORMAT_VERSION,
@@ -6809,18 +7196,23 @@ fn restore_pitr_inner(
     if use_wal_pitr {
         if let (Some(target), Some(wal_path)) = (target_seq, wal_archive.as_ref()) {
             let last_seq = match target {
-                PitrTarget::WalSeq(ws) => stream_pitr_wal_restore(
+                PitrTarget::WalSeq(ws) => stream_pitr_wal_restore_from_floor(
                     wal_path,
                     &target_dir.join("wal.log"),
+                    1,
                     ws,
+                    hdr.wal_expected_last,
                     backup_cipher.as_ref(),
                     target_cipher.as_ref(),
                     max_frame,
                 )?,
-                PitrTarget::CommitSeq(cs) => stream_pitr_wal_restore_by_commit_seq(
+                PitrTarget::CommitSeq(cs) => stream_pitr_wal_restore_by_commit_seq_from_floor(
                     wal_path,
                     &target_dir.join("wal.log"),
+                    1,
+                    0,
                     cs,
+                    hdr.wal_expected_last,
                     backup_cipher.as_ref(),
                     target_cipher.as_ref(),
                     max_frame,
@@ -6858,10 +7250,10 @@ fn restore_pitr_inner(
         }
     }
 
-    let restored_gen = 1u64;
+    let restored_gen = hdr.ckpt_generation.unwrap_or(1).max(1);
     let (restored_idx_name, _idx) = varta_storage::write_chunked_live_checkpoint_with(
         target_dir,
-        ckpt_seq,
+        hdr.ckpt_seq,
         live_max_frame,
         target_cipher.as_ref(),
         restored_gen,
@@ -6896,10 +7288,67 @@ fn restore_pitr_inner(
     )?;
     chunk_reader.verify_complete()?;
 
+    let return_seq = if hdr.post_ckpt_delta {
+        let wal_path = wal_archive
+            .as_ref()
+            .ok_or_else(|| VartaError::corruption("missing post-checkpoint WAL archive"))?;
+        let expected_floor = hdr
+            .wal_expected_floor
+            .ok_or_else(|| VartaError::internal("missing post-checkpoint WAL floor"))?;
+        match target_seq {
+            None => {
+                let (last_ws, last_cs) = stream_pitr_wal_restore_full_from_floor(
+                    wal_path,
+                    &target_dir.join("wal.log"),
+                    expected_floor,
+                    hdr.ckpt_commit_seq,
+                    hdr.wal_expected_last,
+                    backup_cipher.as_ref(),
+                    target_cipher.as_ref(),
+                    max_frame,
+                )?;
+                last_cs.or(hdr.ckpt_commit_seq).unwrap_or(last_ws)
+            }
+            Some(PitrTarget::WalSeq(ws)) => stream_pitr_wal_restore_from_floor(
+                wal_path,
+                &target_dir.join("wal.log"),
+                expected_floor,
+                ws,
+                hdr.wal_expected_last,
+                backup_cipher.as_ref(),
+                target_cipher.as_ref(),
+                max_frame,
+            )?,
+            Some(PitrTarget::CommitSeq(cs)) => {
+                let ckpt_cs = hdr.ckpt_commit_seq.ok_or_else(|| {
+                    VartaError::unsupported(
+                        "post-checkpoint backup lacks checkpoint_commit_seq metadata; use restore_pitr_to_wal_seq",
+                    )
+                })?;
+                stream_pitr_wal_restore_by_commit_seq_from_floor(
+                    wal_path,
+                    &target_dir.join("wal.log"),
+                    expected_floor,
+                    ckpt_cs,
+                    cs,
+                    hdr.wal_expected_last,
+                    backup_cipher.as_ref(),
+                    target_cipher.as_ref(),
+                    max_frame,
+                )?
+            }
+        }
+    } else {
+        match target_seq {
+            Some(PitrTarget::CommitSeq(cs)) => cs,
+            _ => hdr.ckpt_seq,
+        }
+    };
+
     let target_manifest = Manifest {
         format_version: FORMAT_VERSION_V2,
         encrypted: target_cipher.is_some(),
-        checkpoint_seq: ckpt_seq,
+        checkpoint_seq: hdr.ckpt_seq,
         checkpoint_file: Some(restored_idx_name),
         wal_file: "wal.log".to_string(),
         checkpoint_generation: restored_gen,
@@ -6912,7 +7361,7 @@ fn restore_pitr_inner(
     let tm_frame = encode_frame_with_version(
         MAGIC_MANIFEST,
         FORMAT_VERSION_V2,
-        ckpt_seq,
+        hdr.ckpt_seq,
         &tm_payload,
         live_max_frame,
         target_cipher.as_ref(),
@@ -6924,7 +7373,7 @@ fn restore_pitr_inner(
     )?;
     staging_guard.commit();
 
-    Ok(ckpt_seq)
+    Ok(return_seq)
 }
 
 /// Non-enumerating public denial diagnostic (`LS06`, `L11`): never names hidden
