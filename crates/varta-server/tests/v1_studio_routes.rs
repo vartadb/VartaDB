@@ -1042,3 +1042,471 @@ async fn w82_alpha3_atomic_restore_no_orphan_audit_disjoint_and_wrong_key_400() 
     engine.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn w82_trackk_restore_concurrency_symlink_sentinel_reopen_and_v1_fixture() {
+    use std::collections::BTreeMap;
+    use varta_security::AeadCipher;
+    use varta_storage::format::{encode_frame, FORMAT_VERSION, MAGIC_MANIFEST};
+    use varta_storage::{write_checkpoint_artifact, CheckpointState, Manifest};
+
+    let tmp_dir = std::env::temp_dir().join(format!("varta_w82_trackk_{}", uuid::Uuid::new_v4()));
+    let data_dir = tmp_dir.join("data");
+    let backup_root = tmp_dir.join("backups_root");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_root).unwrap();
+
+    // 1. Symlink / canonical path overlap rejection (both direct symlink and non-existent child).
+    #[cfg(unix)]
+    {
+        let link_to_data = tmp_dir.join("data_symlink");
+        std::os::unix::fs::symlink(&data_dir, &link_to_data).unwrap();
+        assert!(
+            varta_server::validate_backup_root_disjoint(&link_to_data, &data_dir).is_err(),
+            "symlink pointing directly to data_dir must be rejected"
+        );
+        assert!(
+            varta_server::validate_backup_root_disjoint(
+                &link_to_data.join("future_backups"),
+                &data_dir
+            )
+            .is_err(),
+            "non-existent child under symlink pointing to data_dir must be rejected"
+        );
+        let link_to_parent = tmp_dir.join("parent_symlink");
+        std::os::unix::fs::symlink(&tmp_dir, &link_to_parent).unwrap();
+        assert!(
+            varta_server::validate_backup_root_disjoint(&link_to_parent, &data_dir).is_err(),
+            "symlink pointing to ancestor of data_dir must be rejected"
+        );
+    }
+
+    let db_key = EncryptionKey::generate();
+    let bk_key = EncryptionKey::generate();
+    let tgt_key = EncryptionKey::generate();
+    let wrong_key = EncryptionKey::generate();
+    let to_hex =
+        |k: &EncryptionKey| -> String { k.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: data_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(db_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::open(cfg).await.unwrap();
+    engine
+        .bootstrap_owner("owner", &SecretString::new("OwnerPass123!".to_string()))
+        .unwrap();
+
+    let router = build_router_with_backup_root(
+        engine.clone(),
+        Limits::default(),
+        1024 * 1024,
+        Some(backup_root.clone()),
+    );
+
+    let (status, login, _) = call_json::<LoginResponse>(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner_token = login.expect("owner login").token;
+
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT NOT NULL);",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "INSERT INTO items (_id, tag) VALUES ('k1', 'v1');",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<CommitResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/checkpoint",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Take a verified encrypted v2 backup.
+    let (st, bk_resp, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_modern",
+            "backup_key_hex": to_hex(&bk_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    let bk_json = bk_resp.unwrap();
+    assert_eq!(bk_json["commit_seq_verified"], true);
+
+    // 2. Non-empty existing target dir preservation + audit deny:ALREADY_EXISTS.
+    let existing_dir = backup_root.join("restored").join("existing_db");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let sentinel_path = existing_dir.join("sentinel.txt");
+    std::fs::write(&sentinel_path, b"do-not-clobber").unwrap();
+
+    let (st, _, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_modern",
+            "target_name": "existing_db",
+            "backup_key_hex": to_hex(&bk_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "expected 409 for non-empty target, body={}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(std::fs::read(&sentinel_path).unwrap(), b"do-not-clobber");
+
+    // 3. Concurrent restore requests targeting the exact same target_name.
+    let payload_race = serde_json::json!({
+        "backup_name": "b_modern",
+        "target_name": "r_race",
+        "backup_key_hex": to_hex(&bk_key),
+        "target_key_hex": to_hex(&tgt_key),
+        "allow_unencrypted": false
+    });
+    let r1 = router.clone();
+    let r2 = router.clone();
+    let tok1 = owner_token.clone();
+    let tok2 = owner_token.clone();
+    let p1 = payload_race.clone();
+    let p2 = payload_race;
+    let (res1, res2) = tokio::join!(
+        call_json::<serde_json::Value>(
+            &r1,
+            Method::POST,
+            "/v1/admin/restore",
+            Some(&tok1),
+            Some(p1)
+        ),
+        call_json::<serde_json::Value>(
+            &r2,
+            Method::POST,
+            "/v1/admin/restore",
+            Some(&tok2),
+            Some(p2)
+        ),
+    );
+    let statuses = [res1.0, res2.0];
+    let ok_count = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    let conflict_count = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::CONFLICT)
+        .count();
+    assert_eq!(
+        ok_count,
+        1,
+        "exactly one concurrent restore must succeed, got statuses={statuses:?} b1={} b2={}",
+        String::from_utf8_lossy(&res1.2),
+        String::from_utf8_lossy(&res2.2)
+    );
+    assert_eq!(
+        conflict_count, 1,
+        "competing concurrent restore must fail cleanly with 409, got statuses={statuses:?} b1={} b2={}",
+        String::from_utf8_lossy(&res1.2),
+        String::from_utf8_lossy(&res2.2)
+    );
+    let ok_body = if res1.0 == StatusCode::OK {
+        res1.1.unwrap()
+    } else {
+        res2.1.unwrap()
+    };
+    assert_eq!(ok_body["commit_seq_verified"], true);
+    let rst_commit_seq = ok_body["commit_seq"].as_u64().unwrap();
+    let rst_wal_seq = ok_body["wal_seq"].as_u64().unwrap();
+    assert!(
+        rst_commit_seq <= rst_wal_seq,
+        "expected commit_seq ({rst_commit_seq}) <= wal_seq ({rst_wal_seq})"
+    );
+
+    // Zero .staging-* directories remain after concurrent restore.
+    let staging_leftovers: Vec<String> = std::fs::read_dir(backup_root.join("restored"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".staging-"))
+        .collect();
+    assert!(
+        staging_leftovers.is_empty(),
+        "leftover staging dirs after concurrent restore: {staging_leftovers:?}"
+    );
+
+    // 4. Real monolithic v1 (format_version=1) encrypted backup fixture.
+    let v1_dir = backup_root.join("backups").join("b_v1");
+    std::fs::create_dir_all(&v1_dir).unwrap();
+    let bk_cipher = AeadCipher::new(&bk_key);
+    let v1_state = CheckpointState {
+        seq: 3,
+        collections: BTreeMap::new(),
+        branches: Vec::new(),
+        min_retained_seq: 0,
+        rules: Vec::new(),
+        sequences: Vec::new(),
+        idempotency_markers: Vec::new(),
+        idempotency_fingerprints: Vec::new(),
+    };
+    let v1_ckpt_name =
+        write_checkpoint_artifact(&v1_dir, 64 * 1024 * 1024, Some(&bk_cipher), &v1_state).unwrap();
+    let v1_manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        encrypted: true,
+        checkpoint_seq: v1_state.seq,
+        checkpoint_file: Some(v1_ckpt_name),
+        wal_file: "wal.log".to_string(),
+        checkpoint_generation: 0,
+        checkpoint_chunked: false,
+        security_catalog_version: None,
+        security_catalog_generation: None,
+    };
+    let v1_manifest_bytes = serde_json::to_vec(&v1_manifest).unwrap();
+    let v1_frame = encode_frame(
+        MAGIC_MANIFEST,
+        v1_state.seq,
+        &v1_manifest_bytes,
+        64 * 1024 * 1024,
+        Some(&bk_cipher),
+    )
+    .unwrap();
+    std::fs::write(v1_dir.join("manifest.vdb"), v1_frame).unwrap();
+
+    // Direct varta_core::restore_backup_outcome succeeds on v1 with unverified commit_seq=None.
+    let v1_direct_target = tmp_dir.join("v1_direct_restored");
+    let v1_outcome = varta_core::restore_backup_outcome(
+        &v1_dir,
+        &v1_direct_target,
+        Some(&bk_key),
+        Some(&tgt_key),
+        false,
+    )
+    .unwrap();
+    assert_eq!(v1_outcome.commit_seq, None);
+    assert_eq!(v1_outcome.wal_seq, Some(3));
+    assert!(!v1_outcome.commit_seq_verified);
+
+    // HTTP /v1/admin/restore rejects monolithic v1 fail-closed with 501 and leaves zero orphans.
+    let (st, _, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_v1",
+            "target_name": "r_v1",
+            "backup_key_hex": to_hex(&bk_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_IMPLEMENTED,
+        "monolithic v1 backup must be rejected fail-closed over HTTP, body={}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(!backup_root.join("restored").join("r_v1").exists());
+    let staging_leftovers_v1: Vec<String> = std::fs::read_dir(backup_root.join("restored"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".staging-"))
+        .collect();
+    assert!(
+        staging_leftovers_v1.is_empty(),
+        "leftover staging dirs after v1 rejection: {staging_leftovers_v1:?}"
+    );
+
+    // Verify audit log entries for ALREADY_EXISTS, UNSUPPORTED_VERSION, and allow:ok.
+    let (st, audit_resp, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::GET,
+        "/v1/admin/audit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit_resp.unwrap()["entries"].as_array().unwrap().clone();
+    let restore_decisions: Vec<String> = entries
+        .iter()
+        .filter(|e| e["action"] == "restore_backup")
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["decision"].as_str().unwrap_or(""),
+                e["outcome"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    assert!(
+        restore_decisions.iter().any(|s| s == "deny:ALREADY_EXISTS"),
+        "expected deny:ALREADY_EXISTS in {restore_decisions:?}"
+    );
+    assert!(
+        restore_decisions
+            .iter()
+            .any(|s| s == "deny:UNSUPPORTED_VERSION"),
+        "expected deny:UNSUPPORTED_VERSION in {restore_decisions:?}"
+    );
+    assert_eq!(
+        restore_decisions
+            .iter()
+            .filter(|s| *s == "allow:ok")
+            .count(),
+        1,
+        "expected exactly one allow:ok in {restore_decisions:?}"
+    );
+
+    // 5. Durable security catalog preservation & logical vs physical seq verification on reopen.
+    let restored_dir = backup_root.join("restored").join("r_race");
+    assert!(restored_dir.exists());
+
+    // Wrong key reopen fails closed.
+    let wrong_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: restored_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(wrong_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    assert!(
+        Engine::open(wrong_cfg).await.is_err(),
+        "reopening restored directory with wrong key must fail closed"
+    );
+
+    // Right key reopen preserves security catalog, data, and commit_seq <= wal_seq.
+    let ok_cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: restored_dir,
+            disk_config: DiskConfig {
+                encryption_key: Some(tgt_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let reopened = Engine::open(ok_cfg).await.unwrap();
+    let rm = reopened.metrics();
+    assert!(
+        rm.latest_commit_seq <= rm.latest_wal_seq,
+        "reopened commit_seq ({}) must be <= wal_seq ({})",
+        rm.latest_commit_seq,
+        rm.latest_wal_seq
+    );
+    assert_eq!(rm.latest_commit_seq, rst_commit_seq);
+
+    let r_router =
+        build_router_with_backup_root(reopened.clone(), Limits::default(), 1024 * 1024, None);
+    let (bad_st, _, _) = call_json::<LoginResponse>(
+        &r_router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "WrongPassword!"
+        })),
+    )
+    .await;
+    assert_eq!(
+        bad_st,
+        StatusCode::UNAUTHORIZED,
+        "restored durable security catalog must reject wrong password"
+    );
+    let (good_st, r_login, _) = call_json::<LoginResponse>(
+        &r_router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(good_st, StatusCode::OK);
+    let r_token = r_login.expect("reopened owner login").token;
+    let (q_st, q_resp, _) = call_json::<serde_json::Value>(
+        &r_router,
+        Method::POST,
+        "/v1/query",
+        Some(&r_token),
+        Some(serde_json::json!({
+            "vql": "SELECT _id, tag FROM items WHERE _id = 'k1';",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(q_st, StatusCode::OK);
+    let rows = q_resp.unwrap()["rows"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["tag"], "v1");
+
+    reopened.shutdown_and_wait().await;
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

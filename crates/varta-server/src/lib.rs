@@ -2247,15 +2247,38 @@ async fn admin_backup(
     }))
 }
 
+fn normalize_path_best_effort(path: &std::path::Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        if let Some(parent) = cur.parent() {
+            if let Ok(c) = std::fs::canonicalize(parent) {
+                let mut resolved = c;
+                for comp in tail.into_iter().rev() {
+                    resolved.push(comp);
+                }
+                return resolved;
+            }
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Rejects canonical path overlap between `backup_root_dir` and the live `data_dir` so HTTP
 /// backup/restore operations can never target or nest inside the active database directory.
 pub fn validate_backup_root_disjoint(
     backup_root: &std::path::Path,
     data_dir: &std::path::Path,
 ) -> Result<()> {
-    let norm_backup =
-        std::fs::canonicalize(backup_root).unwrap_or_else(|_| backup_root.to_path_buf());
-    let norm_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let norm_backup = normalize_path_best_effort(backup_root);
+    let norm_data = normalize_path_best_effort(data_dir);
     if norm_backup == norm_data
         || norm_backup.starts_with(&norm_data)
         || norm_data.starts_with(&norm_backup)
@@ -2318,7 +2341,7 @@ async fn admin_restore(
     let allow_unencrypted = req.allow_unencrypted;
 
     // Pre-check target existence so we never overwrite or remove an existing directory.
-    if target_dir.exists() {
+    if std::fs::symlink_metadata(&target_dir).is_ok() {
         let is_nonempty = std::fs::read_dir(&target_dir)
             .map(|mut it| it.next().is_some())
             .unwrap_or(true);
@@ -2361,6 +2384,14 @@ async fn admin_restore(
         };
         if let Err(e) = std::fs::rename(&staging_for_task, &target_for_task) {
             let _ = std::fs::remove_dir_all(&staging_for_task);
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                || std::fs::symlink_metadata(&target_for_task).is_ok()
+            {
+                return Err(VartaError::already_exists(format!(
+                    "target directory '{}' is non-empty or already contains a database; restore refuses to overwrite existing files",
+                    target_for_task.display()
+                )));
+            }
             return Err(VartaError::storage_error(format!(
                 "failed to publish restored directory: {e}"
             )));
