@@ -918,7 +918,11 @@ async fn r12_cli_backup_outputs_explicit_commit_and_wal_seq() {
         "cli restore --to-commit-seq 3 failed: {}",
         String::from_utf8_lossy(&out_rst.stderr)
     );
-    assert!(String::from_utf8_lossy(&out_rst.stdout).contains("(seq=3)"));
+    assert!(
+        String::from_utf8_lossy(&out_rst.stdout).contains("(commit_seq=3)"),
+        "unexpected restore stdout: {}",
+        String::from_utf8_lossy(&out_rst.stdout)
+    );
 
     let reopened = Engine::open(disk_cfg(rst_dir.clone(), rst_key.clone(), true))
         .await

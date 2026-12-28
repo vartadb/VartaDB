@@ -477,6 +477,7 @@ async fn r12_admin_checkpoint_backup_restore_return_logical_commit_seq() {
     let bak_empty = bak_empty.expect("bak_empty response");
     assert_eq!(bak_empty.commit_seq, 3);
     assert_eq!(bak_empty.wal_seq, Some(14));
+    assert_eq!(bak_empty.commit_seq_verified, Some(true));
 
     // 3. Full restore of bak_empty returns logical commit_seq=3 (never wal_seq=14).
     let (st, rst_empty, _) = call_json::<RestoreResponse>(
@@ -494,7 +495,10 @@ async fn r12_admin_checkpoint_backup_restore_return_logical_commit_seq() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(rst_empty.expect("rst_empty").commit_seq, 3);
+    let rst_empty = rst_empty.expect("rst_empty");
+    assert_eq!(rst_empty.commit_seq, 3);
+    assert_eq!(rst_empty.wal_seq, Some(14));
+    assert_eq!(rst_empty.commit_seq_verified, Some(true));
 
     // 4. 2x NEXTVAL only keeps commit_seq=3 (NO backward jump) while wal_seq=16.
     for _ in 0..2 {
@@ -575,7 +579,10 @@ async fn r12_admin_checkpoint_backup_restore_return_logical_commit_seq() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(rst_delta.expect("rst_delta").commit_seq, 15);
+    let rst_delta = rst_delta.expect("rst_delta");
+    assert_eq!(rst_delta.commit_seq, 15);
+    assert_eq!(rst_delta.wal_seq, Some(28));
+    assert_eq!(rst_delta.commit_seq_verified, Some(true));
 
     // 6. Transaction commit response omits optional wal_seq when unset.
     let (st, txn, _) = call_json::<BeginTxnResponse>(
@@ -600,6 +607,194 @@ async fn r12_admin_checkpoint_backup_restore_return_logical_commit_seq() {
     assert_eq!(commit_resp.expect("commit resp").wal_seq, None);
     let commit_json: serde_json::Value = serde_json::from_slice(&commit_bytes).unwrap();
     assert!(commit_json.get("wal_seq").is_none());
+
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn r12_admin_checkpoint_concurrent_commits_match_persisted_snapshot() {
+    use std::io::BufReader;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use varta_security::AeadCipher;
+    use varta_storage::format::{
+        decode_frame, decode_frame_with_version, FrameRead, FORMAT_VERSION, FORMAT_VERSION_V2,
+        MAGIC_MANIFEST,
+    };
+    use varta_storage::{
+        read_chunked_live_checkpoint_stream, validate_checkpoint_json_meta_streaming, Manifest,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "varta_r12_server_conc_ckpt_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = tmp_dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db_key = EncryptionKey::generate();
+    let cipher = AeadCipher::new(&db_key);
+    let max_frame = DiskConfig::default().max_frame_bytes;
+
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: data_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(db_key.clone()),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            concurrent_checkpoint: true,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::open(cfg).await.unwrap();
+    engine
+        .bootstrap_owner("owner", &SecretString::new("OwnerPass123!".to_string()))
+        .unwrap();
+    let router =
+        build_router_with_backup_root(engine.clone(), Limits::default(), 2 * 1024 * 1024, None);
+
+    let (st, login, _) = call_json::<LoginResponse>(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({ "username": "owner", "password": "OwnerPass123!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let token = login.unwrap().token;
+
+    for sql in [
+        "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT);",
+        "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+    ] {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({ "vql": sql, "language": "sql" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for _ in 0..4 {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({ "vql": "SELECT NEXTVAL('seq_items') AS v;", "language": "sql" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let read_persisted_live_ckpt = || -> (u64, Option<u64>) {
+        let manifest_path = data_dir.join("manifest.vdb");
+        let mut hdr = [0u8; 6];
+        {
+            use std::io::Read;
+            let mut hf = std::fs::File::open(&manifest_path).unwrap();
+            hf.read_exact(&mut hdr).unwrap();
+        }
+        let ver = u16::from_le_bytes([hdr[4], hdr[5]]);
+        assert!(
+            ver == FORMAT_VERSION || ver == FORMAT_VERSION_V2,
+            "unexpected manifest version {ver}"
+        );
+        let f = std::fs::File::open(&manifest_path).unwrap();
+        let mut r = BufReader::new(f);
+        let frame = if ver == FORMAT_VERSION {
+            decode_frame(&mut r, MAGIC_MANIFEST, max_frame, Some(&cipher))
+        } else {
+            decode_frame_with_version(
+                &mut r,
+                MAGIC_MANIFEST,
+                FORMAT_VERSION_V2,
+                max_frame,
+                Some(&cipher),
+            )
+        }
+        .unwrap();
+        let payload = match frame {
+            FrameRead::Ok { payload, .. } => Some(payload),
+            _ => None,
+        };
+        let payload = payload.expect("expected FrameRead::Ok for manifest frame");
+        let m: Manifest = serde_json::from_slice(&payload).unwrap();
+        let cs = read_chunked_live_checkpoint_stream(
+            &data_dir,
+            m.checkpoint_file.as_deref().unwrap(),
+            m.checkpoint_seq,
+            m.checkpoint_generation,
+            max_frame,
+            Some(&cipher),
+            |reader| validate_checkpoint_json_meta_streaming(reader, m.checkpoint_seq),
+        )
+        .unwrap();
+        (m.checkpoint_seq, cs)
+    };
+
+    for round in 0..6u64 {
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let w_router = router.clone();
+        let w_tok = token.clone();
+        let w_start = Arc::clone(&start);
+        let w_stop = Arc::clone(&stop);
+        let writer = tokio::spawn(async move {
+            w_start.wait().await;
+            let mut n = 0u64;
+            while !w_stop.load(Ordering::Relaxed) && n < 40 {
+                let (st, _, _) = call_json::<serde_json::Value>(
+                    &w_router,
+                    Method::POST,
+                    "/v1/query",
+                    Some(&w_tok),
+                    Some(serde_json::json!({
+                        "vql": format!("INSERT INTO items (_id, tag) VALUES ('r{round}_{n:03}', 't{round}_{n:03}');"),
+                        "language": "sql"
+                    })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                n += 1;
+            }
+            n
+        });
+
+        start.wait().await;
+        let (st, ckpt_resp, _) = call_json::<CommitResponse>(
+            &router,
+            Method::POST,
+            "/v1/admin/checkpoint",
+            Some(&token),
+            None,
+        )
+        .await;
+        stop.store(true, Ordering::Relaxed);
+        let written = writer.await.unwrap();
+        assert_eq!(st, StatusCode::OK);
+        assert!(written >= 1);
+        let ckpt_resp = ckpt_resp.expect("checkpoint response");
+        let (persisted_ws, persisted_cs) = read_persisted_live_ckpt();
+        assert_eq!(ckpt_resp.wal_seq, Some(persisted_ws));
+        assert_eq!(Some(ckpt_resp.commit_seq), persisted_cs);
+        assert!(ckpt_resp.commit_seq <= persisted_ws);
+        // Latest commit seq must never be behind the checkpoint's snapshot.
+        assert!(engine.metrics().latest_commit_seq >= ckpt_resp.commit_seq);
+    }
 
     engine.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -259,6 +259,8 @@ pub struct BackupResponse {
     pub commit_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_seq_verified: Option<bool>,
 }
 
 /// `POST /v1/admin/restore` request payload (`GAP-06`, always restores to an isolated target).
@@ -279,6 +281,10 @@ pub struct RestoreRequest {
 pub struct RestoreResponse {
     pub target_name: String,
     pub commit_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_seq_verified: Option<bool>,
 }
 
 /// `POST /v1/contracts` request payload (`GAP-04`).

@@ -2496,7 +2496,17 @@ impl Engine {
         self.checkpoint_internal().await
     }
 
+    /// Runs a single-flight consistent checkpoint in Disk mode and returns the atomically
+    /// captured `(wal_seq, commit_seq)` pair (`R-12`, `ADR-0040`).
+    pub async fn checkpoint_outcome(&self) -> Result<CheckpointOutcome> {
+        self.checkpoint_internal_outcome().await
+    }
+
     async fn checkpoint_internal(&self) -> Result<u64> {
+        self.checkpoint_internal_outcome().await.map(|o| o.wal_seq)
+    }
+
+    async fn checkpoint_internal_outcome(&self) -> Result<CheckpointOutcome> {
         let _sf = self.inner.checkpoint_mutex.lock().await;
         self.run_checkpoint_blocking().await
     }
@@ -2505,7 +2515,7 @@ impl Engine {
         let Ok(_sf) = self.inner.checkpoint_mutex.try_lock() else {
             return Ok(0);
         };
-        self.run_checkpoint_blocking().await
+        self.run_checkpoint_blocking().await.map(|o| o.wal_seq)
     }
 
     /// Returns a point-in-time liveness and checkpoint-gate telemetry snapshot (`Wave 17`).
@@ -2539,10 +2549,10 @@ impl Engine {
         res
     }
 
-    async fn run_checkpoint_blocking(&self) -> Result<u64> {
+    async fn run_checkpoint_blocking(&self) -> Result<CheckpointOutcome> {
         let bg_guard = self.try_enter_bg_op()?;
         let engine = self.clone();
-        let ckpt_seq = tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             let holder = EngineBgGuard {
                 engine,
                 _bg: bg_guard,
@@ -2623,6 +2633,16 @@ impl Engine {
                 drop(_write_gate);
                 drop(hold_timer);
 
+                #[cfg(test)]
+                if let Some((entered, committed)) = test_ckpt_hooks::AFTER_SNAPSHOT_HOOK
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                {
+                    entered.wait();
+                    committed.wait();
+                }
+
                 struct RollbackGuard(Option<varta_txn::Transaction>);
                 impl Drop for RollbackGuard {
                     fn drop(&mut self) {
@@ -2674,7 +2694,10 @@ impl Engine {
                     .lock()
                     .map_err(|_| VartaError::internal("journal lock poisoned"))?;
                 j.publish_chunked_checkpoint_and_reclaim_wal(ckpt_seq, next_gen, idx_name)?;
-                return Ok(ckpt_seq);
+                return Ok(CheckpointOutcome {
+                    wal_seq: ckpt_seq,
+                    commit_seq: Some(snap_seq),
+                });
             }
 
             let _hold_timer = hold_timer;
@@ -2787,7 +2810,10 @@ impl Engine {
                     *guard = Arc::new(fresh_gc);
                 }
             }
-            Ok(ckpt_seq)
+            Ok(CheckpointOutcome {
+                wal_seq: ckpt_seq,
+                commit_seq: Some(seq),
+            })
         })
         .await
         .map_err(|e| VartaError::internal(format!("checkpoint panicked: {e}")))??;
@@ -2799,7 +2825,7 @@ impl Engine {
         self.inner
             .metric_registry
             .inc_counter("varta_checkpoints_completed", BTreeMap::new(), 1);
-        Ok(ckpt_seq)
+        Ok(outcome)
     }
 
     /// Exports a collection's committed snapshot to an encrypted `VDBS` v2 segment file (`M8`, `S09`).
@@ -3749,13 +3775,32 @@ pub struct EngineMetrics {
     pub wal_bytes: u64,
 }
 
+/// Domain-separated checkpoint metadata returned atomically by [`Engine::checkpoint_outcome`]
+/// and [`Session::checkpoint_outcome`] (`R-12`, `ADR-0040`).
+///
+/// Both fields are captured from the same pinned snapshot inside `checkpoint_mutex` and
+/// `checkpoint_write_gate` and match the persisted checkpoint header verbatim, avoiding any
+/// post-checkpoint `EngineMetrics::latest_commit_seq` race under concurrent writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointOutcome {
+    /// Physical 1-based WAL frame sequence covered by this checkpoint.
+    pub wal_seq: u64,
+    /// Logical DML commit watermark captured atomically at the checkpoint snapshot.
+    /// Live checkpoints always return `Some(snap_seq)`.
+    pub commit_seq: Option<CommitSeq>,
+}
+
 /// Domain-separated backup metadata returned by [`Session::backup_outcome`] and
 /// [`Session::backup_chunked_outcome`] (`R-12`, `W71-PITR-SEQ-DRIFT`, `ADR-0040`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupOutcome {
     /// Logical DML commit watermark captured in this backup (`EngineMetrics::latest_commit_seq`).
-    /// Safe to pass to [`restore_pitr_to_commit_seq`].
+    /// Safe to pass to [`restore_pitr_to_commit_seq`] when `commit_seq_verified` is `true`.
     pub commit_seq: CommitSeq,
+    /// Whether `commit_seq` was established from verified logical `CommitSeq` metadata
+    /// (`true` for all current-format checkpoints, base-0 disk DBs, and memory DBs;
+    /// `false` for legacy pre-ADR-0040 live checkpoints lacking `checkpoint_commit_seq`).
+    pub commit_seq_verified: bool,
     /// Latest 1-based physical WAL frame sequence covered by this backup
     /// (`wal_archive_last_seq` when `frames_copied > 0`, else `checkpoint_seq`).
     /// Safe to pass to [`restore_pitr_to_wal_seq`].
@@ -3767,6 +3812,18 @@ pub struct BackupOutcome {
     pub checkpoint_seq: u64,
     /// Number of contiguous delta WAL frames copied into `wal_archive.log`.
     pub frames_copied: u64,
+}
+
+/// Domain-separated restore metadata returned by [`restore_backup_outcome`] (`R-12`, `ADR-0040`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// Verified logical DML commit sequence of the restored snapshot, or `None` for legacy
+    /// backups lacking `checkpoint_commit_seq` metadata (and with no DML delta frames).
+    pub commit_seq: Option<CommitSeq>,
+    /// Physical 1-based WAL sequence corresponding to the restored snapshot when known.
+    pub wal_seq: Option<u64>,
+    /// `true` iff `commit_seq` was proven from authenticated logical `CommitSeq` metadata.
+    pub commit_seq_verified: bool,
 }
 
 /// Authenticated user session bound to a [`Principal`] and [`AuthToken`].
@@ -5831,9 +5888,15 @@ impl Session {
 
     /// Writes a consistent checkpoint in Disk mode (requires Backup or Admin).
     pub async fn checkpoint(&self) -> Result<u64> {
+        self.checkpoint_outcome().await.map(|o| o.wal_seq)
+    }
+
+    /// Writes a consistent checkpoint in Disk mode and returns the atomically captured
+    /// `(wal_seq, commit_seq)` pair (`R-12`, `ADR-0040`).
+    pub async fn checkpoint_outcome(&self) -> Result<CheckpointOutcome> {
         let principal = self.ensure_valid()?;
         principal.require(Permission::Backup, "*")?;
-        self.engine.checkpoint_internal().await
+        self.engine.checkpoint_internal_outcome().await
     }
 
     /// Creates a consistent, encrypted chunked backup snapshot (`VDBK` v2, `ADR-0029`)
@@ -6340,6 +6403,7 @@ impl Session {
 
             Ok(BackupOutcome {
                 commit_seq: outcome_commit_seq,
+                commit_seq_verified: manifest_ckpt_commit_seq.is_some(),
                 wal_seq: outcome_wal_seq,
                 checkpoint_commit_seq: manifest_ckpt_commit_seq,
                 checkpoint_seq: manifest_ckpt_seq,
@@ -6549,8 +6613,10 @@ impl SessionTransaction {
 /// Verifies an encrypted/checksummed backup in `backup_dir` and restores it into a fresh `target_dir`.
 /// Never overwrites an existing live database directory.
 ///
-/// Always returns the logical DML [`CommitSeq`] (falling back to checkpoint sequence only for
-/// legacy backups lacking `checkpoint_commit_seq` metadata; `R-12`).
+/// Returns the verified logical DML [`CommitSeq`] when available; for legacy backups lacking
+/// `checkpoint_commit_seq` metadata (and with no DML delta frames), preserves readability by
+/// returning the checkpoint sequence. Callers that must distinguish verified logical commit
+/// metadata from legacy physical sequences should use [`restore_backup_outcome`] (`R-12`).
 pub fn restore_backup(
     backup_dir: impl AsRef<Path>,
     target_dir: impl AsRef<Path>,
@@ -6558,9 +6624,32 @@ pub fn restore_backup(
     target_key: Option<&EncryptionKey>,
     allow_unencrypted: bool,
 ) -> Result<CommitSeq> {
-    restore_pitr(
+    let outcome = restore_backup_outcome(
         backup_dir,
         target_dir,
+        backup_key,
+        target_key,
+        allow_unencrypted,
+    )?;
+    Ok(outcome.commit_seq.or(outcome.wal_seq).unwrap_or(0))
+}
+
+/// Verifies an encrypted/checksummed backup in `backup_dir`, restores it into a fresh
+/// `target_dir`, and returns domain-separated [`RestoreOutcome`] metadata (`R-12`, `ADR-0040`).
+///
+/// For legacy backups lacking `checkpoint_commit_seq` metadata (and with no DML delta frames),
+/// returns `commit_seq: None`, `commit_seq_verified: false`, and `wal_seq: Some(...)` instead of
+/// misrepresenting a physical WAL sequence as a verified logical `CommitSeq`.
+pub fn restore_backup_outcome(
+    backup_dir: impl AsRef<Path>,
+    target_dir: impl AsRef<Path>,
+    backup_key: Option<&EncryptionKey>,
+    target_key: Option<&EncryptionKey>,
+    allow_unencrypted: bool,
+) -> Result<RestoreOutcome> {
+    restore_pitr_inner_outcome(
+        backup_dir.as_ref(),
+        target_dir.as_ref(),
         backup_key,
         target_key,
         None,
@@ -6741,6 +6830,30 @@ fn restore_pitr_inner(
     target_seq: Option<PitrTarget>,
     allow_unencrypted: bool,
 ) -> Result<u64> {
+    let outcome = restore_pitr_inner_outcome(
+        backup_dir,
+        target_dir,
+        backup_key,
+        target_key,
+        target_seq,
+        allow_unencrypted,
+    )?;
+    match target_seq {
+        Some(PitrTarget::WalSeq(_)) => Ok(outcome.wal_seq.or(outcome.commit_seq).unwrap_or(0)),
+        Some(PitrTarget::CommitSeq(_)) | None => {
+            Ok(outcome.commit_seq.or(outcome.wal_seq).unwrap_or(0))
+        }
+    }
+}
+
+fn restore_pitr_inner_outcome(
+    backup_dir: &Path,
+    target_dir: &Path,
+    backup_key: Option<&EncryptionKey>,
+    target_key: Option<&EncryptionKey>,
+    target_seq: Option<PitrTarget>,
+    allow_unencrypted: bool,
+) -> Result<RestoreOutcome> {
     validate_safe_path(backup_dir)?;
     validate_safe_path(target_dir)?;
 
@@ -7075,7 +7188,14 @@ fn restore_pitr_inner(
             (Some(target), None) => {
                 let ok = match target {
                     PitrTarget::WalSeq(ws) => ws == hdr.ckpt_seq,
-                    PitrTarget::CommitSeq(cs) => cs == hdr.ckpt_commit_seq.unwrap_or(hdr.ckpt_seq),
+                    PitrTarget::CommitSeq(cs) => {
+                        let Some(ckpt_cs) = hdr.ckpt_commit_seq else {
+                            return Err(VartaError::unsupported(
+                                "backup lacks checkpoint_commit_seq metadata; logical CommitSeq target cannot be verified — use restore_pitr_to_wal_seq or restore_backup",
+                            ));
+                        };
+                        cs == ckpt_cs
+                    }
                 };
                 if !ok {
                     return Err(VartaError::not_found(format!(
@@ -7197,7 +7317,18 @@ fn restore_pitr_inner(
                         &tm_frame,
                     )?;
                     staging_guard.commit();
-                    return Ok(last_seq);
+                    return Ok(match target {
+                        PitrTarget::WalSeq(_) => RestoreOutcome {
+                            commit_seq: None,
+                            wal_seq: Some(last_seq),
+                            commit_seq_verified: false,
+                        },
+                        PitrTarget::CommitSeq(_) => RestoreOutcome {
+                            commit_seq: Some(last_seq),
+                            wal_seq: None,
+                            commit_seq_verified: true,
+                        },
+                    });
                 }
             }
             let restored_gen = 1u64;
@@ -7236,7 +7367,12 @@ fn restore_pitr_inner(
                 &tm_frame,
             )?;
             staging_guard.commit();
-            return Ok(state.seq);
+            // Legacy v1 checkpoint format carries no `checkpoint_commit_seq` metadata.
+            return Ok(RestoreOutcome {
+                commit_seq: None,
+                wal_seq: Some(state.seq),
+                commit_seq_verified: false,
+            });
         }
     };
     let manifest_ref = v2_manifest_holder
@@ -7318,7 +7454,18 @@ fn restore_pitr_inner(
                 &tm_frame,
             )?;
             staging_guard.commit();
-            return Ok(last_seq);
+            return Ok(match target {
+                PitrTarget::WalSeq(_) => RestoreOutcome {
+                    commit_seq: None,
+                    wal_seq: Some(last_seq),
+                    commit_seq_verified: false,
+                },
+                PitrTarget::CommitSeq(_) => RestoreOutcome {
+                    commit_seq: Some(last_seq),
+                    wal_seq: None,
+                    commit_seq_verified: true,
+                },
+            });
         }
     }
 
@@ -7360,7 +7507,7 @@ fn restore_pitr_inner(
     )?;
     chunk_reader.verify_complete()?;
 
-    let return_seq = if hdr.post_ckpt_delta {
+    let return_outcome = if hdr.post_ckpt_delta {
         let wal_path = wal_archive
             .as_ref()
             .ok_or_else(|| VartaError::corruption("missing post-checkpoint WAL archive"))?;
@@ -7379,25 +7526,37 @@ fn restore_pitr_inner(
                     target_cipher.as_ref(),
                     max_frame,
                 )?;
-                last_cs.or(hdr.ckpt_commit_seq).unwrap_or(last_ws)
+                let verified_cs = last_cs.or(hdr.ckpt_commit_seq);
+                RestoreOutcome {
+                    commit_seq: verified_cs,
+                    wal_seq: Some(last_ws),
+                    commit_seq_verified: verified_cs.is_some(),
+                }
             }
-            Some(PitrTarget::WalSeq(ws)) => stream_pitr_wal_restore_from_floor(
-                wal_path,
-                &target_dir.join("wal.log"),
-                expected_floor,
-                ws,
-                hdr.wal_expected_last,
-                backup_cipher.as_ref(),
-                target_cipher.as_ref(),
-                max_frame,
-            )?,
+            Some(PitrTarget::WalSeq(ws)) => {
+                let restored_ws = stream_pitr_wal_restore_from_floor(
+                    wal_path,
+                    &target_dir.join("wal.log"),
+                    expected_floor,
+                    ws,
+                    hdr.wal_expected_last,
+                    backup_cipher.as_ref(),
+                    target_cipher.as_ref(),
+                    max_frame,
+                )?;
+                RestoreOutcome {
+                    commit_seq: None,
+                    wal_seq: Some(restored_ws),
+                    commit_seq_verified: false,
+                }
+            }
             Some(PitrTarget::CommitSeq(cs)) => {
                 let ckpt_cs = hdr.ckpt_commit_seq.ok_or_else(|| {
                     VartaError::unsupported(
                         "post-checkpoint backup lacks checkpoint_commit_seq metadata; use restore_pitr_to_wal_seq",
                     )
                 })?;
-                stream_pitr_wal_restore_by_commit_seq_from_floor(
+                let restored_cs = stream_pitr_wal_restore_by_commit_seq_from_floor(
                     wal_path,
                     &target_dir.join("wal.log"),
                     expected_floor,
@@ -7407,14 +7566,31 @@ fn restore_pitr_inner(
                     backup_cipher.as_ref(),
                     target_cipher.as_ref(),
                     max_frame,
-                )?
+                )?;
+                RestoreOutcome {
+                    commit_seq: Some(restored_cs),
+                    wal_seq: None,
+                    commit_seq_verified: true,
+                }
             }
         }
     } else {
         match target_seq {
-            Some(PitrTarget::CommitSeq(cs)) => cs,
-            Some(PitrTarget::WalSeq(ws)) => ws,
-            None => hdr.ckpt_commit_seq.unwrap_or(hdr.ckpt_seq),
+            Some(PitrTarget::CommitSeq(cs)) => RestoreOutcome {
+                commit_seq: Some(cs),
+                wal_seq: Some(hdr.ckpt_seq),
+                commit_seq_verified: hdr.ckpt_commit_seq.is_some(),
+            },
+            Some(PitrTarget::WalSeq(ws)) => RestoreOutcome {
+                commit_seq: hdr.ckpt_commit_seq,
+                wal_seq: Some(ws),
+                commit_seq_verified: hdr.ckpt_commit_seq.is_some(),
+            },
+            None => RestoreOutcome {
+                commit_seq: hdr.ckpt_commit_seq,
+                wal_seq: Some(hdr.ckpt_seq),
+                commit_seq_verified: hdr.ckpt_commit_seq.is_some(),
+            },
         }
     };
 
@@ -7446,7 +7622,7 @@ fn restore_pitr_inner(
     )?;
     staging_guard.commit();
 
-    Ok(return_seq)
+    Ok(return_outcome)
 }
 
 /// Non-enumerating public denial diagnostic (`LS06`, `L11`): never names hidden
@@ -7738,6 +7914,13 @@ fn collect_expr_fields(expr: &Expr, out: &mut Vec<String>) {
 }
 
 #[cfg(test)]
+mod test_ckpt_hooks {
+    use std::sync::{Arc, Barrier, Mutex};
+    pub(super) static AFTER_SNAPSHOT_HOOK: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>> =
+        Mutex::new(None);
+}
+
+#[cfg(test)]
 mod wave24_retention_tests {
     use super::*;
     use std::time::Instant;
@@ -7857,6 +8040,177 @@ mod wave24_retention_tests {
             .expect("immediate reopen after shutdown_and_wait must succeed with zero sleep");
         reopened.shutdown_and_wait().await;
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    async fn r12_a2_checkpoint_outcome_atomic_under_concurrent_commit() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = std::env::temp_dir().join(format!(
+            "varta_r12_a2_ckpt_hook_{}",
+            varta_types::RecordId::generate().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let key = varta_security::EncryptionKey::from_bytes([0x44u8; 32]);
+        let owner_pw = varta_security::SecretString::new("R12A2Owner#2026!");
+        let cfg = EngineConfig {
+            durability: DurabilityMode::Disk {
+                data_dir: dir.clone(),
+                disk_config: varta_storage::DiskConfig {
+                    encryption_key: Some(key.clone()),
+                    ..varta_storage::DiskConfig::default()
+                },
+            },
+            durable_security_catalog: true,
+            lifecycle_config: LifecycleConfig {
+                auto_maintenance: false,
+                concurrent_checkpoint: true,
+                ..LifecycleConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+
+        let eng = Engine::open(cfg).await.expect("open engine");
+        eng.bootstrap_owner("owner", &owner_pw).expect("bootstrap");
+        let owner = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: owner_pw,
+            })
+            .await
+            .expect("login");
+
+        for ddl in [
+            "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT, n INT);",
+            "CREATE UNIQUE INDEX idx_items_tag ON items (tag);",
+            "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+        ] {
+            owner
+                .query_with_language(ddl, Params::new(), QueryLanguage::Sql)
+                .await
+                .expect("ddl");
+        }
+        for i in 1..=3 {
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .expect("nextval");
+            owner
+                .query_with_language(
+                    &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .expect("insert");
+        }
+        for _ in 0..5 {
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .expect("nextval tail");
+        }
+        assert_eq!(eng.metrics().latest_wal_seq, 14);
+        assert_eq!(eng.metrics().latest_commit_seq, 3);
+
+        // Deterministic barrier hook: fire DML commits strictly after checkpoint pins its
+        // MVCC snapshot & drops `checkpoint_write_gate`, and strictly before it returns!
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = test_ckpt_hooks::AFTER_SNAPSHOT_HOOK.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let entered = Arc::new(Barrier::new(2));
+        let committed = Arc::new(Barrier::new(2));
+        *test_ckpt_hooks::AFTER_SNAPSHOT_HOOK
+            .lock()
+            .expect("hook lock") = Some((Arc::clone(&entered), Arc::clone(&committed)));
+        let _hook_guard = HookGuard;
+
+        let ckpt_owner = owner.clone();
+        let ckpt_task = tokio::spawn(async move { ckpt_owner.checkpoint_outcome().await });
+
+        let entered_w = Arc::clone(&entered);
+        tokio::task::spawn_blocking(move || {
+            entered_w.wait();
+        })
+        .await
+        .expect("entered wait");
+
+        // Advance logical CommitSeq from 3 -> 5 and physical wal_seq from 14 -> 16 mid-checkpoint.
+        for i in 4..=5 {
+            owner
+                .query_with_language(
+                    &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .expect("concurrent insert");
+        }
+        assert_eq!(eng.metrics().latest_commit_seq, 5);
+        assert_eq!(eng.metrics().latest_wal_seq, 16);
+
+        let committed_w = Arc::clone(&committed);
+        tokio::task::spawn_blocking(move || {
+            committed_w.wait();
+        })
+        .await
+        .expect("committed wait");
+
+        let outcome = ckpt_task.await.expect("ckpt join").expect("ckpt ok");
+        drop(_hook_guard);
+
+        // Returned outcome MUST reflect the pinned snapshot (wal_seq=14, commit_seq=Some(3)),
+        // never the concurrent post-snapshot `latest_commit_seq=5`!
+        assert_eq!(
+            outcome,
+            CheckpointOutcome {
+                wal_seq: 14,
+                commit_seq: Some(3),
+            }
+        );
+
+        drop(owner);
+        eng.shutdown_and_wait().await;
+        drop(eng);
+
+        // Verify persisted live checkpoint header matches returned CheckpointOutcome verbatim.
+        let cipher = AeadCipher::new(&key);
+        let dcfg = DiskConfig {
+            encryption_key: Some(key.clone()),
+            ..DiskConfig::default()
+        };
+        let (journal, _) = DiskJournal::open(&dir, &dcfg).expect("open journal");
+        let m = journal.manifest().clone();
+        assert_eq!(m.checkpoint_seq, 14);
+        assert!(m.checkpoint_chunked);
+        let persisted_cs = read_chunked_live_checkpoint_stream(
+            &dir,
+            m.checkpoint_file.as_deref().expect("ckpt file"),
+            m.checkpoint_seq,
+            m.checkpoint_generation,
+            journal.max_frame_bytes(),
+            Some(&cipher),
+            |r| validate_checkpoint_json_meta_streaming(r, m.checkpoint_seq),
+        )
+        .expect("read live ckpt meta");
+        assert_eq!(persisted_cs, Some(3));
+        drop(journal);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

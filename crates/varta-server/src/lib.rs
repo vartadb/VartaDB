@@ -1940,11 +1940,15 @@ async fn admin_checkpoint(
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let (_permit, _mem_res) = admit_and_reserve(&db_engine, WorkloadClass::Admin, 1024).await?;
-    let wal_seq = session.checkpoint().await.map_err(api_err)?;
-    let commit_seq = db_engine.metrics().latest_commit_seq;
+    let outcome = session.checkpoint_outcome().await.map_err(api_err)?;
+    let Some(commit_seq) = outcome.commit_seq else {
+        return Err(api_err(VartaError::internal(
+            "checkpoint did not return a verified logical commit sequence",
+        )));
+    };
     Ok(Json(CommitResponse {
         commit_seq,
-        wal_seq: Some(wal_seq),
+        wal_seq: Some(outcome.wal_seq),
     }))
 }
 
@@ -2229,6 +2233,7 @@ async fn admin_backup(
         backup_name: scoped_label,
         commit_seq: outcome.commit_seq,
         wal_seq: Some(outcome.wal_seq),
+        commit_seq_verified: Some(outcome.commit_seq_verified),
     }))
 }
 
@@ -2258,8 +2263,8 @@ async fn admin_restore(
     let target_dir = root.join("restored").join(&req.target_name);
     let allow_unencrypted = req.allow_unencrypted;
 
-    let seq = tokio::task::spawn_blocking(move || {
-        varta_core::restore_backup(
+    let outcome = tokio::task::spawn_blocking(move || {
+        varta_core::restore_backup_outcome(
             backup_dir,
             target_dir,
             backup_key.as_ref(),
@@ -2271,9 +2276,17 @@ async fn admin_restore(
     .map_err(|e| api_err(VartaError::internal(format!("restore task panicked: {e}"))))?
     .map_err(api_err)?;
 
+    let Some(commit_seq) = outcome.commit_seq else {
+        return Err(api_err(VartaError::unsupported(
+            "backup lacks verified logical commit_seq metadata; restore via CLI or restore_backup_outcome",
+        )));
+    };
+
     Ok(Json(RestoreResponse {
         target_name: req.target_name,
-        commit_seq: seq,
+        commit_seq,
+        wal_seq: outcome.wal_seq,
+        commit_seq_verified: Some(outcome.commit_seq_verified),
     }))
 }
 

@@ -38,13 +38,28 @@ fn generate_cancel_key_pair() -> Result<(i32, i32), PgWireError> {
     Ok((pid, secret))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgServerConfig {
     pub require_password: Option<String>,
     pub allow_tls_negotiation: bool,
     pub max_packet_bytes: usize,
     pub max_prepared_statements: usize,
     pub max_portals: usize,
+}
+
+impl fmt::Debug for PgServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgServerConfig")
+            .field(
+                "require_password",
+                &self.require_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_tls_negotiation", &self.allow_tls_negotiation)
+            .field("max_packet_bytes", &self.max_packet_bytes)
+            .field("max_prepared_statements", &self.max_prepared_statements)
+            .field("max_portals", &self.max_portals)
+            .finish()
+    }
 }
 
 impl Default for PgServerConfig {
@@ -1075,4 +1090,37 @@ pub async fn spawn_loopback_server(
         }
     });
     Ok((addr, cancels, handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PgServerConfig;
+
+    #[test]
+    fn r14_pg_server_config_debug_redacts_require_password() {
+        let secret = "TopSecretPgWirePw#Wave78!";
+        let cfg = PgServerConfig {
+            require_password: Some(secret.to_string()),
+            ..PgServerConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(
+            dbg.contains("[REDACTED]"),
+            "Debug output must redact require_password: {dbg}"
+        );
+        assert!(
+            !dbg.contains(secret),
+            "Debug output leaked plaintext password: {dbg}"
+        );
+
+        let default_dbg = format!("{:?}", PgServerConfig::default());
+        assert!(
+            default_dbg.contains("require_password: None"),
+            "Default Debug output should show None: {default_dbg}"
+        );
+        assert!(
+            !default_dbg.contains("[REDACTED]"),
+            "Default Debug output should not show [REDACTED] for None: {default_dbg}"
+        );
+    }
 }

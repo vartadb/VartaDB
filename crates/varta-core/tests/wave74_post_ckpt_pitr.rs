@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
 use varta_core::{
-    restore_backup, restore_pitr_to_commit_seq, restore_pitr_to_wal_seq, DurabilityMode, Engine,
-    EngineConfig, LifecycleConfig, QueryLanguage, SECURITY_CATALOG_FILE,
+    restore_backup, restore_backup_outcome, restore_pitr_to_commit_seq, restore_pitr_to_wal_seq,
+    CheckpointOutcome, DurabilityMode, Engine, EngineConfig, LifecycleConfig, QueryLanguage,
+    RestoreOutcome, SECURITY_CATALOG_FILE,
 };
 use varta_query::{Params, QueryOutput};
 use varta_security::{
@@ -38,8 +39,9 @@ use varta_storage::format::{
     MAGIC_WAL,
 };
 use varta_storage::{
-    peek_live_manifest_version, read_backup_manifest_v2, stream_pitr_wal_restore_by_commit_seq,
-    stream_pitr_wal_restore_by_commit_seq_from_floor, write_backup_manifest_v2, BackupManifestV2,
+    peek_live_manifest_version, read_backup_manifest_v2, read_chunked_live_checkpoint_stream,
+    stream_pitr_wal_restore_by_commit_seq, stream_pitr_wal_restore_by_commit_seq_from_floor,
+    validate_checkpoint_json_meta_streaming, write_backup_manifest_v2, BackupManifestV2,
     CheckpointState, DiskConfig, DiskJournal, Manifest, StorageOp, WalEntry,
 };
 use varta_types::{ErrorCode, Value};
@@ -3180,6 +3182,837 @@ async fn r12_backup_restore_checkpoint_return_logical_commit_seq_when_wal_diverg
         drop(ro);
         reopened.shutdown_and_wait().await;
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn wave78_r12_12case_matrix() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    async fn read_row_ids(
+        dir: &Path,
+        key: &EncryptionKey,
+        pw: &SecretString,
+    ) -> (BTreeSet<String>, u64, u64) {
+        let eng = Engine::open(disk_cfg(dir.to_path_buf(), key.clone()))
+            .await
+            .unwrap();
+        let m = eng.metrics();
+        let sess = eng
+            .authenticate(Credentials {
+                username: "owner".to_string(),
+                password: pw.clone(),
+            })
+            .await
+            .unwrap();
+        let ids: BTreeSet<String> = rows_of(
+            sess.query_with_language(
+                "SELECT _id FROM items ORDER BY _id;",
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap(),
+        )
+        .into_iter()
+        .map(|r| match r.get("_id") {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("expected String _id, got {other:?}"),
+        })
+        .collect();
+        drop(sess);
+        eng.shutdown_and_wait().await;
+        (ids, m.latest_commit_seq, m.latest_wal_seq)
+    }
+
+    fn read_live_ckpt_pair(dir: &Path, key: &EncryptionKey) -> (u64, u64, Option<u64>) {
+        let cipher = AeadCipher::new(key);
+        let dcfg = DiskConfig {
+            encryption_key: Some(key.clone()),
+            ..DiskConfig::default()
+        };
+        let (journal, _) = DiskJournal::open(dir, &dcfg).unwrap();
+        let m = journal.manifest().clone();
+        let ckpt_cs = read_chunked_live_checkpoint_stream(
+            dir,
+            m.checkpoint_file.as_deref().unwrap(),
+            m.checkpoint_seq,
+            m.checkpoint_generation,
+            journal.max_frame_bytes(),
+            Some(&cipher),
+            |r| validate_checkpoint_json_meta_streaming(r, m.checkpoint_seq),
+        )
+        .unwrap();
+        drop(journal);
+        (m.checkpoint_seq, m.checkpoint_generation, ckpt_cs)
+    }
+
+    let root = temp_dir("w78_r12_12case");
+    let src_dir = root.join("src");
+    let bak_empty = root.join("bak_empty");
+    let bak_nv = root.join("bak_nv");
+    let bak_delta = root.join("bak_delta");
+    let bak_leg_v1 = root.join("bak_leg_v1");
+    let bak_leg_v2_nowal = root.join("bak_leg_v2_nowal");
+    let bak_leg_v2_delta = root.join("bak_leg_v2_delta");
+    let bak_conc = root.join("bak_conc");
+    let bak_corrupt = root.join("bak_corrupt");
+    let bak_torn = root.join("bak_torn");
+
+    let src_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let wrong_key = EncryptionKey::generate();
+    let dst_key = EncryptionKey::generate();
+    let bak_cipher = AeadCipher::new(&bak_key);
+    let owner_pw = SecretString::new("W78R12OwnerSecret#2026!");
+
+    let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
+        .await
+        .unwrap();
+    eng.bootstrap_owner("owner", &owner_pw).unwrap();
+    let owner = eng
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: owner_pw.clone(),
+        })
+        .await
+        .unwrap();
+
+    // Case 1: Checkpoint with wal_seq=14, commit_seq=3 (3 DDL + 3*(NEXTVAL+INSERT) + 5 NEXTVAL).
+    for ddl in [
+        "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT, n INT);",
+        "CREATE UNIQUE INDEX idx_items_tag ON items (tag);",
+        "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+    ] {
+        owner
+            .query_with_language(ddl, Params::new(), QueryLanguage::Sql)
+            .await
+            .unwrap();
+    }
+    for i in 1..=3 {
+        let nv = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        owner
+            .query_with_language(
+                &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {nv});"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..5 {
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+    }
+    assert_eq!(eng.metrics().latest_wal_seq, 14);
+    assert_eq!(eng.metrics().latest_commit_seq, 3);
+    let ckpt1 = owner.checkpoint_outcome().await.unwrap();
+    assert_eq!(
+        ckpt1,
+        CheckpointOutcome {
+            wal_seq: 14,
+            commit_seq: Some(3),
+        }
+    );
+
+    // Case 2: Empty WAL-tail backup (frames_copied == 0).
+    let empty_out = owner
+        .backup_chunked_outcome(&bak_empty, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(empty_out.commit_seq, 3);
+    assert!(empty_out.commit_seq_verified);
+    assert_eq!(empty_out.wal_seq, 14);
+    assert_eq!(empty_out.checkpoint_commit_seq, Some(3));
+    assert_eq!(empty_out.checkpoint_seq, 14);
+    assert_eq!(empty_out.frames_copied, 0);
+
+    // Case 3: Two sequence-only WAL advances (frames_copied == 2).
+    for _ in 0..2 {
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+    }
+    let nv_out = owner
+        .backup_chunked_outcome(&bak_nv, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(nv_out.commit_seq, 3);
+    assert!(nv_out.commit_seq_verified);
+    assert_eq!(nv_out.wal_seq, 16);
+    assert_eq!(nv_out.checkpoint_commit_seq, Some(3));
+    assert_eq!(nv_out.checkpoint_seq, 14);
+    assert_eq!(nv_out.frames_copied, 2);
+
+    // Case 4: Twelve additional DML commits (wal_seq=28, commit_seq=15, frames_copied=14).
+    for i in 4..=15 {
+        owner
+            .query_with_language(
+                &format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+    }
+    let delta_out = owner
+        .backup_chunked_outcome(&bak_delta, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    assert_eq!(delta_out.commit_seq, 15);
+    assert!(delta_out.commit_seq_verified);
+    assert_eq!(delta_out.wal_seq, 28);
+    assert_eq!(delta_out.checkpoint_commit_seq, Some(3));
+    assert_eq!(delta_out.checkpoint_seq, 14);
+    assert_eq!(delta_out.frames_copied, 14);
+
+    // Case 5: Full backup and restore (verify both restore_backup and restore_backup_outcome).
+    let rst_full_empty = root.join("rst_full_empty");
+    let rst_full_nv = root.join("rst_full_nv");
+    let rst_full_delta = root.join("rst_full_delta");
+    let rst_full_empty_compat = root.join("rst_full_empty_compat");
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_empty,
+            &rst_full_empty,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        RestoreOutcome {
+            commit_seq: Some(3),
+            wal_seq: Some(14),
+            commit_seq_verified: true,
+        }
+    );
+    assert_eq!(
+        restore_backup(
+            &bak_empty,
+            &rst_full_empty_compat,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        restore_backup_outcome(&bak_nv, &rst_full_nv, Some(&bak_key), Some(&dst_key), false)
+            .unwrap(),
+        RestoreOutcome {
+            commit_seq: Some(3),
+            wal_seq: Some(16),
+            commit_seq_verified: true,
+        }
+    );
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_delta,
+            &rst_full_delta,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        RestoreOutcome {
+            commit_seq: Some(15),
+            wal_seq: Some(28),
+            commit_seq_verified: true,
+        }
+    );
+
+    // Case 6: Logical targeted PITR (restore_pitr_to_commit_seq).
+    let rst_cs_neg = root.join("rst_cs_neg");
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_empty,
+            &rst_cs_neg,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::NotFound
+    );
+    assert!(!rst_cs_neg.exists());
+    let rst_cs_3 = root.join("rst_cs_3");
+    let rst_cs_10 = root.join("rst_cs_10");
+    let rst_cs_14_explicit = root.join("rst_cs_14_explicit");
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_delta,
+            &rst_cs_3,
+            Some(&bak_key),
+            Some(&dst_key),
+            empty_out.commit_seq,
+            false
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_delta,
+            &rst_cs_10,
+            Some(&bak_key),
+            Some(&dst_key),
+            10,
+            false
+        )
+        .unwrap(),
+        10
+    );
+    // Explicitly requested legitimate logical target 14 succeeds (14 rows), distinct from
+    // incorrect returned wal_seq=14 metadata on bak_empty!
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_delta,
+            &rst_cs_14_explicit,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap(),
+        14
+    );
+
+    // Case 7: Physical WAL targeted PITR (restore_pitr_to_wal_seq).
+    let rst_ws_empty_14 = root.join("rst_ws_empty_14");
+    let rst_ws_nv_16 = root.join("rst_ws_nv_16");
+    let rst_ws_delta_14 = root.join("rst_ws_delta_14");
+    let rst_ws_delta_28 = root.join("rst_ws_delta_28");
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_empty,
+            &rst_ws_empty_14,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap(),
+        14
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_nv,
+            &rst_ws_nv_16,
+            Some(&bak_key),
+            Some(&dst_key),
+            16,
+            false
+        )
+        .unwrap(),
+        16
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_delta,
+            &rst_ws_delta_14,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap(),
+        14
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_delta,
+            &rst_ws_delta_28,
+            Some(&bak_key),
+            Some(&dst_key),
+            28,
+            false
+        )
+        .unwrap(),
+        28
+    );
+
+    // Case 8: Legacy backup formats (checkpoint_commit_seq: None).
+    // 8a. Legacy v1 backup with no WAL archive: readable via restore_backup / restore_backup_outcome
+    //     (commit_seq_verified=false) and wal_seq PITR; ambiguous commit_seq PITR fails closed.
+    write_legacy_v1_backup(&bak_leg_v1, &bak_key, &[], 7);
+    let _ = fs::remove_file(bak_leg_v1.join("wal_archive.log"));
+    let rst_leg_v1_out = root.join("rst_leg_v1_out");
+    let rst_leg_v1_compat = root.join("rst_leg_v1_compat");
+    let rst_leg_v1_wal = root.join("rst_leg_v1_wal");
+    let rst_leg_v1_cs_err = root.join("rst_leg_v1_cs_err");
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_leg_v1,
+            &rst_leg_v1_out,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        RestoreOutcome {
+            commit_seq: None,
+            wal_seq: Some(7),
+            commit_seq_verified: false,
+        }
+    );
+    assert_eq!(
+        restore_backup(
+            &bak_leg_v1,
+            &rst_leg_v1_compat,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        7
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_leg_v1,
+            &rst_leg_v1_wal,
+            Some(&bak_key),
+            Some(&dst_key),
+            7,
+            false
+        )
+        .unwrap(),
+        7
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_leg_v1,
+            &rst_leg_v1_cs_err,
+            Some(&bak_key),
+            Some(&dst_key),
+            7,
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::UnsupportedVersion
+    );
+    assert!(!rst_leg_v1_cs_err.exists());
+
+    // 8b. Legacy v2 backup with wal_archive_file == None and checkpoint_commit_seq == None.
+    clone_dir(&bak_empty, &bak_leg_v2_nowal);
+    let mut leg_nowal_m = read_backup_manifest_v2(&bak_leg_v2_nowal, Some(&bak_cipher)).unwrap();
+    leg_nowal_m.checkpoint_commit_seq = None;
+    write_backup_manifest_v2(&bak_leg_v2_nowal, &leg_nowal_m, Some(&bak_cipher)).unwrap();
+    let rst_leg_v2_nowal = root.join("rst_leg_v2_nowal");
+    let rst_leg_v2_nowal_wal = root.join("rst_leg_v2_nowal_wal");
+    let rst_leg_v2_nowal_err = root.join("rst_leg_v2_nowal_err");
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_leg_v2_nowal,
+            &rst_leg_v2_nowal,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        RestoreOutcome {
+            commit_seq: None,
+            wal_seq: Some(14),
+            commit_seq_verified: false,
+        }
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_leg_v2_nowal,
+            &rst_leg_v2_nowal_wal,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap(),
+        14
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_leg_v2_nowal,
+            &rst_leg_v2_nowal_err,
+            Some(&bak_key),
+            Some(&dst_key),
+            14,
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::UnsupportedVersion
+    );
+    assert!(!rst_leg_v2_nowal_err.exists());
+
+    // 8c. Legacy v2 post-checkpoint backup with only non-DML delta frames & checkpoint_commit_seq == None.
+    clone_dir(&bak_nv, &bak_leg_v2_delta);
+    let mut leg_delta_m = read_backup_manifest_v2(&bak_leg_v2_delta, Some(&bak_cipher)).unwrap();
+    leg_delta_m.checkpoint_commit_seq = None;
+    write_backup_manifest_v2(&bak_leg_v2_delta, &leg_delta_m, Some(&bak_cipher)).unwrap();
+    let rst_leg_v2_delta = root.join("rst_leg_v2_delta");
+    let rst_leg_v2_delta_wal = root.join("rst_leg_v2_delta_wal");
+    let rst_leg_v2_delta_err = root.join("rst_leg_v2_delta_err");
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_leg_v2_delta,
+            &rst_leg_v2_delta,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap(),
+        RestoreOutcome {
+            commit_seq: None,
+            wal_seq: Some(16),
+            commit_seq_verified: false,
+        }
+    );
+    assert_eq!(
+        restore_pitr_to_wal_seq(
+            &bak_leg_v2_delta,
+            &rst_leg_v2_delta_wal,
+            Some(&bak_key),
+            Some(&dst_key),
+            16,
+            false
+        )
+        .unwrap(),
+        16
+    );
+    assert_eq!(
+        restore_pitr_to_commit_seq(
+            &bak_leg_v2_delta,
+            &rst_leg_v2_delta_err,
+            Some(&bak_key),
+            Some(&dst_key),
+            3,
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::UnsupportedVersion
+    );
+    assert!(!rst_leg_v2_delta_err.exists());
+
+    // Case 9: Repeated checkpoint and backup cycles (>= 3 additional cycles).
+    let mut expected_cs = 15u64;
+    let mut expected_ws = 28u64;
+    for (next_idx, cycle) in (16i64..).zip(1..=3u64) {
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        expected_ws += 1;
+        owner
+            .query_with_language(
+                &format!(
+                    "INSERT INTO items (_id, tag, n) VALUES ('i{next_idx:02}', 't{next_idx:02}', {next_idx});"
+                ),
+                Params::new(),
+                QueryLanguage::Sql,
+            )
+            .await
+            .unwrap();
+        expected_ws += 1;
+        expected_cs += 1;
+
+        let ck = owner.checkpoint_outcome().await.unwrap();
+        assert_eq!(
+            ck,
+            CheckpointOutcome {
+                wal_seq: expected_ws,
+                commit_seq: Some(expected_cs),
+            }
+        );
+        assert!(ck.wal_seq > expected_cs);
+
+        let cyc_empty = owner
+            .backup_chunked_outcome(
+                root.join(format!("bak_cycle_{cycle}_empty")),
+                Some(bak_key.clone()),
+                false,
+                4096,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cyc_empty.commit_seq, expected_cs);
+        assert!(cyc_empty.commit_seq_verified);
+        assert_eq!(cyc_empty.wal_seq, expected_ws);
+        assert_eq!(cyc_empty.checkpoint_commit_seq, Some(expected_cs));
+        assert_eq!(cyc_empty.checkpoint_seq, expected_ws);
+        assert_eq!(cyc_empty.frames_copied, 0);
+
+        let _ = single_int(
+            owner
+                .query_with_language(
+                    "SELECT NEXTVAL('seq_items') AS v;",
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap(),
+            "v",
+        );
+        expected_ws += 1;
+        let cyc_nv = owner
+            .backup_chunked_outcome(
+                root.join(format!("bak_cycle_{cycle}_nv")),
+                Some(bak_key.clone()),
+                false,
+                4096,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cyc_nv.commit_seq, expected_cs);
+        assert!(cyc_nv.commit_seq_verified);
+        assert_eq!(cyc_nv.wal_seq, expected_ws);
+        assert_eq!(cyc_nv.frames_copied, 1);
+    }
+
+    // Case 10: Concurrent commits during checkpoint and backup (using Barrier).
+    let start_barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let writer_owner = owner.clone();
+    let writer_barrier = Arc::clone(&start_barrier);
+    let writer_stop = Arc::clone(&stop_flag);
+    let writer_task = tokio::spawn(async move {
+        writer_barrier.wait().await;
+        let mut id = 100i64;
+        while !writer_stop.load(Ordering::Relaxed) && id < 125 {
+            writer_owner
+                .query_with_language(
+                    &format!(
+                        "INSERT INTO items (_id, tag, n) VALUES ('c{id:03}', 'ct{id:03}', {id});"
+                    ),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+            id += 1;
+        }
+        id - 100
+    });
+    let ckpt_owner = owner.clone();
+    let ckpt_barrier = Arc::clone(&start_barrier);
+    let ckpt_task = tokio::spawn(async move {
+        ckpt_barrier.wait().await;
+        ckpt_owner.checkpoint_outcome().await.unwrap()
+    });
+    start_barrier.wait().await;
+    let conc_ckpt = ckpt_task.await.unwrap();
+    stop_flag.store(true, Ordering::Relaxed);
+    let conc_written = writer_task.await.unwrap();
+    assert!(conc_written >= 1);
+    assert!(conc_ckpt.commit_seq.unwrap() <= conc_ckpt.wal_seq);
+
+    // Concurrent backup with Barrier.
+    let bak_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let bak_writer_owner = owner.clone();
+    let bak_writer_barrier = Arc::clone(&bak_barrier);
+    let bak_writer_task = tokio::spawn(async move {
+        bak_writer_barrier.wait().await;
+        for id in 200..210i64 {
+            bak_writer_owner
+                .query_with_language(
+                    &format!(
+                        "INSERT INTO items (_id, tag, n) VALUES ('b{id:03}', 'bt{id:03}', {id});"
+                    ),
+                    Params::new(),
+                    QueryLanguage::Sql,
+                )
+                .await
+                .unwrap();
+        }
+    });
+    bak_barrier.wait().await;
+    let conc_bak_out = owner
+        .backup_chunked_outcome(&bak_conc, Some(bak_key.clone()), false, 4096)
+        .await
+        .unwrap();
+    bak_writer_task.await.unwrap();
+    assert!(conc_bak_out.commit_seq_verified);
+    assert!(conc_bak_out.commit_seq <= conc_bak_out.wal_seq);
+    assert!(eng.metrics().latest_commit_seq >= conc_bak_out.commit_seq);
+
+    let conc_manifest = read_backup_manifest_v2(&bak_conc, Some(&bak_cipher)).unwrap();
+    assert_eq!(conc_manifest.checkpoint_seq, conc_bak_out.checkpoint_seq);
+    assert_eq!(
+        conc_manifest.checkpoint_commit_seq,
+        conc_bak_out.checkpoint_commit_seq
+    );
+    assert_eq!(
+        conc_manifest
+            .wal_archive_last_seq
+            .unwrap_or(conc_manifest.checkpoint_seq),
+        conc_bak_out.wal_seq
+    );
+
+    drop(owner);
+    eng.shutdown_and_wait().await;
+    drop(eng);
+
+    // Verify persisted live checkpoint matches conc_ckpt (no later checkpoint ran).
+    let (live_ws, live_gen, live_cs) = read_live_ckpt_pair(&src_dir, &src_key);
+    assert_eq!(live_ws, conc_ckpt.wal_seq);
+    assert_eq!(live_cs, conc_ckpt.commit_seq);
+    assert_eq!(live_gen, 5);
+
+    // Case 11: Wrong-key, corrupt metadata, and interrupted (truncated WAL) recovery.
+    let rst_wrong = root.join("rst_wrong");
+    assert!(restore_backup_outcome(
+        &bak_delta,
+        &rst_wrong,
+        Some(&wrong_key),
+        Some(&dst_key),
+        false
+    )
+    .is_err());
+    assert!(!rst_wrong.exists());
+    assert!(restore_pitr_to_commit_seq(
+        &bak_delta,
+        &rst_wrong,
+        Some(&wrong_key),
+        Some(&dst_key),
+        3,
+        false
+    )
+    .is_err());
+    assert!(!rst_wrong.exists());
+    assert!(restore_pitr_to_wal_seq(
+        &bak_delta,
+        &rst_wrong,
+        Some(&wrong_key),
+        Some(&dst_key),
+        14,
+        false
+    )
+    .is_err());
+    assert!(!rst_wrong.exists());
+
+    clone_dir(&bak_delta, &bak_corrupt);
+    let mut bad_m = read_backup_manifest_v2(&bak_corrupt, Some(&bak_cipher)).unwrap();
+    bad_m.wal_archive_first_seq = Some(999);
+    write_backup_manifest_v2(&bak_corrupt, &bad_m, Some(&bak_cipher)).unwrap();
+    let rst_corrupt = root.join("rst_corrupt");
+    assert_eq!(
+        restore_backup_outcome(
+            &bak_corrupt,
+            &rst_corrupt,
+            Some(&bak_key),
+            Some(&dst_key),
+            false
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Corruption
+    );
+    assert!(!rst_corrupt.exists());
+
+    clone_dir(&bak_delta, &bak_torn);
+    let torn_wal = bak_torn.join("wal_archive.log");
+    let orig_len = fs::metadata(&torn_wal).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&torn_wal)
+        .unwrap()
+        .set_len(orig_len - 5)
+        .unwrap();
+    let rst_torn = root.join("rst_torn");
+    assert_eq!(
+        restore_backup_outcome(&bak_torn, &rst_torn, Some(&bak_key), Some(&dst_key), false)
+            .unwrap_err()
+            .code,
+        ErrorCode::Corruption
+    );
+    assert!(!rst_torn.exists());
+
+    // Case 12: Exact row-set and logical sequence reconciliation across restored DBs.
+    let ids_1_to_n =
+        |n: usize| -> BTreeSet<String> { (1..=n).map(|i| format!("i{i:02}")).collect() };
+    for (dir, expected_ids, expected_cs, expected_ws) in [
+        (&rst_full_empty, ids_1_to_n(3), 3u64, 14u64),
+        (&rst_full_empty_compat, ids_1_to_n(3), 3, 14),
+        (&rst_full_nv, ids_1_to_n(3), 3, 16),
+        (&rst_full_delta, ids_1_to_n(15), 15, 28),
+        (&rst_cs_3, ids_1_to_n(3), 3, 14),
+        (&rst_cs_10, ids_1_to_n(10), 10, 23),
+        (&rst_cs_14_explicit, ids_1_to_n(14), 14, 27),
+        (&rst_ws_empty_14, ids_1_to_n(3), 3, 14),
+        (&rst_ws_nv_16, ids_1_to_n(3), 3, 16),
+        (&rst_ws_delta_14, ids_1_to_n(3), 3, 14),
+        (&rst_ws_delta_28, ids_1_to_n(15), 15, 28),
+    ] {
+        let (got_ids, got_cs, got_ws) = read_row_ids(dir, &dst_key, &owner_pw).await;
+        assert_eq!(
+            got_ids,
+            expected_ids,
+            "row-set mismatch in {}",
+            dir.display()
+        );
+        assert_eq!(
+            got_cs,
+            expected_cs,
+            "commit_seq mismatch in {}",
+            dir.display()
+        );
+        assert_eq!(got_ws, expected_ws, "wal_seq mismatch in {}", dir.display());
+    }
+
+    // Reconcile concurrent backup restore row count and exact logical CommitSeq.
+    let rst_conc = root.join("rst_conc");
+    let conc_rst =
+        restore_backup_outcome(&bak_conc, &rst_conc, Some(&bak_key), Some(&dst_key), false)
+            .unwrap();
+    assert_eq!(conc_rst.commit_seq, Some(conc_bak_out.commit_seq));
+    assert!(conc_rst.commit_seq_verified);
+    let (conc_ids, conc_got_cs, conc_got_ws) = read_row_ids(&rst_conc, &dst_key, &owner_pw).await;
+    assert_eq!(conc_got_cs, conc_bak_out.commit_seq);
+    assert_eq!(conc_got_ws, conc_bak_out.wal_seq);
+    assert_eq!(conc_ids.len() as u64, conc_bak_out.commit_seq);
+
+    println!(
+        "{{\"kind\":\"wave78_r12_12case_matrix\",\"cases\":12,\"conc_ckpt_wal\":{},\"conc_ckpt_cs\":{:?},\"conc_written\":{conc_written},\"conc_bak_cs\":{},\"conc_bak_wal\":{},\"passed\":true}}",
+        conc_ckpt.wal_seq, conc_ckpt.commit_seq, conc_bak_out.commit_seq, conc_bak_out.wal_seq
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
