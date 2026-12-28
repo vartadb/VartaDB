@@ -6,14 +6,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request, StatusCode};
 use tower_service::Service;
-use varta_core::{Engine, EngineConfig};
+use varta_core::{DurabilityMode, Engine, EngineConfig, LifecycleConfig};
 use varta_protocol::{
-    AdminAuditResponse, AdminUsersResponse, CapabilitiesResponse, CatalogResponse,
-    ContractsListResponse, LoginResponse, QueryLanguage,
+    AdminAuditResponse, AdminUsersResponse, BackupResponse, BeginTxnResponse, CapabilitiesResponse,
+    CatalogResponse, CommitResponse, ContractsListResponse, LoginResponse, QueryLanguage,
+    RestoreResponse,
 };
 use varta_query::Params;
-use varta_security::{Credentials, Permission, SecretString};
+use varta_security::{Credentials, EncryptionKey, Permission, SecretString};
 use varta_server::build_router_with_backup_root;
+use varta_storage::DiskConfig;
 use varta_types::Limits;
 
 async fn call_json<T: serde::de::DeserializeOwned>(
@@ -315,5 +317,290 @@ async fn v1_studio_routes_positive_and_negative_matrix() {
     let catalog_after = catalog_after.expect("catalog after drop");
     assert!(!catalog_after.collections.iter().any(|c| c.name == "orders"));
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn r12_admin_checkpoint_backup_restore_return_logical_commit_seq() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "varta_r12_server_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = tmp_dir.join("data");
+    let backup_root = tmp_dir.join("backup_root");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_root).unwrap();
+
+    let db_key = EncryptionKey::generate();
+    let bak_key = EncryptionKey::generate();
+    let rst_key = EncryptionKey::generate();
+    let bak_key_hex: String = bak_key
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let rst_key_hex: String = rst_key
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: data_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(db_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::open(cfg).await.unwrap();
+    engine
+        .bootstrap_owner("owner", &SecretString::new("OwnerPass123!".to_string()))
+        .unwrap();
+
+    let router = build_router_with_backup_root(
+        engine.clone(),
+        Limits::default(),
+        2 * 1024 * 1024,
+        Some(backup_root),
+    );
+
+    let (status, login, _) = call_json::<LoginResponse>(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let token = login.expect("owner login").token;
+
+    for sql in [
+        "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT, n INT);",
+        "CREATE UNIQUE INDEX idx_items_tag ON items (tag);",
+        "CREATE SEQUENCE seq_items START 1 INCREMENT 1 NO CYCLE;",
+    ] {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({ "vql": sql, "language": "sql" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for i in 1..=3 {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({
+                "vql": "SELECT NEXTVAL('seq_items') AS v;",
+                "language": "sql"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({
+                "vql": format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                "language": "sql"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    for _ in 0..5 {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({
+                "vql": "SELECT NEXTVAL('seq_items') AS v;",
+                "language": "sql"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. POST /v1/admin/checkpoint returns logical commit_seq=3 and wal_seq=14.
+    let (st, ckpt_resp, _) = call_json::<CommitResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/checkpoint",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ckpt_resp = ckpt_resp.expect("checkpoint response");
+    assert_eq!(ckpt_resp.commit_seq, 3);
+    assert_eq!(ckpt_resp.wal_seq, Some(14));
+
+    // 2. Immediate backup (frames_copied == 0) returns commit_seq=3, wal_seq=14.
+    let (st, bak_empty, _) = call_json::<BackupResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&token),
+        Some(serde_json::json!({
+            "backup_name": "bak_empty",
+            "backup_key_hex": bak_key_hex,
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bak_empty = bak_empty.expect("bak_empty response");
+    assert_eq!(bak_empty.commit_seq, 3);
+    assert_eq!(bak_empty.wal_seq, Some(14));
+
+    // 3. Full restore of bak_empty returns logical commit_seq=3 (never wal_seq=14).
+    let (st, rst_empty, _) = call_json::<RestoreResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&token),
+        Some(serde_json::json!({
+            "backup_name": "bak_empty",
+            "target_name": "rst_empty",
+            "backup_key_hex": bak_key_hex,
+            "target_key_hex": rst_key_hex,
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rst_empty.expect("rst_empty").commit_seq, 3);
+
+    // 4. 2x NEXTVAL only keeps commit_seq=3 (NO backward jump) while wal_seq=16.
+    for _ in 0..2 {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({
+                "vql": "SELECT NEXTVAL('seq_items') AS v;",
+                "language": "sql"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, bak_nv, _) = call_json::<BackupResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&token),
+        Some(serde_json::json!({
+            "backup_name": "bak_nv",
+            "backup_key_hex": bak_key_hex,
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bak_nv = bak_nv.expect("bak_nv response");
+    assert_eq!(bak_nv.commit_seq, 3);
+    assert_eq!(bak_nv.wal_seq, Some(16));
+
+    // 5. +12 DML inserts -> commit_seq=15, wal_seq=28; restore returns commit_seq=15.
+    for i in 4..=15 {
+        let (st, _, _) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/query",
+            Some(&token),
+            Some(serde_json::json!({
+                "vql": format!("INSERT INTO items (_id, tag, n) VALUES ('i{i:02}', 't{i:02}', {i});"),
+                "language": "sql"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, bak_delta, _) = call_json::<BackupResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&token),
+        Some(serde_json::json!({
+            "backup_name": "bak_delta",
+            "backup_key_hex": bak_key_hex,
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bak_delta = bak_delta.expect("bak_delta response");
+    assert_eq!(bak_delta.commit_seq, 15);
+    assert_eq!(bak_delta.wal_seq, Some(28));
+
+    let (st, rst_delta, _) = call_json::<RestoreResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&token),
+        Some(serde_json::json!({
+            "backup_name": "bak_delta",
+            "target_name": "rst_delta",
+            "backup_key_hex": bak_key_hex,
+            "target_key_hex": rst_key_hex,
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rst_delta.expect("rst_delta").commit_seq, 15);
+
+    // 6. Transaction commit response omits optional wal_seq when unset.
+    let (st, txn, _) = call_json::<BeginTxnResponse>(
+        &router,
+        Method::POST,
+        "/v1/transactions",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let txn_id = txn.expect("begin txn").transaction_id;
+    let (st, commit_resp, commit_bytes) = call_json::<CommitResponse>(
+        &router,
+        Method::POST,
+        &format!("/v1/transactions/{txn_id}/commit"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(commit_resp.expect("commit resp").wal_seq, None);
+    let commit_json: serde_json::Value = serde_json::from_slice(&commit_bytes).unwrap();
+    assert!(commit_json.get("wal_seq").is_none());
+
+    engine.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

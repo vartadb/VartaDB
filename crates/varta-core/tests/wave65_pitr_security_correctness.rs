@@ -732,16 +732,18 @@ async fn wave65_pitr_wal_availability_after_checkpoint_and_gap_rejection() {
     let src_a = root.join("src_a");
     let bak_a = root.join("bak_a");
     let key_a = EncryptionKey::generate();
-    let (bak_a_seq, _, owner_pw_v2, ..) =
+    let (bak_a_cs, _, owner_pw_v2, ..) =
         setup_security_and_data_backup(&src_a, &bak_a, &key_a, &bak_key, true, 0).await;
     let m_a = read_backup_manifest_v2(&bak_a, Some(&bak_cipher)).unwrap();
     assert!(
         m_a.wal_archive_file.is_none(),
         "expected wal_archive_file=None immediately after checkpoint"
     );
+    assert_eq!(m_a.checkpoint_commit_seq, Some(bak_a_cs));
+    assert!(m_a.checkpoint_seq > bak_a_cs);
     assert!(!bak_a.join("wal_archive.log").exists());
 
-    // Pre-checkpoint target_seq=2 MUST fail closed (not silently restore bak_a_seq!).
+    // Pre-checkpoint target_seq=2 MUST fail closed (not silently restore checkpoint!).
     let out_a_early = root.join("out_a_early");
     assert!(
         restore_pitr(
@@ -764,24 +766,24 @@ async fn wave65_pitr_wal_availability_after_checkpoint_and_gap_rejection() {
         &out_a_future,
         Some(&bak_key),
         Some(&rst_key),
-        Some(bak_a_seq + 10),
+        Some(m_a.checkpoint_seq + 10),
         false
     )
     .is_err());
     assert!(!out_a_future.exists());
 
-    // Exact checkpoint_seq restore succeeds and preserves security_catalog.vdb.
+    // Exact checkpoint_seq (physical wal_seq) restore succeeds and preserves security_catalog.vdb.
     let out_a_exact = root.join("out_a_exact");
     let got_a = restore_pitr(
         &bak_a,
         &out_a_exact,
         Some(&bak_key),
         Some(&rst_key),
-        Some(bak_a_seq),
+        Some(m_a.checkpoint_seq),
         false,
     )
     .unwrap();
-    assert_eq!(got_a, bak_a_seq);
+    assert_eq!(got_a, m_a.checkpoint_seq);
     assert!(out_a_exact.join(SECURITY_CATALOG_FILE).exists());
     let eng_a = Engine::open(disk_cfg(out_a_exact, rst_key.clone(), false))
         .await

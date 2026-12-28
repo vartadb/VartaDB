@@ -99,7 +99,7 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
     let doc_count = 360usize;
     let body = "Z".repeat(56 * 1024); // 360 * 56 KiB ≈ 20.16 MiB (> 16 MiB default cap)
 
-    let (ckpt_seq, bak_seq, req_seq, pre_seq_val) = {
+    let (ckpt_seq, expected_cs, bak_seq, req_seq, pre_seq_val) = {
         let engine = Engine::open(default_cfg(src_dir.clone(), src_key.clone()))
             .await
             .unwrap();
@@ -179,6 +179,7 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
             Some(Value::Int(v)) => *v,
             other => panic!("expected int, got {other:?}"),
         };
+        let expected_cs = engine.metrics().latest_commit_seq;
         let cseq = owner.checkpoint().await.unwrap();
         let bseq = owner
             .backup(&bak_dir, Some(bak_key.clone()), false)
@@ -186,7 +187,7 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
             .unwrap();
         drop(owner);
         engine.shutdown_and_wait().await;
-        (cseq, bseq, rseq, pre_v)
+        (cseq, expected_cs, bseq, rseq, pre_v)
     };
 
     assert_eq!(
@@ -214,9 +215,13 @@ async fn wave64_chunked_live_ckpt_and_streaming_backup_default_16mib_interop() {
     )
     .is_err());
 
-    // Restore into clean target dir -> MUST emit v2 chunked live checkpoint readable at default 16 MiB.
+    // Restore into clean target dir -> MUST emit v2 chunked live checkpoint readable at default 16 MiB
+    // and return true logical CommitSeq (never physical checkpoint wal_seq, R-12).
+    assert!(ckpt_seq > expected_cs);
+    assert_eq!(bak_seq, expected_cs);
     let t_rst = Instant::now();
     let r_seq = restore_backup(&bak_dir, &rst_dir, Some(&bak_key), Some(&rst_key), false).unwrap();
+    assert_eq!(r_seq, expected_cs);
     assert_eq!(r_seq, bak_seq);
     assert_eq!(
         peek_live_manifest_version(&rst_dir.join("manifest.vdb")).unwrap(),

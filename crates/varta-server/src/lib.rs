@@ -1729,7 +1729,10 @@ async fn txn_commit(
             .map_err(api_err)?,
         None => session.commit_managed(txn_id).await.map_err(api_err)?,
     };
-    Ok(Json(CommitResponse { commit_seq: seq }))
+    Ok(Json(CommitResponse {
+        commit_seq: seq,
+        wal_seq: None,
+    }))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1937,8 +1940,12 @@ async fn admin_checkpoint(
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
     let (_permit, _mem_res) = admit_and_reserve(&db_engine, WorkloadClass::Admin, 1024).await?;
-    let seq = session.checkpoint().await.map_err(api_err)?;
-    Ok(Json(CommitResponse { commit_seq: seq }))
+    let wal_seq = session.checkpoint().await.map_err(api_err)?;
+    let commit_seq = db_engine.metrics().latest_commit_seq;
+    Ok(Json(CommitResponse {
+        commit_seq,
+        wal_seq: Some(wal_seq),
+    }))
 }
 
 async fn admin_list_users(
@@ -2214,13 +2221,14 @@ async fn admin_backup(
         format!("{db_name}__{}", req.backup_name)
     };
     let dest = root.join("backups").join(&scoped_label);
-    let commit_seq = session
-        .backup(dest, backup_key, req.allow_unencrypted)
+    let outcome = session
+        .backup_outcome(dest, backup_key, req.allow_unencrypted)
         .await
         .map_err(api_err)?;
     Ok(Json(BackupResponse {
         backup_name: scoped_label,
-        commit_seq,
+        commit_seq: outcome.commit_seq,
+        wal_seq: Some(outcome.wal_seq),
     }))
 }
 

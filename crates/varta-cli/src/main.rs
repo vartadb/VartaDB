@@ -989,7 +989,7 @@ async fn main() -> std::process::ExitCode {
                 .await
                 .map_err(CliExit::varta)?;
 
-                let op_res: Result<u64, CliExit> = async {
+                let op_res: Result<varta_core::BackupOutcome, CliExit> = async {
                     let session = if let Some(creds) = auth_creds {
                         engine.authenticate(creds).await.map_err(CliExit::varta)?
                     } else {
@@ -1007,18 +1007,24 @@ async fn main() -> std::process::ExitCode {
                             .await
                             .map_err(CliExit::varta)?
                     };
-                    let seq_res = session
-                        .backup(&dest_dir, Some(backup_key), false)
+                    let outcome_res = session
+                        .backup_outcome(&dest_dir, Some(backup_key), false)
                         .await
                         .map_err(CliExit::varta);
                     drop(session);
-                    seq_res
+                    outcome_res
                 }
                 .await;
 
                 engine.shutdown_and_wait().await;
-                let seq = op_res?;
-                println!("Backup created at '{}' (seq={seq})", dest_dir.display());
+                let outcome = op_res?;
+                println!(
+                    "Backup created at '{}' (commit_seq={}, wal_seq={}, frames_copied={})",
+                    dest_dir.display(),
+                    outcome.commit_seq,
+                    outcome.wal_seq,
+                    outcome.frames_copied
+                );
                 Ok(())
             }
             .await
