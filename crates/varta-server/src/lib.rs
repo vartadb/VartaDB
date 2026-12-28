@@ -65,6 +65,17 @@ pub struct ServerConfig {
     pub limits: Limits,
     /// Optional server-side root directory for isolated `/v1/admin/backup` & `/v1/admin/restore`.
     pub backup_root_dir: Option<PathBuf>,
+    /// Optional shared [`varta_core::ActiveQueryRegistry`] for unified cross-protocol tracking.
+    /// Must be paired with `shared_session_registry` bound to this exact instance.
+    pub shared_query_registry: Option<Arc<varta_core::ActiveQueryRegistry>>,
+    /// Optional shared [`SessionRegistry`] for unified cross-protocol session management.
+    /// Must be paired with `shared_query_registry` bound to this exact instance.
+    pub shared_session_registry: Option<Arc<SessionRegistry>>,
+    /// Whether clean HTTP listener exit invokes `session_registry.drain_all()`.
+    /// Defaults to `true` for standalone servers; set to `false` when coordinated with
+    /// sibling listeners (e.g., PGWire) sharing the same [`SessionRegistry`]. Force-cancel
+    /// and drain-deadline expiration still drain the registry immediately.
+    pub drain_session_registry_on_exit: bool,
 }
 
 impl Default for ServerConfig {
@@ -78,6 +89,9 @@ impl Default for ServerConfig {
             max_body_bytes: 2 * 1024 * 1024, // 2 MiB
             limits: Limits::default(),
             backup_root_dir: None,
+            shared_query_registry: None,
+            shared_session_registry: None,
+            drain_session_registry_on_exit: true,
         }
     }
 }
@@ -442,6 +456,26 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         validate_backup_root_disjoint(backup_root, data_dir)?;
     }
 
+    let shared_registries = match (
+        config.shared_query_registry.clone(),
+        config.shared_session_registry.clone(),
+    ) {
+        (None, None) => None,
+        (Some(aq), Some(sr)) => {
+            if !sr.shares_active_query_registry(&aq) {
+                return Err(VartaError::invalid_query(
+                    "shared_session_registry must be bound to the exact shared_query_registry instance",
+                ));
+            }
+            Some((aq, sr))
+        }
+        _ => {
+            return Err(VartaError::invalid_query(
+                "shared_query_registry and shared_session_registry must be provided together",
+            ));
+        }
+    };
+
     let listener = TcpListener::bind(config.bind_addr).await.map_err(|e| {
         VartaError::storage_error(format!("failed to bind {}: {e}", config.bind_addr))
     })?;
@@ -449,11 +483,16 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         .local_addr()
         .map_err(|e| VartaError::storage_error(format!("failed to read local_addr: {e}")))?;
 
-    let state = init_app_state(
+    let mut state = init_app_state(
         engine.clone(),
         config.limits,
         config.backup_root_dir.clone(),
     );
+    if let Some((aq, sr)) = shared_registries {
+        state.active_queries = aq;
+        state.session_registry = sr;
+    }
+    let drain_sr_on_exit = config.drain_session_registry_on_exit;
     let shutdown_registry = Arc::clone(&state.databases);
     let draining = Arc::clone(&state.draining);
     let active_queries = Arc::clone(&state.active_queries);
@@ -605,7 +644,9 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
             }
         }
 
-        let _ = session_registry_srv.drain_all();
+        if drain_sr_on_exit {
+            let _ = session_registry_srv.drain_all();
+        }
 
         ServerShutdownReport {
             drained_connections,
