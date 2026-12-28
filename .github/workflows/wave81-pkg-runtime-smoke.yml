@@ -1,0 +1,232 @@
+name: Wave 81 Packaged-Binary Runtime Smoke (Existing RC12 Artifacts)
+
+on:
+  push:
+    branches: [p3/wave81-ci-pkg-runtime-smoke]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: w81-pkg-smoke-8877c1f18d
+  cancel-in-progress: false
+
+env:
+  SOURCE_PKG_RUN_ID: "52294450961"
+  EXPECTED_ENGINE_SHA: "8877c1f18dd61e14d338199cd834122591649c10"
+  EXPECTED_LINUX_BIN_SHA: "320f7695aba149716ca4be728a187d968081db06dcb324015fcb9bb27670456e"
+  EXPECTED_WINDOWS_BIN_SHA: "0d42cccfe2d611c6f53cb966984bf7bb1dd6ef1caffd111a76f5c3dcabb7c7fb"
+
+jobs:
+  smoke-linux:
+    name: Linux x86_64 Packaged Binary 10-Step Runtime Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download exact archived RC12 Linux package (52294450961)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p pkg out
+          gh run download "$SOURCE_PKG_RUN_ID" -R "$GITHUB_REPOSITORY" -n w79-draft-pkg-linux-x86_64 -D pkg
+          tar -C pkg -xzf pkg/vartadb-v0.2.0-alpha.2-linux-x86_64.tar.gz
+          BIN="$PWD/pkg/vartadb-v0.2.0-alpha.2-linux-x86_64/vartadb"
+          chmod +x "$BIN"
+          ACT="$(sha256sum "$BIN" | awk '{print $1}')"
+          echo "linux_bin_sha256=$ACT" | tee out/provenance.txt
+          test "$ACT" = "$EXPECTED_LINUX_BIN_SHA"
+          echo "engine_sha=$EXPECTED_ENGINE_SHA" | tee -a out/provenance.txt
+          echo "source_pkg_run_id=$SOURCE_PKG_RUN_ID" | tee -a out/provenance.txt
+      - name: Run 10-step encrypted server CRUD/backup/restore/wrong-key/reopen smoke
+        run: |
+          python3 - <<'PY' | tee out/linux_smoke_result.json
+          import hashlib, json, os, shutil, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request
+          from pathlib import Path
+          BIN = Path("pkg/vartadb-v0.2.0-alpha.2-linux-x86_64/vartadb").resolve()
+          def free_port():
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0)); return int(s.getsockname()[1])
+          def http_json(port, method, path, body=None, token=None):
+              data = json.dumps(body).encode() if body is not None else None
+              headers = {}
+              if data is not None: headers["Content-Type"] = "application/json"
+              if token is not None: headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode()
+                  try: return e.code, json.loads(raw)
+                  except Exception: return e.code, raw
+          def wait_health(port, proc):
+              dl = time.time() + 20
+              while time.time() < dl:
+                  if proc.poll() is not None: raise RuntimeError(f"exited rc={proc.returncode}")
+                  try:
+                      if http_json(port, "GET", "/v1/health")[0] == 200: return
+                  except Exception: pass
+                  time.sleep(0.05)
+              raise RuntimeError("health timeout")
+          tmp = Path(tempfile.mkdtemp(prefix="varta_w81_lin_"))
+          try:
+              ver = subprocess.check_output([str(BIN), "--version"], text=True).strip()
+              assert subprocess.run([str(BIN), "--help"], capture_output=True).returncode == 0
+              db = tmp / "db"; kf = tmp / "db.key"; pf = tmp / "owner.pw"
+              broot = tmp / "broot"; broot.mkdir()
+              bk = os.urandom(32); rk = os.urandom(32); wk = os.urandom(32)
+              pw = "W81LinuxSmoke#2026!"
+              pf.write_text(pw); os.chmod(pf, 0o600)
+              rk_f = tmp / "rst.key"; rk_f.write_bytes(rk); os.chmod(rk_f, 0o600)
+              assert subprocess.run([str(BIN), "init", "--data-dir", str(db), "--key-file", str(kf)]).returncode == 0
+              os.chmod(kf, 0o600)
+              log = tmp / "srv.log"; port = free_port()
+              with log.open("a") as lf:
+                  p = subprocess.Popen([str(BIN), "serve", "--data-dir", str(db), "--key-file", str(kf),
+                                        "--bind", f"127.0.0.1:{port}", "--allow-insecure-loopback-plaintext",
+                                        "--durable-security-catalog", "--owner-user", "owner", "--owner-password-file", str(pf),
+                                        "--backup-root-dir", str(broot)], stdout=lf, stderr=lf)
+                  wait_health(port, p)
+                  tok = http_json(port, "POST", "/v1/auth/login", {"username": "owner", "password": pw})[1]["token"]
+                  assert http_json(port, "POST", "/v1/query", {"vql": "CREATE TABLE sm (_id TEXT PRIMARY KEY, v INT NOT NULL);", "language": "sql"}, token=tok)[0] == 200
+                  assert http_json(port, "POST", "/v1/query", {"vql": "INSERT INTO sm (_id, v) VALUES ('a', 1), ('b', 2);", "language": "sql"}, token=tok)[0] == 200
+                  sb, bb = http_json(port, "POST", "/v1/admin/backup", {"backup_name": "b1", "backup_key_hex": bk.hex(), "allow_unencrypted": False}, token=tok)
+                  assert sb == 200 and bb["commit_seq_verified"] is True, (sb, bb)
+                  assert http_json(port, "POST", "/v1/query", {"vql": "INSERT INTO sm (_id, v) VALUES ('c', 3);", "language": "sql"}, token=tok)[0] == 200
+                  sw, _ = http_json(port, "POST", "/v1/admin/restore", {"backup_name": "b1", "target_name": "r_bad", "backup_key_hex": wk.hex(), "target_key_hex": rk.hex(), "allow_unencrypted": False}, token=tok)
+                  assert sw >= 400 and not (broot / "restored" / "r_bad").exists(), sw
+                  sr, br = http_json(port, "POST", "/v1/admin/restore", {"backup_name": "b1", "target_name": "r_ok", "backup_key_hex": bk.hex(), "target_key_hex": rk.hex(), "allow_unencrypted": False}, token=tok)
+                  assert sr == 200 and br["commit_seq_verified"] is True and br["commit_seq"] == bb["commit_seq"], (sr, br)
+                  p.send_signal(signal.SIGTERM); assert p.wait(timeout=15) == 0
+              port2 = free_port()
+              with log.open("a") as lf:
+                  p = subprocess.Popen([str(BIN), "serve", "--data-dir", str(broot / "restored" / "r_ok"), "--key-file", str(rk_f),
+                                        "--bind", f"127.0.0.1:{port2}", "--allow-insecure-loopback-plaintext",
+                                        "--durable-security-catalog", "--owner-user", "owner", "--owner-password-file", str(pf)], stdout=lf, stderr=lf)
+                  wait_health(port2, p)
+                  tok2 = http_json(port2, "POST", "/v1/auth/login", {"username": "owner", "password": pw})[1]["token"]
+                  _, q = http_json(port2, "POST", "/v1/query", {"vql": "SELECT _id, v FROM sm ORDER BY _id;", "language": "sql"}, token=tok2)
+                  rows = [(r["_id"], r["v"]) for r in q["rows"]]
+                  assert rows == [("a", 1), ("b", 2)], rows
+                  p.send_signal(signal.SIGTERM); assert p.wait(timeout=15) == 0
+              lt = log.read_text(errors="replace")
+              assert pw not in lt and bk.hex() not in lt and rk.hex() not in lt
+              print(json.dumps({"platform": "linux-x86_64", "version": ver, "backup": bb, "restore": br, "wrong_key_status": sw, "rows": rows, "secrets_leaked": False, "status": "PASS"}, indent=2))
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w81-pkg-smoke-linux
+          path: out/
+
+  smoke-windows:
+    name: Windows x86_64 Packaged Binary Runtime Smoke (software only)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download exact archived RC12 Windows package (52294450961)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path pkg, out | Out-Null
+          gh run download $env:SOURCE_PKG_RUN_ID -R $env:GITHUB_REPOSITORY -n w79-draft-pkg-windows-x86_64 -D pkg
+          Expand-Archive -Path pkg/vartadb-v0.2.0-alpha.2-windows-x86_64.zip -DestinationPath pkg -Force
+          $bin = (Resolve-Path pkg/vartadb-v0.2.0-alpha.2-windows-x86_64/vartadb.exe).Path
+          $act = (Get-FileHash -Path $bin -Algorithm SHA256).Hash.ToLower()
+          "windows_bin_sha256=$act" | Tee-Object -FilePath out/provenance.txt
+          if ($act -ne $env:EXPECTED_WINDOWS_BIN_SHA) { throw "SHA mismatch: $act" }
+          "engine_sha=$env:EXPECTED_ENGINE_SHA" | Tee-Object -Append -FilePath out/provenance.txt
+          "source_pkg_run_id=$env:SOURCE_PKG_RUN_ID" | Tee-Object -Append -FilePath out/provenance.txt
+      - name: Run Windows software encrypted server CRUD/backup/restore/wrong-key/reopen smoke
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import json, os, shutil, signal, socket, subprocess, tempfile, time, urllib.error, urllib.request
+          from pathlib import Path
+          BIN = Path("pkg/vartadb-v0.2.0-alpha.2-windows-x86_64/vartadb.exe").resolve()
+          def free_port():
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0)); return int(s.getsockname()[1])
+          def http_json(port, method, path, body=None, token=None):
+              data = json.dumps(body).encode() if body is not None else None
+              headers = {}
+              if data is not None: headers["Content-Type"] = "application/json"
+              if token is not None: headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode()
+                  try: return e.code, json.loads(raw)
+                  except Exception: return e.code, raw
+          def wait_health(port, proc):
+              dl = time.time() + 20
+              while time.time() < dl:
+                  if proc.poll() is not None: raise RuntimeError(f"exited rc={proc.returncode}")
+                  try:
+                      if http_json(port, "GET", "/v1/health")[0] == 200: return
+                  except Exception: pass
+                  time.sleep(0.05)
+              raise RuntimeError("health timeout")
+          tmp = Path(tempfile.mkdtemp(prefix="varta_w81_win_"))
+          try:
+              ver = subprocess.check_output([str(BIN), "--version"], text=True).strip()
+              assert subprocess.run([str(BIN), "--help"], capture_output=True).returncode == 0
+              db = tmp / "db"; kf = tmp / "db.key"; pf = tmp / "owner.pw"
+              broot = tmp / "broot"; broot.mkdir()
+              bk = os.urandom(32); rk = os.urandom(32); wk = os.urandom(32)
+              pw = "W81WinSmoke#2026!"
+              pf.write_text(pw)
+              rk_f = tmp / "rst.key"; rk_f.write_bytes(rk)
+              assert subprocess.run([str(BIN), "init", "--data-dir", str(db), "--key-file", str(kf)]).returncode == 0
+              log = tmp / "srv.log"; port = free_port()
+              with log.open("a") as lf:
+                  p = subprocess.Popen([str(BIN), "serve", "--data-dir", str(db), "--key-file", str(kf),
+                                        "--bind", f"127.0.0.1:{port}", "--allow-insecure-loopback-plaintext",
+                                        "--durable-security-catalog", "--owner-user", "owner", "--owner-password-file", str(pf),
+                                        "--backup-root-dir", str(broot)], stdout=lf, stderr=lf)
+                  try:
+                      wait_health(port, p)
+                      tok = http_json(port, "POST", "/v1/auth/login", {"username": "owner", "password": pw})[1]["token"]
+                      assert http_json(port, "POST", "/v1/query", {"vql": "CREATE TABLE sm (_id TEXT PRIMARY KEY, v INT NOT NULL);", "language": "sql"}, token=tok)[0] == 200
+                      assert http_json(port, "POST", "/v1/query", {"vql": "INSERT INTO sm (_id, v) VALUES ('a', 1), ('b', 2);", "language": "sql"}, token=tok)[0] == 200
+                      sb, bb = http_json(port, "POST", "/v1/admin/backup", {"backup_name": "b1", "backup_key_hex": bk.hex(), "allow_unencrypted": False}, token=tok)
+                      assert sb == 200 and bb["commit_seq_verified"] is True, (sb, bb)
+                      assert http_json(port, "POST", "/v1/query", {"vql": "INSERT INTO sm (_id, v) VALUES ('c', 3);", "language": "sql"}, token=tok)[0] == 200
+                      sw, _ = http_json(port, "POST", "/v1/admin/restore", {"backup_name": "b1", "target_name": "r_bad", "backup_key_hex": wk.hex(), "target_key_hex": rk.hex(), "allow_unencrypted": False}, token=tok)
+                      assert sw >= 400 and not (broot / "restored" / "r_bad").exists(), sw
+                      sr, br = http_json(port, "POST", "/v1/admin/restore", {"backup_name": "b1", "target_name": "r_ok", "backup_key_hex": bk.hex(), "target_key_hex": rk.hex(), "allow_unencrypted": False}, token=tok)
+                      assert sr == 200 and br["commit_seq_verified"] is True and br["commit_seq"] == bb["commit_seq"], (sr, br)
+                  finally:
+                      p.terminate(); p.wait(timeout=15)
+              port2 = free_port()
+              with log.open("a") as lf:
+                  p = subprocess.Popen([str(BIN), "serve", "--data-dir", str(broot / "restored" / "r_ok"), "--key-file", str(rk_f),
+                                        "--bind", f"127.0.0.1:{port2}", "--allow-insecure-loopback-plaintext",
+                                        "--durable-security-catalog", "--owner-user", "owner", "--owner-password-file", str(pf)], stdout=lf, stderr=lf)
+                  try:
+                      wait_health(port2, p)
+                      tok2 = http_json(port2, "POST", "/v1/auth/login", {"username": "owner", "password": pw})[1]["token"]
+                      _, q = http_json(port2, "POST", "/v1/query", {"vql": "SELECT _id, v FROM sm ORDER BY _id;", "language": "sql"}, token=tok2)
+                      rows = [(r["_id"], r["v"]) for r in q["rows"]]
+                      assert rows == [("a", 1), ("b", 2)], rows
+                  finally:
+                      p.terminate(); p.wait(timeout=15)
+              lt = log.read_text(errors="replace")
+              assert pw not in lt and bk.hex() not in lt and rk.hex() not in lt
+              out = {"platform": "windows-x86_64", "software_only": True, "w71_win_01": "NOT_CERTIFIED", "w71_win_04": "NOT_RUN", "version": ver, "backup": bb, "restore": br, "wrong_key_status": sw, "rows": rows, "secrets_leaked": False, "status": "PASS"}
+              Path("out/windows_smoke_result.json").write_text(json.dumps(out, indent=2) + "\n")
+              print(json.dumps(out, indent=2))
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w81-pkg-smoke-windows
+          path: out/
