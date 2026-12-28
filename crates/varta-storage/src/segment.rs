@@ -355,12 +355,14 @@ impl SegmentWriter {
     ) -> Result<Self> {
         let path_ref = path.as_ref();
         if let Some(parent) = path_ref.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                VartaError::storage_error(format!(
-                    "failed to create segment directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    VartaError::storage_error(format!(
+                        "failed to create segment directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
         }
         let file = OpenOptions::new()
             .create(true)
@@ -549,7 +551,12 @@ impl SegmentWriter {
 
         sync_file(&self.file)?;
         if let Some(parent) = self.path.parent() {
-            sync_dir(parent)?;
+            let sync_parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            sync_dir(sync_parent)?;
         }
         Ok(footer)
     }

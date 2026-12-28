@@ -137,6 +137,7 @@ pub struct JoinSpec {
     pub left_field: String,
     pub right_field: String,
     pub join_type: JoinType,
+    pub extra_on: Option<Expr>,
 }
 
 /// Supported aggregate functions (`M10-01`).
@@ -242,6 +243,7 @@ pub enum ScalarFunc {
     NullIf,
     Date,
     Timestamp,
+    FormatType,
 }
 
 /// Comparison operators supported in P1/P2.

@@ -1,0 +1,38 @@
+# Experimental VartaDB Configuration Template (NON-PRODUCTION)
+
+[server]
+listen_addr = "127.0.0.1:7474"
+data_dir = "/var/lib/vartadb"
+max_sessions = 256
+
+[durability]
+mode = "disk"
+fsync_on_commit = true
+group_commit_interval_ms = 5
+
+[security]
+require_auth = true
+tls_enabled = true
+# Path to TLS cert/key when tls_enabled = true
+# tls_cert_path = "/etc/vartadb/tls/server.crt"
+# tls_key_path = "/etc/vartadb/tls/server.key"
+audit_log_enabled = true
+
+[budgets]
+max_rows_per_query = 100000
+query_timeout_secs = 30
+max_prepared_statements = 128
+
+[observability]
+log_level = "info"
+redact_pii_and_credentials = true
+max_metric_cardinality = 1024
+log_sink_capacity = 4096
+non_blocking_telemetry = true
+
+[experimental_cache]
+# Ephemeral cache is strictly isolated from authoritative DB records
+enabled = false
+authoritative = false
+origin = "EphemeralCache"
+max_memory_bytes = 67108864

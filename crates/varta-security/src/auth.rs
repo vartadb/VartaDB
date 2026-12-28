@@ -151,27 +151,28 @@ impl Default for SecurityConfig {
 }
 
 #[derive(Debug, Clone)]
-struct StoredUser {
-    principal: Principal,
-    password_hash: String,
+pub(crate) struct StoredUser {
+    pub(crate) principal: Principal,
+    pub(crate) password_hash: String,
+    pub(crate) disabled: bool,
 }
 
 #[derive(Debug, Clone)]
-struct SessionEntry {
-    principal: Principal,
+pub(crate) struct SessionEntry {
+    pub(crate) principal: Principal,
     expires_at: Instant,
 }
 
 #[derive(Debug, Clone)]
-struct ThrottleState {
+pub(crate) struct ThrottleState {
     failures: u32,
     locked_until: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
-struct AuthInner {
-    users: BTreeMap<String, StoredUser>,
-    tokens: HashMap<String, SessionEntry>,
+pub(crate) struct AuthInner {
+    pub(crate) users: BTreeMap<String, StoredUser>,
+    pub(crate) tokens: HashMap<String, SessionEntry>,
     throttles: HashMap<String, ThrottleState>,
     #[cfg(any(test, debug_assertions))]
     clock_offset: Duration,
@@ -246,6 +247,7 @@ impl SecurityManager {
             StoredUser {
                 principal: principal.clone(),
                 password_hash: hash,
+                disabled: false,
             },
         );
 
@@ -305,6 +307,7 @@ impl SecurityManager {
             StoredUser {
                 principal: principal.clone(),
                 password_hash: hash,
+                disabled: false,
             },
         );
         record_audit_locked(
@@ -317,6 +320,123 @@ impl SecurityManager {
             "ok",
         );
         Ok(principal)
+    }
+
+    /// Disables a user account and immediately revokes all active tokens for that user.
+    pub fn disable_user(&self, actor: &Principal, username: &str, request_id: &str) -> Result<()> {
+        if let Err(e) = actor.require(Permission::Admin, "*") {
+            self.audit(
+                &actor.username,
+                "disable_user",
+                Some(username),
+                "deny",
+                request_id,
+                "forbidden",
+            );
+            return Err(e);
+        }
+        let mut guard = self.lock_inner()?;
+        let Some(user) = guard.users.get_mut(username) else {
+            return Err(VartaError::not_found(format!(
+                "user '{username}' not found"
+            )));
+        };
+        user.disabled = true;
+        guard
+            .tokens
+            .retain(|_, entry| entry.principal.username != username);
+        record_audit_locked(
+            &mut guard,
+            &actor.username,
+            "disable_user",
+            Some(username),
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(())
+    }
+
+    /// Re-enables a previously disabled user account (does not restore revoked tokens).
+    pub fn enable_user(&self, actor: &Principal, username: &str, request_id: &str) -> Result<()> {
+        if let Err(e) = actor.require(Permission::Admin, "*") {
+            self.audit(
+                &actor.username,
+                "enable_user",
+                Some(username),
+                "deny",
+                request_id,
+                "forbidden",
+            );
+            return Err(e);
+        }
+        let mut guard = self.lock_inner()?;
+        let Some(user) = guard.users.get_mut(username) else {
+            return Err(VartaError::not_found(format!(
+                "user '{username}' not found"
+            )));
+        };
+        user.disabled = false;
+        record_audit_locked(
+            &mut guard,
+            &actor.username,
+            "enable_user",
+            Some(username),
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(())
+    }
+
+    /// Rotates a user's Argon2id password hash and revokes all active tokens for that user.
+    pub fn rotate_password(
+        &self,
+        actor: &Principal,
+        username: &str,
+        new_password: &SecretString,
+        request_id: &str,
+    ) -> Result<()> {
+        if actor.username != username {
+            if let Err(e) = actor.require(Permission::Admin, "*") {
+                self.audit(
+                    &actor.username,
+                    "rotate_password",
+                    Some(username),
+                    "deny",
+                    request_id,
+                    "forbidden",
+                );
+                return Err(e);
+            }
+        }
+        if new_password.expose().len() < 8 {
+            return Err(VartaError::invalid_query(
+                "password must be at least 8 characters",
+            ));
+        }
+        let hash = hash_password(new_password)?;
+        let mut guard = self.lock_inner()?;
+        let Some(user) = guard.users.get_mut(username) else {
+            return Err(VartaError::not_found(format!(
+                "user '{username}' not found"
+            )));
+        };
+        user.password_hash = hash;
+        guard
+            .tokens
+            .retain(|_, entry| entry.principal.username != username);
+        guard.throttles.remove(username);
+        record_audit_locked(
+            &mut guard,
+            &actor.username,
+            "rotate_password",
+            Some(username),
+            "allow",
+            request_id,
+            "ok",
+        );
+        Ok(())
     }
 
     /// Lists all registered users without exposing password hashes (requires `Admin` on `*`).
@@ -397,13 +517,25 @@ impl SecurityManager {
             guard
                 .users
                 .get(&creds.username)
-                .map(|u| (u.password_hash.clone(), u.principal.clone()))
+                .map(|u| (u.password_hash.clone(), u.principal.clone(), u.disabled))
         };
 
-        let Some((hash, principal)) = stored_hash_and_principal else {
+        let Some((hash, principal, disabled)) = stored_hash_and_principal else {
             self.record_login_failure(&creds.username, request_id, Instant::now());
             return Err(VartaError::unauthenticated("invalid credentials"));
         };
+
+        if disabled {
+            self.audit(
+                &creds.username,
+                "login",
+                None,
+                "deny",
+                request_id,
+                "account_disabled",
+            );
+            return Err(VartaError::unauthenticated("invalid credentials"));
+        }
 
         if !verify_password(&creds.password, &hash) {
             self.record_login_failure(&creds.username, request_id, Instant::now());
@@ -474,6 +606,10 @@ impl SecurityManager {
         }
         let mut principal = entry.principal;
         if let Some(user) = guard.users.get(&principal.username) {
+            if user.disabled {
+                guard.tokens.remove(token.expose());
+                return Err(VartaError::unauthenticated("invalid or revoked token"));
+            }
             principal.grants = user.principal.grants.clone();
         }
         Ok(principal)
@@ -554,7 +690,7 @@ impl SecurityManager {
         }
     }
 
-    fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, AuthInner>> {
+    pub(crate) fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, AuthInner>> {
         self.inner
             .lock()
             .map_err(|_| VartaError::internal("security manager lock poisoned"))
