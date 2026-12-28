@@ -799,3 +799,246 @@ async fn r12_admin_checkpoint_concurrent_commits_match_persisted_snapshot() {
     engine.shutdown_and_wait().await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn w82_alpha3_atomic_restore_no_orphan_audit_disjoint_and_wrong_key_400() {
+    use varta_security::AeadCipher;
+    use varta_storage::{read_backup_manifest_v2, write_backup_manifest_v2};
+
+    let tmp_dir = std::env::temp_dir().join(format!("varta_w82_rst_{}", uuid::Uuid::new_v4()));
+    let data_dir = tmp_dir.join("data");
+    let backup_root = tmp_dir.join("backups_root");
+    let nested_backup = data_dir.join("nested_backups");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&backup_root).unwrap();
+    std::fs::create_dir_all(&nested_backup).unwrap();
+
+    // 1. Disjoint path validation: reject equal, nested backup inside data, and parent backup.
+    assert!(varta_server::validate_backup_root_disjoint(&data_dir, &data_dir).is_err());
+    assert!(varta_server::validate_backup_root_disjoint(&nested_backup, &data_dir).is_err());
+    assert!(varta_server::validate_backup_root_disjoint(&tmp_dir, &data_dir).is_err());
+    assert!(varta_server::validate_backup_root_disjoint(&backup_root, &data_dir).is_ok());
+
+    let db_key = EncryptionKey::generate();
+    let bk_key = EncryptionKey::generate();
+    let tgt_key = EncryptionKey::generate();
+    let wrong_key = EncryptionKey::generate();
+    let to_hex =
+        |k: &EncryptionKey| -> String { k.as_bytes().iter().map(|b| format!("{b:02x}")).collect() };
+
+    let cfg = EngineConfig {
+        durability: DurabilityMode::Disk {
+            data_dir: data_dir.clone(),
+            disk_config: DiskConfig {
+                encryption_key: Some(db_key),
+                ..DiskConfig::default()
+            },
+        },
+        durable_security_catalog: true,
+        lifecycle_config: LifecycleConfig {
+            auto_maintenance: false,
+            ..LifecycleConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Engine::open(cfg).await.unwrap();
+    engine
+        .bootstrap_owner("owner", &SecretString::new("OwnerPass123!".to_string()))
+        .unwrap();
+
+    let router = build_router_with_backup_root(
+        engine.clone(),
+        Limits::default(),
+        1024 * 1024,
+        Some(backup_root.clone()),
+    );
+
+    let (status, login, _) = call_json::<LoginResponse>(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "username": "owner",
+            "password": "OwnerPass123!"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let owner_token = login.expect("owner login").token;
+
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "CREATE TABLE items (_id TEXT PRIMARY KEY, tag TEXT NOT NULL);",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "vql": "INSERT INTO items (_id, tag) VALUES ('k1', 'v1');",
+            "language": "sql"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = call_json::<CommitResponse>(
+        &router,
+        Method::POST,
+        "/v1/admin/checkpoint",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Take a verified encrypted backup, then clone it with checkpoint_commit_seq stripped.
+    let (st, bk_resp, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/backup",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_modern",
+            "backup_key_hex": to_hex(&bk_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bk_resp.unwrap()["commit_seq_verified"], true);
+
+    let modern_dir = backup_root.join("backups").join("b_modern");
+    let legacy_dir = backup_root.join("backups").join("b_legacy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    for entry in std::fs::read_dir(&modern_dir).unwrap() {
+        let e = entry.unwrap();
+        std::fs::copy(e.path(), legacy_dir.join(e.file_name())).unwrap();
+    }
+    let bk_cipher = AeadCipher::new(&bk_key);
+    let mut manifest = read_backup_manifest_v2(&legacy_dir, Some(&bk_cipher)).unwrap();
+    manifest.checkpoint_commit_seq = None;
+    manifest.wal_archive_first_seq = None;
+    manifest.wal_archive_last_seq = None;
+    write_backup_manifest_v2(&legacy_dir, &manifest, Some(&bk_cipher)).unwrap();
+
+    // 3. Rejected legacy restore returns 501 AND leaves ZERO orphan dir AND retry is still 501.
+    for _attempt in 0..2 {
+        let (st, _, raw) = call_json::<serde_json::Value>(
+            &router,
+            Method::POST,
+            "/v1/admin/restore",
+            Some(&owner_token),
+            Some(serde_json::json!({
+                "backup_name": "b_legacy",
+                "target_name": "r_legacy",
+                "backup_key_hex": to_hex(&bk_key),
+                "target_key_hex": to_hex(&tgt_key),
+                "allow_unencrypted": false
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_IMPLEMENTED,
+            "body={}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert!(!backup_root.join("restored").join("r_legacy").exists());
+    }
+
+    // 4. Wrong-key restore returns 400 Bad Request (not 500) with no leftover staging dir.
+    let (st, _, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_modern",
+            "target_name": "r_wrong_key",
+            "backup_key_hex": to_hex(&wrong_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "body={}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(!backup_root.join("restored").join("r_wrong_key").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(backup_root.join("restored"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+
+    // 5. Valid modern restore succeeds with 200 OK and audit log records both deny and allow.
+    let (st, rst_ok, raw) = call_json::<serde_json::Value>(
+        &router,
+        Method::POST,
+        "/v1/admin/restore",
+        Some(&owner_token),
+        Some(serde_json::json!({
+            "backup_name": "b_modern",
+            "target_name": "r_ok",
+            "backup_key_hex": to_hex(&bk_key),
+            "target_key_hex": to_hex(&tgt_key),
+            "allow_unencrypted": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&raw));
+    assert_eq!(rst_ok.unwrap()["commit_seq_verified"], true);
+    assert!(backup_root.join("restored").join("r_ok").exists());
+
+    let (st, audit_resp, _) = call_json::<serde_json::Value>(
+        &router,
+        Method::GET,
+        "/v1/admin/audit",
+        Some(&owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit_resp.unwrap()["entries"].as_array().unwrap().clone();
+    let restore_decisions: Vec<String> = entries
+        .iter()
+        .filter(|e| e["action"] == "restore_backup")
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["decision"].as_str().unwrap_or(""),
+                e["outcome"].as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    assert!(
+        restore_decisions
+            .iter()
+            .any(|s| s == "deny:UNSUPPORTED_VERSION"),
+        "{restore_decisions:?}"
+    );
+    assert!(
+        restore_decisions.iter().any(|s| s == "deny:CORRUPTION"),
+        "{restore_decisions:?}"
+    );
+    assert!(
+        restore_decisions.iter().any(|s| s == "allow:ok"),
+        "{restore_decisions:?}"
+    );
+
+    engine.shutdown_and_wait().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

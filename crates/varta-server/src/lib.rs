@@ -436,6 +436,12 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         }
     };
 
+    if let (Some(backup_root), Some(data_dir)) =
+        (config.backup_root_dir.as_deref(), engine.data_dir())
+    {
+        validate_backup_root_disjoint(backup_root, data_dir)?;
+    }
+
     let listener = TcpListener::bind(config.bind_addr).await.map_err(|e| {
         VartaError::storage_error(format!("failed to bind {}: {e}", config.bind_addr))
     })?;
@@ -2241,19 +2247,58 @@ async fn admin_backup(
     }))
 }
 
+/// Rejects canonical path overlap between `backup_root_dir` and the live `data_dir` so HTTP
+/// backup/restore operations can never target or nest inside the active database directory.
+pub fn validate_backup_root_disjoint(
+    backup_root: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<()> {
+    let norm_backup =
+        std::fs::canonicalize(backup_root).unwrap_or_else(|_| backup_root.to_path_buf());
+    let norm_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if norm_backup == norm_data
+        || norm_backup.starts_with(&norm_data)
+        || norm_data.starts_with(&norm_backup)
+    {
+        return Err(VartaError::forbidden(
+            "backup_root_dir must not overlap with the live data_dir",
+        ));
+    }
+    Ok(())
+}
+
 async fn admin_restore(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<RestoreRequest>,
 ) -> std::result::Result<Json<RestoreResponse>, ApiError> {
+    let req_id = Uuid::new_v4().to_string();
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
     let (_permit, _mem_res) = admit_and_reserve(&state.engine, WorkloadClass::Admin, 4096).await?;
-    let principal = session.principal();
-    principal.require(Permission::Admin, "*").map_err(api_err)?;
-    principal
-        .require(Permission::Backup, "*")
-        .map_err(api_err)?;
+    let principal = session.principal().clone();
+    if let Err(err) = principal.require(Permission::Admin, "*") {
+        state.engine.record_admin_audit(
+            &principal.username,
+            "restore_backup",
+            None,
+            "deny",
+            &req_id,
+            err.code.as_str(),
+        );
+        return Err(api_err(err));
+    }
+    if let Err(err) = principal.require(Permission::Backup, "*") {
+        state.engine.record_admin_audit(
+            &principal.username,
+            "restore_backup",
+            None,
+            "deny",
+            &req_id,
+            err.code.as_str(),
+        );
+        return Err(api_err(err));
+    }
     validate_safe_backup_label(&req.backup_name, "backup_name")?;
     validate_safe_backup_label(&req.target_name, "target_name")?;
     let Some(root) = state.backup_root_dir.clone() else {
@@ -2261,36 +2306,123 @@ async fn admin_restore(
             "backup_root_dir is not configured on server",
         )));
     };
+    if let Some(data_dir) = state.engine.data_dir() {
+        validate_backup_root_disjoint(&root, data_dir).map_err(api_err)?;
+    }
     let backup_key = decode_optional_key_hex(req.backup_key_hex.as_deref())?;
     let target_key = decode_optional_key_hex(req.target_key_hex.as_deref())?;
     let backup_dir = root.join("backups").join(&req.backup_name);
-    let target_dir = root.join("restored").join(&req.target_name);
+    let restored_root = root.join("restored");
+    let target_dir = restored_root.join(&req.target_name);
+    let staging_dir = restored_root.join(format!(".staging-{req_id}"));
     let allow_unencrypted = req.allow_unencrypted;
 
-    let outcome = tokio::task::spawn_blocking(move || {
-        varta_core::restore_backup_outcome(
+    // Pre-check target existence so we never overwrite or remove an existing directory.
+    if target_dir.exists() {
+        let is_nonempty = std::fs::read_dir(&target_dir)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(true);
+        if is_nonempty {
+            state.engine.record_admin_audit(
+                &principal.username,
+                "restore_backup",
+                None,
+                "deny",
+                &req_id,
+                "ALREADY_EXISTS",
+            );
+            return Err(api_err(VartaError::already_exists(format!(
+                "target directory '{}' is non-empty or already contains a database; restore refuses to overwrite existing files",
+                target_dir.display()
+            ))));
+        }
+    }
+
+    let staging_for_task = staging_dir.clone();
+    let target_for_task = target_dir.clone();
+    let restore_res = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&restored_root).map_err(|e| {
+            VartaError::storage_error(format!("failed to create restored root dir: {e}"))
+        })?;
+        let outcome = varta_core::restore_backup_outcome(
             backup_dir,
-            target_dir,
+            &staging_for_task,
             backup_key.as_ref(),
             target_key.as_ref(),
             allow_unencrypted,
-        )
+        )?;
+        // Validate verified logical commit_seq BEFORE publishing target_dir so rejected legacy
+        // backups leave zero orphan directories (`Wave 82 Track F`).
+        let Some(commit_seq) = outcome.commit_seq else {
+            let _ = std::fs::remove_dir_all(&staging_for_task);
+            return Err(VartaError::unsupported(
+                "backup lacks verified logical commit_seq metadata; restore via CLI or restore_backup_outcome",
+            ));
+        };
+        if let Err(e) = std::fs::rename(&staging_for_task, &target_for_task) {
+            let _ = std::fs::remove_dir_all(&staging_for_task);
+            return Err(VartaError::storage_error(format!(
+                "failed to publish restored directory: {e}"
+            )));
+        }
+        Ok::<(u64, Option<u64>, bool), VartaError>((
+            commit_seq,
+            outcome.wal_seq,
+            outcome.commit_seq_verified,
+        ))
     })
     .await
-    .map_err(|e| api_err(VartaError::internal(format!("restore task panicked: {e}"))))?
-    .map_err(api_err)?;
+    .map_err(|e| api_err(VartaError::internal(format!("restore task panicked: {e}"))))?;
 
-    let Some(commit_seq) = outcome.commit_seq else {
-        return Err(api_err(VartaError::unsupported(
-            "backup lacks verified logical commit_seq metadata; restore via CLI or restore_backup_outcome",
-        )));
+    let (commit_seq, wal_seq, commit_seq_verified) = match restore_res {
+        Ok(vals) => vals,
+        Err(err) => {
+            if staging_dir.exists() {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+            }
+            state.engine.record_admin_audit(
+                &principal.username,
+                "restore_backup",
+                None,
+                "deny",
+                &req_id,
+                err.code.as_str(),
+            );
+            // Map wrong-key / AEAD failure cleanly to 400 Bad Request instead of 500.
+            let is_wrong_key = err.code == ErrorCode::Corruption
+                && (err.message.contains("AEAD authentication failed")
+                    || err.message.contains("wrong key"));
+            if is_wrong_key {
+                return Err(ApiError {
+                    err: VartaError::invalid_query(
+                        "backup decryption failed: wrong key or corrupted backup",
+                    ),
+                    request_id: req_id,
+                    status_override: Some(StatusCode::BAD_REQUEST),
+                });
+            }
+            return Err(ApiError {
+                err,
+                request_id: req_id,
+                status_override: None,
+            });
+        }
     };
+
+    state.engine.record_admin_audit(
+        &principal.username,
+        "restore_backup",
+        None,
+        "allow",
+        &req_id,
+        "ok",
+    );
 
     Ok(Json(RestoreResponse {
         target_name: req.target_name,
         commit_seq,
-        wal_seq: outcome.wal_seq,
-        commit_seq_verified: Some(outcome.commit_seq_verified),
+        wal_seq,
+        commit_seq_verified: Some(commit_seq_verified),
     }))
 }
 
