@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Write};
-use std::path::PathBuf;
 use std::time::Instant;
 
 use uuid::Uuid;
@@ -51,7 +50,7 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
     let mib = total_bytes as f64 / (1024.0 * 1024.0);
     println!("FIXTURE docs={docs} bytes={total_bytes} mib={mib:.2}");
 
-    let root = PathBuf::from(std::env::temp_dir()).join(format!("varta_w83_prof_{}", Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("varta_w83_prof_{}", Uuid::new_v4()));
     let src_dir = root.join("src");
     fs::create_dir_all(&src_dir).unwrap();
 
@@ -77,7 +76,10 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
         },
     )
     .unwrap();
-    println!("SETUP write_encrypted_live_ckpt_s={:.3}", t_setup.elapsed().as_secs_f64());
+    println!(
+        "SETUP write_encrypted_live_ckpt_s={:.3}",
+        t_setup.elapsed().as_secs_f64()
+    );
 
     // Stage A: read + AEAD decrypt + SHA-256 chain check only (-> io::sink())
     let mut a_times = Vec::new();
@@ -103,7 +105,8 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
         let dest = root.join(format!("bak_b_{i}"));
         fs::create_dir_all(&dest).unwrap();
         let t = Instant::now();
-        let mut cw = ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
+        let mut cw =
+            ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
         read_chunked_live_checkpoint_stream(
             &src_dir,
             &idx_name,
@@ -128,7 +131,8 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
         let dest = root.join(format!("bak_c_{i}"));
         fs::create_dir_all(&dest).unwrap();
         let t = Instant::now();
-        let mut cw = ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
+        let mut cw =
+            ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
         let cs = read_chunked_live_checkpoint_stream(
             &src_dir,
             &idx_name,
@@ -150,7 +154,10 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
                         Ok(n)
                     }
                 }
-                let tee = TeeReader { reader, writer: &mut cw };
+                let tee = TeeReader {
+                    reader,
+                    writer: &mut cw,
+                };
                 let mut br = BufReader::with_capacity(64 * 1024, tee);
                 let cs_opt = validate_checkpoint_json_meta_streaming(&mut br, seq)?;
                 let _ = std::io::copy(&mut br, &mut std::io::sink()).unwrap();
@@ -235,7 +242,8 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
         let dest = root.join(format!("bak_h_{i}"));
         fs::create_dir_all(&dest).unwrap();
         let t = Instant::now();
-        let mut cw = ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
+        let mut cw =
+            ChunkedBackupWriter::new(&dest, DEFAULT_BACKUP_CHUNK_BYTES, Some(&bak_cipher)).unwrap();
         cw.write_all(&json).unwrap();
         let _ = cw.finish().unwrap();
         h_times.push(t.elapsed().as_secs_f64());
@@ -251,17 +259,53 @@ fn w83_dr07_profile_live_ckpt_backup_stages() {
     let mg = median(g_times.clone());
     let mh = median(h_times.clone());
 
-    println!("STAGE_A_READ_DECRYPT_SHA256    runs={a_times:.3?} med_s={ma:.3} mib_s={:.2}", mib / ma);
-    println!("STAGE_B_A_PLUS_REENC_WRITE     runs={b_times:.3?} med_s={mb:.3} mib_s={:.2}", mib / mb);
-    println!("STAGE_C_EXACT_RC12_PATH        runs={c_times:.3?} med_s={mc:.3} mib_s={:.2}", mib / mc);
-    println!("STAGE_D_JSON_META_SLICE_CPU    runs={d_times:.3?} med_s={md:.3} mib_s={:.2}", mib / md);
-    println!("STAGE_E_JSON_META_READER_CPU   runs={e_times:.3?} med_s={me:.3} mib_s={:.2}", mib / me);
-    println!("STAGE_F_PLAIN_READ_SHA256      runs={f_times:.3?} med_s={mf:.3} mib_s={:.2}", mib / mf);
-    println!("STAGE_G_PLAIN_BACKUP_WRITE     runs={g_times:.3?} med_s={mg:.3} mib_s={:.2}", mib / mg);
-    println!("STAGE_H_ENC_BACKUP_WRITE_ONLY  runs={h_times:.3?} med_s={mh:.3} mib_s={:.2}", mib / mh);
-    println!("EST_AEAD_DECRYPT_ONLY_S={:.3} ({:.1}% of Stage C)", ma - mf, (ma - mf) / mc * 100.0);
-    println!("EST_AEAD_ENCRYPT_ONLY_S={:.3} ({:.1}% of Stage C)", mh - mg, (mh - mg) / mc * 100.0);
-    println!("DELTA_C_MINUS_B_S={:.3} ({:.1}% of total Stage C)", mc - mb, (mc - mb) / mc * 100.0);
+    println!(
+        "STAGE_A_READ_DECRYPT_SHA256    runs={a_times:.3?} med_s={ma:.3} mib_s={:.2}",
+        mib / ma
+    );
+    println!(
+        "STAGE_B_A_PLUS_REENC_WRITE     runs={b_times:.3?} med_s={mb:.3} mib_s={:.2}",
+        mib / mb
+    );
+    println!(
+        "STAGE_C_EXACT_RC12_PATH        runs={c_times:.3?} med_s={mc:.3} mib_s={:.2}",
+        mib / mc
+    );
+    println!(
+        "STAGE_D_JSON_META_SLICE_CPU    runs={d_times:.3?} med_s={md:.3} mib_s={:.2}",
+        mib / md
+    );
+    println!(
+        "STAGE_E_JSON_META_READER_CPU   runs={e_times:.3?} med_s={me:.3} mib_s={:.2}",
+        mib / me
+    );
+    println!(
+        "STAGE_F_PLAIN_READ_SHA256      runs={f_times:.3?} med_s={mf:.3} mib_s={:.2}",
+        mib / mf
+    );
+    println!(
+        "STAGE_G_PLAIN_BACKUP_WRITE     runs={g_times:.3?} med_s={mg:.3} mib_s={:.2}",
+        mib / mg
+    );
+    println!(
+        "STAGE_H_ENC_BACKUP_WRITE_ONLY  runs={h_times:.3?} med_s={mh:.3} mib_s={:.2}",
+        mib / mh
+    );
+    println!(
+        "EST_AEAD_DECRYPT_ONLY_S={:.3} ({:.1}% of Stage C)",
+        ma - mf,
+        (ma - mf) / mc * 100.0
+    );
+    println!(
+        "EST_AEAD_ENCRYPT_ONLY_S={:.3} ({:.1}% of Stage C)",
+        mh - mg,
+        (mh - mg) / mc * 100.0
+    );
+    println!(
+        "DELTA_C_MINUS_B_S={:.3} ({:.1}% of total Stage C)",
+        mc - mb,
+        (mc - mb) / mc * 100.0
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

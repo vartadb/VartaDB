@@ -32,15 +32,52 @@ pub enum FrameRead {
     TornTrailingWrite,
 }
 
-/// Incrementally updates a running IEEE CRC-32 state (initialized with `0xffff_ffff`)
-/// without requiring contiguous caller buffers.
-pub fn crc32_ieee_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+/// Compile-time slicing-by-8 IEEE CRC-32 lookup tables (`0xedb8_8320`, `#![forbid(unsafe_code)]`).
+const CRC32_SLICE8: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
         }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Incrementally updates a running IEEE CRC-32 state (initialized with `0xffff_ffff`)
+/// without requiring contiguous caller buffers, using safe slicing-by-8 tables.
+pub fn crc32_ieee_update(mut crc: u32, mut data: &[u8]) -> u32 {
+    while data.len() >= 8 {
+        let lo = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) ^ crc;
+        let hi = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+        crc = CRC32_SLICE8[7][(lo & 0xff) as usize]
+            ^ CRC32_SLICE8[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32_SLICE8[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32_SLICE8[4][((lo >> 24) & 0xff) as usize]
+            ^ CRC32_SLICE8[3][(hi & 0xff) as usize]
+            ^ CRC32_SLICE8[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32_SLICE8[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32_SLICE8[0][((hi >> 24) & 0xff) as usize];
+        data = &data[8..];
+    }
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32_SLICE8[0][((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     crc
 }

@@ -52,7 +52,10 @@ fn w83_dr07_cpu_breakdown_sha256_crc_aead() {
         let t = Instant::now();
         let mut dec_bytes = 0usize;
         for (i, (nonce, ct)) in cts.iter().enumerate() {
-            dec_bytes += cipher.open(nonce, ct, &(i as u64).to_le_bytes()).unwrap().len();
+            dec_bytes += cipher
+                .open(nonce, ct, &(i as u64).to_le_bytes())
+                .unwrap()
+                .len();
         }
         assert_eq!(dec_bytes, total);
         dec_t.push(t.elapsed().as_secs_f64());
@@ -62,8 +65,20 @@ fn w83_dr07_cpu_breakdown_sha256_crc_aead() {
     let mc = med(crc_t.clone());
     let me = med(enc_t.clone());
     let md = med(dec_t.clone());
-    println!("CPU_SHA256_HEX_SCALAR  runs={sha_t:.3?} med_s={ms:.3} mib_s={:.2}", mib / ms);
-    println!("CPU_CRC32_IEEE         runs={crc_t:.3?} med_s={mc:.3} mib_s={:.2}", mib / mc);
-    println!("CPU_CHACHA20_ENCRYPT   runs={enc_t:.3?} med_s={me:.3} mib_s={:.2}", mib / me);
-    println!("CPU_CHACHA20_DECRYPT   runs={dec_t:.3?} med_s={md:.3} mib_s={:.2}", mib / md);
+    println!(
+        "CPU_SHA256_HEX_SCALAR  runs={sha_t:.3?} med_s={ms:.3} mib_s={:.2}",
+        mib / ms
+    );
+    println!(
+        "CPU_CRC32_IEEE         runs={crc_t:.3?} med_s={mc:.3} mib_s={:.2}",
+        mib / mc
+    );
+    println!(
+        "CPU_CHACHA20_ENCRYPT   runs={enc_t:.3?} med_s={me:.3} mib_s={:.2}",
+        mib / me
+    );
+    println!(
+        "CPU_CHACHA20_DECRYPT   runs={dec_t:.3?} med_s={md:.3} mib_s={:.2}",
+        mib / md
+    );
 }
