@@ -1,0 +1,75 @@
+name: W87 Alpha 3 Cross-Platform Qualification (Pinned d654cf7)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine_sha:
+        description: "Exact engine SHA under test"
+        required: true
+        default: "d654cf73cff59a4e297901794c521bc6ebf4adc2"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ENGINE_SHA: ${{ github.event.inputs.engine_sha || 'd654cf73cff59a4e297901794c521bc6ebf4adc2' }}
+
+jobs:
+  cross-platform-qual:
+    name: Qualify (${{ matrix.os }}) pinned d654cf7
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    steps:
+      - name: Checkout exact pinned engine SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENGINE_SHA }}
+      - name: Assert engine checkout SHA and Cargo.lock
+        shell: bash
+        run: |
+          ACT_SHA="$(git rev-parse HEAD)"
+          echo "harness_sha=${{ github.sha }}"
+          echo "engine_sha=$ACT_SHA"
+          test "$ACT_SHA" = "$ENGINE_SHA"
+          ACT_LOCK="$(tr -d '\r' < Cargo.lock | sha256sum | awk '{print $1}')"
+          echo "cargo_lock_lf_sha256=$ACT_LOCK"
+          test "$ACT_LOCK" = "dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check (ubuntu)
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Governance & VARF self-test (ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/validate_governance.py --ci
+          python3 tools/varf/varf.py self-test
+      - name: Clippy (--workspace --all-targets -- -D warnings)
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Workspace tests (--no-default-features)
+        run: cargo test --locked --workspace --no-default-features -- --test-threads=4
+      - name: Key Track C/F/H regressions (--all-features)
+        run: |
+          cargo test --locked -p varta-storage --test w84_checksum_kat
+          cargo test --locked -p varta-core --test w85_jsonnull_tests --test wave64_native_jsonb --test wave64_pg_app_compat --test wave65_pg_compat_p2
+          cargo test --locked -p varta-server --test v1_studio_routes --test adr0038_session_registry
+          cargo test --locked -p varta-migrate
+      - name: Release build (--locked --release)
+        run: cargo build --locked --release -p varta-cli --bin vartadb
+      - name: Record release binary SHA-256
+        shell: bash
+        run: |
+          BIN="target/release/vartadb"
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          sha256sum "$BIN"
