@@ -1,0 +1,97 @@
+name: W88 Alpha 3 Windows Release Build & Smoke (Pinned d654cf7)
+
+on:
+  push:
+    branches: [p3/w88-win-release-harness]
+    paths: ['.github/workflows/w88-alpha3-win-release.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  ENGINE_SHA: "d654cf73cff59a4e297901794c521bc6ebf4adc2"
+
+jobs:
+  win-release-smoke:
+    name: Windows Release Build & Runtime Smoke (pinned d654cf7)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact pinned Alpha 3 engine SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENGINE_SHA }}
+      - name: Assert engine SHA & Cargo.lock LF SHA-256
+        shell: bash
+        run: |
+          ACT_SHA="$(git rev-parse HEAD)"
+          echo "harness_sha=${{ github.sha }}"
+          echo "engine_sha=$ACT_SHA"
+          test "$ACT_SHA" = "$ENGINE_SHA"
+          ACT_LOCK="$(tr -d '\r' < Cargo.lock | sha256sum | awk '{print $1}')"
+          echo "cargo_lock_lf_sha256=$ACT_LOCK"
+          test "$ACT_LOCK" = "dfb1a6b18eef78f3720f2e153e87acf20efae95b8a17f7f5f47e177c7fc8e515"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary (--locked --release)
+        run: cargo build --locked --release -p varta-cli --bin vartadb
+      - name: Record binary SHA-256 & runtime smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/vartadb.exe"
+          test -f "$BIN"
+          mkdir -p artifacts/w88-win-release
+          sha256sum "$BIN" | tee artifacts/w88-win-release/BINARY_SHA256.txt
+          {
+            echo "harness_sha=${{ github.sha }}"
+            echo "engine_sha=$(git rev-parse HEAD)"
+            echo "cargo_lock_lf_sha256=$(tr -d '\r' < Cargo.lock | sha256sum | awk '{print $1}')"
+            echo "bin_size_bytes=$(stat -c%s "$BIN")"
+            echo "--- version ---"
+            "$BIN" --version
+            echo "--- help ---"
+            "$BIN" --help | head -n 20
+          } | tee artifacts/w88-win-release/SMOKE.txt
+          SD="$(mktemp -d)"
+          trap 'rm -rf "$SD"' EXIT
+          python3 - <<PY
+          import os, subprocess, time, urllib.request, secrets, pathlib, json
+          d = pathlib.Path(r"$SD")
+          key_file = d / "master.key"
+          key_file.write_bytes(secrets.token_bytes(32))
+          db_dir = d / "db"
+          env = os.environ.copy()
+          env["VARTA_ADMIN_PASS"] = "SmokePass!W88"
+          env["VARTA_MASTER_KEY_FILE"] = str(key_file)
+          p = subprocess.Popen([r"$BIN", "serve", "--data-dir", str(db_dir), "--bind", "127.0.0.1:18988", "--enable-auth", "--key-file", str(key_file)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+          try:
+              ok = False
+              for _ in range(40):
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:18988/healthz", timeout=1) as r:
+                          if r.status == 200:
+                              print("HEALTHZ_200", r.read().decode())
+                              ok = True
+                              break
+                  except Exception:
+                      time.sleep(0.25)
+              assert ok, "healthz did not return 200"
+          finally:
+              p.terminate()
+              try:
+                  p.wait(timeout=5)
+              except Exception:
+                  p.kill()
+          print("WIN_RELEASE_RUNTIME_SMOKE_DONE")
+          PY
+      - name: Upload Windows release smoke evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: w88-alpha3-win-release-smoke
+          path: artifacts/w88-win-release/
+          retention-days: 14
