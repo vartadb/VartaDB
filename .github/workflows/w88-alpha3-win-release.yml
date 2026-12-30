@@ -58,40 +58,55 @@ jobs:
             "$BIN" --help | head -n 20
           } | tee artifacts/w88-win-release/SMOKE.txt
           python3 - <<'PY'
-          import os, pathlib, secrets, subprocess, tempfile, time, urllib.request
+          import json, os, pathlib, secrets, subprocess, tempfile, time, urllib.request
 
           bin_path = os.path.abspath(r"target/release/vartadb.exe")
           with tempfile.TemporaryDirectory(prefix="varta_w88_win_") as td:
               d = pathlib.Path(td)
               key_file = d / "master.key"
-              key_file.write_bytes(secrets.token_bytes(32))
+              pw_file = d / "owner.pass"
               db_dir = d / "db"
-              env = os.environ.copy()
-              env["VARTA_ADMIN_PASS"] = "SmokePass!W88"
-              env["VARTA_MASTER_KEY_FILE"] = str(key_file)
+              key_file.write_bytes(secrets.token_bytes(32))
+              pw_file.write_text("SmokePass!W88-" + secrets.token_hex(8), encoding="utf-8")
               p = subprocess.Popen(
-                  [bin_path, "serve", "--data-dir", str(db_dir), "--bind", "127.0.0.1:18988", "--enable-auth", "--key-file", str(key_file)],
-                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                  [
+                      bin_path, "serve",
+                      "--data-dir", str(db_dir),
+                      "--key-file", str(key_file),
+                      "--bind", "127.0.0.1:18988",
+                      "--allow-insecure-loopback-plaintext",
+                      "--owner-user", "owner",
+                      "--owner-password-file", str(pw_file),
+                      "--durable-security-catalog",
+                  ],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
               )
               try:
                   ok = False
-                  for _ in range(40):
+                  for _ in range(60):
                       try:
-                          with urllib.request.urlopen("http://127.0.0.1:18988/healthz", timeout=1) as r:
+                          with urllib.request.urlopen("http://127.0.0.1:18988/v1/health", timeout=1) as r:
                               if r.status == 200:
-                                  print("HEALTHZ_200", r.read().decode())
+                                  body = r.read().decode()
+                                  print("V1_HEALTH_200", body)
                                   ok = True
                                   break
                       except Exception:
                           time.sleep(0.25)
-                  assert ok, "healthz did not return 200"
+                  assert ok, "GET /v1/health did not return 200"
+                  with urllib.request.urlopen("http://127.0.0.1:18988/v1/capabilities", timeout=2) as r:
+                      caps = json.loads(r.read().decode())
+                      print("V1_CAPS_200", json.dumps(caps, sort_keys=True))
               finally:
                   p.terminate()
                   try:
                       p.wait(timeout=5)
                   except Exception:
                       p.kill()
-          print("WIN_RELEASE_RUNTIME_SMOKE_DONE")
+              ins = subprocess.run([bin_path, "inspect", "--data-dir", str(db_dir), "--key-file", str(key_file)], capture_output=True, text=True)
+              print("INSPECT_RC", ins.returncode, ins.stdout.strip())
+              assert ins.returncode == 0, ins.stderr
+          print("WIN_RELEASE_RUNTIME_SMOKE_PASS")
           PY
       - name: Upload Windows release smoke evidence
         uses: actions/upload-artifact@v4
