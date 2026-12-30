@@ -13,8 +13,9 @@ pub use field_map::{
     FieldKey, FieldMap, COMPACT_SHRINK_THRESHOLD, COMPACT_SPILL_THRESHOLD, INLINE_KEY_MAX_BYTES,
 };
 pub use json::{
-    document_to_canonical_json_string, from_canonical_json_str, parse_prefixed_bytes,
-    to_canonical_json, to_canonical_json_string, JS_MAX_SAFE_INT, JS_MIN_SAFE_INT,
+    document_to_canonical_json_string, from_canonical_json_str, from_jsonb_str,
+    parse_prefixed_bytes, to_canonical_json, to_canonical_json_string, to_plain_json_string,
+    JS_MAX_SAFE_INT, JS_MIN_SAFE_INT, TAG_JSON_NULL,
 };
 pub use limits::Limits;
 pub use value::{

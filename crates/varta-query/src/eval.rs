@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use varta_ir::TruthValue;
 use varta_types::{
-    cmp_numeric, from_canonical_json_str, generate_uuid_v4, normalize_uuid, parse_prefixed_bytes,
-    to_canonical_json_string, Date, Decimal, Document, FieldMap, FiniteF64, Limits, Result,
+    cmp_numeric, from_jsonb_str, generate_uuid_v4, normalize_uuid, parse_prefixed_bytes,
+    to_plain_json_string, Date, Decimal, Document, FieldMap, FiniteF64, Limits, Result,
     RoundingMode, Timestamp, Value, VartaError,
 };
 use varta_vql::{BinaryOp, CastType, Comparator, ScalarFunc};
@@ -481,6 +481,15 @@ fn compare_values(lhs: &Value, op: Comparator, rhs: &Value, context: &str) -> Re
     }
 
     let matched = match (lhs, rhs) {
+        (Value::JsonNull, Value::JsonNull) => match op {
+            Comparator::Eq => true,
+            Comparator::Ne => false,
+            _ => {
+                return Err(VartaError::type_error(
+                    "ordering comparisons (<, <=, >, >=) are not supported on JSON null values",
+                ));
+            }
+        },
         (Value::Array(_), Value::Array(_)) | (Value::Object(_), Value::Object(_)) => match op {
             Comparator::Eq => lhs == rhs,
             Comparator::Ne => lhs != rhs,
@@ -746,7 +755,7 @@ fn eval_json_get(lhs: Value, rhs: Value) -> Result<Value> {
 
 fn eval_json_get_text(lhs: Value, rhs: Value) -> Result<Value> {
     match eval_json_get(lhs, rhs)? {
-        Value::Null => Ok(Value::Null),
+        Value::Null | Value::JsonNull => Ok(Value::Null),
         Value::String(s) => Ok(Value::String(s)),
         Value::Bool(b) => Ok(Value::String(if b { "true" } else { "false" }.to_string())),
         Value::Int(i) => Ok(Value::String(i.to_string())),
@@ -754,7 +763,7 @@ fn eval_json_get_text(lhs: Value, rhs: Value) -> Result<Value> {
         Value::Decimal(d) => Ok(Value::String(d.to_string())),
         Value::Timestamp(t) => Ok(Value::String(t.to_string())),
         other @ (Value::Array(_) | Value::Object(_) | Value::Bytes(_)) => {
-            to_canonical_json_string(&other).map(Value::String)
+            to_plain_json_string(&other).map(Value::String)
         }
     }
 }
@@ -770,7 +779,12 @@ fn jsonb_contains(lhs: &Value, rhs: &Value) -> bool {
         (Value::Array(l), rv)
             if matches!(
                 rv,
-                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+                Value::Null
+                    | Value::JsonNull
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::String(_)
             ) =>
         {
             l.iter().any(|lv| jsonb_contains(lv, rv))
@@ -1091,8 +1105,9 @@ pub fn eval_cast_with_limits(val: Value, target: CastType, limits: &Limits) -> R
             ))),
         },
         CastType::Jsonb => match val {
-            Value::String(s) => from_canonical_json_str(&s, limits),
+            Value::String(s) => from_jsonb_str(&s, limits),
             Value::Null
+            | Value::JsonNull
             | Value::Bool(_)
             | Value::Int(_)
             | Value::Float(_)

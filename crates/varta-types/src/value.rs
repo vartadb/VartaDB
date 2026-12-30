@@ -1073,6 +1073,7 @@ impl fmt::Display for Timestamp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Null,
+    JsonNull,
     Bool(bool),
     Int(i64),
     Float(FiniteF64),
@@ -1089,6 +1090,7 @@ pub enum Value {
 #[serde(rename_all = "snake_case")]
 pub enum FieldType {
     Null,
+    JsonNull,
     Bool,
     Int,
     Float,
@@ -1105,6 +1107,7 @@ impl Value {
     pub fn field_type(&self) -> FieldType {
         match self {
             Value::Null => FieldType::Null,
+            Value::JsonNull => FieldType::JsonNull,
             Value::Bool(_) => FieldType::Bool,
             Value::Int(_) => FieldType::Int,
             Value::Float(_) => FieldType::Float,
@@ -1122,6 +1125,9 @@ impl Value {
     pub fn to_index_key(&self) -> Result<IndexKey> {
         match self {
             Value::Null => Ok(IndexKey::Null),
+            Value::JsonNull => Err(VartaError::type_error(
+                "JSON null values cannot be used as scalar index keys",
+            )),
             Value::Bool(b) => Ok(IndexKey::Bool(*b)),
             Value::Int(i) => Ok(IndexKey::Int(*i)),
             Value::Float(f) => Ok(IndexKey::Float(*f)),
@@ -1155,7 +1161,7 @@ impl Value {
         }
 
         let added = match self {
-            Value::Null => 1,
+            Value::Null | Value::JsonNull => 1,
             Value::Bool(_) => 1,
             Value::Int(_) => 8,
             Value::Float(_) => 8,

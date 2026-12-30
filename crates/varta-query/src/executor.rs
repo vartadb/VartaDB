@@ -2811,7 +2811,7 @@ fn estimate_row_bytes(row: &BTreeMap<String, Value>) -> usize {
 
 fn estimate_val_bytes(val: &Value) -> usize {
     match val {
-        Value::Null | Value::Bool(_) => 1,
+        Value::Null | Value::JsonNull | Value::Bool(_) => 1,
         Value::Int(_) | Value::Float(_) | Value::Timestamp(_) => 8,
         Value::Decimal(_) => 17,
         Value::String(s) => s.len(),

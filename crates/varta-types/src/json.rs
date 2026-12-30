@@ -28,6 +28,8 @@ const TAG_BYTES_B64: &str = "$varta_bytes_b64";
 const TAG_BYTES: &str = "$bytes";
 const TAG_DECIMAL: &str = "$varta_decimal";
 const TAG_TS_NANOS: &str = "$varta_ts_nanos";
+/// Canonical internal sentinel tag distinguishing JSON `null` (`Value::JsonNull`) from SQL `NULL` (`Value::Null`).
+pub const TAG_JSON_NULL: &str = "$varta_json_null";
 
 /// Decodes an explicit prefixed bytes literal (`"hex:<even_hex>"` or `"base64:<std>"`).
 /// Rejects unprefixed strings or malformed payloads (`LS04`).
@@ -74,6 +76,11 @@ fn decode_hex_nibble(b: u8) -> Result<u8> {
 pub fn to_canonical_json(value: &Value) -> JsonValue {
     match value {
         Value::Null => JsonValue::Null,
+        Value::JsonNull => {
+            let mut obj = Map::new();
+            obj.insert(TAG_JSON_NULL.to_string(), JsonValue::Bool(true));
+            JsonValue::Object(obj)
+        }
         Value::Bool(b) => JsonValue::Bool(*b),
         Value::Int(i) => {
             if (JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(i) {
@@ -130,6 +137,11 @@ impl Serialize for CanonicalValue<'_> {
     {
         match self.0 {
             Value::Null => serializer.serialize_unit(),
+            Value::JsonNull => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(TAG_JSON_NULL, &true)?;
+                map.end()
+            }
             Value::Bool(b) => serializer.serialize_bool(*b),
             Value::Int(i) => {
                 if (JS_MIN_SAFE_INT..=JS_MAX_SAFE_INT).contains(i) {
@@ -204,6 +216,50 @@ impl Serialize for CanonicalDocument<'_> {
     }
 }
 
+struct PlainJsonValue<'a>(&'a Value);
+
+impl Serialize for PlainJsonValue<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.0 {
+            Value::Null | Value::JsonNull => serializer.serialize_unit(),
+            Value::Bool(b) => serializer.serialize_bool(*b),
+            Value::Int(i) => serializer.serialize_i64(*i),
+            Value::Float(f) => match Number::from_f64(f.get()) {
+                Some(n) => n.serialize(serializer),
+                None => serializer.serialize_unit(),
+            },
+            Value::Decimal(d) => serializer.serialize_str(&d.to_string()),
+            Value::Timestamp(t) => serializer.serialize_str(&t.to_string()),
+            Value::String(s) => serializer.serialize_str(s),
+            Value::Bytes(bytes) => serializer.serialize_str(&BASE64.encode(bytes)),
+            Value::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(&PlainJsonValue(item))?;
+                }
+                seq.end()
+            }
+            Value::Object(obj) => {
+                let mut map = serializer.serialize_map(Some(obj.len()))?;
+                for (k, v) in obj {
+                    map.serialize_entry(k, &PlainJsonValue(v))?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+/// Serializes a [`Value`] into a plain external JSON string, rendering [`Value::JsonNull`] as
+/// bare `null` so clients never observe internal `$varta_json_null` sentinel tags.
+pub fn to_plain_json_string(value: &Value) -> Result<String> {
+    serde_json::to_string(&PlainJsonValue(value))
+        .map_err(|e| VartaError::internal(format!("failed to serialize plain JSON: {e}")))
+}
+
 /// Serializes a [`Value`] into a canonical JSON string without materializing an intermediate DOM.
 pub fn to_canonical_json_string(value: &Value) -> Result<String> {
     serde_json::to_string(&CanonicalValue(value))
@@ -227,7 +283,39 @@ pub fn from_canonical_json_str(input: &str, limits: &Limits) -> Result<Value> {
     }
 
     let mut de = serde_json::Deserializer::from_str(input);
-    let seed = ValueSeed { limits, depth: 1 };
+    let seed = ValueSeed {
+        limits,
+        depth: 1,
+        jsonb_mode: false,
+    };
+    let val = seed
+        .deserialize(&mut de)
+        .map_err(|e| map_serde_error(e.to_string()))?;
+
+    de.end()
+        .map_err(|e| VartaError::invalid_query(format!("trailing characters in JSON: {e}")))?;
+
+    val.validate(limits)?;
+    Ok(val)
+}
+
+/// Parses an external JSON/JSONB input string (e.g. `CAST(... AS JSONB)` or PGWire OID 114/3802),
+/// decoding bare JSON `null` recursively as [`Value::JsonNull`] rather than SQL [`Value::Null`].
+/// Fails closed on a reserved single-key `{"$varta_json_null": ...}` collision object so user
+/// payloads can never silently masquerade as internal canonical tags.
+pub fn from_jsonb_str(input: &str, limits: &Limits) -> Result<Value> {
+    if input.len() > limits.max_document_bytes.saturating_mul(2) {
+        return Err(VartaError::resource_limit(
+            "JSON input exceeds maximum allowed byte length",
+        ));
+    }
+
+    let mut de = serde_json::Deserializer::from_str(input);
+    let seed = ValueSeed {
+        limits,
+        depth: 1,
+        jsonb_mode: true,
+    };
     let val = seed
         .deserialize(&mut de)
         .map_err(|e| map_serde_error(e.to_string()))?;
@@ -252,6 +340,7 @@ fn map_serde_error(msg: String) -> VartaError {
 struct ValueSeed<'a> {
     limits: &'a Limits,
     depth: usize,
+    jsonb_mode: bool,
 }
 
 impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
@@ -270,6 +359,7 @@ impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
         deserializer.deserialize_any(ValueVisitor {
             limits: self.limits,
             depth: self.depth,
+            jsonb_mode: self.jsonb_mode,
         })
     }
 }
@@ -277,6 +367,7 @@ impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
 struct ValueVisitor<'a> {
     limits: &'a Limits,
     depth: usize,
+    jsonb_mode: bool,
 }
 
 impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
@@ -322,11 +413,19 @@ impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
     }
 
     fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-        Ok(Value::Null)
+        Ok(if self.jsonb_mode {
+            Value::JsonNull
+        } else {
+            Value::Null
+        })
     }
 
     fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-        Ok(Value::Null)
+        Ok(if self.jsonb_mode {
+            Value::JsonNull
+        } else {
+            Value::Null
+        })
     }
 
     fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
@@ -337,6 +436,7 @@ impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
         while let Some(elem) = seq.next_element_seed(ValueSeed {
             limits: self.limits,
             depth: self.depth + 1,
+            jsonb_mode: self.jsonb_mode,
         })? {
             if items.len() >= self.limits.max_array_elements {
                 return Err(de::Error::custom(format!(
@@ -369,11 +469,25 @@ impl<'de, 'a> Visitor<'de> for ValueVisitor<'a> {
             let val = map.next_value_seed(ValueSeed {
                 limits: self.limits,
                 depth: self.depth + 1,
+                jsonb_mode: self.jsonb_mode,
             })?;
             obj.insert(key, val);
         }
 
         if obj.len() == 1 {
+            if let Some(jnull_val) = obj.get(TAG_JSON_NULL) {
+                if self.jsonb_mode {
+                    return Err(de::Error::custom(
+                        "reserved single-key '$varta_json_null' object is rejected in external JSONB input",
+                    ));
+                }
+                if matches!(jnull_val, Value::Bool(true)) {
+                    return Ok(Value::JsonNull);
+                }
+                return Err(de::Error::custom(
+                    "$varta_json_null value must be boolean true",
+                ));
+            }
             if let Some(Value::String(s)) = obj.get(TAG_I64) {
                 let parsed = s
                     .parse::<i64>()

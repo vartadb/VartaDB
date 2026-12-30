@@ -364,7 +364,8 @@ fn matches_field_def(val: &Value, def: &FieldDef) -> bool {
     if def.is_jsonb && def.field_type == FieldType::Object {
         matches!(
             val,
-            Value::Bool(_)
+            Value::JsonNull
+                | Value::Bool(_)
                 | Value::Int(_)
                 | Value::Float(_)
                 | Value::String(_)

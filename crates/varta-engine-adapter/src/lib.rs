@@ -147,6 +147,7 @@ impl AdapterType {
     pub fn from_value(v: &Value) -> Self {
         match v {
             Value::Null => Self::Null,
+            Value::JsonNull => Self::Json,
             Value::Bool(_) => Self::Bool,
             Value::Int(_) => Self::Int64,
             Value::Float(_) => Self::Float64,
@@ -1716,7 +1717,9 @@ fn adapter_type_from_field_type(ft: varta_types::FieldType) -> AdapterType {
         varta_types::FieldType::Decimal => AdapterType::Decimal,
         varta_types::FieldType::Timestamp => AdapterType::Timestamp,
         varta_types::FieldType::Bytes => AdapterType::Bytes,
-        varta_types::FieldType::Array | varta_types::FieldType::Object => AdapterType::Json,
+        varta_types::FieldType::Array
+        | varta_types::FieldType::Object
+        | varta_types::FieldType::JsonNull => AdapterType::Json,
         varta_types::FieldType::Null => AdapterType::Null,
     }
 }

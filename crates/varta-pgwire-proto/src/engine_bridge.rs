@@ -17,8 +17,8 @@ use varta_engine_adapter::{
     SessionProtocol, SessionTerminationHook, TerminationReason, TxState, Value,
 };
 use varta_types::{
-    format_uuid_bytes, from_canonical_json_str, normalize_uuid, to_canonical_json_string, Decimal,
-    ErrorCode, FieldType, FiniteF64, Limits, Timestamp, VartaError,
+    format_uuid_bytes, from_jsonb_str, normalize_uuid, to_plain_json_string, Decimal, ErrorCode,
+    FieldType, FiniteF64, Limits, Timestamp, VartaError,
 };
 
 use crate::codec::{
@@ -36,7 +36,7 @@ fn map_field_type_to_pg_oid(ft: FieldType) -> i32 {
         FieldType::Timestamp => 1184,
         FieldType::Bytes => 17,
         FieldType::String => 25,
-        FieldType::Object => 3802,
+        FieldType::Object | FieldType::JsonNull => 3802,
         _ => 0,
     }
 }
@@ -501,7 +501,7 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
             (114, _) => {
                 let s = std::str::from_utf8(&bytes)
                     .map_err(|_| "invalid UTF-8 in binary json parameter")?;
-                from_canonical_json_str(s, &Limits::default())
+                from_jsonb_str(s, &Limits::default())
                     .map_err(|_| "invalid input syntax for type json")
             }
             (3802, _) => {
@@ -510,7 +510,7 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
                 }
                 let s = std::str::from_utf8(&bytes[1..])
                     .map_err(|_| "invalid UTF-8 in binary jsonb parameter")?;
-                from_canonical_json_str(s, &Limits::default())
+                from_jsonb_str(s, &Limits::default())
                     .map_err(|_| "invalid input syntax for type jsonb")
             }
             _ => Ok(Value::Bytes(bytes)),
@@ -547,10 +547,12 @@ fn decode_pg_param(raw_opt: Option<Vec<u8>>, fmt: i16, oid: i32) -> Result<Value
         17 => parse_pg_bytea_hex(s)
             .map(Value::Bytes)
             .ok_or("invalid input syntax for type bytea"),
-        114 => from_canonical_json_str(s, &Limits::default())
-            .map_err(|_| "invalid input syntax for type json"),
-        3802 => from_canonical_json_str(s, &Limits::default())
-            .map_err(|_| "invalid input syntax for type jsonb"),
+        114 => {
+            from_jsonb_str(s, &Limits::default()).map_err(|_| "invalid input syntax for type json")
+        }
+        3802 => {
+            from_jsonb_str(s, &Limits::default()).map_err(|_| "invalid input syntax for type jsonb")
+        }
         _ => Ok(Value::String(s.to_string())),
     }
 }
@@ -1310,6 +1312,7 @@ fn format_pg_timestamp(t: Timestamp) -> String {
 fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
     match val {
         Value::Null => None,
+        Value::JsonNull => Some(b"null".to_vec()),
         Value::Bool(b) => Some(if *b { b"t".to_vec() } else { b"f".to_vec() }),
         Value::Int(i) => Some(i.to_string().into_bytes()),
         Value::Float(f) => Some(f.get().to_string().into_bytes()),
@@ -1318,7 +1321,7 @@ fn value_to_pg_text(val: &Value) -> Option<Vec<u8>> {
         Value::String(s) => Some(s.as_bytes().to_vec()),
         Value::Bytes(b) => Some(format!("\\x{}", hex_encode(b)).into_bytes()),
         Value::Array(_) | Value::Object(_) => {
-            to_canonical_json_string(val).ok().map(String::into_bytes)
+            to_plain_json_string(val).ok().map(String::into_bytes)
         }
     }
 }

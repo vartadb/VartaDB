@@ -10,8 +10,8 @@ use varta_ir::{
     MergeSource, MergeWhenClause, OnConflictPolicy, SemanticMode, SetOpKind,
 };
 use varta_types::{
-    from_canonical_json_str, generate_uuid_v4, Decimal, Document, FieldType, FiniteF64, IndexKey,
-    Limits, RecordId, Result, Timestamp, Value, VartaError,
+    from_jsonb_str, generate_uuid_v4, Decimal, Document, FieldType, FiniteF64, IndexKey, Limits,
+    RecordId, Result, Timestamp, Value, VartaError,
 };
 use varta_vql::{
     AggSpec, BinaryOp, CastType, Comparator, Expr, ScalarFunc, SortSpec, Statement, ValueExpr,
@@ -2420,7 +2420,7 @@ fn bind_insert_object(
         let final_val = match (fdef, &val, v) {
             (Some(fd), Value::String(s), ValueExpr::Literal(Value::String(_))) if fd.is_jsonb => {
                 if pg_quoted_literal_coercion {
-                    from_canonical_json_str(s, limits)?
+                    from_jsonb_str(s, limits)?
                 } else {
                     return Err(VartaError::type_error(
                         "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
@@ -2455,7 +2455,7 @@ fn bind_update_value_expr(
             if let Some(fdef) = schema.fields.get(target_col) {
                 if fdef.is_jsonb {
                     return if pg_quoted_literal_coercion {
-                        Ok(BoundValueExpr::Literal(from_canonical_json_str(s, limits)?))
+                        Ok(BoundValueExpr::Literal(from_jsonb_str(s, limits)?))
                     } else {
                         Err(VartaError::type_error(
                             "JSONB column requires explicit CAST(... AS JSONB) or typed parameter in Native SQL",
@@ -2569,9 +2569,11 @@ fn coerce_pg_quoted_literal(raw: &str, target: FieldType) -> Result<Value> {
             let ts = Timestamp::parse_pg_timestamp(trimmed)?;
             Ok(Value::Timestamp(ts))
         }
-        FieldType::Bytes | FieldType::Array | FieldType::Object | FieldType::Null => {
-            Ok(Value::String(raw.to_string()))
-        }
+        FieldType::Bytes
+        | FieldType::Array
+        | FieldType::Object
+        | FieldType::JsonNull
+        | FieldType::Null => Ok(Value::String(raw.to_string())),
     }
 }
 

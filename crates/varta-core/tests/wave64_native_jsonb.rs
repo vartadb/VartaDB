@@ -316,7 +316,7 @@ async fn wave64_jsonb_ddl_cast_operators_null_vs_missing_and_negatives() {
     assert_eq!(null_rows.len(), 1);
     assert_eq!(null_rows[0].get("has_a"), Some(&Value::Bool(true)));
     assert_eq!(null_rows[0].get("has_b"), Some(&Value::Bool(false)));
-    assert_eq!(null_rows[0].get("val_a"), Some(&Value::Null));
+    assert_eq!(null_rows[0].get("val_a"), Some(&Value::JsonNull));
     assert_eq!(null_rows[0].get("txt_a"), Some(&Value::Null));
     assert_eq!(null_rows[0].get("val_b"), Some(&Value::Null));
     assert_eq!(null_rows[0].get("txt_b"), Some(&Value::Null));

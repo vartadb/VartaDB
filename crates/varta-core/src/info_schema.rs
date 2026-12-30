@@ -731,7 +731,7 @@ fn pg_type_oid_for_field(ft: varta_types::FieldType) -> (i64, &'static str, i64)
         varta_types::FieldType::Timestamp => (1184, "timestamptz", 8),
         varta_types::FieldType::Bytes => (17, "bytea", -1),
         varta_types::FieldType::Array => (1009, "_text", -1),
-        varta_types::FieldType::Object => (3802, "jsonb", -1),
+        varta_types::FieldType::Object | varta_types::FieldType::JsonNull => (3802, "jsonb", -1),
         varta_types::FieldType::Null => (25, "text", -1),
     }
 }

@@ -344,6 +344,7 @@ fn map_adapter_type_to_mysql(ty: AdapterType) -> MySqlType {
 fn value_to_mysql_text(val: &Value) -> Option<String> {
     match val {
         Value::Null => None,
+        Value::JsonNull => Some("null".to_string()),
         Value::Bool(b) => Some(if *b { "1".to_string() } else { "0".to_string() }),
         Value::Int(i) => Some(i.to_string()),
         Value::Float(f) => Some(f.get().to_string()),

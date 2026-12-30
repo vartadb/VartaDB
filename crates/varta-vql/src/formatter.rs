@@ -545,7 +545,7 @@ fn format_object(map: &BTreeMap<String, ValueExpr>) -> String {
 
 fn format_value(v: &Value) -> String {
     match v {
-        Value::Null => "null".to_string(),
+        Value::Null | Value::JsonNull => "null".to_string(),
         Value::Bool(b) => {
             if *b {
                 "true".to_string()

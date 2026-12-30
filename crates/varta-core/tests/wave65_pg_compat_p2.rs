@@ -503,8 +503,8 @@ async fn w65_jsonb_exists_scalar_string_jsonb_set_and_json_null_caveat() {
         Some(&Value::String("platinum".to_string()))
     );
 
-    // Known ADR-0033 interim behavior: without Value::JsonNull, CAST('null' AS JSONB) equals SQL NULL.
-    let jnull_rows = rows_of(
+    // Wave 85 Track F (`Value::JsonNull`): CAST('null' AS JSONB) is distinct from SQL NULL.
+    let jnull_is_null = rows_of(
         sess.query_with_sql_dialect(
             "SELECT _id FROM w65_docs WHERE _id = 'jnull' AND payload IS NULL;",
             Params::new(),
@@ -513,7 +513,17 @@ async fn w65_jsonb_exists_scalar_string_jsonb_set_and_json_null_caveat() {
         .await
         .unwrap(),
     );
-    assert_eq!(jnull_rows.len(), 1);
+    assert_eq!(jnull_is_null.len(), 0);
+    let jnull_not_null = rows_of(
+        sess.query_with_sql_dialect(
+            "SELECT _id FROM w65_docs WHERE _id = 'jnull' AND payload IS NOT NULL;",
+            Params::new(),
+            SqlDialect::Postgres,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(jnull_not_null.len(), 1);
 
     // Negative controls for jsonb_set.
     for (bad_sql, expected_code) in [

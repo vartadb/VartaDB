@@ -9,8 +9,7 @@ use varta_engine_adapter::{
 };
 use varta_security::sha256_hex;
 use varta_types::{
-    from_canonical_json_str, to_canonical_json_string, Decimal, ErrorCode, FiniteF64, Limits,
-    Timestamp,
+    from_jsonb_str, to_plain_json_string, Decimal, ErrorCode, FiniteF64, Limits, Timestamp,
 };
 
 use crate::pipeline::{
@@ -193,7 +192,7 @@ fn cell_to_value_for_sql_type(cell: &CellValue, sql_type: &str) -> Result<Value,
             ))),
         },
         "JSON" => match cell {
-            CellValue::Text(s) => from_canonical_json_str(s, &Limits::default())
+            CellValue::Text(s) => from_jsonb_str(s, &Limits::default())
                 .map_err(|e| MigrateError::Target(e.to_string())),
             other => Err(MigrateError::Target(format!(
                 "cannot convert {other:?} to JSON"
@@ -214,6 +213,7 @@ fn cell_to_value_for_sql_type(cell: &CellValue, sql_type: &str) -> Result<Value,
 pub(crate) fn value_to_cell(v: &Value) -> CellValue {
     match v {
         Value::Null => CellValue::Null,
+        Value::JsonNull => CellValue::Text("null".to_string()),
         Value::Bool(b) => CellValue::Bool(*b),
         Value::Int(i) => CellValue::Int(*i),
         Value::Float(f) => CellValue::Text(f.get().to_string()),
@@ -221,7 +221,7 @@ pub(crate) fn value_to_cell(v: &Value) -> CellValue {
         Value::Timestamp(ts) => CellValue::Timestamp(format_timestamp_rfc3339_utc(*ts)),
         Value::String(s) => CellValue::Text(s.clone()),
         Value::Bytes(b) => CellValue::Bytes(b.clone()),
-        Value::Array(_) | Value::Object(_) => to_canonical_json_string(v)
+        Value::Array(_) | Value::Object(_) => to_plain_json_string(v)
             .map(CellValue::Text)
             .unwrap_or_else(|_| CellValue::Text(format!("{v:?}"))),
     }
