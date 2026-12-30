@@ -1,12 +1,8 @@
 name: W87 Alpha 3 Cross-Platform Qualification (Pinned d654cf7)
 
 on:
-  workflow_dispatch:
-    inputs:
-      engine_sha:
-        description: "Exact engine SHA under test"
-        required: true
-        default: "d654cf73cff59a4e297901794c521bc6ebf4adc2"
+  push:
+    branches: [p3/w85-alpha3-integration-candidate]
 
 permissions:
   contents: read
