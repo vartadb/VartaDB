@@ -1316,6 +1316,8 @@ struct ScaleTelemetryReport {
     post_rollback_sequences_verified: Option<bool>,
     post_rollback_sequence_checks: Vec<PostRollbackSequenceCheck>,
     cutover_final_state: Option<String>,
+    vdbk_v2_backup_verified: Option<bool>,
+    pitr_restore_verified: Option<bool>,
     pitr_cutover_verified: Option<bool>,
     pitr_pre_cutover_seq: Option<u64>,
     pitr_restored_commit_seq: Option<u64>,
@@ -1332,7 +1334,16 @@ struct PitrCutoverDrillReport {
     cutover_id: String,
     vdbk_v2_backup_verified: bool,
     vdbk_v2_manifest_sha256: Option<String>,
+    pitr_restore_verified: bool,
+    pitr_cutover_verified: bool,
     pre_cutover_seq: u64,
+    pre_cutover_wal_seq: Option<u64>,
+    pre_cutover_commit_seq_verified: Option<bool>,
+    pre_cutover_frames_copied: Option<u64>,
+    forensic_wal_seq: Option<u64>,
+    forensic_commit_seq_verified: Option<bool>,
+    forensic_frames_copied: Option<u64>,
+    rollback_active_write_endpoint_matches_source: bool,
     post_cutover_commit_seq: Option<u64>,
     rollback_target_commit_seq: Option<u64>,
     pitr_restored_commit_seq: u64,
@@ -1340,10 +1351,25 @@ struct PitrCutoverDrillReport {
     post_cutover_txn_disposition: Option<PostCutoverTxnDisposition>,
     post_ckpt_pitr_restore_verified: bool,
     post_ckpt_pre_cutover_seq: u64,
+    post_ckpt_checkpoint_commit_seq: Option<u64>,
+    post_ckpt_pre_cutover_wal_seq: Option<u64>,
+    post_ckpt_pre_cutover_commit_seq_verified: Option<bool>,
+    post_ckpt_pre_cutover_frames_copied: Option<u64>,
+    post_ckpt_forensic_wal_seq: Option<u64>,
+    post_ckpt_forensic_commit_seq_verified: Option<bool>,
+    post_ckpt_forensic_frames_copied: Option<u64>,
+    post_ckpt_rollback_endpoint_matches_source: bool,
     post_ckpt_restored_commit_seq: u64,
+    post_ckpt_restored_latest_commit_seq: u64,
     post_ckpt_vdbk_v2_manifest_sha256: Option<String>,
     post_ckpt_zero_seq_rejected: bool,
+    post_ckpt_pre_ckpt_boundary_rejected: Option<bool>,
     post_ckpt_future_seq_rejected: bool,
+    post_ckpt_manifest_vdb_tamper_rejected: bool,
+    post_ckpt_security_catalog_wrong_pw_rejected: bool,
+    post_ckpt_sequences_verified: bool,
+    post_ckpt_negative_constraints_passed: bool,
+    post_ckpt_duplicate_pk_idempotent_passed: bool,
     post_ckpt_restored_reconciliation_passed: bool,
     post_ckpt_row_absent: bool,
     uncheckpointed_pitr_drill_verified: bool,
@@ -1352,6 +1378,7 @@ struct PitrCutoverDrillReport {
     wrong_key_rejected: bool,
     future_seq_rejected: bool,
     corrupt_manifest_rejected: bool,
+    manifest_vdb_tamper_rejected: bool,
     source_drift_rejected: bool,
     restored_reconciliation_passed: bool,
     post_cutover_row_absent: bool,
@@ -3958,12 +3985,22 @@ async fn run_cutover_and_rollback_drill(
 
 struct PostCkptPitrPending {
     pre_cutover_seq: u64,
+    checkpoint_commit_seq: Option<u64>,
+    pre_cutover_wal_seq: Option<u64>,
+    pre_cutover_commit_seq_verified: Option<bool>,
+    pre_cutover_frames_copied: Option<u64>,
+    forensic_wal_seq: Option<u64>,
+    forensic_commit_seq_verified: Option<bool>,
+    forensic_frames_copied: Option<u64>,
+    rollback_endpoint_matches_source: bool,
     restored_commit_seq: u64,
     vdbk_v2_manifest_sha256: Option<String>,
     wrong_key_rejected: bool,
     zero_seq_rejected: bool,
+    pre_ckpt_boundary_rejected: Option<bool>,
     future_seq_rejected: bool,
     corrupt_manifest_rejected: bool,
+    manifest_vdb_tamper_rejected: bool,
     source_drift_rejected: bool,
     pre_bak_dir: PathBuf,
     forensic_dir: PathBuf,
@@ -3973,17 +4010,163 @@ struct PostCkptPitrPending {
 
 struct PostCkptPitrCheck {
     pre_cutover_seq: u64,
+    checkpoint_commit_seq: Option<u64>,
+    pre_cutover_wal_seq: Option<u64>,
+    pre_cutover_commit_seq_verified: Option<bool>,
+    pre_cutover_frames_copied: Option<u64>,
+    forensic_wal_seq: Option<u64>,
+    forensic_commit_seq_verified: Option<bool>,
+    forensic_frames_copied: Option<u64>,
+    rollback_endpoint_matches_source: bool,
     restored_commit_seq: u64,
+    restored_latest_commit_seq: u64,
     vdbk_v2_manifest_sha256: Option<String>,
     wrong_key_rejected: bool,
     zero_seq_rejected: bool,
+    pre_ckpt_boundary_rejected: Option<bool>,
     future_seq_rejected: bool,
     corrupt_manifest_rejected: bool,
+    manifest_vdb_tamper_rejected: bool,
     source_drift_rejected: bool,
+    security_catalog_wrong_pw_rejected: bool,
+    sequences_verified: bool,
+    negative_constraints_passed: bool,
+    duplicate_pk_idempotent_passed: bool,
     restored_reconciliation_passed: bool,
     post_cutover_row_absent: bool,
     restore_verified: bool,
     started_at: Instant,
+}
+
+fn copy_vdbk_with_tampered_manifest(
+    src_vdbk_dir: &Path,
+    dst_vdbk_dir: &Path,
+) -> std::io::Result<()> {
+    if dst_vdbk_dir.exists() {
+        std::fs::remove_dir_all(dst_vdbk_dir)?;
+    }
+    std::fs::create_dir_all(dst_vdbk_dir)?;
+    let mut found_manifest = false;
+    for entry in std::fs::read_dir(src_vdbk_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        if !src_path.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let dst_path = dst_vdbk_dir.join(&name);
+        if name == "manifest.vdb" {
+            let mut bytes = std::fs::read(&src_path)?;
+            assert!(
+                !bytes.is_empty(),
+                "manifest.vdb must be non-empty before tamper test"
+            );
+            let flip_idx = if bytes.len() >= 2 { bytes.len() - 2 } else { 0 };
+            bytes[flip_idx] ^= 0x5A;
+            std::fs::write(&dst_path, &bytes)?;
+            found_manifest = true;
+        } else if std::fs::hard_link(&src_path, &dst_path).is_err() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    assert!(found_manifest, "src_vdbk_dir missing manifest.vdb");
+    Ok(())
+}
+
+async fn count_varta_rows(session: &mut AdapterSession, table: &str) -> i64 {
+    let res = session
+        .execute_sql(
+            &format!("SELECT COUNT(*) AS c FROM {table};"),
+            Params::new(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("COUNT(*) on '{table}' failed: {e}"));
+    match res {
+        AdapterQueryResult::Rows { rows, .. } => match rows[0].values().next() {
+            Some(Value::Int(c)) => *c,
+            other => panic!("unexpected COUNT(*) value for '{table}': {other:?}"),
+        },
+        other => panic!("unexpected COUNT(*) result for '{table}': {other:?}"),
+    }
+}
+
+async fn verify_duplicate_pk_and_idempotency(
+    psql: &mut PsqlSession,
+    session: &mut AdapterSession,
+    profile: AppProfile,
+) -> bool {
+    let spec = &active_table_specs(profile)[0];
+    let sample_rows = fetch_pg_batch(psql, spec, 0, 1);
+    assert!(
+        !sample_rows.is_empty(),
+        "expected at least 1 PG16 row in '{}' for duplicate-PK/idempotency check",
+        spec.name
+    );
+    let obj = sample_rows[0].as_object().expect("json row object");
+    let id = obj["id"].as_i64().expect("row id");
+    let count_before = count_varta_rows(session, spec.name).await;
+
+    let col_names: Vec<&str> = std::iter::once("_id")
+        .chain(spec.columns.iter().map(|c| c.name))
+        .collect();
+    let placeholders: Vec<String> = (1..=col_names.len()).map(|n| format!("${n}")).collect();
+    let strict_insert_sql = format!(
+        "INSERT INTO {} ({}) VALUES ({});",
+        spec.name,
+        col_names.join(", "),
+        placeholders.join(", ")
+    );
+
+    let build_params = |pk: String| {
+        let mut params = Params::new();
+        params.insert("1".to_string(), Value::String(pk));
+        for (idx, col) in spec.columns.iter().enumerate() {
+            let jv = obj.get(col.name).unwrap_or(&JsonValue::Null);
+            let val = json_to_value(jv, col.kind);
+            params.insert((idx + 2).to_string(), val);
+        }
+        params
+    };
+
+    // 1. Duplicate primary key (_id) without ON CONFLICT must fail closed.
+    let dup_pk_res = session
+        .execute_sql(
+            &strict_insert_sql,
+            build_params(format!("pk:{}:{id}", spec.name)),
+        )
+        .await;
+    let dup_pk_rejected = dup_pk_res.is_err();
+    assert!(
+        dup_pk_rejected,
+        "duplicate primary key insert on '{}' id={id} must fail closed after PITR restore",
+        spec.name
+    );
+
+    // 2. Duplicate unique `id` with fresh `_id` must fail closed (proves UNIQUE INDEX survived PITR).
+    let dup_id_res = session
+        .execute_sql(
+            &strict_insert_sql,
+            build_params(format!("probe-pitr-dup-id:{}:{id}", spec.name)),
+        )
+        .await;
+    let dup_id_rejected = dup_id_res.is_err();
+    assert!(
+        dup_id_rejected,
+        "duplicate unique id index insert on '{}' id={id} must fail closed after PITR restore",
+        spec.name
+    );
+
+    // 3. Idempotent re-insert via ON CONFLICT (_id) DO NOTHING must succeed without changing row count.
+    let _ = insert_batch(session, spec, &sample_rows).await;
+    let count_after = count_varta_rows(session, spec.name).await;
+    let idempotent_ok = count_before == count_after;
+    assert!(
+        idempotent_ok,
+        "idempotent ON CONFLICT (_id) DO NOTHING changed row count on '{}': before={count_before} after={count_after}",
+        spec.name
+    );
+
+    dup_pk_rejected && dup_id_rejected && idempotent_ok
 }
 
 async fn insert_post_cutover_pitr_rows(session: &mut AdapterSession, profile: AppProfile) {
@@ -4091,6 +4274,19 @@ async fn run_pitr_post_ckpt_restore_check(
         .pre_cutover_seq
         .expect("prepared post-ckpt pre_cutover_seq must be present");
     assert_eq!(prepared.rollback_target_commit_seq, Some(pre_seq));
+    assert!(
+        prepared.pre_cutover_wal_seq.is_some(),
+        "prepared post-ckpt pre_cutover_wal_seq must be present"
+    );
+    assert_eq!(
+        prepared.pre_cutover_commit_seq_verified,
+        Some(true),
+        "prepared post-ckpt pre_cutover_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        prepared.pre_cutover_frames_copied.is_some(),
+        "prepared post-ckpt pre_cutover_frames_copied must be present"
+    );
     assert_eq!(
         prepared.production_migration_authorization,
         PRODUCTION_MIGRATION_STATUS
@@ -4250,6 +4446,53 @@ async fn run_pitr_post_ckpt_restore_check(
         "future commit_seq must fail closed with NotFound on post-ckpt backup, got: {future_res:?}"
     );
 
+    // Negative control B3: invalid pre-checkpoint boundary (0 < target < checkpoint_commit_seq).
+    let pre_ckpt_boundary_rejected = if let Some(ckpt_cs) =
+        prepared.pre_cutover_checkpoint_commit_seq
+    {
+        if ckpt_cs > 1 {
+            let below_floor = ckpt_cs - 1;
+            let pre_ckpt_res = restore_pitr_to_commit_seq(
+                &pre_vdbk_dir,
+                &neg_dir,
+                Some(&bak_key),
+                Some(&restore_key),
+                below_floor,
+                false,
+            );
+            let rejected = matches!(pre_ckpt_res, Err(ref e) if e.code == ErrorCode::NotFound)
+                && !neg_dir.exists();
+            assert!(
+                rejected,
+                "pre-checkpoint target CommitSeq({below_floor}) < checkpoint_commit_seq({ckpt_cs}) must fail closed with NotFound, got: {pre_ckpt_res:?}"
+            );
+            Some(rejected)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Negative control C2: direct on-disk vdbk_v2/manifest.vdb tamper on a copied backup dir.
+    let tampered_vdbk_dir = cli.output_dir.join("pitr_post_ckpt_tampered_vdbk");
+    copy_vdbk_with_tampered_manifest(&pre_vdbk_dir, &tampered_vdbk_dir)
+        .expect("copy post-ckpt vdbk_v2 dir with tampered manifest.vdb");
+    let vdb_tamper_res = restore_pitr_to_commit_seq(
+        &tampered_vdbk_dir,
+        &neg_dir,
+        Some(&bak_key),
+        Some(&restore_key),
+        pre_seq,
+        false,
+    );
+    let _ = std::fs::remove_dir_all(&tampered_vdbk_dir);
+    let manifest_vdb_tamper_rejected = vdb_tamper_res.is_err() && !neg_dir.exists();
+    assert!(
+        manifest_vdb_tamper_rejected,
+        "direct on-disk vdbk_v2/manifest.vdb tamper must fail closed, got: {vdb_tamper_res:?}"
+    );
+
     // Positive RC11 ADR-0040 post-checkpoint targeted PITR rollback on the real checkpointed
     // migration DB: forensic VDBK v2 backup + restore_pitr_to_commit_seq back to exact pre_seq.
     let rollback = execute_rollback_with_pitr(
@@ -4273,6 +4516,40 @@ async fn run_pitr_post_ckpt_restore_check(
     assert!(rollback.manifest.pitr_restore_verified);
     assert_eq!(rollback.manifest.pitr_restored_commit_seq, Some(pre_seq));
     assert_eq!(rollback.manifest.rollback_target_commit_seq, Some(pre_seq));
+    let rollback_endpoint_matches_source = rollback.manifest.active_write_endpoint
+        == rollback.manifest.source_endpoint
+        && rollback.manifest.source_endpoint == "pg://synthetic-pg16.local/scale";
+    assert!(
+        rollback_endpoint_matches_source,
+        "post-ckpt rollback active_write_endpoint ({}) must match source_endpoint ({})",
+        rollback.manifest.active_write_endpoint, rollback.manifest.source_endpoint
+    );
+    assert!(
+        rollback.manifest.pre_cutover_wal_seq.is_some(),
+        "post-ckpt rollback manifest pre_cutover_wal_seq must be present"
+    );
+    assert_eq!(
+        rollback.manifest.pre_cutover_commit_seq_verified,
+        Some(true),
+        "post-ckpt rollback manifest pre_cutover_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        rollback.manifest.pre_cutover_frames_copied.is_some(),
+        "post-ckpt rollback manifest pre_cutover_frames_copied must be present"
+    );
+    assert!(
+        rollback.manifest.forensic_wal_seq.is_some(),
+        "post-ckpt rollback manifest forensic_wal_seq must be present"
+    );
+    assert_eq!(
+        rollback.manifest.forensic_commit_seq_verified,
+        Some(true),
+        "post-ckpt rollback manifest forensic_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        rollback.manifest.forensic_frames_copied.is_some(),
+        "post-ckpt rollback manifest forensic_frames_copied must be present"
+    );
     assert!(matches!(
         rollback.manifest.post_cutover_txns_preserved_or_isolated,
         Some(PostCutoverTxnDisposition::IsolatedToForensicVdbkBackup { .. })
@@ -4288,12 +4565,22 @@ async fn run_pitr_post_ckpt_restore_check(
 
     PostCkptPitrPending {
         pre_cutover_seq: pre_seq,
+        checkpoint_commit_seq: rollback.manifest.pre_cutover_checkpoint_commit_seq,
+        pre_cutover_wal_seq: rollback.manifest.pre_cutover_wal_seq,
+        pre_cutover_commit_seq_verified: rollback.manifest.pre_cutover_commit_seq_verified,
+        pre_cutover_frames_copied: rollback.manifest.pre_cutover_frames_copied,
+        forensic_wal_seq: rollback.manifest.forensic_wal_seq,
+        forensic_commit_seq_verified: rollback.manifest.forensic_commit_seq_verified,
+        forensic_frames_copied: rollback.manifest.forensic_frames_copied,
+        rollback_endpoint_matches_source,
         restored_commit_seq: rollback.restored_commit_seq,
         vdbk_v2_manifest_sha256: prepared.vdbk_v2_manifest_sha256,
         wrong_key_rejected,
         zero_seq_rejected,
+        pre_ckpt_boundary_rejected,
         future_seq_rejected,
         corrupt_manifest_rejected,
+        manifest_vdb_tamper_rejected,
         source_drift_rejected,
         pre_bak_dir,
         forensic_dir,
@@ -4305,6 +4592,7 @@ async fn run_pitr_post_ckpt_restore_check(
 async fn verify_post_ckpt_pitr_restored_db(
     cli: &CliArgs,
     psql: &mut PsqlSession,
+    source_bounds: &BTreeMap<String, TableSnapshotBounds>,
     pre_recon: &ReconciliationReport,
     pending: PostCkptPitrPending,
 ) -> PostCkptPitrCheck {
@@ -4322,6 +4610,24 @@ async fn verify_post_ckpt_pitr_restored_db(
     let rst_adapter = ExperimentalEngineAdapter::open(rst_cfg, budgets)
         .await
         .expect("reopen post-checkpoint ADR-0040 PITR-restored encrypted DB");
+
+    // Security catalog survival check (negative wrong-password auth rejection without re-bootstrap).
+    let wrong_pw_res = rst_adapter
+        .open_session(
+            Credentials {
+                username: "migrator".to_string(),
+                password: SecretString::new("wrong-pitr-pass".to_string()),
+            },
+            None,
+            None,
+        )
+        .await;
+    let security_catalog_wrong_pw_rejected = wrong_pw_res.is_err();
+    assert!(
+        security_catalog_wrong_pw_rejected,
+        "wrong password must be rejected by restored security catalog without re-bootstrap"
+    );
+
     let mut rst_sess = rst_adapter
         .open_session(
             Credentials {
@@ -4333,10 +4639,11 @@ async fn verify_post_ckpt_pitr_restored_db(
         )
         .await
         .expect("open session on post-ckpt PITR-restored DB without re-bootstrap");
+    // Verify latest_commit_seq BEFORE any probe writes.
+    let restored_latest_commit_seq = rst_sess.metrics().latest_commit_seq;
     assert_eq!(
-        rst_sess.metrics().latest_commit_seq,
-        pending.pre_cutover_seq,
-        "post-ckpt PITR-restored DB latest_commit_seq must equal pre_cutover_seq"
+        restored_latest_commit_seq, pending.pre_cutover_seq,
+        "post-ckpt PITR-restored DB latest_commit_seq must equal pre_cutover_seq before probe writes"
     );
 
     let mut restored_telemetry = Vec::new();
@@ -4402,6 +4709,26 @@ async fn verify_post_ckpt_pitr_restored_db(
         "post-cutover row must be absent after post-ckpt ADR-0040 restore_pitr_to_commit_seq rollback"
     );
 
+    // Explicit sequence verification (beebly_audit_seq is at STANDALONE_SEQ_EXPECTED_NEXT + 5
+    // both with and without --run-cutover-drill: step 4 consumes 5010, and step 5 restores to 5015).
+    let seq_checks =
+        verify_post_rollback_sequences(psql, &mut rst_sess, cli.profile, source_bounds).await;
+    let sequences_verified = !seq_checks.is_empty() && seq_checks.iter().all(|c| c.matched);
+    assert!(
+        sequences_verified,
+        "post-ckpt PITR-restored sequences verification failed"
+    );
+
+    // Explicit index/constraint negative probes & duplicate-PK/unique-index/idempotency check.
+    run_negative_constraint_probes(&mut rst_sess, cli.profile).await;
+    let negative_constraints_passed = true;
+    let duplicate_pk_idempotent_passed =
+        verify_duplicate_pk_and_idempotency(psql, &mut rst_sess, cli.profile).await;
+    assert!(
+        duplicate_pk_idempotent_passed,
+        "post-ckpt PITR-restored duplicate-PK/unique-index/idempotency check failed"
+    );
+
     let _ = rst_sess.logout();
     rst_adapter.engine().shutdown_and_wait().await;
     if !cli.keep_target {
@@ -4411,6 +4738,11 @@ async fn verify_post_ckpt_pitr_restored_db(
     }
 
     let restore_verified = pending.restored_commit_seq == pending.pre_cutover_seq
+        && restored_latest_commit_seq == pending.pre_cutover_seq
+        && security_catalog_wrong_pw_rejected
+        && sequences_verified
+        && negative_constraints_passed
+        && duplicate_pk_idempotent_passed
         && restored_reconciliation_passed
         && post_cutover_row_absent;
     assert!(
@@ -4419,24 +4751,56 @@ async fn verify_post_ckpt_pitr_restored_db(
     );
     println!(
         "POST_CKPT_PITR_RESTORE_PASS profile={} pre_cutover_seq={} restored_seq={} \
-         contract=ADR-0040 wrong_key_rejected=true zero_seq_rejected=true \
-         future_seq_rejected=true corrupt_manifest_rejected=true source_drift_rejected=true \
-         restored_reconciled=true post_cutover_row_absent=true tables_verified={}",
+         checkpoint_commit_seq={:?} contract=ADR-0040 wrong_key_rejected={} zero_seq_rejected={} \
+         pre_ckpt_boundary_rejected={:?} future_seq_rejected={} corrupt_manifest_rejected={} \
+         manifest_vdb_tamper_rejected={} source_drift_rejected={} \
+         security_catalog_wrong_pw_rejected={} sequences_verified={} \
+         negative_constraints_passed={} duplicate_pk_idempotent_passed={} \
+         restored_reconciled={} post_cutover_row_absent={} tables_verified={}",
         cli.profile.as_str(),
         pending.pre_cutover_seq,
         pending.restored_commit_seq,
+        pending.checkpoint_commit_seq,
+        pending.wrong_key_rejected,
+        pending.zero_seq_rejected,
+        pending.pre_ckpt_boundary_rejected,
+        pending.future_seq_rejected,
+        pending.corrupt_manifest_rejected,
+        pending.manifest_vdb_tamper_rejected,
+        pending.source_drift_rejected,
+        security_catalog_wrong_pw_rejected,
+        sequences_verified,
+        negative_constraints_passed,
+        duplicate_pk_idempotent_passed,
+        restored_reconciliation_passed,
+        post_cutover_row_absent,
         restored_telemetry.len()
     );
 
     PostCkptPitrCheck {
         pre_cutover_seq: pending.pre_cutover_seq,
+        checkpoint_commit_seq: pending.checkpoint_commit_seq,
+        pre_cutover_wal_seq: pending.pre_cutover_wal_seq,
+        pre_cutover_commit_seq_verified: pending.pre_cutover_commit_seq_verified,
+        pre_cutover_frames_copied: pending.pre_cutover_frames_copied,
+        forensic_wal_seq: pending.forensic_wal_seq,
+        forensic_commit_seq_verified: pending.forensic_commit_seq_verified,
+        forensic_frames_copied: pending.forensic_frames_copied,
+        rollback_endpoint_matches_source: pending.rollback_endpoint_matches_source,
         restored_commit_seq: pending.restored_commit_seq,
+        restored_latest_commit_seq,
         vdbk_v2_manifest_sha256: pending.vdbk_v2_manifest_sha256,
         wrong_key_rejected: pending.wrong_key_rejected,
         zero_seq_rejected: pending.zero_seq_rejected,
+        pre_ckpt_boundary_rejected: pending.pre_ckpt_boundary_rejected,
         future_seq_rejected: pending.future_seq_rejected,
         corrupt_manifest_rejected: pending.corrupt_manifest_rejected,
+        manifest_vdb_tamper_rejected: pending.manifest_vdb_tamper_rejected,
         source_drift_rejected: pending.source_drift_rejected,
+        security_catalog_wrong_pw_rejected,
+        sequences_verified,
+        negative_constraints_passed,
+        duplicate_pk_idempotent_passed,
         restored_reconciliation_passed,
         post_cutover_row_absent,
         restore_verified,
@@ -4620,6 +4984,19 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         .pre_cutover_seq
         .expect("prepared pre_cutover_seq must be present");
     assert_eq!(prepared.rollback_target_commit_seq, Some(pre_seq));
+    assert!(
+        prepared.pre_cutover_wal_seq.is_some(),
+        "prepared sibling pre_cutover_wal_seq must be present"
+    );
+    assert_eq!(
+        prepared.pre_cutover_commit_seq_verified,
+        Some(true),
+        "prepared sibling pre_cutover_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        prepared.pre_cutover_frames_copied.is_some(),
+        "prepared sibling pre_cutover_frames_copied must be present"
+    );
     assert_eq!(
         prepared.production_migration_authorization,
         PRODUCTION_MIGRATION_STATUS
@@ -4736,6 +5113,25 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         "tampered VDBK v2 manifest SHA-256 must fail closed, got: {corrupt_res:?}"
     );
 
+    // Negative control C2: direct on-disk vdbk_v2/manifest.vdb tamper on a copied sibling backup dir.
+    let sibling_tampered_vdbk_dir = cli.output_dir.join("pitr_tampered_vdbk");
+    copy_vdbk_with_tampered_manifest(&pre_vdbk_dir, &sibling_tampered_vdbk_dir)
+        .expect("copy sibling vdbk_v2 dir with tampered manifest.vdb");
+    let sibling_vdb_tamper_res = restore_pitr_to_commit_seq(
+        &sibling_tampered_vdbk_dir,
+        &neg_dir,
+        Some(&bak_key),
+        Some(&restore_key),
+        pre_seq,
+        false,
+    );
+    let _ = std::fs::remove_dir_all(&sibling_tampered_vdbk_dir);
+    let sibling_manifest_vdb_tamper_rejected = sibling_vdb_tamper_res.is_err() && !neg_dir.exists();
+    assert!(
+        sibling_manifest_vdb_tamper_rejected,
+        "direct on-disk sibling vdbk_v2/manifest.vdb tamper must fail closed, got: {sibling_vdb_tamper_res:?}"
+    );
+
     // Negative control D: source drift (tampered source_sha256) fails closed before rollback.
     let mut drifted_src = post_recon.clone();
     drifted_src.tables[0].source_sha256 = "0".repeat(64);
@@ -4785,6 +5181,40 @@ async fn run_uncheckpointed_pitr_cutover_drill(
     assert!(rollback.manifest.pitr_restore_verified);
     assert_eq!(rollback.manifest.pitr_restored_commit_seq, Some(pre_seq));
     assert_eq!(rollback.manifest.rollback_target_commit_seq, Some(pre_seq));
+    let rollback_active_write_endpoint_matches_source = rollback.manifest.active_write_endpoint
+        == rollback.manifest.source_endpoint
+        && rollback.manifest.source_endpoint == "pg://synthetic-pg16.local/scale";
+    assert!(
+        rollback_active_write_endpoint_matches_source,
+        "sibling rollback active_write_endpoint ({}) must match source_endpoint ({})",
+        rollback.manifest.active_write_endpoint, rollback.manifest.source_endpoint
+    );
+    assert!(
+        rollback.manifest.pre_cutover_wal_seq.is_some(),
+        "sibling rollback manifest pre_cutover_wal_seq must be present"
+    );
+    assert_eq!(
+        rollback.manifest.pre_cutover_commit_seq_verified,
+        Some(true),
+        "sibling rollback manifest pre_cutover_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        rollback.manifest.pre_cutover_frames_copied.is_some(),
+        "sibling rollback manifest pre_cutover_frames_copied must be present"
+    );
+    assert!(
+        rollback.manifest.forensic_wal_seq.is_some(),
+        "sibling rollback manifest forensic_wal_seq must be present"
+    );
+    assert_eq!(
+        rollback.manifest.forensic_commit_seq_verified,
+        Some(true),
+        "sibling rollback manifest forensic_commit_seq_verified must be Some(true)"
+    );
+    assert!(
+        rollback.manifest.forensic_frames_copied.is_some(),
+        "sibling rollback manifest forensic_frames_copied must be present"
+    );
     assert!(matches!(
         rollback.manifest.post_cutover_txns_preserved_or_isolated,
         Some(PostCutoverTxnDisposition::IsolatedToForensicVdbkBackup { .. })
@@ -4810,6 +5240,11 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         )
         .await
         .expect("open session on PITR-restored sibling DB without re-bootstrap");
+    assert_eq!(
+        rst_sess.metrics().latest_commit_seq,
+        pre_seq,
+        "PITR-restored sibling DB latest_commit_seq must equal pre_cutover_seq"
+    );
 
     let mut restored_telemetry = Vec::new();
     for (spec, pre_t) in specs.iter().zip(pre_tables.iter()) {
@@ -4884,18 +5319,64 @@ async fn run_uncheckpointed_pitr_cutover_drill(
     let wrong_key_rejected = post_ckpt.wrong_key_rejected && sibling_wrong_key_rejected;
     let corrupt_manifest_rejected =
         post_ckpt.corrupt_manifest_rejected && sibling_corrupt_manifest_rejected;
+    let manifest_vdb_tamper_rejected =
+        post_ckpt.manifest_vdb_tamper_rejected && sibling_manifest_vdb_tamper_rejected;
     let source_drift_rejected = post_ckpt.source_drift_rejected && sibling_source_drift_rejected;
     let uncheckpointed_pitr_drill_verified = rollback.manifest.vdbk_v2_backup_verified
         && rollback.restored_commit_seq == pre_seq
+        && rollback_active_write_endpoint_matches_source
         && restored_reconciliation_passed
         && post_cutover_row_absent;
+    let vdbk_v2_backup_verified = rollback.manifest.vdbk_v2_backup_verified;
+    let pitr_restore_verified = post_ckpt.restore_verified && uncheckpointed_pitr_drill_verified;
+    let passed = post_ckpt.restore_verified
+        && post_ckpt.rollback_endpoint_matches_source
+        && post_ckpt.zero_seq_rejected
+        && post_ckpt.pre_ckpt_boundary_rejected != Some(false)
+        && post_ckpt.future_seq_rejected
+        && post_ckpt.manifest_vdb_tamper_rejected
+        && post_ckpt.security_catalog_wrong_pw_rejected
+        && post_ckpt.sequences_verified
+        && post_ckpt.negative_constraints_passed
+        && post_ckpt.duplicate_pk_idempotent_passed
+        && post_ckpt.restored_reconciliation_passed
+        && post_ckpt.post_cutover_row_absent
+        && uncheckpointed_pitr_drill_verified
+        && vdbk_v2_backup_verified
+        && pitr_restore_verified
+        && wrong_key_rejected
+        && future_seq_rejected
+        && corrupt_manifest_rejected
+        && manifest_vdb_tamper_rejected
+        && source_drift_rejected
+        && rollback.manifest.pre_cutover_wal_seq.is_some()
+        && rollback.manifest.pre_cutover_commit_seq_verified == Some(true)
+        && rollback.manifest.pre_cutover_frames_copied.is_some()
+        && rollback.manifest.forensic_wal_seq.is_some()
+        && rollback.manifest.forensic_commit_seq_verified == Some(true)
+        && rollback.manifest.forensic_frames_copied.is_some()
+        && post_ckpt.pre_cutover_wal_seq.is_some()
+        && post_ckpt.pre_cutover_commit_seq_verified == Some(true)
+        && post_ckpt.pre_cutover_frames_copied.is_some()
+        && post_ckpt.forensic_wal_seq.is_some()
+        && post_ckpt.forensic_commit_seq_verified == Some(true)
+        && post_ckpt.forensic_frames_copied.is_some();
 
     let report = PitrCutoverDrillReport {
         app_profile: cli.profile.as_str(),
         cutover_id,
-        vdbk_v2_backup_verified: rollback.manifest.vdbk_v2_backup_verified,
+        vdbk_v2_backup_verified,
         vdbk_v2_manifest_sha256: rollback.manifest.vdbk_v2_manifest_sha256,
+        pitr_restore_verified,
+        pitr_cutover_verified: passed,
         pre_cutover_seq: pre_seq,
+        pre_cutover_wal_seq: rollback.manifest.pre_cutover_wal_seq,
+        pre_cutover_commit_seq_verified: rollback.manifest.pre_cutover_commit_seq_verified,
+        pre_cutover_frames_copied: rollback.manifest.pre_cutover_frames_copied,
+        forensic_wal_seq: rollback.manifest.forensic_wal_seq,
+        forensic_commit_seq_verified: rollback.manifest.forensic_commit_seq_verified,
+        forensic_frames_copied: rollback.manifest.forensic_frames_copied,
+        rollback_active_write_endpoint_matches_source,
         post_cutover_commit_seq: rollback.manifest.post_cutover_commit_seq,
         rollback_target_commit_seq: rollback.manifest.rollback_target_commit_seq,
         pitr_restored_commit_seq: rollback.restored_commit_seq,
@@ -4903,10 +5384,25 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         post_cutover_txn_disposition: rollback.manifest.post_cutover_txns_preserved_or_isolated,
         post_ckpt_pitr_restore_verified: post_ckpt.restore_verified,
         post_ckpt_pre_cutover_seq: post_ckpt.pre_cutover_seq,
+        post_ckpt_checkpoint_commit_seq: post_ckpt.checkpoint_commit_seq,
+        post_ckpt_pre_cutover_wal_seq: post_ckpt.pre_cutover_wal_seq,
+        post_ckpt_pre_cutover_commit_seq_verified: post_ckpt.pre_cutover_commit_seq_verified,
+        post_ckpt_pre_cutover_frames_copied: post_ckpt.pre_cutover_frames_copied,
+        post_ckpt_forensic_wal_seq: post_ckpt.forensic_wal_seq,
+        post_ckpt_forensic_commit_seq_verified: post_ckpt.forensic_commit_seq_verified,
+        post_ckpt_forensic_frames_copied: post_ckpt.forensic_frames_copied,
+        post_ckpt_rollback_endpoint_matches_source: post_ckpt.rollback_endpoint_matches_source,
         post_ckpt_restored_commit_seq: post_ckpt.restored_commit_seq,
+        post_ckpt_restored_latest_commit_seq: post_ckpt.restored_latest_commit_seq,
         post_ckpt_vdbk_v2_manifest_sha256: post_ckpt.vdbk_v2_manifest_sha256,
         post_ckpt_zero_seq_rejected: post_ckpt.zero_seq_rejected,
+        post_ckpt_pre_ckpt_boundary_rejected: post_ckpt.pre_ckpt_boundary_rejected,
         post_ckpt_future_seq_rejected: post_ckpt.future_seq_rejected,
+        post_ckpt_manifest_vdb_tamper_rejected: post_ckpt.manifest_vdb_tamper_rejected,
+        post_ckpt_security_catalog_wrong_pw_rejected: post_ckpt.security_catalog_wrong_pw_rejected,
+        post_ckpt_sequences_verified: post_ckpt.sequences_verified,
+        post_ckpt_negative_constraints_passed: post_ckpt.negative_constraints_passed,
+        post_ckpt_duplicate_pk_idempotent_passed: post_ckpt.duplicate_pk_idempotent_passed,
         post_ckpt_restored_reconciliation_passed: post_ckpt.restored_reconciliation_passed,
         post_ckpt_row_absent: post_ckpt.post_cutover_row_absent,
         uncheckpointed_pitr_drill_verified,
@@ -4915,6 +5411,7 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         wrong_key_rejected,
         future_seq_rejected: post_ckpt.future_seq_rejected && future_seq_rejected,
         corrupt_manifest_rejected,
+        manifest_vdb_tamper_rejected,
         source_drift_rejected,
         restored_reconciliation_passed,
         post_cutover_row_absent,
@@ -4922,31 +5419,39 @@ async fn run_uncheckpointed_pitr_cutover_drill(
         production_migration_authorization: PRODUCTION_MIGRATION_STATUS,
         sessions_management_status: SESSIONS_MANAGEMENT_STATUS,
         elapsed_ms: post_ckpt.started_at.elapsed().as_millis(),
-        passed: post_ckpt.restore_verified
-            && post_ckpt.zero_seq_rejected
-            && post_ckpt.future_seq_rejected
-            && post_ckpt.restored_reconciliation_passed
-            && post_ckpt.post_cutover_row_absent
-            && uncheckpointed_pitr_drill_verified
-            && wrong_key_rejected
-            && future_seq_rejected
-            && corrupt_manifest_rejected
-            && source_drift_rejected,
+        passed,
     };
     let report_path = cli.output_dir.join("pitr_cutover_report.json");
     atomic_write_json_fsync(&report_path, &report).expect("write pitr_cutover_report.json");
     assert!(report.passed, "PITR cutover drill report failed");
     println!(
         "VDBK_PITR_CUTOVER_ROLLBACK_PASS profile={} pre_cutover_seq={} restored_seq={} \
-         post_ckpt_pitr_restore_verified=true post_ckpt_zero_seq_rejected=true \
-         post_ckpt_future_seq_rejected=true uncheckpointed_pitr_drill_verified=true \
-         uncheckpointed_sibling_rows={} wrong_key_rejected=true future_seq_rejected=true \
-         corrupt_manifest_rejected=true source_drift_rejected=true restored_reconciled=true \
-         post_cutover_row_absent=true tables_verified={}",
+         vdbk_v2_backup_verified={} pitr_restore_verified={} pitr_cutover_verified={} \
+         post_ckpt_pitr_restore_verified={} post_ckpt_zero_seq_rejected={} \
+         post_ckpt_pre_ckpt_boundary_rejected={:?} post_ckpt_future_seq_rejected={} \
+         uncheckpointed_pitr_drill_verified={} uncheckpointed_sibling_rows={} \
+         wrong_key_rejected={} future_seq_rejected={} corrupt_manifest_rejected={} \
+         manifest_vdb_tamper_rejected={} source_drift_rejected={} restored_reconciled={} \
+         post_cutover_row_absent={} tables_verified={}",
         report.app_profile,
         report.pre_cutover_seq,
         report.pitr_restored_commit_seq,
+        report.vdbk_v2_backup_verified,
+        report.pitr_restore_verified,
+        report.pitr_cutover_verified,
+        report.post_ckpt_pitr_restore_verified,
+        report.post_ckpt_zero_seq_rejected,
+        report.post_ckpt_pre_ckpt_boundary_rejected,
+        report.post_ckpt_future_seq_rejected,
+        report.uncheckpointed_pitr_drill_verified,
         report.uncheckpointed_sibling_rows_seeded,
+        report.wrong_key_rejected,
+        report.future_seq_rejected,
+        report.corrupt_manifest_rejected,
+        report.manifest_vdb_tamper_rejected,
+        report.source_drift_rejected,
+        report.restored_reconciliation_passed,
+        report.post_cutover_row_absent,
         report.tables_verified
     );
     report
@@ -5452,20 +5957,32 @@ async fn main() {
     let _ = session.logout();
     adapter.engine().shutdown_and_wait().await;
 
-    let (pitr_cutover_verified, pitr_pre_cutover_seq, pitr_restored_commit_seq) =
-        if let Some(pending) = post_ckpt_pending {
-            let post_ckpt =
-                verify_post_ckpt_pitr_restored_db(&cli, &mut psql, &recon_report, pending).await;
-            let pitr_report =
-                run_uncheckpointed_pitr_cutover_drill(&cli, &mut psql, post_ckpt).await;
-            (
-                Some(pitr_report.passed),
-                Some(pitr_report.pre_cutover_seq),
-                Some(pitr_report.pitr_restored_commit_seq),
-            )
-        } else {
-            (None, None, None)
-        };
+    let (
+        vdbk_v2_backup_verified,
+        pitr_restore_verified,
+        pitr_cutover_verified,
+        pitr_pre_cutover_seq,
+        pitr_restored_commit_seq,
+    ) = if let Some(pending) = post_ckpt_pending {
+        let post_ckpt = verify_post_ckpt_pitr_restored_db(
+            &cli,
+            &mut psql,
+            &current_bounds,
+            &recon_report,
+            pending,
+        )
+        .await;
+        let pitr_report = run_uncheckpointed_pitr_cutover_drill(&cli, &mut psql, post_ckpt).await;
+        (
+            Some(pitr_report.vdbk_v2_backup_verified),
+            Some(pitr_report.pitr_restore_verified),
+            Some(pitr_report.pitr_cutover_verified),
+            Some(pitr_report.pre_cutover_seq),
+            Some(pitr_report.pitr_restored_commit_seq),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     let total_ms = t_total.elapsed().as_millis();
     let resumed_migration_ms = migrate_ms;
@@ -5547,6 +6064,8 @@ async fn main() {
         post_rollback_sequences_verified,
         post_rollback_sequence_checks,
         cutover_final_state,
+        vdbk_v2_backup_verified,
+        pitr_restore_verified,
         pitr_cutover_verified,
         pitr_pre_cutover_seq,
         pitr_restored_commit_seq,
