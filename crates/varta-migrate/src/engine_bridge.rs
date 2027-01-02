@@ -1232,6 +1232,7 @@ pub async fn prepare_cutover_with_vdbk_backup(
         reconciliation,
     )?;
     manifest.pre_cutover_seq = Some(backup_commit_seq);
+    manifest.pre_cutover_checkpoint_commit_seq = backup_outcome.checkpoint_commit_seq;
     manifest.pre_cutover_wal_seq = Some(backup_outcome.wal_seq);
     manifest.pre_cutover_commit_seq_verified = Some(backup_outcome.commit_seq_verified);
     manifest.pre_cutover_frames_copied = Some(backup_outcome.frames_copied);

@@ -1,4 +1,4 @@
-name: Qualify VartaMigrate Live PostgreSQL 16 on RC7 (Wave 69 Track E)
+name: Qualify VartaMigrate Live PostgreSQL 16 + VDBK v2 PITR (Wave 89 Track D)
 
 permissions:
   contents: read
@@ -6,13 +6,15 @@ permissions:
 on:
   push:
     branches:
-      - p3/wave69-vartamigrate-on-rc7
+      - p3/w89-vartamigrate-pitr
+    paths:
+      - .github/workflows/qualify-vartamigrate-pg16.yml
   workflow_dispatch:
     inputs:
       ref:
         description: "Git ref or SHA to qualify"
         required: false
-        default: "p3/wave69-vartamigrate-on-rc7"
+        default: "p3/w89-vartamigrate-pitr"
 
 env:
   CARGO_TERM_COLOR: always
@@ -159,7 +161,7 @@ jobs:
           test "$FAIL_RC" -eq 10
           grep -q "max_frame_bytes=16777216" "$OUT_DIR/interrupted.log"
           grep -q "SimulatedFault" "$OUT_DIR/interrupted.log"
-          # Controls 1, 4, 5, 6: Resume with strict snapshot parity, full checksum reconciliation, corrupted-target probe, and verified cutover/rollback.
+          # Controls 1, 4, 5, 6 + Wave 89 Track D: Resume with strict snapshot parity, full checksum reconciliation, corrupted-target probe, cutover/rollback, and integrated VDBK v2 + targeted PITR rollback drill.
           "$BIN" \
             --rows 100000 \
             --output-dir "$OUT_DIR/resumed" \
@@ -169,14 +171,60 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_RESTORE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          python3 - "$OUT_DIR/resumed" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          pitr = json.loads((d / "pitr_cutover_report.json").read_text())
+          assert pitr["passed"] is True, pitr
+          assert pitr["vdbk_v2_backup_verified"] is True, pitr
+          assert pitr["pitr_restore_verified"] is True, pitr
+          assert pitr["pitr_cutover_verified"] is True, pitr
+          assert pitr["post_ckpt_pitr_restore_verified"] is True, pitr
+          assert pitr["uncheckpointed_pitr_drill_verified"] is True, pitr
+          assert pitr["rollback_active_write_endpoint_matches_source"] is True, pitr
+          assert pitr["post_ckpt_rollback_endpoint_matches_source"] is True, pitr
+          assert pitr["post_ckpt_manifest_vdb_tamper_rejected"] is True, pitr
+          assert pitr["manifest_vdb_tamper_rejected"] is True, pitr
+          assert pitr["post_ckpt_pre_ckpt_boundary_rejected"] is True, pitr
+          assert pitr["post_ckpt_security_catalog_wrong_pw_rejected"] is True, pitr
+          assert pitr["post_ckpt_sequences_verified"] is True, pitr
+          assert pitr["post_ckpt_negative_constraints_passed"] is True, pitr
+          assert pitr["post_ckpt_duplicate_pk_idempotent_passed"] is True, pitr
+          assert pitr["production_migration_authorization"] == "NOT_AUTHORIZED", pitr
+          for prefix in ("", "post_ckpt_"):
+              for kind in ("pre_cutover_", "forensic_"):
+                  assert pitr[f"{prefix}{kind}wal_seq"] is not None, (prefix, kind, pitr)
+                  assert pitr[f"{prefix}{kind}commit_seq_verified"] is True, (prefix, kind, pitr)
+                  assert pitr[f"{prefix}{kind}frames_copied"] is not None, (prefix, kind, pitr)
+          for name in ("pitr_post_ckpt_cutover_manifest.json", "pitr_cutover_manifest.json"):
+              m = json.loads((d / name).read_text())
+              assert m["vdbk_v2_backup_verified"] is True, (name, m)
+              assert m["pitr_restore_verified"] is True, (name, m)
+              assert m["state"] == "RolledBack", (name, m)
+              assert m["active_write_endpoint"] == m["source_endpoint"], (name, m)
+              assert m["production_migration_authorization"] == "NOT_AUTHORIZED", (name, m)
+              for kind in ("pre_cutover_", "forensic_"):
+                  assert m[f"{kind}wal_seq"] is not None, (name, kind, m)
+                  assert m[f"{kind}commit_seq_verified"] is True, (name, kind, m)
+                  assert m[f"{kind}frames_copied"] is not None, (name, kind, m)
+          scale = json.loads((d / "scale_report.json").read_text())
+          assert scale["vdbk_v2_backup_verified"] is True, scale
+          assert scale["pitr_restore_verified"] is True, scale
+          assert scale["pitr_cutover_verified"] is True, scale
+          assert scale["production_migration_authorization"] == "NOT_AUTHORIZED", scale
+          print("PITR_REPORT_ASSERTIONS_PASS", d)
+          PY
           # Control 2: Existing-row mutation (id <= last_id) during interrupted migration fails closed (exit 3).
           "$BIN" \
             --verify-existing-row-mutation \
@@ -295,14 +343,60 @@ jobs:
             --read-chunk-size 10000 \
             --strict-snapshot-check \
             --verify-corrupted-target-probe \
-            --run-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
+            --run-cutover-drill \
+            --run-pitr-cutover-drill 2>&1 | tee "$OUT_DIR/resumed.log"
           grep -q "max_frame_bytes=16777216 is_default=true" "$OUT_DIR/resumed.log"
           grep -q "CHUNKED_CHECKPOINT_PASS" "$OUT_DIR/resumed.log"
           grep -q "CORRUPTED_TARGET_PROBE_PASS" "$OUT_DIR/resumed.log"
           grep -q "POST_ROLLBACK_SEQUENCE_PASS" "$OUT_DIR/resumed.log"
           grep -q "CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
+          grep -q "POST_CKPT_PITR_RESTORE_PASS" "$OUT_DIR/resumed.log"
+          grep -q "VDBK_PITR_CUTOVER_ROLLBACK_PASS" "$OUT_DIR/resumed.log"
           grep -q "THROUGHPUT_SUMMARY" "$OUT_DIR/resumed.log"
           grep -q "VARTAMIGRATE_SCALE_PASS" "$OUT_DIR/resumed.log"
+          python3 - "$OUT_DIR/resumed" <<'PY'
+          import json, pathlib, sys
+          d = pathlib.Path(sys.argv[1])
+          pitr = json.loads((d / "pitr_cutover_report.json").read_text())
+          assert pitr["passed"] is True, pitr
+          assert pitr["vdbk_v2_backup_verified"] is True, pitr
+          assert pitr["pitr_restore_verified"] is True, pitr
+          assert pitr["pitr_cutover_verified"] is True, pitr
+          assert pitr["post_ckpt_pitr_restore_verified"] is True, pitr
+          assert pitr["uncheckpointed_pitr_drill_verified"] is True, pitr
+          assert pitr["rollback_active_write_endpoint_matches_source"] is True, pitr
+          assert pitr["post_ckpt_rollback_endpoint_matches_source"] is True, pitr
+          assert pitr["post_ckpt_manifest_vdb_tamper_rejected"] is True, pitr
+          assert pitr["manifest_vdb_tamper_rejected"] is True, pitr
+          assert pitr["post_ckpt_pre_ckpt_boundary_rejected"] is True, pitr
+          assert pitr["post_ckpt_security_catalog_wrong_pw_rejected"] is True, pitr
+          assert pitr["post_ckpt_sequences_verified"] is True, pitr
+          assert pitr["post_ckpt_negative_constraints_passed"] is True, pitr
+          assert pitr["post_ckpt_duplicate_pk_idempotent_passed"] is True, pitr
+          assert pitr["production_migration_authorization"] == "NOT_AUTHORIZED", pitr
+          for prefix in ("", "post_ckpt_"):
+              for kind in ("pre_cutover_", "forensic_"):
+                  assert pitr[f"{prefix}{kind}wal_seq"] is not None, (prefix, kind, pitr)
+                  assert pitr[f"{prefix}{kind}commit_seq_verified"] is True, (prefix, kind, pitr)
+                  assert pitr[f"{prefix}{kind}frames_copied"] is not None, (prefix, kind, pitr)
+          for name in ("pitr_post_ckpt_cutover_manifest.json", "pitr_cutover_manifest.json"):
+              m = json.loads((d / name).read_text())
+              assert m["vdbk_v2_backup_verified"] is True, (name, m)
+              assert m["pitr_restore_verified"] is True, (name, m)
+              assert m["state"] == "RolledBack", (name, m)
+              assert m["active_write_endpoint"] == m["source_endpoint"], (name, m)
+              assert m["production_migration_authorization"] == "NOT_AUTHORIZED", (name, m)
+              for kind in ("pre_cutover_", "forensic_"):
+                  assert m[f"{kind}wal_seq"] is not None, (name, kind, m)
+                  assert m[f"{kind}commit_seq_verified"] is True, (name, kind, m)
+                  assert m[f"{kind}frames_copied"] is not None, (name, kind, m)
+          scale = json.loads((d / "scale_report.json").read_text())
+          assert scale["vdbk_v2_backup_verified"] is True, scale
+          assert scale["pitr_restore_verified"] is True, scale
+          assert scale["pitr_cutover_verified"] is True, scale
+          assert scale["production_migration_authorization"] == "NOT_AUTHORIZED", scale
+          print("PITR_REPORT_ASSERTIONS_PASS", d)
+          PY
           # Wave 68: Control 2 at 1M rows (default 16 MiB frame limit, strict snapshot + digest check).
           "$BIN" \
             --verify-existing-row-mutation \

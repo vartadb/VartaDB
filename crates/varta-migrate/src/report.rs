@@ -156,6 +156,9 @@ pub struct CutoverManifest {
     /// Logical `CommitSeq` captured from the encrypted `VDBK v2` pre-cutover backup.
     #[serde(default)]
     pub pre_cutover_seq: Option<u64>,
+    /// Logical DML `CommitSeq` watermark of the base checkpoint inside the pre-cutover `VDBK v2` backup.
+    #[serde(default)]
+    pub pre_cutover_checkpoint_commit_seq: Option<u64>,
     /// Physical 1-based WAL sequence captured from the encrypted `VDBK v2` pre-cutover backup.
     #[serde(default)]
     pub pre_cutover_wal_seq: Option<u64>,
@@ -277,6 +280,7 @@ pub fn prepare_cutover(
         rollback_reason: None,
         source_verified_untouched_on_rollback: false,
         pre_cutover_seq: None,
+        pre_cutover_checkpoint_commit_seq: None,
         pre_cutover_wal_seq: None,
         pre_cutover_commit_seq_verified: None,
         pre_cutover_frames_copied: None,
