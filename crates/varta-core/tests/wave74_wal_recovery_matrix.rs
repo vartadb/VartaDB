@@ -1985,3 +1985,212 @@ async fn w74_item7_legacy_create_index_compat_and_rc9_defective_wal_fails_closed
         );
     }
 }
+
+/// Wave 89 Track F: `CREATE [UNIQUE] INDEX IF NOT EXISTS` idempotency, WAL deduplication,
+/// and fail-closed mismatch handling without changing `StorageOp::CreateIndex` format.
+#[tokio::test]
+async fn w89_create_index_if_not_exists_idempotent_wal_and_fail_closed_mismatch() {
+    let root = TempDirGuard::new("w89_idx_ine");
+    let db_dir = root.path().join("db");
+    let key = EncryptionKey::generate();
+    let pass = SecretString::new("W89IdxInePass#2026!".to_string());
+
+    let engine = Engine::open(disk_cfg(db_dir.clone(), key.clone(), false, false))
+        .await
+        .unwrap();
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let session = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass.clone(),
+        })
+        .await
+        .unwrap();
+
+    session
+        .query_with_language(
+            "CREATE TABLE w89_users (id BIGINT PRIMARY KEY, email TEXT, tag TEXT, label TEXT);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // First CREATE UNIQUE INDEX IF NOT EXISTS emits exactly 1 StorageOp::CreateIndex.
+    session
+        .query_with_language(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_w89_email ON w89_users (email);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    // Repeat with same or different index name succeeds idempotently.
+    session
+        .query_with_language(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_w89_email ON w89_users (email);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    session
+        .query_with_language(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_w89_email_alias ON w89_users (email);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+
+    // Negative: omitting IF NOT EXISTS still fails with AlreadyExists.
+    let dup_err = session
+        .query_with_language(
+            "CREATE UNIQUE INDEX idx_w89_email ON w89_users (email);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dup_err.code, ErrorCode::AlreadyExists, "{dup_err}");
+
+    // Negative: mismatching unique flag (unique=false vs existing unique=true) fails closed.
+    let mismatch_unique_err = session
+        .query_with_language(
+            "CREATE INDEX IF NOT EXISTS idx_w89_email ON w89_users (email);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch_unique_err.code,
+        ErrorCode::AlreadyExists,
+        "{mismatch_unique_err}"
+    );
+
+    // Non-unique CREATE INDEX IF NOT EXISTS + mismatching UNIQUE fails closed too.
+    session
+        .query_with_language(
+            "CREATE INDEX IF NOT EXISTS idx_w89_label ON w89_users (label);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    session
+        .query_with_language(
+            "CREATE INDEX IF NOT EXISTS idx_w89_label ON w89_users (label);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    let mismatch_nonunique_err = session
+        .query_with_language(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_w89_label ON w89_users (label);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch_nonunique_err.code,
+        ErrorCode::AlreadyExists,
+        "{mismatch_nonunique_err}"
+    );
+
+    // Count exact StorageOp::CreateIndex WAL frames: must be 1 for email and 1 for label.
+    let wal_entries = read_wal_entries(&db_dir, &key);
+    let email_wal_count = wal_entries
+        .iter()
+        .flat_map(|e| e.ops.iter())
+        .filter(|op| {
+            matches!(
+                op,
+                StorageOp::CreateIndex {
+                    collection,
+                    field,
+                    unique: true,
+                } if collection == "w89_users" && field == "email"
+            )
+        })
+        .count();
+    let label_wal_count = wal_entries
+        .iter()
+        .flat_map(|e| e.ops.iter())
+        .filter(|op| {
+            matches!(
+                op,
+                StorageOp::CreateIndex {
+                    collection,
+                    field,
+                    unique: false,
+                } if collection == "w89_users" && field == "label"
+            )
+        })
+        .count();
+    assert_eq!(
+        email_wal_count, 1,
+        "repeat CREATE UNIQUE INDEX IF NOT EXISTS must not emit duplicate WAL frames"
+    );
+    assert_eq!(
+        label_wal_count, 1,
+        "repeat CREATE INDEX IF NOT EXISTS must not emit duplicate WAL frames"
+    );
+
+    drop(session);
+    engine.shutdown_and_wait().await;
+    drop(engine);
+
+    // Negative: column-list mismatch when existing index under key `tag` is composite `[tag, label]`.
+    let dcfg = DiskConfig {
+        encryption_key: Some(key.clone()),
+        group_commit: None,
+        ..DiskConfig::default()
+    };
+    let (mut journal, _rec) = DiskJournal::open(&db_dir, &dcfg).unwrap();
+    let next_seq = journal.last_seq().saturating_add(1);
+    journal
+        .append_commit(&WalEntry {
+            seq: next_seq,
+            txn_id: *Uuid::new_v4().as_bytes(),
+            commit_seq: None,
+            ops: vec![StorageOp::CreateCompositeIndex {
+                collection: "w89_users".to_string(),
+                name: "tag".to_string(),
+                fields: vec!["tag".to_string(), "label".to_string()],
+                unique: true,
+            }],
+        })
+        .unwrap();
+    drop(journal);
+
+    let engine = Engine::open(disk_cfg(db_dir, key, false, false))
+        .await
+        .unwrap();
+    engine.bootstrap_owner("owner", &pass).unwrap();
+    let session = engine
+        .authenticate(Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        })
+        .await
+        .unwrap();
+    let mismatch_cols_err = session
+        .query_with_language(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_w89_tag ON w89_users (tag);",
+            Params::new(),
+            QueryLanguage::Sql,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mismatch_cols_err.code,
+        ErrorCode::AlreadyExists,
+        "{mismatch_cols_err}"
+    );
+
+    drop(session);
+    engine.shutdown_and_wait().await;
+}

@@ -284,6 +284,7 @@ pub enum IrStatement {
         collection: String,
         field: String,
         unique: bool,
+        if_not_exists: bool,
     },
     CreateBranch {
         name: String,
@@ -381,6 +382,7 @@ pub fn lower_vql(stmt: &Statement) -> IrStatement {
             collection: collection.clone(),
             field: field.clone(),
             unique: false,
+            if_not_exists: false,
         },
         Statement::Insert { collection, object } => IrStatement::Insert {
             collection: collection.clone(),

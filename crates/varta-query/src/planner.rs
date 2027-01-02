@@ -172,6 +172,7 @@ pub enum PhysicalPlan {
         collection: String,
         field: String,
         unique: bool,
+        if_not_exists: bool,
     },
     Insert {
         collection: String,
@@ -349,6 +350,7 @@ impl PhysicalPlan {
                 collection,
                 field,
                 unique,
+                ..
             } => {
                 format!("CreateIndex(collection={collection}, field={field}, unique={unique})")
             }
@@ -678,6 +680,7 @@ pub fn plan_ir_statement_with_options(
             collection,
             field,
             unique,
+            if_not_exists,
         } => {
             Catalog::validate_identifier(collection, limits)?;
             Catalog::validate_identifier(field, limits)?;
@@ -687,6 +690,7 @@ pub fn plan_ir_statement_with_options(
                 collection: collection.clone(),
                 field: field.clone(),
                 unique: *unique,
+                if_not_exists: *if_not_exists,
             })
         }
         IrStatement::Insert {

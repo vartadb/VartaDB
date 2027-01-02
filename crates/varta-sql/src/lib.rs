@@ -1293,6 +1293,13 @@ impl<'a> SqlParser<'a> {
             None
         };
         if let Some(unique) = unique_index {
+            let if_not_exists = if self.consume_kw("IF") {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+                true
+            } else {
+                false
+            };
             let _idx_name = self.expect_ident("index name")?;
             self.expect_kw("ON")?;
             let table = self.expect_ident("table name")?;
@@ -1308,6 +1315,7 @@ impl<'a> SqlParser<'a> {
                 collection: table,
                 field: col,
                 unique,
+                if_not_exists,
             });
         }
         if self.consume_kw("BRANCH") {
@@ -3764,8 +3772,38 @@ mod tests {
         ));
         assert!(matches!(
             parse_sql_to_ir("CREATE INDEX users_age ON users (age);", &limits).unwrap(),
-            IrStatement::CreateIndex { .. }
+            IrStatement::CreateIndex {
+                unique: false,
+                if_not_exists: false,
+                ..
+            }
         ));
+        assert!(matches!(
+            parse_sql_to_ir(
+                "CREATE INDEX IF NOT EXISTS users_age ON users (age);",
+                &limits
+            )
+            .unwrap(),
+            IrStatement::CreateIndex {
+                unique: false,
+                if_not_exists: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_sql_to_ir(
+                "CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users (email);",
+                &limits
+            )
+            .unwrap(),
+            IrStatement::CreateIndex {
+                unique: true,
+                if_not_exists: true,
+                ..
+            }
+        ));
+        assert!(parse_sql_to_ir("CREATE INDEX IF users_age ON users (age);", &limits).is_err());
+        assert!(parse_sql_to_ir("CREATE INDEX IF NOT users_age ON users (age);", &limits).is_err());
         assert!(matches!(
             parse_sql_to_ir(
                 "INSERT INTO users (_id, name, age) VALUES ('u1', 'Ayu', 28);",

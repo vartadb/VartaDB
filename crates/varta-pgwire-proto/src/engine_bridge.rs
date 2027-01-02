@@ -1913,6 +1913,7 @@ async fn handle_pg_engine_conn(
                                             &err.to_string(),
                                         )
                                         .await?;
+                                        skip_until_sync = true;
                                     }
                                     Ok((_permit, _mem_res)) => {
                                         let cancel_handle = CancelHandle::new();
@@ -1982,6 +1983,7 @@ async fn handle_pg_engine_conn(
                                                 );
                                                 send_err(&mut stream, state, &err.to_string())
                                                     .await?;
+                                                skip_until_sync = true;
                                             }
                                         }
                                     }
@@ -4931,6 +4933,166 @@ mod tests {
         }
         assert_eq!(oids[1], 1184);
         assert_eq!(oids[2], 25); // meta ->> 'tier' is text
+
+        handle.abort();
+    }
+
+    #[test]
+    fn w89_pg_binary_json_null_codec_and_reserved_tag_guard() {
+        assert_eq!(
+            decode_pg_param(Some(b"\x01null".to_vec()), 1, 3802),
+            Ok(Value::JsonNull)
+        );
+        assert_eq!(
+            decode_pg_param(Some(b"null".to_vec()), 1, 114),
+            Ok(Value::JsonNull)
+        );
+        assert_eq!(decode_pg_param(None, 1, 3802), Ok(Value::Null));
+        assert!(
+            decode_pg_param(Some(b"\x01{\"$varta_json_null\":true}".to_vec()), 1, 3802).is_err()
+        );
+    }
+
+    async fn send_parse_bind_describe_portal_execute_sync(stream: &mut TcpStream, query: &str) {
+        // Parse (unnamed statement)
+        let mut parse_body = Vec::new();
+        parse_body.push(0);
+        parse_body.extend_from_slice(query.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&0i16.to_be_bytes());
+        stream.write_all(b"P").await.unwrap();
+        stream
+            .write_all(&((parse_body.len() + 4) as i32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&parse_body).await.unwrap();
+
+        // Bind (unnamed portal <- unnamed statement)
+        let mut bind_body = Vec::new();
+        bind_body.push(0);
+        bind_body.push(0);
+        bind_body.extend_from_slice(&0i16.to_be_bytes());
+        bind_body.extend_from_slice(&0i16.to_be_bytes());
+        bind_body.extend_from_slice(&0i16.to_be_bytes());
+        stream.write_all(b"B").await.unwrap();
+        stream
+            .write_all(&((bind_body.len() + 4) as i32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&bind_body).await.unwrap();
+
+        // Describe 'P' (unnamed portal)
+        let desc_body = [b'P', 0u8];
+        stream.write_all(b"D").await.unwrap();
+        stream
+            .write_all(&((desc_body.len() + 4) as i32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&desc_body).await.unwrap();
+
+        // Execute (unnamed portal)
+        let mut exec_body = Vec::new();
+        exec_body.push(0);
+        exec_body.extend_from_slice(&0i32.to_be_bytes());
+        stream.write_all(b"E").await.unwrap();
+        stream
+            .write_all(&((exec_body.len() + 4) as i32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&exec_body).await.unwrap();
+
+        // Sync
+        stream.write_all(b"S").await.unwrap();
+        stream.write_all(&4i32.to_be_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_until_ready(stream: &mut TcpStream) -> (Vec<(u8, Vec<u8>)>, u8) {
+        let mut msgs = Vec::new();
+        loop {
+            let (tag, body) = read_backend_msg(stream).await;
+            if tag == b'Z' {
+                return (msgs, body[0]);
+            }
+            msgs.push((tag, body));
+        }
+    }
+
+    #[tokio::test]
+    async fn w89_pgwire_describe_portal_error_preserves_0a000_before_25p02() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let adapter = ExperimentalEngineAdapter::open_on_disk(
+            tmp.path().to_path_buf(),
+            EncryptionKey::from_bytes([0x89; 32]),
+        )
+        .await
+        .expect("open");
+        let pass = SecretString::new("pg-w89-pass-123".to_string());
+        adapter.bootstrap_owner("owner", &pass).expect("bootstrap");
+
+        let creds = Credentials {
+            username: "owner".to_string(),
+            password: pass,
+        };
+        let (addr, _cancels, handle) =
+            spawn_loopback_server_with_adapter(PgServerConfig::default(), adapter, creds)
+                .await
+                .expect("spawn");
+        let (mut c, _, _) = connect_and_startup(addr, "owner", "default").await;
+
+        let ddl =
+            run_simple_query_collect(&mut c, "CREATE TABLE w89_t (id BIGINT PRIMARY KEY);").await;
+        assert!(ddl.iter().any(|(t, _)| *t == b'C'));
+
+        let begin = run_simple_query_collect(&mut c, "BEGIN;").await;
+        assert!(begin.iter().any(|(t, _)| *t == b'C'));
+
+        // Pipelined Parse/Bind/Describe 'P'/Execute/Sync for SELECT ... FOR UPDATE:
+        // Describe 'P' emits 0A000 and sets skip_until_sync = true so Execute does NOT
+        // overwrite it with 25P02.
+        send_parse_bind_describe_portal_execute_sync(&mut c, "SELECT id FROM w89_t FOR UPDATE;")
+            .await;
+        let (msgs, tx_status) = read_until_ready(&mut c).await;
+        let errs: Vec<String> = msgs
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(
+            errs.len(),
+            1,
+            "expected exactly 1 ErrorResponse, got {errs:?}"
+        );
+        assert!(
+            errs[0].contains("0A000"),
+            "expected 0A000, got {:?}",
+            errs[0]
+        );
+        assert!(
+            !errs[0].contains("25P02"),
+            "must not overwrite with 25P02: {:?}",
+            errs[0]
+        );
+        assert_eq!(tx_status, b'E', "transaction must be aborted after error");
+
+        // Subsequent statement before ROLLBACK still returns 25P02.
+        send_parse_bind_describe_portal_execute_sync(&mut c, "SELECT id FROM w89_t;").await;
+        let (next_msgs, next_tx_status) = read_until_ready(&mut c).await;
+        let next_errs: Vec<String> = next_msgs
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(next_errs.len(), 1, "got {next_errs:?}");
+        assert!(
+            next_errs[0].contains("25P02"),
+            "expected 25P02 after aborted tx, got {:?}",
+            next_errs[0]
+        );
+        assert_eq!(next_tx_status, b'E');
+
+        let rb = run_simple_query_collect(&mut c, "ROLLBACK;").await;
+        assert!(rb.iter().any(|(t, _)| *t == b'C'));
 
         handle.abort();
     }

@@ -4976,8 +4976,9 @@ impl Session {
                 collection,
                 field,
                 unique,
+                if_not_exists,
             } => {
-                Self::apply_create_index(engine, &collection, &field, unique)?;
+                Self::apply_create_index(engine, &collection, &field, unique, if_not_exists)?;
                 engine.inner.security.audit(
                     &principal.username,
                     "create_index",
@@ -5195,7 +5196,27 @@ impl Session {
         collection: &str,
         field: &str,
         unique: bool,
+        if_not_exists: bool,
     ) -> Result<()> {
+        if if_not_exists {
+            let cat = engine
+                .inner
+                .catalog
+                .lock()
+                .map_err(|_| VartaError::internal("catalog lock poisoned"))?;
+            let coll = cat.get_collection(collection)?;
+            if let Some(existing) = coll.indexes.get(field) {
+                let expected_fields = [field];
+                if existing.unique != unique || existing.index_fields() != expected_fields {
+                    return Err(VartaError::already_exists(format!(
+                        "index '{collection}.{field}' already exists with conflicting definition (unique={}, fields={:?}; requested unique={unique}, fields={expected_fields:?})",
+                        existing.unique,
+                        existing.index_fields()
+                    )));
+                }
+                return Ok(());
+            }
+        }
         engine
             .inner
             .txn_mgr
