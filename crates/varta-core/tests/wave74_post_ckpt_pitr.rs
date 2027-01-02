@@ -2172,6 +2172,42 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
             .unwrap_or(0)
     }
 
+    fn proc_mem_kib() -> (u64, u64) {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            let mut vm_rss = 0u64;
+            let mut vm_hwm = 0u64;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    vm_rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    vm_hwm = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            }
+            if vm_rss > 0 || vm_hwm > 0 {
+                return (vm_rss, vm_hwm);
+            }
+        }
+        (rss_kib(), 0)
+    }
+
+    fn log_mem_phase(phase: &str, peak_rss: &mut u64, peak_vm_hwm: &mut u64) {
+        let (vm_rss, vm_hwm) = proc_mem_kib();
+        let ps_rss = rss_kib();
+        *peak_rss = (*peak_rss).max(ps_rss);
+        *peak_vm_hwm = (*peak_vm_hwm).max(vm_hwm);
+        println!(
+            "{{\"kind\":\"wave76_1m_mem_phase\",\"phase\":\"{phase}\",\"ps_rss_kib\":{ps_rss},\"vm_rss_kib\":{vm_rss},\"vm_hwm_kib\":{vm_hwm}}}"
+        );
+    }
+
     let total_docs: i64 = 1_000_000;
     let batch_size: i64 = 1_000;
     let expected_pre_sum: i64 = 499_500_000;
@@ -2198,7 +2234,9 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
     let conc_writers: usize = 4;
     let conc_iters: usize = 16;
 
-    let mut peak_rss = rss_kib();
+    let mut peak_rss = 0u64;
+    let mut peak_vm_hwm = 0u64;
+    log_mem_phase("start", &mut peak_rss, &mut peak_vm_hwm);
     let t_write = Instant::now();
 
     // 1. Write 1,000,000 docs (batched, bounded memory, default max_frame_bytes=16 MiB)
@@ -2351,11 +2389,20 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
                 assert_eq!(mid_seq_val, 1005);
             }
             if inserted % 250_000 == 0 || inserted == total_docs {
-                peak_rss = peak_rss.max(rss_kib());
+                log_mem_phase(
+                    &format!("write_{inserted}"),
+                    &mut peak_rss,
+                    &mut peak_vm_hwm,
+                );
             }
         }
 
         let c_ws = owner.checkpoint().await.unwrap();
+        log_mem_phase(
+            "after_checkpoint_pre_shutdown",
+            &mut peak_rss,
+            &mut peak_vm_hwm,
+        );
         let c_m = eng.metrics();
         assert_eq!(c_m.latest_wal_seq, c_ws);
         assert!(
@@ -2365,6 +2412,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
         );
         drop(owner);
         eng.shutdown_and_wait().await;
+        log_mem_phase("after_write_shutdown", &mut peak_rss, &mut peak_vm_hwm);
         (c_ws, c_m.latest_commit_seq, pre_cs, mid_seq_val)
     };
     let write_elapsed_s = t_write.elapsed().as_secs_f64();
@@ -2374,7 +2422,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
         2
     );
     let ckpt_gen = {
-        let (j, _) = DiskJournal::open(
+        let m = DiskJournal::read_manifest_only(
             &src_dir,
             &DiskConfig {
                 encryption_key: Some(src_key.clone()),
@@ -2382,10 +2430,11 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
             },
         )
         .unwrap();
-        assert_eq!(j.manifest().checkpoint_seq, ckpt_wal_seq);
-        assert!(j.manifest().checkpoint_generation >= 1);
-        j.manifest().checkpoint_generation
+        assert_eq!(m.checkpoint_seq, ckpt_wal_seq);
+        assert!(m.checkpoint_generation >= 1);
+        m.checkpoint_generation
     };
+    log_mem_phase("after_src_manifest_check", &mut peak_rss, &mut peak_vm_hwm);
 
     // 2. Reopen checkpointed 1M DB, verify sequence-domain preservation, execute post-reopen
     //    DML + sequence + unique-indexed inserts, then run concurrent idempotent commits
@@ -2402,6 +2451,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
         let eng = Engine::open(disk_cfg(src_dir.clone(), src_key.clone()))
             .await
             .unwrap();
+        log_mem_phase("after_reopen_for_backup", &mut peak_rss, &mut peak_vm_hwm);
         let m_reopen = eng.metrics();
         assert_eq!(m_reopen.latest_commit_seq, ckpt_cs);
         assert_eq!(m_reopen.latest_wal_seq, ckpt_wal_seq);
@@ -2507,6 +2557,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
             .await
             .unwrap();
         assert!(drop_cs > m_target.latest_commit_seq);
+        log_mem_phase("after_post_reopen_dml", &mut peak_rss, &mut peak_vm_hwm);
 
         // Concurrent idempotent commits racing directly with backup_chunked (Defect C stress).
         let barrier = Arc::new(Barrier::new(conc_writers + 1));
@@ -2574,7 +2625,11 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
             }
         }
         assert!(ret >= drop_cs);
-        peak_rss = peak_rss.max(rss_kib());
+        log_mem_phase(
+            "after_backup_and_conc_writes",
+            &mut peak_rss,
+            &mut peak_vm_hwm,
+        );
 
         // Record an extra later batch after backup_chunked finishes.
         let tx_final = owner.begin_managed().unwrap();
@@ -2595,6 +2650,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
 
         drop(owner);
         eng.shutdown_and_wait().await;
+        log_mem_phase("after_step2_shutdown", &mut peak_rss, &mut peak_vm_hwm);
         (
             m_target.latest_commit_seq,
             m_target.latest_wal_seq,
@@ -2662,13 +2718,14 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
     )
     .unwrap();
     let pitr_copy_s = t_rst.elapsed().as_secs_f64();
+    log_mem_phase("after_pitr_copy", &mut peak_rss, &mut peak_vm_hwm);
     assert_eq!(got_cs, target_cs);
     assert_eq!(
         peek_live_manifest_version(&rst_dir.join("manifest.vdb")).unwrap(),
         2
     );
     {
-        let (j_rst, _) = DiskJournal::open(
+        let m_rst = DiskJournal::read_manifest_only(
             &rst_dir,
             &DiskConfig {
                 encryption_key: Some(rst_key.clone()),
@@ -2676,9 +2733,10 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
             },
         )
         .unwrap();
-        assert_eq!(j_rst.manifest().checkpoint_seq, ckpt_wal_seq);
-        assert_eq!(j_rst.manifest().checkpoint_generation, ckpt_gen);
+        assert_eq!(m_rst.checkpoint_seq, ckpt_wal_seq);
+        assert_eq!(m_rst.checkpoint_generation, ckpt_gen);
     }
+    log_mem_phase("after_rst_manifest_check", &mut peak_rss, &mut peak_vm_hwm);
     assert!(rst_dir.join(SECURITY_CATALOG_FILE).exists());
 
     // Wrong key must fail reopening restored DB.
@@ -2695,6 +2753,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
         .await
         .unwrap();
     let reopen_s = t_open.elapsed().as_secs_f64();
+    log_mem_phase("after_rst_reopen", &mut peak_rss, &mut peak_vm_hwm);
     assert_eq!(eng.metrics().latest_commit_seq, target_cs);
 
     let owner = eng
@@ -2898,9 +2957,13 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
     assert_eq!(eng.metrics().latest_commit_seq, target_cs + 2);
 
     let rto_s = t_rst.elapsed().as_secs_f64();
-    peak_rss = peak_rss.max(rss_kib());
+    log_mem_phase(
+        "after_verification_queries",
+        &mut peak_rss,
+        &mut peak_vm_hwm,
+    );
     println!(
-        "{{\"kind\":\"wave76_1m_post_ckpt_targeted_pitr\",\"docs\":{total_docs},\"restored_items\":{},\"max_frame_bytes\":16777216,\"ckpt_wal_seq\":{ckpt_wal_seq},\"ckpt_commit_seq\":{ckpt_cs},\"ckpt_gen\":{ckpt_gen},\"target_commit_seq\":{target_cs},\"target_wal_seq\":{target_ws},\"backup_ret\":{bak_ret},\"next_commit_seq\":{},\"concurrent_idempotent_commits\":{},\"backup_chunks\":{},\"write_elapsed_s\":{write_elapsed_s:.2},\"backup_elapsed_s\":{bak_elapsed_s:.2},\"pitr_copy_elapsed_s\":{pitr_copy_s:.2},\"reopen_elapsed_s\":{reopen_s:.2},\"rto_s\":{rto_s:.2},\"peak_rss_kib\":{peak_rss},\"unique_ok\":true,\"seq_ok\":true,\"g4_ok\":true,\"sec_ok\":true,\"passed\":true}}",
+        "{{\"kind\":\"wave76_1m_post_ckpt_targeted_pitr\",\"docs\":{total_docs},\"restored_items\":{},\"max_frame_bytes\":16777216,\"ckpt_wal_seq\":{ckpt_wal_seq},\"ckpt_commit_seq\":{ckpt_cs},\"ckpt_gen\":{ckpt_gen},\"target_commit_seq\":{target_cs},\"target_wal_seq\":{target_ws},\"backup_ret\":{bak_ret},\"next_commit_seq\":{},\"concurrent_idempotent_commits\":{},\"backup_chunks\":{},\"write_elapsed_s\":{write_elapsed_s:.2},\"backup_elapsed_s\":{bak_elapsed_s:.2},\"pitr_copy_elapsed_s\":{pitr_copy_s:.2},\"reopen_elapsed_s\":{reopen_s:.2},\"rto_s\":{rto_s:.2},\"peak_rss_kib\":{peak_rss},\"peak_vm_hwm_kib\":{peak_vm_hwm},\"unique_ok\":true,\"seq_ok\":true,\"g4_ok\":true,\"sec_ok\":true,\"passed\":true}}",
         total_docs + 2,
         target_cs + 1,
         conc_writers * conc_iters,
@@ -2910,6 +2973,7 @@ async fn wave76_1m_post_ckpt_targeted_pitr_and_concurrent_stress() {
     drop(reader);
     drop(owner);
     eng.shutdown_and_wait().await;
+    log_mem_phase("after_final_shutdown", &mut peak_rss, &mut peak_vm_hwm);
     let _ = fs::remove_dir_all(&root);
 }
 

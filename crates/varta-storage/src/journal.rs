@@ -333,7 +333,137 @@ fn reject_leaf_symlink(path: &Path, label: &str) -> Result<()> {
     }
 }
 
+/// Builds the optional AEAD cipher from `config`, failing closed when neither an encryption key
+/// nor explicit `allow_unencrypted` opt-out is configured.
+fn build_cipher(config: &DiskConfig) -> Result<Option<AeadCipher>> {
+    match (&config.encryption_key, config.allow_unencrypted) {
+        (Some(key), _) => Ok(Some(AeadCipher::new(key))),
+        (None, true) => Ok(None),
+        (None, false) => Err(VartaError::forbidden(
+            "encryption key is required for durable disk mode unless allow_unencrypted is explicitly enabled",
+        )),
+    }
+}
+
+/// Reads, authenticates, and validates `manifest.vdb` without touching any checkpoint or WAL file.
+fn read_and_validate_manifest(
+    manifest_path: &Path,
+    max_frame_bytes: usize,
+    cipher: Option<&AeadCipher>,
+) -> Result<Manifest> {
+    reject_leaf_symlink(manifest_path, "manifest file")?;
+    let manifest_ver = peek_live_manifest_version(manifest_path)?;
+    let f = File::open(manifest_path).map_err(|e| {
+        VartaError::storage_error(format!(
+            "failed to open manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let mut reader = BufReader::new(f);
+    let frame_res = match manifest_ver {
+        FORMAT_VERSION => decode_frame(&mut reader, MAGIC_MANIFEST, max_frame_bytes, cipher)?,
+        FORMAT_VERSION_V2 => decode_frame_with_version(
+            &mut reader,
+            MAGIC_MANIFEST,
+            FORMAT_VERSION_V2,
+            max_frame_bytes,
+            cipher,
+        )?,
+        other => {
+            return Err(VartaError::unsupported(format!(
+                "unsupported manifest version {other}"
+            )));
+        }
+    };
+    let (seq, payload) = match frame_res {
+        FrameRead::Ok { seq, payload } => (seq, payload),
+        FrameRead::Eof | FrameRead::TornTrailingWrite => {
+            return Err(VartaError::corruption(
+                "manifest file is truncated or empty",
+            ));
+        }
+    };
+    let mut trailing = [0u8; 1];
+    let trailing_n = reader.read(&mut trailing).map_err(|e| {
+        VartaError::storage_error(format!(
+            "failed checking trailing bytes in manifest '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    if trailing_n != 0 {
+        return Err(VartaError::corruption(
+            "manifest file contains unexpected trailing bytes",
+        ));
+    }
+    let m: Manifest = serde_json::from_slice(&payload)
+        .map_err(|e| VartaError::corruption(format!("corrupt manifest payload: {e}")))?;
+    if m.format_version != manifest_ver {
+        return Err(VartaError::corruption(
+            "manifest inner version mismatch against frame header",
+        ));
+    }
+    if seq != m.checkpoint_seq {
+        return Err(VartaError::corruption(
+            "manifest sequence mismatch against frame header",
+        ));
+    }
+    if m.format_version == FORMAT_VERSION && (m.checkpoint_chunked || m.checkpoint_generation != 0)
+    {
+        return Err(VartaError::corruption(
+            "v1 manifest cannot set checkpoint_chunked=true or checkpoint_generation > 0",
+        ));
+    }
+    if m.format_version == FORMAT_VERSION_V2 {
+        if !m.checkpoint_chunked || m.checkpoint_generation == 0 {
+            return Err(VartaError::corruption(
+                "v2 manifest requires checkpoint_chunked=true and generation >= 1",
+            ));
+        }
+        let expected_idx = live_ckpt_index_name(m.checkpoint_seq, m.checkpoint_generation);
+        match m.checkpoint_file.as_deref() {
+            Some(name) if name == expected_idx => {}
+            Some("") | None => {
+                return Err(VartaError::corruption(
+                    "v2 manifest requires a non-empty checkpoint_file index",
+                ));
+            }
+            Some(name) => {
+                return Err(VartaError::corruption(format!(
+                    "v2 manifest checkpoint_file mismatch: got='{name}' expected='{expected_idx}'"
+                )));
+            }
+        }
+    }
+    if m.encrypted != cipher.is_some() {
+        return Err(VartaError::corruption(
+            "manifest encryption setting does not match engine configuration",
+        ));
+    }
+    Ok(m)
+}
+
 impl DiskJournal {
+    /// Reads, decrypts, and validates `manifest.vdb` in `dir` without acquiring a directory
+    /// lock, opening/replaying `wal.log`, or reading/deserializing any checkpoint payload.
+    ///
+    /// Because manifest updates use atomic temp-file write + sync + rename, concurrent read-only
+    /// inspection observes either the complete prior manifest or the complete new manifest.
+    /// Fails closed if `manifest.vdb` is missing, a symlink, truncated, has trailing bytes,
+    /// fails magic/version/CRC/AEAD verification, violates v1/v2 metadata invariants, or does
+    /// not match `config`'s encryption settings/key.
+    pub fn read_manifest_only(dir: impl AsRef<Path>, config: &DiskConfig) -> Result<Manifest> {
+        let cipher = build_cipher(config)?;
+        let manifest_path = dir.as_ref().join(MANIFEST_FILE);
+        reject_leaf_symlink(&manifest_path, "manifest file")?;
+        if !manifest_path.exists() {
+            return Err(VartaError::not_found(format!(
+                "manifest file '{}' does not exist",
+                manifest_path.display()
+            )));
+        }
+        read_and_validate_manifest(&manifest_path, config.max_frame_bytes, cipher.as_ref())
+    }
+
     /// Opens or initializes a durable data directory, enforcing exclusive locking,
     /// encryption compatibility, checkpoint loading, and WAL replay.
     pub fn open(
@@ -380,99 +510,13 @@ impl DiskJournal {
         let dir = dir.as_ref().to_path_buf();
         let lock = DirectoryLock::acquire(&dir)?;
 
-        let cipher = match (&config.encryption_key, config.allow_unencrypted) {
-            (Some(key), _) => Some(AeadCipher::new(key)),
-            (None, true) => None,
-            (None, false) => {
-                return Err(VartaError::forbidden(
-                    "encryption key is required for durable disk mode unless allow_unencrypted is explicitly enabled",
-                ));
-            }
-        };
+        let cipher = build_cipher(config)?;
         let encrypted = cipher.is_some();
 
         let manifest_path = dir.join(MANIFEST_FILE);
+        reject_leaf_symlink(&manifest_path, "manifest file")?;
         let manifest = if manifest_path.exists() {
-            let manifest_ver = peek_live_manifest_version(&manifest_path)?;
-            let f = File::open(&manifest_path).map_err(|e| {
-                VartaError::storage_error(format!(
-                    "failed to open manifest '{}': {e}",
-                    manifest_path.display()
-                ))
-            })?;
-            let mut reader = BufReader::new(f);
-            let frame_res = match manifest_ver {
-                FORMAT_VERSION => decode_frame(
-                    &mut reader,
-                    MAGIC_MANIFEST,
-                    config.max_frame_bytes,
-                    cipher.as_ref(),
-                )?,
-                FORMAT_VERSION_V2 => decode_frame_with_version(
-                    &mut reader,
-                    MAGIC_MANIFEST,
-                    FORMAT_VERSION_V2,
-                    config.max_frame_bytes,
-                    cipher.as_ref(),
-                )?,
-                other => {
-                    return Err(VartaError::unsupported(format!(
-                        "unsupported manifest version {other}"
-                    )));
-                }
-            };
-            match frame_res {
-                FrameRead::Ok { payload, .. } => {
-                    let m: Manifest = serde_json::from_slice(&payload).map_err(|e| {
-                        VartaError::corruption(format!("corrupt manifest payload: {e}"))
-                    })?;
-                    if m.format_version != manifest_ver {
-                        return Err(VartaError::corruption(
-                            "manifest inner version mismatch against frame header",
-                        ));
-                    }
-                    if m.format_version == FORMAT_VERSION
-                        && (m.checkpoint_chunked || m.checkpoint_generation != 0)
-                    {
-                        return Err(VartaError::corruption(
-                            "v1 manifest cannot set checkpoint_chunked=true or checkpoint_generation > 0",
-                        ));
-                    }
-                    if m.format_version == FORMAT_VERSION_V2 {
-                        if !m.checkpoint_chunked || m.checkpoint_generation == 0 {
-                            return Err(VartaError::corruption(
-                                "v2 manifest requires checkpoint_chunked=true and generation >= 1",
-                            ));
-                        }
-                        let expected_idx =
-                            live_ckpt_index_name(m.checkpoint_seq, m.checkpoint_generation);
-                        match m.checkpoint_file.as_deref() {
-                            Some(name) if name == expected_idx => {}
-                            Some("") | None => {
-                                return Err(VartaError::corruption(
-                                    "v2 manifest requires a non-empty checkpoint_file index",
-                                ));
-                            }
-                            Some(name) => {
-                                return Err(VartaError::corruption(format!(
-                                    "v2 manifest checkpoint_file mismatch: got='{name}' expected='{expected_idx}'"
-                                )));
-                            }
-                        }
-                    }
-                    if m.encrypted != encrypted {
-                        return Err(VartaError::corruption(
-                            "manifest encryption setting does not match engine configuration",
-                        ));
-                    }
-                    m
-                }
-                FrameRead::Eof | FrameRead::TornTrailingWrite => {
-                    return Err(VartaError::corruption(
-                        "manifest file is truncated or empty",
-                    ));
-                }
-            }
+            read_and_validate_manifest(&manifest_path, config.max_frame_bytes, cipher.as_ref())?
         } else {
             // Fail closed if database artifacts exist without manifest.vdb (e.g., deleted
             // manifest or interrupted restore killed mid-flight before manifest publication).
