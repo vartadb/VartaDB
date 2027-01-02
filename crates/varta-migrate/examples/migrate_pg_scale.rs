@@ -5949,6 +5949,14 @@ async fn main() {
     let target_disk_bytes = dir_bytes(&cli.target_dir);
 
     let post_ckpt_pending = if cli.run_pitr_cutover_drill {
+        // Persist any trailing non-DML sequence resets (e.g. `beebly_links_id_seq` restored
+        // by `recreate_sequence` after the last rollback DELETE) into a fresh checkpoint so
+        // the post-checkpoint VDBK v2 backup's logical `to_commit_seq` PITR boundary includes them.
+        adapter
+            .engine()
+            .checkpoint()
+            .await
+            .expect("checkpoint reconciled sequence state before post-ckpt PITR drill");
         Some(run_pitr_post_ckpt_restore_check(&cli, &mut psql, &mut session, &recon_report).await)
     } else {
         None
