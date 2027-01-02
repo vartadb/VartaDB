@@ -160,6 +160,7 @@ pub(crate) struct StoredUser {
 #[derive(Debug, Clone)]
 pub(crate) struct SessionEntry {
     pub(crate) principal: Principal,
+    token_handle: u64,
     expires_at: Instant,
 }
 
@@ -173,6 +174,7 @@ pub(crate) struct ThrottleState {
 pub(crate) struct AuthInner {
     pub(crate) users: BTreeMap<String, StoredUser>,
     pub(crate) tokens: HashMap<String, SessionEntry>,
+    next_token_handle: u64,
     throttles: HashMap<String, ThrottleState>,
     #[cfg(any(test, debug_assertions))]
     clock_offset: Duration,
@@ -545,11 +547,13 @@ impl SecurityManager {
         let token = AuthToken::generate();
         let mut guard = self.lock_inner()?;
         let issued_at = guard.now();
+        let token_handle = next_token_handle(&mut guard)?;
         guard.throttles.remove(&creds.username);
         guard.tokens.insert(
             token.expose().to_string(),
             SessionEntry {
                 principal: principal.clone(),
+                token_handle,
                 expires_at: issued_at + self.config.token_ttl,
             },
         );
@@ -574,10 +578,12 @@ impl SecurityManager {
         let token = AuthToken::generate();
         let mut guard = self.lock_inner()?;
         let issued_at = guard.now();
+        let token_handle = next_token_handle(&mut guard)?;
         guard.tokens.insert(
             token.expose().to_string(),
             SessionEntry {
                 principal: principal.clone(),
+                token_handle,
                 expires_at: issued_at + self.config.token_ttl,
             },
         );
@@ -630,6 +636,84 @@ impl SecurityManager {
             );
         }
         Ok(())
+    }
+
+    /// Returns the opaque non-secret monotonic handle bound to a valid bearer token.
+    pub fn token_handle(&self, token: &AuthToken) -> Result<u64> {
+        let mut guard = self.lock_inner()?;
+        let now = guard.now();
+        let Some(entry) = guard.tokens.get(token.expose()).cloned() else {
+            return Err(VartaError::unauthenticated("invalid or revoked token"));
+        };
+        if now >= entry.expires_at {
+            guard.tokens.remove(token.expose());
+            return Err(VartaError::unauthenticated("authentication token expired"));
+        }
+        if let Some(user) = guard.users.get(&entry.principal.username) {
+            if user.disabled {
+                guard.tokens.remove(token.expose());
+                return Err(VartaError::unauthenticated("invalid or revoked token"));
+            }
+        }
+        Ok(entry.token_handle)
+    }
+
+    /// Returns `true` if a token with `handle` still exists, is unexpired, and its user is enabled.
+    /// Removes expired or disabled entries lazily.
+    pub fn is_token_handle_active(&self, handle: u64) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let now = guard.now();
+        let mut found_active = false;
+        let mut remove_keys = Vec::new();
+        for (k, entry) in &guard.tokens {
+            if entry.token_handle == handle {
+                let disabled = guard
+                    .users
+                    .get(&entry.principal.username)
+                    .is_some_and(|u| u.disabled);
+                if now >= entry.expires_at || disabled {
+                    remove_keys.push(k.clone());
+                } else {
+                    found_active = true;
+                }
+                break;
+            }
+        }
+        for k in remove_keys {
+            guard.tokens.remove(&k);
+        }
+        found_active
+    }
+
+    /// Revokes the bearer token identified by its opaque non-secret `handle` (e.g., on admin
+    /// session termination or graceful shutdown drain). Returns `true` if a token was removed.
+    pub fn revoke_token_by_handle(&self, handle: u64, request_id: &str) -> Result<bool> {
+        let mut guard = self.lock_inner()?;
+        let mut removed_user: Option<String> = None;
+        guard.tokens.retain(|_, entry| {
+            if entry.token_handle == handle {
+                removed_user = Some(entry.principal.username.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(username) = removed_user {
+            record_audit_locked(
+                &mut guard,
+                &username,
+                "session_terminate_revoke",
+                None,
+                "allow",
+                request_id,
+                "ok",
+            );
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Deterministically advances the authentication token expiry clock (test/debug only).
@@ -750,4 +834,13 @@ fn record_audit_locked(
         guard.audit_log.remove(0);
     }
     guard.audit_log.push(event);
+}
+
+fn next_token_handle(guard: &mut AuthInner) -> Result<u64> {
+    let next = guard
+        .next_token_handle
+        .checked_add(1)
+        .ok_or_else(|| VartaError::internal("token handle counter exhausted"))?;
+    guard.next_token_handle = next;
+    Ok(next)
 }

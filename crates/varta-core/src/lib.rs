@@ -1960,6 +1960,23 @@ impl Engine {
         })
     }
 
+    /// Returns the opaque non-secret monotonic handle bound to a valid bearer token.
+    pub fn token_handle(&self, token: &AuthToken) -> Result<u64> {
+        self.inner.security.token_handle(token)
+    }
+
+    /// Returns `true` if the bearer token identified by `handle` is still active and valid.
+    pub fn is_token_handle_active(&self, handle: u64) -> bool {
+        self.inner.security.is_token_handle_active(handle)
+    }
+
+    /// Revokes the bearer token identified by its opaque non-secret `handle`.
+    pub fn revoke_token_by_handle(&self, handle: u64, request_id: &str) -> Result<bool> {
+        self.inner
+            .security
+            .revoke_token_by_handle(handle, request_id)
+    }
+
     /// Registers a tenant and its resource quota (`M12-02`, `S05`, `ADR-0039`).
     ///
     /// Persists `VDBSECC2` before committing in-memory quota state when durable security catalog
@@ -6446,6 +6463,11 @@ impl Session {
             outcome,
         );
         res
+    }
+
+    /// Returns the opaque non-secret handle identifying this session's bearer token.
+    pub fn token_handle(&self) -> Result<u64> {
+        self.engine.inner.security.token_handle(&self.token)
     }
 
     /// Logs out and revokes the session's bearer token.

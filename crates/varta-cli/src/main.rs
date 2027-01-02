@@ -80,6 +80,12 @@ enum Commands {
         /// Preserves existing engine and adapter defaults when omitted.
         #[arg(long)]
         max_sessions: Option<usize>,
+        /// Explicitly opt in to advertising `sessions_management = "VERIFIED"` and tracking
+        /// persistent HTTP login sessions in the unified `SessionRegistry` (for live Studio
+        /// Phase 6 qualification). Defaults to `false` (`UNSUPPORTED`) and never bypasses any
+        /// auth, RBAC, tenant scoping, CSRF, or session lifecycle check.
+        #[arg(long, default_value_t = false)]
+        experimental_sessions_management: bool,
     },
     /// Execute a VQL query (or batch `.vql` file) against a running VartaDB server.
     /// Execute a single VartaQL/SQL query or script file against a running VartaDB server.
@@ -356,6 +362,7 @@ async fn main() -> std::process::ExitCode {
             durable_security_catalog,
             shutdown_timeout_secs,
             max_sessions,
+            experimental_sessions_management,
         } => {
             async {
                 if !(1..=300).contains(&shutdown_timeout_secs) {
@@ -495,6 +502,7 @@ async fn main() -> std::process::ExitCode {
                         shared_query_registry: Some(Arc::clone(&active_queries)),
                         shared_session_registry: Some(Arc::clone(&session_registry)),
                         drain_session_registry_on_exit: false,
+                        experimental_sessions_management,
                         ..varta_server::ServerConfig::default()
                     },
                 )

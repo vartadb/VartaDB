@@ -1155,3 +1155,229 @@ async fn wave73_cli_serve_unified_session_registry_and_max_sessions_flag() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn w89_cli_serve_experimental_sessions_management_http_and_pgwire_together() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_vartadb");
+    let root = temp_dir("w89_cli");
+    let data_dir = root.join("db");
+    let key_file = root.join("master.key");
+    let pw_file = root.join("owner.pw");
+    let pw = "W89CliOwner#2027!";
+    fs::write(&pw_file, pw).unwrap();
+    fs::set_permissions(&pw_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let init = Command::new(bin)
+        .args([
+            "init",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(init.success());
+
+    let http_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let pg_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
+    let pg_addr: SocketAddr = format!("127.0.0.1:{pg_port}").parse().unwrap();
+
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--bind",
+            &http_addr.to_string(),
+            "--pgwire-bind",
+            &pg_addr.to_string(),
+            "--allow-insecure-loopback-plaintext",
+            "--durable-security-catalog",
+            "--shutdown-timeout-secs",
+            "5",
+            "--experimental-sessions-management",
+            "--owner-user",
+            "owner",
+            "--owner-password-file",
+            pw_file.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("vartadb exited prematurely with {status}");
+        }
+        if let Ok(mut s) = TcpStream::connect(http_addr).await {
+            let _ = s
+                .write_all(
+                    b"GET /v1/ready HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf).await;
+            if buf.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "vartadb serve did not become ready");
+
+    // 1. Opt-in flag reports sessions_management = "VERIFIED".
+    let caps = http_call(http_addr, "GET", "/v1/capabilities", None, &[], None).await;
+    assert_eq!(caps.status, 200);
+    assert_eq!(
+        serde_json::from_str::<JsonValue>(&caps.body).unwrap()["sessions_management"],
+        "VERIFIED"
+    );
+
+    // 2. Live HTTP login + live PGWire session on `default` BOTH appear together.
+    let owner_tok = http_login(http_addr, "owner", pw).await;
+    let mut pg_default = pg_connect_password(pg_addr, "owner", "default", pw).await;
+    // Also open a PGWire session on `vartadb` to lock in the Wave 88 database/tenant scoping behavior.
+    let pg_vartadb = pg_connect_password(pg_addr, "owner", "vartadb", pw).await;
+
+    let list_resp = http_call(
+        http_addr,
+        "GET",
+        "/v1/admin/sessions",
+        Some(&owner_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200, "list={}", list_resp.body);
+    assert!(!list_resp.body.contains(pw));
+    assert!(!list_resp.body.contains(&owner_tok));
+    let list_json: JsonValue = serde_json::from_str(&list_resp.body).unwrap();
+    assert_eq!(list_json["sessions_management"], "VERIFIED");
+    let sessions = list_json["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        2,
+        "expected both http + pgwire default sessions (and NOT vartadb): {list_json}"
+    );
+    let http_entry = sessions
+        .iter()
+        .find(|s| s["protocol"] == "http")
+        .expect("HTTP login session must be visible");
+    let pg_entry = sessions
+        .iter()
+        .find(|s| s["protocol"] == "pgwire")
+        .expect("PGWire default session must be visible");
+    assert_eq!(http_entry["username"], "owner");
+    assert_eq!(http_entry["tenant_id"], "default");
+    assert_eq!(http_entry["database"], "default");
+    assert_eq!(pg_entry["username"], "owner");
+    assert_eq!(pg_entry["tenant_id"], "default");
+    assert_eq!(pg_entry["database"], "default");
+    let http_sid = http_entry["session_id"].as_str().unwrap().to_string();
+    let http_gen = http_entry["generation"].as_u64().unwrap();
+    let pg_sid = pg_entry["session_id"].as_str().unwrap().to_string();
+
+    // 3. Terminating the HTTP session with wrong generation returns 409; valid revokes token.
+    let stale_gen = http_call(
+        http_addr,
+        "POST",
+        &format!("/v1/admin/sessions/{http_sid}/terminate"),
+        Some(&owner_tok),
+        &[],
+        Some(&serde_json::json!({"expected_generation": http_gen + 7}).to_string()),
+    )
+    .await;
+    assert_eq!(stale_gen.status, 409, "body={}", stale_gen.body);
+
+    let term_http = http_call(
+        http_addr,
+        "POST",
+        &format!("/v1/admin/sessions/{http_sid}/terminate"),
+        Some(&owner_tok),
+        &[],
+        Some(&serde_json::json!({"expected_generation": http_gen}).to_string()),
+    )
+    .await;
+    assert_eq!(term_http.status, 200, "body={}", term_http.body);
+
+    let after_revoke = http_call(
+        http_addr,
+        "GET",
+        "/v1/admin/sessions",
+        Some(&owner_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(after_revoke.status, 401, "body={}", after_revoke.body);
+
+    // 4. Fresh login sees PGWire default still alive; stale HTTP terminate returns 404; PGWire terminate emits 57P01.
+    let owner_tok2 = http_login(http_addr, "owner", pw).await;
+    let stale_term = http_call(
+        http_addr,
+        "POST",
+        &format!("/v1/admin/sessions/{http_sid}/terminate"),
+        Some(&owner_tok2),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(stale_term.status, 404, "body={}", stale_term.body);
+
+    let term_pg = http_call(
+        http_addr,
+        "POST",
+        &format!("/v1/admin/sessions/{pg_sid}/terminate"),
+        Some(&owner_tok2),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(term_pg.status, 200, "body={}", term_pg.body);
+    let (tag, body) = tokio::time::timeout(Duration::from_secs(2), pg_read_msg(&mut pg_default))
+        .await
+        .expect("PGWire session must receive FATAL 57P01");
+    assert_eq!(tag, b'E');
+    let err_text = String::from_utf8_lossy(&body);
+    assert!(
+        err_text.contains("FATAL") && err_text.contains("57P01"),
+        "err={err_text}"
+    );
+    drop(pg_default);
+    drop(pg_vartadb);
+
+    // 5. SIGTERM exits cleanly.
+    let kill_ok = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_ok.success());
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}

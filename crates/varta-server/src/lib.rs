@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -27,11 +27,12 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{error, warn};
 use uuid::Uuid;
 use varta_core::{
-    parse_vql_contract_def, parse_vql_guarded_mutation, AdmissionPermit, CancelToken, CdcOp,
-    ContractAccess, Engine, LivenessConfig, LivenessState, MemoryReservation, PressureLevel,
-    RegisteredContractInfo, SessionCallerContext, SessionGuard, SessionId, SessionProtocol,
-    SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
-    TerminateSessionOutcome, TerminationReason, WorkloadClass,
+    parse_vql_contract_def, parse_vql_guarded_mutation, redact_query_preview, AdmissionPermit,
+    CancelToken, CdcOp, ContractAccess, Engine, LivenessConfig, LivenessState, MemoryReservation,
+    PressureLevel, RegisteredContractInfo, SessionCallerContext, SessionGuard, SessionId,
+    SessionProtocol, SessionRegistration, SessionRegistry, SessionRegistryConfig, SessionState,
+    SessionTerminationHook, TerminateSessionOutcome, TerminationReason, WorkloadClass,
+    DEFAULT_MAX_PREVIEW_CHARS,
 };
 use varta_protocol::{
     decode_params, encode_row, AdminAuditResponse, AdminUserDto, AdminUsersResponse, AuditEntryDto,
@@ -76,6 +77,11 @@ pub struct ServerConfig {
     /// sibling listeners (e.g., PGWire) sharing the same [`SessionRegistry`]. Force-cancel
     /// and drain-deadline expiration still drain the registry immediately.
     pub drain_session_registry_on_exit: bool,
+    /// Explicit opt-in enabling `sessions_management = "VERIFIED"` capability reporting and
+    /// persistent HTTP login session tracking in [`SessionRegistry`]. Defaults to `false`
+    /// (`"UNSUPPORTED"`) until live Studio Phase 6 E2E passes. Never bypasses any auth, RBAC,
+    /// tenant scoping, CSRF, or session lifecycle check.
+    pub experimental_sessions_management: bool,
 }
 
 impl Default for ServerConfig {
@@ -92,6 +98,49 @@ impl Default for ServerConfig {
             shared_query_registry: None,
             shared_session_registry: None,
             drain_session_registry_on_exit: true,
+            experimental_sessions_management: false,
+        }
+    }
+}
+
+struct InFlightHttpQuery {
+    query_id: String,
+    preview_redacted: String,
+    cancel_token: CancelToken,
+}
+
+struct HttpLoginSession {
+    session_id: SessionId,
+    guard: Arc<SessionGuard>,
+    in_flight: Vec<InFlightHttpQuery>,
+}
+
+/// Non-blocking termination bridge from `SessionRegistry` to HTTP Bearer token revocation
+/// and any in-flight query cancellation tokens. Holds only a non-secret `token_handle` and a
+/// `Weak` reference to the HTTP login table (zero secrets, zero reference cycles).
+struct HttpLoginTerminateHook {
+    token_handle: u64,
+    engine: Engine,
+    http_sessions: Weak<Mutex<HashMap<u64, HttpLoginSession>>>,
+}
+
+impl SessionTerminationHook for HttpLoginTerminateHook {
+    fn on_terminate(&self, _reason: TerminationReason) {
+        let req_id = Uuid::new_v4().to_string();
+        let _ = self
+            .engine
+            .revoke_token_by_handle(self.token_handle, &req_id);
+        let removed = self.http_sessions.upgrade().and_then(|map| {
+            map.lock()
+                .ok()
+                .and_then(|mut g| g.remove(&self.token_handle))
+        });
+        if let Some(entry) = removed {
+            for q in entry.in_flight {
+                q.cancel_token.cancel();
+            }
+            // Drop `entry.guard` outside both locks; when idle this unregisters immediately.
+            drop(entry.guard);
         }
     }
 }
@@ -104,10 +153,20 @@ struct AppState {
     backup_root_dir: Option<PathBuf>,
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
     session_registry: Arc<SessionRegistry>,
+    http_sessions: Arc<Mutex<HashMap<u64, HttpLoginSession>>>,
+    experimental_sessions_management: bool,
     draining: Arc<AtomicBool>,
 }
 
 impl AppState {
+    fn sessions_management_status(&self) -> &'static str {
+        if self.experimental_sessions_management {
+            "VERIFIED"
+        } else {
+            "UNSUPPORTED"
+        }
+    }
+
     fn resolve_database(
         &self,
         headers: &HeaderMap,
@@ -175,6 +234,8 @@ fn init_app_state(engine: Engine, limits: Limits, backup_root_dir: Option<PathBu
         backup_root_dir,
         active_queries,
         session_registry,
+        http_sessions: Arc::new(Mutex::new(HashMap::new())),
+        experimental_sessions_management: false,
         draining: Arc::new(AtomicBool::new(false)),
     }
 }
@@ -206,9 +267,32 @@ pub fn build_router_with_registries(
     active_queries: Arc<varta_core::ActiveQueryRegistry>,
     session_registry: Arc<SessionRegistry>,
 ) -> Router {
+    build_router_with_registries_and_sessions_mode(
+        engine,
+        limits,
+        max_body_bytes,
+        backup_root_dir,
+        active_queries,
+        session_registry,
+        false,
+    )
+}
+
+/// Same as [`build_router_with_registries`] with explicit opt-in for persistent HTTP login
+/// session tracking and `sessions_management = "VERIFIED"` reporting.
+pub fn build_router_with_registries_and_sessions_mode(
+    engine: Engine,
+    limits: Limits,
+    max_body_bytes: usize,
+    backup_root_dir: Option<PathBuf>,
+    active_queries: Arc<varta_core::ActiveQueryRegistry>,
+    session_registry: Arc<SessionRegistry>,
+    experimental_sessions_management: bool,
+) -> Router {
     let mut state = init_app_state(engine, limits, backup_root_dir);
     state.active_queries = active_queries;
     state.session_registry = session_registry;
+    state.experimental_sessions_management = experimental_sessions_management;
     build_router_from_state(state, max_body_bytes)
 }
 
@@ -488,6 +572,7 @@ pub async fn start_server(engine: Engine, config: ServerConfig) -> Result<Server
         config.limits,
         config.backup_root_dir.clone(),
     );
+    state.experimental_sessions_management = config.experimental_sessions_management;
     if let Some((aq, sr)) = shared_registries {
         state.active_queries = aq;
         state.session_registry = sr;
@@ -1034,8 +1119,9 @@ async fn capabilities_endpoint(State(state): State<AppState>) -> Json<Capabiliti
         sql_compatibility_profile: varta_core::SQL_COMPATIBILITY_PROFILE.to_string(),
         serializable_isolation: true,
         query_cancel: true,
-        // Kept honestly UNSUPPORTED until live Studio Phase 6 E2E passes (ADR-0038).
-        sessions_management: "UNSUPPORTED".to_string(),
+        // Kept honestly UNSUPPORTED by default until live Studio Phase 6 E2E passes (ADR-0038).
+        // Reports "VERIFIED" only when explicitly opted in via --experimental-sessions-management.
+        sessions_management: state.sessions_management_status().to_string(),
     })
 }
 
@@ -1375,38 +1461,79 @@ async fn ready(State(state): State<AppState>) -> Response {
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
-) -> std::result::Result<Json<LoginResponse>, ApiError> {
-    let session = state
-        .engine
+) -> std::result::Result<(HeaderMap, Json<LoginResponse>), ApiError> {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
+        return Err(api_draining());
+    }
+    let (db_name, db_engine) = if state.experimental_sessions_management {
+        prune_expired_http_sessions(&state);
+        state.resolve_database(&headers)?
+    } else {
+        ("default".to_string(), state.engine.clone())
+    };
+    let session = db_engine
         .authenticate(Credentials {
             username: req.username,
             password: SecretString::new(req.password),
         })
         .await
         .map_err(api_err)?;
-    Ok(Json(LoginResponse {
-        token: session.token().expose().to_string(),
-        username: session.principal().username.clone(),
-    }))
+    let mut resp_headers = HeaderMap::new();
+    if state.experimental_sessions_management {
+        let session_id = register_http_login_session(
+            &state, &headers, &db_name, &db_engine, &session, "password",
+        )?;
+        if let Ok(val) = axum::http::HeaderValue::from_str(session_id.as_str()) {
+            resp_headers.insert("x-varta-session-id", val);
+        }
+    }
+    Ok((
+        resp_headers,
+        Json(LoginResponse {
+            token: session.token().expose().to_string(),
+            username: session.principal().username.clone(),
+        }),
+    ))
 }
 
 async fn oidc_login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<OidcLoginRequest>,
-) -> std::result::Result<Json<LoginResponse>, ApiError> {
+) -> std::result::Result<(HeaderMap, Json<LoginResponse>), ApiError> {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
+        return Err(api_draining());
+    }
+    let (db_name, db_engine) = if state.experimental_sessions_management {
+        prune_expired_http_sessions(&state);
+        state.resolve_database(&headers)?
+    } else {
+        ("default".to_string(), state.engine.clone())
+    };
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let session = state
-        .engine
+    let session = db_engine
         .authenticate_oidc(&req.token, now_unix)
         .await
         .map_err(api_err)?;
-    Ok(Json(LoginResponse {
-        token: session.token().expose().to_string(),
-        username: session.principal().username.clone(),
-    }))
+    let mut resp_headers = HeaderMap::new();
+    if state.experimental_sessions_management {
+        let session_id =
+            register_http_login_session(&state, &headers, &db_name, &db_engine, &session, "oidc")?;
+        if let Ok(val) = axum::http::HeaderValue::from_str(session_id.as_str()) {
+            resp_headers.insert("x-varta-session-id", val);
+        }
+    }
+    Ok((
+        resp_headers,
+        Json(LoginResponse {
+            token: session.token().expose().to_string(),
+            username: session.principal().username.clone(),
+        }),
+    ))
 }
 
 async fn logout(
@@ -1415,8 +1542,136 @@ async fn logout(
 ) -> std::result::Result<StatusCode, ApiError> {
     let token = extract_bearer(&headers)?;
     let session = state.engine.authenticate_token(token).map_err(api_err)?;
+    let handle = session.token_handle().ok();
     session.logout().map_err(api_err)?;
+    if let Some(token_handle) = handle {
+        remove_http_login_session(&state, token_handle);
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn prune_expired_http_sessions(state: &AppState) {
+    let stale: Vec<HttpLoginSession> = {
+        let Ok(mut map) = state.http_sessions.lock() else {
+            return;
+        };
+        let expired_keys: Vec<u64> = map
+            .keys()
+            .copied()
+            .filter(|&h| !state.engine.is_token_handle_active(h))
+            .collect();
+        expired_keys
+            .into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect()
+    };
+    for entry in stale {
+        for q in entry.in_flight {
+            q.cancel_token.cancel();
+        }
+        drop(entry.guard);
+    }
+}
+
+fn remove_http_login_session(state: &AppState, token_handle: u64) {
+    let removed = state
+        .http_sessions
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&token_handle));
+    if let Some(entry) = removed {
+        for q in entry.in_flight {
+            q.cancel_token.cancel();
+        }
+        drop(entry.guard);
+    }
+}
+
+fn register_http_login_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    db_name: &str,
+    db_engine: &Engine,
+    session: &varta_core::Session,
+    auth_method: &str,
+) -> std::result::Result<SessionId, ApiError> {
+    if state.draining.load(Ordering::Acquire) || state.session_registry.is_draining() {
+        let _ = session.logout();
+        return Err(api_draining());
+    }
+    let caller =
+        match resolve_session_caller_context(headers, db_name, db_engine, session.principal()) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = session.logout();
+                return Err(err);
+            }
+        };
+    let token_handle = match session.token_handle() {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = session.logout();
+            return Err(api_err(err));
+        }
+    };
+    let hook = Arc::new(HttpLoginTerminateHook {
+        token_handle,
+        engine: state.engine.clone(),
+        http_sessions: Arc::downgrade(&state.http_sessions),
+    });
+    let mut reg = SessionRegistration::new(
+        SessionProtocol::Http,
+        caller.tenant_id.clone(),
+        db_name.to_string(),
+        caller.username.clone(),
+    )
+    .with_auth_method(auth_method)
+    .with_initial_state(SessionState::Idle)
+    .with_terminate_hook(hook);
+    if let Some(ua) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        reg = reg.with_application_name(ua);
+    }
+    let (session_id, guard) = match state.session_registry.register(reg) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = session.logout();
+            return Err(if state.session_registry.is_draining() {
+                api_draining()
+            } else {
+                api_err(err)
+            });
+        }
+    };
+    let guard = Arc::new(guard);
+    let mut map = match state.http_sessions.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            drop(guard);
+            let _ = session.logout();
+            return Err(api_err(VartaError::internal(
+                "http_sessions registry lock poisoned",
+            )));
+        }
+    };
+    map.insert(
+        token_handle,
+        HttpLoginSession {
+            session_id: session_id.clone(),
+            guard: Arc::clone(&guard),
+            in_flight: Vec::new(),
+        },
+    );
+    drop(map);
+    // Guard against a concurrent drain_all() firing the hook before map.insert completed.
+    if guard.is_terminated() {
+        remove_http_login_session(state, token_handle);
+        let _ = session.logout();
+        return Err(api_draining());
+    }
+    Ok(session_id)
 }
 
 fn map_proto_lang(lang: varta_protocol::QueryLanguage) -> varta_core::QueryLanguage {
@@ -1450,12 +1705,12 @@ async fn query(
         .map(ToString::to_string);
     let caller =
         resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
-    let (session_id, session_guard) = register_http_session(
+    let (session_id, session_guard, shared_token_handle) = acquire_http_query_session(
         &state,
         &headers,
         &caller,
         &db_name,
-        "bearer",
+        &session,
         SessionState::Idle,
         cancel_token.clone(),
     )?;
@@ -1473,14 +1728,14 @@ async fn query(
             cancel_token.clone(),
         )
         .map_err(api_err)?;
-    session_guard
-        .set_active_query(
-            Some(query_id.clone()),
-            Some(&req.vql),
-            Some(cancel_token.clone()),
-        )
-        .map_err(api_err)?;
-    let _clear_active = ClearActiveQueryOnDrop(&session_guard);
+    let _clear_active = attach_http_active_query(
+        &state,
+        &session_guard,
+        shared_token_handle,
+        &query_id,
+        &req.vql,
+        cancel_token.clone(),
+    )?;
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
@@ -1514,12 +1769,121 @@ async fn query(
     Ok((resp_headers, Json(encode_query_output(out))))
 }
 
-struct ClearActiveQueryOnDrop<'a>(&'a SessionGuard);
+struct ClearActiveQueryOnDrop<'a> {
+    state: &'a AppState,
+    guard: &'a Arc<SessionGuard>,
+    shared_token_handle: Option<u64>,
+    query_id: String,
+}
 
 impl Drop for ClearActiveQueryOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = self.0.set_active_query(None, None, None);
+        let next = if let Some(handle) = self.shared_token_handle {
+            self.state.http_sessions.lock().ok().and_then(|mut map| {
+                let entry = map.get_mut(&handle)?;
+                entry.in_flight.retain(|q| q.query_id != self.query_id);
+                entry.in_flight.last().map(|q| {
+                    (
+                        q.query_id.clone(),
+                        q.preview_redacted.clone(),
+                        q.cancel_token.clone(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        match next {
+            Some((qid, preview, token)) => {
+                let _ = self
+                    .guard
+                    .set_active_query(Some(qid), Some(&preview), Some(token));
+            }
+            None => {
+                let _ = self.guard.set_active_query(None, None, None);
+            }
+        }
     }
+}
+
+fn acquire_http_query_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    caller: &SessionCallerContext,
+    db_name: &str,
+    session: &varta_core::Session,
+    initial_state: SessionState,
+    cancel_token: CancelToken,
+) -> std::result::Result<(SessionId, Arc<SessionGuard>, Option<u64>), ApiError> {
+    if state.experimental_sessions_management {
+        prune_expired_http_sessions(state);
+        if let Ok(handle) = session.token_handle() {
+            let existing = state.http_sessions.lock().ok().and_then(|map| {
+                map.get(&handle)
+                    .map(|e| (e.session_id.clone(), Arc::clone(&e.guard)))
+            });
+            if let Some((sid, guard)) = existing {
+                if guard.is_terminated() {
+                    return Err(api_err(VartaError::unauthenticated(
+                        "invalid or revoked token",
+                    )));
+                }
+                return Ok((sid, guard, Some(handle)));
+            }
+        }
+    }
+    let (sid, guard) = register_http_session(
+        state,
+        headers,
+        caller,
+        db_name,
+        "bearer",
+        initial_state,
+        cancel_token,
+    )?;
+    Ok((sid, Arc::new(guard), None))
+}
+
+fn attach_http_active_query<'a>(
+    state: &'a AppState,
+    guard: &'a Arc<SessionGuard>,
+    shared_token_handle: Option<u64>,
+    query_id: &str,
+    raw_vql: &str,
+    cancel_token: CancelToken,
+) -> std::result::Result<ClearActiveQueryOnDrop<'a>, ApiError> {
+    if let Some(handle) = shared_token_handle {
+        let preview_redacted = redact_query_preview(raw_vql, DEFAULT_MAX_PREVIEW_CHARS);
+        let mut map = state
+            .http_sessions
+            .lock()
+            .map_err(|_| api_err(VartaError::internal("http_sessions registry lock poisoned")))?;
+        let Some(entry) = map.get_mut(&handle) else {
+            return Err(api_err(VartaError::unauthenticated(
+                "invalid or revoked token",
+            )));
+        };
+        entry.in_flight.push(InFlightHttpQuery {
+            query_id: query_id.to_string(),
+            preview_redacted,
+            cancel_token: cancel_token.clone(),
+        });
+        drop(map);
+    }
+    let on_drop = ClearActiveQueryOnDrop {
+        state,
+        guard,
+        shared_token_handle,
+        query_id: query_id.to_string(),
+    };
+    guard
+        .set_active_query(
+            Some(query_id.to_string()),
+            Some(raw_vql),
+            Some(cancel_token),
+        )
+        .map_err(api_err)?;
+    Ok(on_drop)
 }
 
 fn register_http_session(
@@ -1709,12 +2073,12 @@ async fn txn_query(
     let cancel_token = CancelToken::new();
     let caller =
         resolve_session_caller_context(&headers, &db_name, &db_engine, session.principal())?;
-    let (_session_id, session_guard) = register_http_session(
+    let (_session_id, session_guard, shared_token_handle) = acquire_http_query_session(
         &state,
         &headers,
         &caller,
         &db_name,
-        "bearer",
+        &session,
         SessionState::InTransaction,
         cancel_token.clone(),
     )?;
@@ -1732,10 +2096,14 @@ async fn txn_query(
             cancel_token.clone(),
         )
         .map_err(api_err)?;
-    session_guard
-        .set_active_query(Some(query_id), Some(&req.vql), Some(cancel_token.clone()))
-        .map_err(api_err)?;
-    let _clear_active = ClearActiveQueryOnDrop(&session_guard);
+    let _clear_active = attach_http_active_query(
+        &state,
+        &session_guard,
+        shared_token_handle,
+        &query_id,
+        &req.vql,
+        cancel_token.clone(),
+    )?;
     if timeout_opt == Some(std::time::Duration::ZERO) {
         cancel_token.cancel();
         return Err(api_err(VartaError::cancelled("query timeout (0ms)")));
@@ -2091,6 +2459,9 @@ async fn admin_list_sessions(
     headers: HeaderMap,
     Query(query): Query<AdminSessionsQuery>,
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    if state.experimental_sessions_management {
+        prune_expired_http_sessions(&state);
+    }
     let (db_name, db_engine) = state.resolve_database(&headers)?;
     let token = extract_bearer(&headers)?;
     let session = db_engine.authenticate_token(token).map_err(api_err)?;
@@ -2133,7 +2504,7 @@ async fn admin_list_sessions(
     let items: Vec<serde_json::Value> = sessions.into_iter().map(|s| s.to_json_value()).collect();
     Ok(Json(serde_json::json!({
         "experimental": true,
-        "sessions_management": "UNSUPPORTED",
+        "sessions_management": state.sessions_management_status(),
         "sessions": items,
     })))
 }
@@ -2207,7 +2578,7 @@ async fn admin_terminate_session(
     );
     Ok(Json(serde_json::json!({
         "experimental": true,
-        "sessions_management": "UNSUPPORTED",
+        "sessions_management": state.sessions_management_status(),
         "session_id": session_id.as_str(),
         "generation": generation,
         "status": status,

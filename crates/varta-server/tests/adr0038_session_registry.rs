@@ -18,7 +18,10 @@ use varta_core::{
 };
 use varta_protocol::{CapabilitiesResponse, LoginResponse};
 use varta_security::{Credentials, Permission, SecretString, TenantQuota};
-use varta_server::{build_router_with_registries, start_server, ServerConfig};
+use varta_server::{
+    build_router_with_registries, build_router_with_registries_and_sessions_mode, start_server,
+    ServerConfig,
+};
 use varta_types::Limits;
 
 async fn call_http(
@@ -727,5 +730,352 @@ async fn adr0038_server_graceful_shutdown_drains_session_registry() {
     assert!(sr.is_draining());
     let _ = report;
     drop(sg);
+    assert!(sr.is_empty());
+}
+
+#[tokio::test]
+async fn w89_experimental_sessions_management_http_login_lifecycle_and_default_guard() {
+    let engine = setup_multi_tenant_engine().await;
+    let owner_creds = Credentials {
+        username: "owner".to_string(),
+        password: SecretString::new("OwnerPass123!".to_string()),
+    };
+    let owner = engine.authenticate(owner_creds).await.unwrap();
+    let mut ro_grants = BTreeMap::new();
+    ro_grants.insert("*".to_string(), [Permission::Read].into_iter().collect());
+    owner
+        .create_user(
+            "reader_a",
+            &SecretString::new("ReaderAPass99!".to_string()),
+            ro_grants,
+        )
+        .unwrap();
+    engine
+        .assign_user_tenant_and_roles("reader_a", "tenant_a", BTreeSet::new())
+        .unwrap();
+    owner
+        .query_with_language(
+            "CREATE TABLE items_a (_id TEXT PRIMARY KEY, name TEXT);",
+            varta_query::Params::new(),
+            varta_core::QueryLanguage::Sql,
+        )
+        .await
+        .unwrap();
+    engine.set_collection_tenant("items_a", "tenant_a").unwrap();
+    drop(owner);
+
+    // 1. Default mode keeps sessions_management UNSUPPORTED and does NOT register idle logins.
+    let aq_def = Arc::new(ActiveQueryRegistry::default());
+    let sr_def = Arc::new(SessionRegistry::with_active_query_registry(
+        SessionRegistryConfig::default(),
+        Arc::clone(&aq_def),
+    ));
+    let default_router = build_router_with_registries(
+        engine.clone(),
+        Limits::default(),
+        2 * 1024 * 1024,
+        None,
+        Arc::clone(&aq_def),
+        Arc::clone(&sr_def),
+    );
+    let (_, _, cap_def_text) = call_http(
+        &default_router,
+        Method::GET,
+        "/v1/capabilities",
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    let cap_def: CapabilitiesResponse = serde_json::from_str(&cap_def_text).unwrap();
+    assert_eq!(cap_def.sessions_management, "UNSUPPORTED");
+    let def_tok = login_user(&default_router, "admin_a", "AdminAPass99!").await;
+    let (st, _, body) = call_http(
+        &default_router,
+        Method::GET,
+        "/v1/admin/sessions",
+        Some(&def_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let def_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(def_json["sessions_management"], "UNSUPPORTED");
+    assert_eq!(def_json["sessions"].as_array().unwrap().len(), 0);
+
+    // 2. Explicit opt-in mode advertises VERIFIED and tracks HTTP login sessions end-to-end.
+    let aq = Arc::new(ActiveQueryRegistry::default());
+    let sr = Arc::new(SessionRegistry::with_active_query_registry(
+        SessionRegistryConfig::default(),
+        Arc::clone(&aq),
+    ));
+    let router = build_router_with_registries_and_sessions_mode(
+        engine.clone(),
+        Limits::default(),
+        2 * 1024 * 1024,
+        None,
+        Arc::clone(&aq),
+        Arc::clone(&sr),
+        true,
+    );
+    let (cap_st, _, cap_text) = call_http(
+        &router,
+        Method::GET,
+        "/v1/capabilities",
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cap_st, StatusCode::OK);
+    let caps: CapabilitiesResponse = serde_json::from_str(&cap_text).unwrap();
+    assert_eq!(caps.sessions_management, "VERIFIED");
+    assert!(!caps.engine_commit.is_empty());
+
+    // Cross-tenant header spoofing on login fails closed (403) and does not register a session.
+    let spoof_login_body = serde_json::json!({
+        "username": "admin_a",
+        "password": "AdminAPass99!",
+    })
+    .to_string();
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        &[("x-varta-tenant", "tenant_b")],
+        Some(spoof_login_body.into_bytes()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(sr.is_empty());
+
+    // Valid logins in tenant_a and tenant_b register persistent Http sessions.
+    let admin_a_tok = login_user(&router, "admin_a", "AdminAPass99!").await;
+    let alice_tok = login_user(&router, "alice", "AlicePass99!").await;
+    let reader_a_tok = login_user(&router, "reader_a", "ReaderAPass99!").await;
+    let admin_b_tok = login_user(&router, "admin_b", "AdminBPass99!").await;
+    assert_eq!(sr.len(), 4);
+
+    // Non-admin listing fails closed (403).
+    let (st, _, _) = call_http(
+        &router,
+        Method::GET,
+        "/v1/admin/sessions",
+        Some(&alice_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Admin A sees ONLY the 3 tenant_a HTTP sessions and zero secrets.
+    let (st, _, list_body) = call_http(
+        &router,
+        Method::GET,
+        "/v1/admin/sessions",
+        Some(&admin_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!list_body.contains("AlicePass99!"));
+    assert!(!list_body.contains("AdminAPass99!"));
+    assert!(!list_body.contains(&alice_tok));
+    assert!(!list_body.contains(&admin_a_tok));
+    let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(list_json["sessions_management"], "VERIFIED");
+    let sessions = list_json["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3, "list={list_json}");
+    let alice_entry = sessions
+        .iter()
+        .find(|s| s["username"] == "alice")
+        .expect("alice http login session present");
+    assert_eq!(alice_entry["protocol"], "http");
+    assert_eq!(alice_entry["tenant_id"], "tenant_a");
+    assert_eq!(alice_entry["database"], "default");
+    assert_eq!(alice_entry["state"], "idle");
+    let alice_sid = alice_entry["session_id"].as_str().unwrap().to_string();
+    let alice_gen = alice_entry["generation"].as_u64().unwrap();
+
+    // Non-admin non-owner cannot terminate alice's session (403).
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        &format!("/v1/admin/sessions/{alice_sid}/terminate"),
+        Some(&reader_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Cross-tenant admin cannot terminate alice's session (non-disclosing 404).
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        &format!("/v1/admin/sessions/{alice_sid}/terminate"),
+        Some(&admin_b_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Wrong expected_generation returns 409 and keeps session & token alive.
+    let wrong_gen_body = serde_json::json!({ "expected_generation": alice_gen + 99 }).to_string();
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        &format!("/v1/admin/sessions/{alice_sid}/terminate"),
+        Some(&admin_a_tok),
+        &[],
+        Some(wrong_gen_body.into_bytes()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&alice_tok),
+        &[],
+        Some(br#"{"language":"sql","vql":"SELECT _id FROM items_a;"}"#.to_vec()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Correct generation-fenced terminate revokes token AND removes session immediately.
+    let ok_gen_body = serde_json::json!({ "expected_generation": alice_gen }).to_string();
+    let (st, _, term_body) = call_http(
+        &router,
+        Method::POST,
+        &format!("/v1/admin/sessions/{alice_sid}/terminate"),
+        Some(&admin_a_tok),
+        &[],
+        Some(ok_gen_body.into_bytes()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "term={term_body}");
+    let term_json: serde_json::Value = serde_json::from_str(&term_body).unwrap();
+    assert_eq!(term_json["sessions_management"], "VERIFIED");
+
+    // Stale re-terminate returns 404.
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        &format!("/v1/admin/sessions/{alice_sid}/terminate"),
+        Some(&admin_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Terminated bearer token is immediately rejected with 401.
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/query",
+        Some(&alice_tok),
+        &[],
+        Some(br#"{"language":"sql","vql":"SELECT _id FROM items_a;"}"#.to_vec()),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Logout removes reader_a's HTTP session immediately.
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/auth/logout",
+        Some(&reader_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, after_logout_body) = call_http(
+        &router,
+        Method::GET,
+        "/v1/admin/sessions",
+        Some(&admin_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_logout: serde_json::Value = serde_json::from_str(&after_logout_body).unwrap();
+    let remaining = after_logout["sessions"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1, "only admin_a remains: {after_logout}");
+    assert_eq!(remaining[0]["username"], "admin_a");
+
+    // Disabling a user prunes their HTTP session from SessionRegistry on next inspection.
+    let bob_tok = login_user(&router, "bob", "BobPass99!").await;
+    assert!(!bob_tok.is_empty());
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/admin/users/bob/disable",
+        Some(&admin_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _, after_disable_body) = call_http(
+        &router,
+        Method::GET,
+        "/v1/admin/sessions",
+        Some(&admin_a_tok),
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_disable: serde_json::Value = serde_json::from_str(&after_disable_body).unwrap();
+    assert_eq!(
+        after_disable["sessions"].as_array().unwrap().len(),
+        1,
+        "disabled user session must be pruned: {after_disable}"
+    );
+
+    // Graceful shutdown drain revokes HTTP login sessions and rejects new logins.
+    let _ = sr.drain_all();
+    assert!(sr.is_draining());
+    let (st, _, _) = call_http(
+        &router,
+        Method::POST,
+        "/v1/auth/login",
+        None,
+        &[],
+        Some(
+            serde_json::json!({"username":"admin_a","password":"AdminAPass99!"})
+                .to_string()
+                .into_bytes(),
+        ),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert!(sr.is_empty());
 }
